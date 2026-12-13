@@ -34,6 +34,7 @@ mod service;
 mod shortcuts;
 mod tools;
 mod ui;
+mod updates;
 mod video;
 const APP_NAME: &str = "GDesk";
 const URL: &str = "wss://udphole.gblg.fun";
@@ -55,6 +56,13 @@ fn kind_name(kind: Kind) -> &'static str {
 }
 #[derive(Default)]
 struct Model {
+    updates: updates::Updates,
+    account_ready: bool,
+    user: Option<i64>,
+    providers: Vec<String>,
+    auth_url: Option<String>,
+    awaiting_pin: bool,
+    auth_error: String,
     assist: assist::Access,
     codes: HashMap<String, String>,
     benchmarks: HashMap<String, String>,
@@ -141,6 +149,16 @@ fn main() -> Result<()> {
     let key = Arc::new(identity::load(URL)?);
     let id = hex::encode(key.verifying_key());
     let state = Shared::default();
+    if !diag && !service::is_host() {
+        let disabled = std::fs::read(identity::home().join("disable-updates.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or(false);
+        state.lock().unwrap().updates.disabled = disabled;
+        if !disabled {
+            updates::check(&state);
+        }
+    }
     if !diag && !service::is_host() && !interactive_admin() {
         {
             let mut model = state.lock().unwrap();
@@ -174,6 +192,7 @@ fn main() -> Result<()> {
                 let mut v = view.lock().unwrap();
                 v.permit.cancel();
                 v.online = false;
+                v.account_ready = false;
                 v.peers.clear();
                 v.cancellations.clear();
                 v.sessions.clear();
@@ -389,14 +408,31 @@ async fn run(
         last=Instant::now();
         match serde_json::from_str::<Msg>(&t)?{
         Msg::Challenge(nonce)=>Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true},
+        Msg::Account{user,providers}=>{
+            let mut v=state.lock().unwrap();
+            if v.account_ready || v.user!=user {v.awaiting_pin=false;v.auth_error.clear();}
+            v.account_ready=true;v.user=user;v.providers=providers;continue
+        }
+        Msg::AuthUrl(url)=>{
+            if url.starts_with("https://gdeskapi.gblg.fun/auth/start/"){
+                let mut v=state.lock().unwrap();v.auth_url=Some(url);v.awaiting_pin=true;v.auth_error.clear();
+            }
+            continue
+        }
+        Msg::AuthError(error)=>{state.lock().unwrap().auth_error=error;continue}
         Msg::Revoked=>return Ok(Revoked),
-        Msg::Peers(p)=>{note(state,format!("设备列表更新，同组设备 {} 台，在线 {} 台",p.len(),p.iter().filter(|x|x.online).count()));
+        Msg::Peers(p)=>{note(state,format!("设备列表更新，同账号设备 {} 台，在线 {} 台",p.len(),p.iter().filter(|x|x.online).count()));
         handles.retain(|sid,(_,peer)| {
             let online=p.iter().any(|d| d.id==*peer && d.online);
             if !online {peer_stopped(state,sid);}
             online
         });
-        let mut v=state.lock().unwrap();v.peers=p;v.online=true;continue},
+        let mut v=state.lock().unwrap();v.peers=p;if v.online{continue} v.online=true;
+        #[cfg(windows)]
+        if service::is_host() && let Some(ticket)=service::pairing_ticket(){Msg::ClaimService(ticket)}else{Msg::AccountStatus}
+        #[cfg(target_os="macos")]
+        {Msg::AccountStatus}
+        },
         Msg::Prepare{sid,peer,kind,caller,ticket}=>{
         let reject = if kind==Kind::Assist && !caller && !state.lock().unwrap().assist.enabled() {true} else if interactive_admin(){
             !admin::eligible(kind,caller,diag)
@@ -454,7 +490,7 @@ async fn run(
                 "等待旧桌面断开超时"=>"切换超时，请在原被控端断开桌面并检查网络后重试。".into(),
                 "客户端版本不兼容"=>"请先更新双方客户端再使用远程协助或端口映射。".into(),
                 "远程协助桌面忙"=>"该桌面正在使用或存在控制冲突，请结束原连接后再试。".into(),
-                "设备不可用"=>"设备验证失败，请在管理后台检查分组与授权。".into(),
+                "设备不可用"=>"设备验证失败，请确认双方登录了同一账号。".into(),
                 "会话过多"=>"连接数已达上限，请在设备详情断开空闲会话后重试。".into(),
                 _ if e.contains("离线")=>"对端已离线，请在目标设备启动服务或客户端后重试。".into(),
                 _ if e.contains("自己")=>"不能连接本机，请选择另一台设备。".into(),

@@ -11,9 +11,14 @@ pub fn show(
     let icon = image::load_from_memory_with_format(
         include_bytes!("../assets/gdesk-64.png"),
         image::ImageFormat::Png,
-    )?.into_rgba8();
+    )?
+    .into_rgba8();
     let (width, height) = icon.dimensions();
-    let icon = Arc::new(egui::IconData { rgba: icon.into_raw(), width, height });
+    let icon = Arc::new(egui::IconData {
+        rgba: icon.into_raw(),
+        width,
+        height,
+    });
     let options = eframe::NativeOptions {
         vsync: false,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
@@ -315,7 +320,7 @@ impl eframe::App for App {
                 ui.heading("Windows 远程桌面服务");
                 ui.add_space(8.);
                 ui.label(message);
-                ui.label("服务以 SYSTEM 权限开机运行，关闭客户端后仍可访问锁屏和登录桌面。前台和服务共用设备 ID，公钥分别授权。同组设备可免确认控制键鼠、访问剪贴板、读写文件、执行命令和使用共享端口。请只加入完全信任的设备组。");
+                ui.label("服务以 SYSTEM 权限开机运行，关闭客户端后仍可访问锁屏和登录桌面。安装后将服务独立绑定至当前账号，退出前台账号不会移除服务。同账号设备可免确认控制键鼠、访问剪贴板、读写文件、执行命令和使用共享端口。请仅在可信设备登录。");
                 ui.label("仅控制其他电脑时可以跳过。继续安装需要管理员权限。");
                 let source = self.install_source.get_or_insert_with(service::find_ffmpeg);
                 match source {
@@ -328,9 +333,14 @@ impl eframe::App for App {
                         self.notice = None;
                         self.install_source = None;
                     }
-                    if ui.button("安装或更新服务").clicked() {
+                    let logged_in=online && self.state.lock().unwrap().user.is_some();
+                    if !logged_in {ui.label("请先登录后安装服务");}
+                    if ui.add_enabled(logged_in,egui::Button::new("安装或更新服务")).clicked() {
                         self.notice = None;
-                        if let Err(e) = service::request_install(self.install_source.take().unwrap()) {
+                        let ticket=token();
+                        if self.tx.try_send(Msg::PairService(ticket.clone())).is_err(){
+                            self.notice=Some("连接不可用，请重试".into());
+                        } else if let Err(e) = service::request_install(self.install_source.take().unwrap(),&ticket) {
                             self.notice=Some(e.to_string());
                         }
                     }

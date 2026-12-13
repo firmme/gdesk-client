@@ -45,6 +45,22 @@ pub enum Msg {
         #[serde(default)]
         assistance: bool,
     },
+    PairService(String),
+    ClaimService(String),
+    AccountStatus,
+    Authorize {
+        provider: String,
+        delete: bool,
+    },
+    ConfirmAccount(String),
+    Logout,
+    RemoveDevice(String),
+    Account {
+        user: Option<i64>,
+        providers: Vec<String>,
+    },
+    AuthUrl(String),
+    AuthError(String),
     Peers(Vec<Device>),
     Open {
         peer: String,

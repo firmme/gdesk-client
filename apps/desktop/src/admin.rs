@@ -91,9 +91,9 @@ pub fn unattended_menu(ui: &mut egui::Ui, state: &Shared, error: &mut Option<Str
         |ui| {
             ui.set_min_width(340.);
             if interactive_admin() {
-                ui.label("开启后，同组设备无需确认即可控制管理员桌面。仅本次运行有效，不开放文件、终端或端口映射。");
+                ui.label("开启后，同账号设备无需确认即可控制管理员桌面。仅本次运行有效，不开放文件、终端或端口映射。");
             } else {
-                ui.label("同组设备无需确认即可查看屏幕、控制键鼠、访问剪贴板、读写和删除文件、执行终端命令。端口映射仍需逐次确认。请仅与可信设备同组。");
+                ui.label("同账号设备无需确认即可查看屏幕、控制键鼠、访问剪贴板、读写和删除文件、执行终端命令。端口映射仍需逐次确认。请仅在可信设备登录。");
             }
             ui.label("开启后，GDesk 运行期间会阻止系统空闲睡眠，增加耗电。屏幕仍可自动关闭，远程桌面接入时会请求亮屏。");
             if policy.same_group && state.lock().unwrap().host_power.is_none() {
@@ -106,7 +106,7 @@ pub fn unattended_menu(ui: &mut egui::Ui, state: &Shared, error: &mut Option<Str
                 ui.label("请先结束当前接入会话或请求，再更改设置。");
             }
             if ui.add_enabled(guard.is_some(), egui::Checkbox::new(
-                &mut policy.same_group, "允许同组设备无人值守接入"
+                &mut policy.same_group, "允许同账号设备无人值守接入"
             )).changed() && guard.is_some() {
                 match if interactive_admin() { Ok(()) } else { policy.save() } {
                     Ok(()) => {
@@ -200,7 +200,7 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
     if interactive_admin() {
         ui.heading("管理员桌面");
         ui.label(
-            "默认每次连接需要确认；开启无人值守后同组设备可直接接入。关闭窗口可停止远程访问。",
+            "默认每次连接需要确认；开启无人值守后同账号设备可直接接入。关闭窗口可停止远程访问。",
         );
         ui.label("文件、终端、端口映射与主动连接已禁用。Windows 安全桌面需现场确认。");
         ui.separator();

@@ -9,6 +9,8 @@ const RADIUS: u8 = if cfg!(windows) { 5 } else { 11 };
 
 #[derive(Default)]
 pub(super) struct Home {
+    pin: String,
+    confirm: Option<(String, Msg)>,
     query: String,
     selected: String,
     pins: HashSet<String>,
@@ -163,7 +165,7 @@ impl App {
         if guard.is_none() {
             ui.weak("请先结束当前接入请求或控制会话，再修改授权。");
         }
-        ui.weak("仅限同组前台客户端。关闭此项不改变常规桌面、无人值守和后台服务权限。");
+        ui.weak("仅限同账号前台客户端。关闭此项不改变常规桌面、无人值守和后台服务权限。");
         if m.assist.enabled() {
             ui.add_enabled_ui(guard.is_some(), |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -196,7 +198,141 @@ impl App {
             ui.label(&self.home.feedback);
         }
     }
+    fn account(&mut self, ui: &mut egui::Ui) {
+        let mut m = self.state.lock().unwrap();
+        ui.heading("GDesk 账号");
+        if !m.online || !m.account_ready {
+            ui.weak("正在连接账号服务…");
+            return;
+        }
+        let mut action = None;
+        if let Some(user) = m.user {
+            ui.label(format!(
+                "账号 #{user}  ·  已关联 {}",
+                m.providers
+                    .iter()
+                    .map(|p| if p == "github" { "GitHub" } else { "Microsoft" })
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        } else {
+            ui.label("登录后，这台设备将加入你的账号。其他设备使用同一账号登录即可互相访问。");
+            ui.weak("首次登录会创建账号。要使用另一种登录方式，请先在设置中关联。");
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (p, title) in [("github", "GitHub"), ("microsoft", "Microsoft")] {
+                if m.providers.iter().any(|v| v == p) {
+                    continue;
+                }
+                let label = if m.user.is_some() {
+                    format!("关联 {title}")
+                } else {
+                    format!("使用 {title} 登录")
+                };
+                if ui.button(label).clicked() {
+                    action = Some(Msg::Authorize {
+                        provider: p.into(),
+                        delete: false,
+                    });
+                }
+            }
+        });
+        if m.awaiting_pin {
+            ui.label("在系统浏览器完成授权，然后输入 8 位确认码（10 分钟内有效）。");
+            ui.horizontal_wrapped(|ui| {
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.home.pin)
+                        .hint_text("确认码")
+                        .char_limit(8)
+                        .desired_width(112.),
+                );
+                if ui.button("确认").clicked()
+                    || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    if self.home.pin.len() == 8 {
+                        action = Some(Msg::ConfirmAccount(std::mem::take(&mut self.home.pin)));
+                    } else {
+                        m.auth_error = "请输入 8 位确认码".into();
+                    }
+                }
+                if ui.button("取消").clicked() {
+                    m.awaiting_pin = false;
+                    self.home.pin.clear();
+                }
+            });
+        }
+        if !m.auth_error.is_empty() {
+            ui.colored_label(Color32::DARK_RED, &m.auth_error);
+        }
+        if let Some(p) = m.providers.first() {
+            ui.collapsing("管理已登录设备", |ui| {
+                for peer in &m.peers {
+                    ui.horizontal_wrapped(|ui| {
+                        let name = format!("{} · {} · {}", peer.name, role(peer), &peer.id[..8]);
+                        ui.label(&name);
+                        if ui.button("移除").clicked() {
+                            self.home.confirm = Some((
+                                format!("移除 {name} 并断开其所有会话？"),
+                                Msg::RemoveDevice(peer.id.clone()),
+                            ));
+                        }
+                    });
+                }
+                ui.weak("Windows 服务独立登录。若要停止后台访问，请单独移除服务。");
+            });
+            ui.horizontal_wrapped(|ui|{
+                if ui.button("退出登录").clicked(){
+                    self.home.confirm=Some(("退出本机并断开会话？独立安装的 Windows 服务仍保留登录。".into(),Msg::Logout));
+                }
+                if ui.button("注销账号").clicked(){
+                    self.home.confirm=Some((format!("将永久删除账号及所有登录关联，断开所有设备。请通过 {p} 重新授权后输入确认码。"),Msg::Authorize{provider:p.clone(),delete:true}));
+                }
+            });
+        }
+        if let Some((text, msg)) = self.home.confirm.clone() {
+            ui.colored_label(Color32::DARK_RED, text);
+            ui.horizontal(|ui| {
+                if ui.button("继续").clicked() {
+                    action = Some(msg);
+                    self.home.confirm = None;
+                }
+                if ui.button("取消操作").clicked() {
+                    self.home.confirm = None;
+                }
+            });
+        }
+        if let Some(msg) = action {
+            m.auth_error.clear();
+            if self.tx.try_send(msg).is_err() {
+                m.auth_error = "连接忙，请重试".into();
+            }
+        }
+    }
     fn settings(&mut self, ui: &mut egui::Ui) {
+        self.account(ui);
+        ui.separator();
+        ui.heading(format!("软件更新 · v{}", updates::CURRENT));
+        let mut m = self.state.lock().unwrap();
+        let mut enabled = !m.updates.disabled;
+        if ui.checkbox(&mut enabled, "启动时自动检查更新").changed() {
+            match preferences::save("disable-updates.json", &!enabled) {
+                Ok(()) => m.updates.disabled = !enabled,
+                Err(e) => m.failure = Some(format!("更新设置保存失败 · {e}")),
+            }
+        }
+        let check = ui
+            .add_enabled(!m.updates.checking, egui::Button::new("检查更新"))
+            .clicked();
+        ui.weak(&m.updates.status);
+        if let Some((_, url)) = &m.updates.available {
+            ui.hyperlink_to("下载安装包", url);
+        }
+        drop(m);
+        if check {
+            updates::check(&self.state);
+        }
+        ui.separator();
+        if admin::elevated() { return; }
         ui.heading("连接设置");
         ui.weak("新连接使用以下默认值。远程桌面中调整的参数会单独记在该设备上。");
         ui.add_space(8.);
@@ -250,7 +386,7 @@ impl App {
     }
     fn assistance(&mut self, ui: &mut egui::Ui, peers: &[Device], online: bool) {
         ui.heading("远程协助");
-        ui.weak("输入同组设备的机器码。验证码留空时，由对方确认本次控制。");
+        ui.weak("输入同账号设备的机器码。验证码留空时，由对方确认本次控制。");
         ui.add_space(6.);
         ui.add(
             egui::TextEdit::singleline(&mut self.home.machine_input)
@@ -271,7 +407,7 @@ impl App {
         if let Some(d) = target {
             ui.label(format!("{} · {}", d.name, self::online(d)));
         } else if !input.is_empty() {
-            ui.weak("未找到唯一的同组前台设备，请核对机器码。");
+            ui.weak("未找到唯一的同账号前台设备，请核对机器码。");
         }
         if let Some(d) = target {
             let mut m = self.state.lock().unwrap();
@@ -356,6 +492,31 @@ impl App {
         online_local: bool,
         revoked: bool,
     ) {
+        let login = {
+            let mut m = self.state.lock().unwrap();
+            if let Some(url) = m.auth_url.take() {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+                self.home.pin.clear();
+            }
+            if m.updates.prompt {
+                egui::Modal::new("update".into()).show(ctx, |ui| {
+                    ui.heading(&m.updates.status);
+                    ui.label("在浏览器下载安装包，退出 GDesk 后替换当前版本。");
+                    ui.horizontal(|ui| {
+                        if ui.button("下载更新").clicked() {
+                            if let Some((_, url)) = &m.updates.available {
+                                ctx.open_url(egui::OpenUrl::new_tab(url));
+                            }
+                            m.updates.prompt = false;
+                        }
+                        if ui.button("稍后").clicked() {
+                            m.updates.prompt = false;
+                        }
+                    });
+                });
+            }
+            m.account_ready && m.user.is_none()
+        };
         let (controller, switch, failure, pending) = {
             let mut m = self.state.lock().unwrap();
             let count = m.pending.len();
@@ -581,7 +742,7 @@ impl App {
                             .show(ui, |ui| {
                                 if groups.is_empty() {
                                     ui.weak(if query.is_empty() {
-                                        "暂无其他设备，请在诊断中检查分组。"
+                                        "请在其他设备登录同一账号。"
                                     } else {
                                         "没有匹配的设备"
                                     });
@@ -701,6 +862,7 @@ impl App {
                 }
                 admin::show(ui, &self.state, peers);
                 if admin::elevated() {
+                    ui.collapsing("账号与更新", |ui| self.settings(ui));
                     return;
                 }
                 if self.home.page != Page::Devices {
@@ -713,6 +875,11 @@ impl App {
                                 self.assistance(ui, peers, online_local)
                             }
                         });
+                    return;
+                }
+                if login {
+                    ui.add_space(32.);
+                    self.account(ui);
                     return;
                 }
                 let Some(group) = groups.iter().find(|g| key(g[0]) == self.home.selected) else {

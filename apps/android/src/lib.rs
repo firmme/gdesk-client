@@ -120,6 +120,7 @@ async fn coordinate(
     let mut tick = tokio::time::interval(Duration::from_secs(3));
     tick.reset();
     let mut last = Instant::now();
+    let mut initial = true;
     let mut requested: Option<String> = None;
     let mut requested_kind = Kind::Desktop;
     let mut pending = None;
@@ -132,7 +133,13 @@ async fn coordinate(
             _=tick.tick()=>{ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping},
             cmd=cmd.recv()=>{
                 let Some(cmd)=cmd else{return Ok(())};
-                if let Some(options)=cmd.strip_prefix("open ") {
+                if let Some(provider)=cmd.strip_prefix("login ").or_else(||cmd.strip_prefix("delete ")) {
+                    Msg::Authorize{provider:provider.into(),delete:cmd.starts_with("delete ")}
+                } else if let Some(pin)=cmd.strip_prefix("pin ") {
+                    Msg::ConfirmAccount(pin.into())
+                } else if cmd=="logout" {Msg::Logout}
+                else if let Some(peer)=cmd.strip_prefix("remove ") {Msg::RemoveDevice(peer.into())}
+                else if let Some(options)=cmd.strip_prefix("open ") {
                     let (peer,path,kind,settings): (String,String,Kind,Value)=serde_json::from_str(options)?;
                     ensure!(requested.is_none() && peer.len()==64);
                     ensure!(kind!=Kind::Tcp);
@@ -164,6 +171,12 @@ async fn coordinate(
                         pending=Some(affected.into_iter().map(|(id,_)|id).collect());
                         continue
                     }
+                    Msg::Account{user,providers}=>{
+                        event(&format!("account {}",json!({"user":user,"providers":providers})),&[])?;
+                        continue
+                    }
+                    Msg::AuthUrl(url)=>{event(&format!("auth {url}"),&[])?;continue}
+                    Msg::AuthError(error)=>{event(&format!("authError {error}"),&[])?;continue}
                     Msg::Revoked=>{event("revoked",&[])?;return Ok(())},
                     Msg::Peers(p)=>{
                         let mut devices = serde_json::to_value(&p)?;
@@ -174,7 +187,7 @@ async fn coordinate(
                             }
                         }
                         event(&format!("peers {devices}"),&[])?;
-                        continue
+                        if initial {initial=false;Msg::AccountStatus}else{continue}
                     },
                     Msg::Prepare{sid:id,peer,ticket,kind,caller:true} if kind==requested_kind && session.is_none() && requested.as_ref()==Some(&peer)=>{
                         sid=id.clone();

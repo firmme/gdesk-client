@@ -36,3 +36,10 @@ plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app"
 codesign --verify --strict "$app"
 echo "已生成 $app"
+arch=$(uname -m)
+case "$arch" in
+    arm64) ;;
+    x86_64) arch=x64 ;;
+    *) echo "Unsupported CPU: $arch" >&2; exit 1 ;;
+esac
+ditto -c -k --keepParent "$app" "dist/GDesk-macOS-$arch.zip"

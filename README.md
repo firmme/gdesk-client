@@ -15,3 +15,15 @@ GDesk 是一款跨设备远程桌面客户端，支持远程操作、文件传�
 不需要 OAuth App Secret 即可构建客户端。不要把个人配置、签名密钥和账号凭证提交到仓库。
 
 官网：https://gdesk.gblg.fun/
+## 登录与设备
+
+在系统浏览器使用 GitHub 或个人 Microsoft 账号授权，返回 GDesk 输入一次性确认码。首次登录创建账号。请先在已登录的设备上关联另一个提供商，然后再用它登录其他设备。已分别创建的账号不会自动合并。桌面端在「设置」、Android 在「我的」管理登录方式、移除设备、退出本机或注销账号。Windows 服务是独立身份，需在登录后通过客户端安装或更新，退出前台不会移除服务。
+
+## 检查更新与发布
+
+启动默认在后台检查 GitHub 最新稳定版。关闭自动检查后仍可手动检查。选择下载后由系统浏览器获取对应安装包，用户确认安装或替换。Windows 后台服务可从新版客户端重新安装。Android 覆盖安装要求相同签名和递增的 versionCode。
+
+1. 统一两个 Cargo.toml 与 AndroidManifest.xml 的版本，递增 versionCode，更新 Cargo.lock。提交并推送已测试的客户端源码。
+2. 分别在原生 Apple Silicon 和 Intel Mac 运行 bash deploy/macos/build.sh。正式分发前配置 CODESIGN_IDENTITY、完成签名和公证检查。将两个 GDesk-macOS-*.zip 复制到 Windows 客户端仓库 dist 目录。
+3. 在 Windows 使用 PowerShell 7 执行 ./deploy/release.ps1。默认仅在 dist 生成本机可构建的包及 SHA256SUMS，未配置签名时使用本地 Android 测试密钥。正式版请设置 GDESK_KEYSTORE、GDESK_STORE_PASSWORD、GDESK_KEY_ALIAS、GDESK_KEY_PASSWORD，使用与已发布 APK 一致的私有密钥。勿将密钥或口令提交到仓库。
+4. 后端上线并通过跨端登录测试后，使用已登录 GitHub CLI 的发布账号运行 ./deploy/release.ps1 -Draft。脚本要求四个包齐全，创建 vX.Y.Z 草稿。核对 tag、签名和校验值后在 GitHub 发布为最新正式版。草稿和预发布版不参与更新。

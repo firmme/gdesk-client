@@ -32,6 +32,7 @@ public final class Main extends Activity {
     private byte[] seed;
     private String peer, route;
     private boolean foreground, ready;
+    boolean isForeground(){return foreground;}
     private int width = 16, height = 9;
     private static final int GREEN = 0xff65e1be;
 
@@ -177,10 +178,65 @@ public final class Main extends Activity {
         buildProfile();
         nav=row(home);
         nav.setBackgroundColor(0xfff9fcfe);
-        showTab(0);
+        showTab(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()?2:0);
+    }
+
+    private LinearLayout accountPanel;
+    private boolean accountReady,confirming;
+    private long user;
+    private JSONArray providers=new JSONArray();
+
+    private void confirmAction(String title,Runnable action){
+        new android.app.AlertDialog.Builder(this).setTitle(title)
+            .setPositiveButton("继续",(d,i)->action.run()).setNegativeButton("取消",null).show();
+    }
+    private void refreshAccount(){
+        accountPanel.removeAllViews();
+        if(!accountReady){label(accountPanel,"正在连接账号服务…",15,MUTED);return;}
+        label(accountPanel,user==0?"登录 GDesk":"账号 #"+user,18,Color.WHITE);
+        if(user==0) label(accountPanel,"使用同一账号登录各台设备。首次登录将创建账号，另一种登录方式可在登录后关联。",14,MUTED);
+        for(String p:new String[]{"github","microsoft"}){
+            String name=p.equals("github")?"GitHub":"Microsoft";
+            if(providers.toString().contains(p)) label(accountPanel,"已关联 "+name,14,GREEN);
+            else button(accountPanel,(user==0?"使用 "+name+" 登录":"关联 "+name),()->command(session,"login "+p));
+        }
+        if(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()){
+            label(accountPanel,"在浏览器授权后，输入 8 位确认码",14,MUTED);
+            EditText pin=new EditText(this);
+            pin.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+            pin.setTextColor(Color.WHITE);
+            pin.setHint("确认码");
+            pin.setHintTextColor(MUTED);
+            accountPanel.addView(pin);
+            LinearLayout line=row(accountPanel);
+            button(line,"确认",()->{
+                String input=pin.getText().toString().trim();
+                if(!input.matches("[0-9]{8}")){toast("请输入 8 位确认码");return;}
+                confirming=true;
+                command(session,"pin "+input);
+            });
+            button(line,"取消",()->{prefs.edit().remove("authorizationUntil").apply();refreshAccount();});
+        }
+        if(user==0)return;
+        if(peers.length()>0) button(accountPanel,"管理设备",()->{
+            String[] names=new String[peers.length()];
+            final JSONArray list=peers;
+            for(int i=0;i<names.length;i++){
+                JSONObject peer=list.optJSONObject(i);
+                names[i]=peer.optString("name")+("svc".equals(peer.optString("role"))?" · 服务":"")+" · "+peer.optString("id").substring(0,8);
+            }
+            new android.app.AlertDialog.Builder(this).setTitle("选择要移除的设备").setItems(names,(d,i)->
+                confirmAction("移除 "+names[i]+" 并断开其会话？",()->command(session,"remove "+list.optJSONObject(i).optString("id")))).show();
+        });
+        LinearLayout line=row(accountPanel);
+        button(line,"退出登录",()->confirmAction("退出本机并断开会话？",()->command(session,"logout")));
+        button(line,"注销账号",()->confirmAction("重新授权并输入确认码后将永久注销账号，解除所有登录关联并断开全部设备。",()->
+            command(session,"delete "+providers.optString(0))));
     }
 
     private void buildProfile() {
+        accountPanel=card(info);
+        refreshAccount();
         LinearLayout hero=card(info);
         android.graphics.drawable.GradientDrawable gradient=new android.graphics.drawable.GradientDrawable(
                 android.graphics.drawable.GradientDrawable.Orientation.TL_BR,new int[]{0xff1156bc,0xff147ecf});
@@ -224,7 +280,7 @@ public final class Main extends Activity {
             .setPositiveButton("知道了",null).show());
         try {
             String version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;
-            label(info,"GDesk  ·  v"+version,13,SUB).setGravity(Gravity.CENTER);
+            new Updates(this,card(info),prefs,version);
         } catch(android.content.pm.PackageManager.NameNotFoundException ignored) {}
     }
 
@@ -422,14 +478,14 @@ public final class Main extends Activity {
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(52));
         lp.topMargin=dp(24);
         submit.setLayoutParams(lp);
-        label(assistance,"请在对方桌面端的「远程协助」中查看机器码和验证码。仅支持同一信任组的在线客户端。",13,SUB);
+        label(assistance,"请在对方桌面端的「远程协助」中查看机器码和验证码。仅支持同一账号的在线客户端。",13,SUB);
     }
 
     private JSONObject findTarget() {
         String value=number.getText().toString().trim().replace(" ","").toUpperCase(java.util.Locale.ROOT);
         match.setTextColor(SUB);
         if(!value.matches("[A-F0-9]{12}")) {
-            match.setText(value.isEmpty()?"请输入同组设备的机器码":"设备号应为 12 位数字或 A–F 字母");
+            match.setText(value.isEmpty()?"请输入同账号设备的机器码":"设备号应为 12 位数字或 A–F 字母");
             return null;
         }
         JSONObject result=null;
@@ -439,7 +495,7 @@ public final class Main extends Activity {
             if(result!=null) {match.setText("设备号不唯一，请核对");return null;}
             result=d;
         }
-        if(result==null) {match.setText("未找到同组客户端，请核对设备号");return null;}
+        if(result==null) {match.setText("未找到同账号客户端，请核对设备号");return null;}
         boolean online=result.optBoolean("online");
         match.setTextColor(online?BLUE:SUB);
         match.setText(result.optString("name")+(online?" · 在线":" · 离线"));
@@ -468,6 +524,7 @@ public final class Main extends Activity {
         devices.removeAllViews();
         if(tab==1) {findTarget();return;}
         if(tab==2) return;
+        if(accountReady && user==0 && peers.length()==0){primary(button(devices,"登录 GDesk · 关联设备",()->showTab(2)));return;}
         String query=search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
         java.util.Map<String,java.util.List<JSONObject>> groups=new java.util.LinkedHashMap<>();
         for(int i=0;i<peers.length();i++) {
@@ -508,8 +565,8 @@ public final class Main extends Activity {
             }
         }
         if (total==0 && status.getVisibility()==View.GONE) {
-            label(devices,peers.length()==0?"还没有同组设备":"没有匹配的设备",17,TEXT);
-            label(devices,peers.length()==0?"在「我的」复制公钥，请管理员将手机和目标电脑加入同一信任组。":"请检查设备状态、筛选条件或搜索内容。",14,SUB);
+            label(devices,peers.length()==0?"还没有同账号设备":"没有匹配的设备",17,TEXT);
+            label(devices,peers.length()==0?"请在目标电脑登录同一个 GDesk 账号。":"请检查设备状态、筛选条件或搜索内容。",14,SUB);
         }
     }
 
@@ -937,6 +994,8 @@ public final class Main extends Activity {
         assistCode=null;
         verification.setText("");
         work.close();
+        accountReady=false;
+        refreshAccount();
         peers=new JSONArray();
         command(session, "stop");
         session = 0;
@@ -1030,6 +1089,33 @@ public final class Main extends Activity {
     }
 
     private void update(long id, String s) throws JSONException {
+        if(s.startsWith("account ")){
+            JSONObject account=new JSONObject(s.substring(8));
+            user=account.optLong("user",0);
+            providers=account.getJSONArray("providers");
+            accountReady=true;
+            if(confirming){
+                confirming=false;
+                prefs.edit().remove("authorizationUntil").apply();
+                toast(user==0?"已注销账号":"账号已验证");
+                if(user!=0) showTab(0);
+            }
+            refreshAccount();
+            renderPeers();
+            return;
+        }
+        if(s.startsWith("authError ")){
+            confirming=false;
+            toast(s.substring(10));
+            return;
+        }
+        if(s.startsWith("auth https://gdeskapi.gblg.fun/auth/start/")){
+            prefs.edit().putLong("authorizationUntil",System.currentTimeMillis()+600000L).apply();
+            refreshAccount();
+            try {startActivity(new Intent(Intent.ACTION_VIEW,android.net.Uri.parse(s.substring(5))));}
+            catch(ActivityNotFoundException e){toast("请安装浏览器");}
+            return;
+        }
         if (s.startsWith("id ")) identity.setText(s.substring(3));
         if (s.startsWith("error ")) fail(id, s.substring(6));
         if (s.equals("revoked")) fail(id, "本机权限已撤销，请联系管理员");
@@ -1092,6 +1178,7 @@ public final class Main extends Activity {
         if (s.startsWith("peers ")) {
             peers = new JSONArray(s.substring(6));
             status.setVisibility(View.GONE);
+            if(accountReady && prefs.getLong("authorizationUntil",0)<=System.currentTimeMillis()) refreshAccount();
             renderPeers();
         }
     }

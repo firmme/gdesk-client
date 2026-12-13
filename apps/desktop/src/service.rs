@@ -142,7 +142,13 @@ pub fn startup_notice() -> Result<Option<String>> {
 mod ffmpeg;
 pub use ffmpeg::find_ffmpeg;
 
-pub fn request_install(source: Result<PathBuf>) -> Result<()> {
+pub fn pairing_ticket() -> Option<String> {
+    let path = std::env::current_exe().ok()?.with_file_name("pairing");
+    let ticket = std::fs::read_to_string(&path).ok()?;
+    std::fs::remove_file(path).ok()?;
+    Some(ticket)
+}
+pub fn request_install(source: Result<PathBuf>, ticket: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
     let source = source.or_else(|e| ffmpeg::choose(&e))?;
 
@@ -156,7 +162,7 @@ pub fn request_install(source: Result<PathBuf>) -> Result<()> {
             )
             .as_ptr(),
             wide(&format!(
-                r#"--install-service --feedback --ffmpeg "{}""#,
+                r#"--install-service --feedback --pair={ticket} --ffmpeg "{}""#,
                 source.display()
             ))
             .as_ptr(),
@@ -177,7 +183,7 @@ pub fn install_with_feedback() -> Result<()> {
         let (text, icon) = match &result {
             Ok(()) => (
                 format!(
-                    "服务 v{VERSION} 已启动。FFmpeg 编码验证通过。请将服务加入可信组，同组客户端将优先连接服务。"
+                    "服务 v{VERSION} 已启动。FFmpeg 编码验证通过。请在账号设备列表中核对服务绑定状态。"
                 ),
                 MB_ICONINFORMATION,
             ),
@@ -265,6 +271,12 @@ fn stage(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
             .with_context(|| format!("复制 {} 失败", from.display()))?;
     }
     ffmpeg::probe(&media).context("FFmpeg H.264 编码失败")?;
+    if let Some(ticket) =
+        std::env::args().find_map(|a| a.strip_prefix("--pair=").map(str::to_owned))
+    {
+        anyhow::ensure!(ticket.len() == 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit()));
+        std::fs::write(build.join("pairing"), ticket)?;
+    }
     Ok(target)
 }
 
