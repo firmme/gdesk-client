@@ -116,6 +116,23 @@ fn entry_path(name: &str, dir: bool) -> Result<Option<&str>> {
     if name == "__MACOSX/" || name.starts_with("__MACOSX/") {
         return Ok(None);
     }
+    // Older ditto archives may store AppleDouble sidecars alongside bundle
+    // entries. They are not required for the sealed bundle; never extract them.
+    if !dir
+        && matches!(
+            name,
+            "GDesk.app/._Contents"
+                | "GDesk.app/Contents/._Info.plist"
+                | "GDesk.app/Contents/.__CodeSignature"
+                | "GDesk.app/Contents/._MacOS"
+                | "GDesk.app/Contents/._Resources"
+                | "GDesk.app/Contents/_CodeSignature/._CodeResources"
+                | "GDesk.app/Contents/MacOS/._GDesk"
+                | "GDesk.app/Contents/Resources/._GDesk.icns"
+        )
+    {
+        return Ok(None);
+    }
     if dir {
         ensure!(
             matches!(
