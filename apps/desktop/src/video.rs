@@ -1,0 +1,2063 @@
+use super::*;
+use quinn::Connection;
+use std::{
+    collections::{HashSet, VecDeque},
+    process::Stdio,
+};
+use tokio::sync::watch;
+#[cfg(target_os = "macos")]
+#[path = "macos/video.rs"]
+mod mac;
+#[cfg(target_os = "macos")]
+pub use mac::test_sound;
+#[cfg(target_os = "macos")]
+use mac::{capture, displays, frame_pipe};
+pub type Captured = (Instant, Arc<Vec<u8>>);
+#[derive(Default)]
+pub struct Status {
+    pub started: Option<Instant>,
+    pub relay: bool,
+    pub mode: Settings,
+    pub actual: Settings,
+    pub paused: bool,
+    pub pause_reason: Option<CaptureIssue>,
+    pub color: ColorMode,
+    pub fps: f64,
+    pub mbps: f64,
+    pub rtt: Duration,
+    pub delay_ms: Option<u64>,
+    pub blocked: bool,
+    pub software: bool,
+    pub cursor: CursorShape,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Reply {
+    Clipboard(String),
+    Delay(u64),
+    Blocked(bool),
+    Paused(bool),
+    CaptureIssue(CaptureIssue),
+    Cursor(CursorShape),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CaptureIssue {
+    DesktopAccess,
+    DesktopChanged,
+    Video,
+}
+
+// Older hosts ignore the capability, and older viewers only receive Paused.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct VideoHello {
+    #[serde(flatten)]
+    mode: Settings,
+    #[serde(default)]
+    capture_issues: bool,
+    #[serde(default)]
+    enhanced: bool,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum Screens {
+    Legacy(Vec<(u32, String)>),
+    Enhanced {
+        screens: Vec<(u32, String)>,
+        mac: bool,
+    },
+}
+
+// Only transmit named shapes, never process-local handles. Unknown custom
+// shapes fall back to an arrow; video cursor mode preserves their pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CursorShape {
+    #[default]
+    Default,
+    Hidden,
+    PointingHand,
+    Text,
+    Wait,
+    Crosshair,
+    Progress,
+    Help,
+    NotAllowed,
+    Move,
+    ResizeVertical,
+    ResizeHorizontal,
+    ResizeNwSe,
+    ResizeNeSw,
+}
+impl CursorShape {
+    pub fn icon(self) -> eframe::egui::CursorIcon {
+        use eframe::egui::CursorIcon;
+        match self {
+            Self::Default => CursorIcon::Default,
+            Self::Hidden => CursorIcon::None,
+            Self::PointingHand => CursorIcon::PointingHand,
+            Self::Text => CursorIcon::Text,
+            Self::Wait => CursorIcon::Wait,
+            Self::Crosshair => CursorIcon::Crosshair,
+            Self::Progress => CursorIcon::Progress,
+            Self::Help => CursorIcon::Help,
+            Self::NotAllowed => CursorIcon::NotAllowed,
+            Self::Move => CursorIcon::Move,
+            Self::ResizeVertical => CursorIcon::ResizeVertical,
+            Self::ResizeHorizontal => CursorIcon::ResizeHorizontal,
+            Self::ResizeNwSe => CursorIcon::ResizeNwSe,
+            Self::ResizeNeSw => CursorIcon::ResizeNeSw,
+        }
+    }
+    #[cfg(windows)]
+    fn current(previous: &mut Option<usize>, scrolling: &mut bool) -> Option<Self> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let mut info = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetCursorInfo(&mut info) } == 0 {
+            return None;
+        }
+        let handle = if info.flags == CURSOR_SHOWING {
+            info.hCursor as usize
+        } else {
+            0
+        };
+        if previous.replace(handle) == Some(handle) {
+            return None;
+        }
+        if handle == 0 {
+            return Some(Self::Hidden);
+        }
+        for (id, shape) in [
+            (IDC_ARROW, Self::Default),
+            (IDC_HAND, Self::PointingHand),
+            (IDC_IBEAM, Self::Text),
+            (IDC_WAIT, Self::Wait),
+            (IDC_CROSS, Self::Crosshair),
+            (IDC_APPSTARTING, Self::Progress),
+            (IDC_HELP, Self::Help),
+            (IDC_NO, Self::NotAllowed),
+            (IDC_SIZEALL, Self::Move),
+            (IDC_SIZENS, Self::ResizeVertical),
+            (IDC_SIZEWE, Self::ResizeHorizontal),
+            (IDC_SIZENWSE, Self::ResizeNwSe),
+            (IDC_SIZENESW, Self::ResizeNeSw),
+        ] {
+            if unsafe { LoadCursorW(std::ptr::null_mut(), id) } as usize == handle {
+                *scrolling = false;
+                return Some(shape);
+            }
+        }
+        Some(if *scrolling {
+            Self::Move
+        } else {
+            Self::Default
+        })
+    }
+}
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+};
+use tools::{Action, ColorMode, PanelRef, Position, read, write};
+#[cfg(windows)]
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+#[cfg(windows)]
+#[derive(Default)]
+struct Input {
+    keys: HashSet<u16>,
+    buttons: HashSet<u8>,
+}
+#[cfg(test)]
+#[cfg(windows)]
+thread_local! {static RECORDED:std::cell::RefCell<Option<Vec<INPUT>>>=const {std::cell::RefCell::new(None)};}
+#[cfg(windows)]
+fn inject(input: INPUT) -> bool {
+    #[cfg(test)]
+    if RECORDED.with_borrow_mut(|log| {
+        log.as_mut().is_some_and(|v| {
+            v.push(input);
+            true
+        })
+    }) {
+        return true;
+    }
+    unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
+}
+#[cfg(windows)]
+fn mouse(at: Option<(i32, i32)>, flags: u32, data: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    // Submit movement and button transition atomically in virtual desktop coordinates.
+    let (x, y, flags) = if let Some((x, y)) = at {
+        let scale = |v: i32, origin, size| unsafe {
+            (((v - GetSystemMetrics(origin)) as i64 * 65536 + 32768)
+                / GetSystemMetrics(size).max(1) as i64)
+                .clamp(0, 65535) as i32
+        };
+        (
+            scale(x, SM_XVIRTUALSCREEN, SM_CXVIRTUALSCREEN),
+            scale(y, SM_YVIRTUALSCREEN, SM_CYVIRTUALSCREEN),
+            flags | MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        )
+    } else {
+        (0, 0, flags)
+    };
+    mouse_input(x, y, flags, data)
+}
+#[cfg(windows)]
+fn mouse_input(x: i32, y: i32, flags: u32, data: u32) -> bool {
+    inject(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: x,
+                dy: y,
+                dwFlags: flags,
+                mouseData: data,
+                ..Default::default()
+            },
+        },
+    })
+}
+#[cfg(windows)]
+impl Input {
+    fn apply(&mut self, a: Action, at: Option<(i32, i32)>) -> bool {
+        match a {
+            Action::Button(b, down, _) if b < 5 => {
+                let flags = [
+                    [MOUSEEVENTF_LEFTUP, MOUSEEVENTF_LEFTDOWN],
+                    [MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_RIGHTDOWN],
+                    [MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MIDDLEDOWN],
+                    [MOUSEEVENTF_XUP, MOUSEEVENTF_XDOWN],
+                    [MOUSEEVENTF_XUP, MOUSEEVENTF_XDOWN],
+                ];
+                let accepted = mouse(
+                    at,
+                    flags[b as usize][down as usize],
+                    b.saturating_sub(2) as u32,
+                );
+                if accepted {
+                    if down {
+                        self.buttons.insert(b);
+                    } else {
+                        self.buttons.remove(&b);
+                    }
+                }
+                return accepted;
+            }
+            Action::Key(k, down) if (1..256).contains(&k) => {
+                let sc = unsafe { MapVirtualKeyW(k.into(), MAPVK_VK_TO_VSC_EX) };
+                let flags = KEYEVENTF_SCANCODE
+                    | if down { 0 } else { KEYEVENTF_KEYUP }
+                    | if sc > 255 { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                let accepted = inject(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wScan: (sc & 255) as u16,
+                            dwFlags: flags,
+                            ..Default::default()
+                        },
+                    },
+                });
+                if accepted {
+                    if down {
+                        self.keys.insert(k);
+                    } else {
+                        self.keys.remove(&k);
+                    }
+                }
+                return accepted;
+            }
+            Action::Release => {
+                for k in self.keys.clone() {
+                    self.apply(Action::Key(k, false), None);
+                }
+                for b in self.buttons.clone() {
+                    self.apply(Action::Button(b, false, Position::default()), None);
+                }
+                return self.keys.is_empty() && self.buttons.is_empty();
+            }
+            _ => {}
+        }
+        true
+    }
+}
+#[cfg(windows)]
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.apply(Action::Release, None);
+    }
+}
+// Restart only after sustained congestion or long stable recovery. Each restart sends an IDR.
+async fn adapt(c: &Connection, rate: u32, max: u32) -> u32 {
+    let mut previous = c.stats().path;
+    let mut baseline = c.rtt();
+    let mut bad = 0;
+    let mut good = 0;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let now = c.stats().path;
+        let sent = now.sent_packets.saturating_sub(previous.sent_packets);
+        let lost = now.lost_packets.saturating_sub(previous.lost_packets);
+        baseline = baseline.min(c.rtt());
+        previous = now;
+        if (sent > 10 && lost * 100 > sent * 3) || c.rtt() > baseline + Duration::from_millis(55) {
+            bad += 1;
+            good = 0
+        } else {
+            bad = 0;
+            good += 1;
+        }
+        if bad >= 6 && rate > 1 {
+            return (rate * 2 / 3).max(1);
+        }
+        if good >= 100 && rate < max {
+            return (rate + 1).min(max);
+        }
+    }
+}
+fn ffmpeg() -> Result<Command> {
+    let path = crate::service::find_ffmpeg()?;
+    let mut cmd = Command::new(&path);
+    #[cfg(windows)]
+    if crate::service::is_service_mode() {
+        cmd.current_dir(path.parent().unwrap()).env_remove("PATH");
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .args(["-nostdin", "-v", "error", "-filter_threads", "1"]);
+    Ok(cmd)
+}
+#[derive(Clone, Copy)]
+struct Display {
+    index: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+impl Position {
+    fn pixel(self, screen: Display) -> (i32, i32) {
+        let pos = |v: u16, len: i32| ((v as i64 * (len - 1) as i64 + 32767) / 65535) as i32;
+        (
+            screen.x + pos(self.x, screen.w),
+            screen.y + pos(self.y, screen.h),
+        )
+    }
+    #[cfg(windows)]
+    fn place(self, screen: Display) -> bool {
+        // Generate native move events for menu tracking, even without a click.
+        mouse(Some(self.pixel(screen)), MOUSEEVENTF_MOVE_NOCOALESCE, 0)
+    }
+    fn packet(self) -> [u8; 13] {
+        let mut buf = [0; 13];
+        buf[12] = u8::from(self.relative);
+        buf[..8].copy_from_slice(&self.seq.to_be_bytes());
+        buf[8..10].copy_from_slice(&self.x.to_be_bytes());
+        buf[10..12].copy_from_slice(&self.y.to_be_bytes());
+        buf
+    }
+    fn parse(buf: &[u8]) -> Option<Self> {
+        if !matches!(buf.len(), 12 | 13) {
+            return None;
+        }
+        Some(Self {
+            relative: match buf.get(12).copied().unwrap_or(0) {
+                0 => false,
+                1 => true,
+                _ => return None,
+            },
+            seq: u64::from_be_bytes(buf[..8].try_into().ok()?),
+            x: u16::from_be_bytes([buf[8], buf[9]]),
+            y: u16::from_be_bytes([buf[10], buf[11]]),
+        })
+    }
+}
+// Relative packets contain cumulative raw counts modulo 2^16. A newer
+// packet repairs dropped moves; a late datagram or reliable tail is a no-op.
+#[derive(Default)]
+struct PointerTrack {
+    last: Position,
+}
+impl PointerTrack {
+    fn reset(&mut self, seq: u64, relative: bool) {
+        if seq > self.last.seq {
+            self.last = Position {
+                seq,
+                relative,
+                ..Default::default()
+            };
+        }
+    }
+    fn advance(&mut self, pos: Position) -> Option<(i32, i32)> {
+        if pos.relative != self.last.relative || pos.seq <= self.last.seq {
+            return None;
+        }
+        let old = std::mem::replace(&mut self.last, pos);
+        Some((
+            pos.x.wrapping_sub(old.x) as i16 as i32,
+            pos.y.wrapping_sub(old.y) as i16 as i32,
+        ))
+    }
+    #[cfg(windows)]
+    fn apply(&mut self, pos: Position, screen: Display) -> Option<bool> {
+        let (x, y) = self.advance(pos)?;
+        if !pos.relative {
+            return Some(pos.place(screen));
+        }
+        if x == 0 && y == 0 {
+            return None;
+        }
+        Some(mouse_input(
+            x,
+            y,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_MOVE_NOCOALESCE,
+            0,
+        ))
+    }
+}
+
+enum InputCmd {
+    PointerMode {
+        seq: u64,
+        relative: bool,
+    },
+    Move {
+        pos: Position,
+        screen: Display,
+    },
+    Button {
+        action: Action,
+        pos: Position,
+        screen: Display,
+    },
+    Wheel {
+        horizontal: bool,
+        pixels: bool,
+        delta: i32,
+        pos: Position,
+        screen: Display,
+    },
+    Action(Action),
+    CtrlAltDel,
+    PollCursor,
+}
+
+/// Dedicated OS thread for input injection and cursor inspection.
+/// Keeps no GUI windows so `SetThreadDesktop` can follow UAC and Winlogon transitions.
+struct InputWorker {
+    tx: Option<std::sync::mpsc::Sender<(u64, InputCmd)>>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl InputWorker {
+    #[cfg(windows)]
+    fn spawn() -> (Self, watch::Receiver<bool>, watch::Receiver<CursorShape>) {
+        let (tx, rx) = std::sync::mpsc::channel::<(u64, InputCmd)>();
+        let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let active = epoch.clone();
+        let (blocked_tx, blocked_rx) = watch::channel(false);
+        let (cursor_tx, cursor_rx) = watch::channel(CursorShape::Default);
+        let handle = std::thread::spawn(move || {
+            let mut input = Input::default();
+            let mut pointer = PointerTrack::default();
+            let mut cursor_handle = None;
+            let mut scrolling = false;
+            let mut desk_name = String::new();
+            let _ = crate::desktop::sync_thread_desktop(&mut desk_name);
+            let mut last_sync = Instant::now();
+
+            let sync_if_due = |desk: &mut String, last: &mut Instant| {
+                if last.elapsed() >= Duration::from_millis(80) {
+                    let _ = crate::desktop::sync_thread_desktop(desk);
+                    *last = Instant::now();
+                }
+            };
+            let report_blocked = |accepted: bool| {
+                let is_blocked = !accepted;
+                blocked_tx.send_if_modified(|b| {
+                    if *b != is_blocked {
+                        *b = is_blocked;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            };
+
+            while let Ok((generation, cmd)) = rx.recv() {
+                if generation != active.load(std::sync::atomic::Ordering::Acquire)
+                    && !matches!(cmd, InputCmd::PointerMode { .. })
+                {
+                    continue;
+                }
+                match cmd {
+                    InputCmd::PointerMode { seq, relative } => pointer.reset(seq, relative),
+                    InputCmd::Move { pos, screen } => {
+                        sync_if_due(&mut desk_name, &mut last_sync);
+                        if let Some(mut accepted) = pointer.apply(pos, screen) {
+                            if !accepted
+                                && crate::desktop::sync_thread_desktop(&mut desk_name)
+                                    .unwrap_or(false)
+                            {
+                                last_sync = Instant::now();
+                                if !pos.relative {
+                                    accepted = pos.place(screen);
+                                }
+                            }
+                            report_blocked(accepted);
+                        }
+                    }
+                    InputCmd::Button {
+                        action,
+                        pos,
+                        screen,
+                    } => {
+                        if pos.relative != pointer.last.relative {
+                            continue;
+                        }
+                        sync_if_due(&mut desk_name, &mut last_sync);
+                        // A click carries the cumulative position too. Never warp a
+                        // captured game pointer back to desktop coordinates.
+                        let at = if pos.relative {
+                            pointer.apply(pos, screen);
+                            None
+                        } else {
+                            pointer.advance(pos);
+                            Some(pos.pixel(screen))
+                        };
+                        if matches!(action, Action::Button(2, true, _)) {
+                            scrolling = true;
+                        } else if matches!(action, Action::Button(_, true, _)) {
+                            scrolling = false;
+                        }
+                        let mut accepted = input.apply(action.clone(), at);
+                        if !accepted
+                            && crate::desktop::sync_thread_desktop(&mut desk_name).unwrap_or(false)
+                        {
+                            last_sync = Instant::now();
+                            accepted = input.apply(action, at);
+                        }
+                        report_blocked(accepted);
+                        if !pos.relative && pointer.last.seq > pos.seq {
+                            pointer.last.place(screen);
+                        }
+                    }
+                    InputCmd::Wheel {
+                        delta,
+                        horizontal,
+                        pos,
+                        screen,
+                        ..
+                    } => {
+                        let flag = if horizontal {
+                            MOUSEEVENTF_HWHEEL
+                        } else {
+                            MOUSEEVENTF_WHEEL
+                        };
+                        if pos.relative != pointer.last.relative {
+                            continue;
+                        }
+                        sync_if_due(&mut desk_name, &mut last_sync);
+                        let at = if pos.relative {
+                            pointer.apply(pos, screen);
+                            None
+                        } else {
+                            pointer.advance(pos);
+                            Some(pos.pixel(screen))
+                        };
+                        let mut accepted = mouse(at, flag, delta as _);
+                        if !accepted
+                            && crate::desktop::sync_thread_desktop(&mut desk_name).unwrap_or(false)
+                        {
+                            last_sync = Instant::now();
+                            accepted = mouse(at, flag, delta as _);
+                        }
+                        report_blocked(accepted);
+                        if !pos.relative && pointer.last.seq > pos.seq {
+                            pointer.last.place(screen);
+                        }
+                    }
+                    InputCmd::Action(action) => {
+                        if matches!(action, Action::Release) {
+                            scrolling = false;
+                            cursor_handle = None;
+                        }
+                        sync_if_due(&mut desk_name, &mut last_sync);
+                        let mut accepted = input.apply(action.clone(), None);
+                        if !accepted
+                            && crate::desktop::sync_thread_desktop(&mut desk_name).unwrap_or(false)
+                        {
+                            last_sync = Instant::now();
+                            accepted = input.apply(action, None);
+                        }
+                        report_blocked(accepted);
+                    }
+                    InputCmd::CtrlAltDel => {
+                        let _ = crate::desktop::send_sas();
+                    }
+                    InputCmd::PollCursor => {
+                        sync_if_due(&mut desk_name, &mut last_sync);
+                        if let Some(shape) =
+                            CursorShape::current(&mut cursor_handle, &mut scrolling)
+                        {
+                            cursor_tx.send_replace(shape);
+                        }
+                    }
+                }
+            }
+        });
+        (
+            Self {
+                epoch,
+                tx: Some(tx),
+                handle: Some(handle),
+            },
+            blocked_rx,
+            cursor_rx,
+        )
+    }
+
+    fn send(&self, cmd: InputCmd) {
+        if let Some(tx) = &self.tx {
+            if matches!(cmd, InputCmd::Action(Action::Release)) {
+                self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            let _ = tx.send((self.epoch.load(std::sync::atomic::Ordering::Acquire), cmd));
+        }
+    }
+}
+
+impl Drop for InputWorker {
+    fn drop(&mut self) {
+        self.epoch.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+#[cfg(windows)]
+fn displays() -> Result<Vec<Display>> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let mut out = vec![];
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let gpu = factory.EnumAdapters1(0)?;
+        for index in 0..32 {
+            let Ok(output) = gpu.EnumOutputs(index) else {
+                break;
+            };
+            let mut d = DXGI_OUTPUT_DESC::default();
+            output.GetDesc(&mut d)?;
+            if d.AttachedToDesktop.as_bool() {
+                let r = d.DesktopCoordinates;
+                out.push(Display {
+                    index,
+                    x: r.left,
+                    y: r.top,
+                    w: r.right - r.left,
+                    h: r.bottom - r.top,
+                });
+            }
+        }
+    }
+    anyhow::ensure!(!out.is_empty(), "没有活动显示器");
+    Ok(out)
+}
+// Display enumeration can lag the power request, especially on macOS.
+async fn waking_displays(
+    mut enumerate: impl FnMut() -> Result<Vec<Display>>,
+) -> Result<Vec<Display>> {
+    for _ in 0..20 {
+        if let Ok(outputs) = enumerate()
+            && !outputs.is_empty()
+        {
+            return Ok(outputs);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let outputs = enumerate()?;
+    anyhow::ensure!(!outputs.is_empty(), "没有活动显示器");
+    Ok(outputs)
+}
+
+fn needs_restart(same_desktop: bool, follows_desktop: bool, failed_checks: u8) -> bool {
+    if failed_checks > 0 {
+        // Tolerate a transient OpenInputDesktop failure during a switch.
+        failed_checks >= 2
+    } else {
+        !same_desktop && !follows_desktop
+    }
+}
+
+pub const SIZES: &[(usize, usize, &str)] = &[
+    (640, 360, "360p"),
+    (960, 540, "540p"),
+    (1280, 720, "720p"),
+    (1360, 768, "768p"),
+    (1600, 900, "900p"),
+    (1920, 1080, "1080p"),
+    (2048, 1152, "1152p"),
+    (2304, 1296, "1296p"),
+    (2560, 1440, "2K"),
+    (2880, 1620, "1620p"),
+    (3200, 1800, "1800p"),
+    (3840, 2160, "4K"),
+    (5120, 2880, "5K"),
+];
+pub const FPS: &[u32] = &[
+    10, 15, 24, 25, 30, 45, 50, 60, 75, 90, 100, 120, 144, 165, 240,
+];
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    pub size: u8,
+    pub fps: u32,
+    pub rate: u32,
+    pub hevc: bool,
+    #[serde(default)]
+    pub target_cursor: bool,
+    #[serde(default)]
+    pub cursor_updates: bool,
+    #[serde(default)]
+    pub relative_input: bool,
+}
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            size: 5,
+            fps: 60,
+            rate: 10,
+            hevc: false,
+            target_cursor: false,
+            cursor_updates: true,
+            relative_input: true,
+        }
+    }
+}
+impl Settings {
+    pub fn relay() -> Self {
+        Self {
+            size: 2,
+            fps: 30,
+            rate: 3,
+            hevc: false,
+            target_cursor: false,
+            cursor_updates: true,
+            relative_input: true,
+        }
+    }
+    pub(crate) fn checked(self) -> Result<Self> {
+        anyhow::ensure!(
+            (self.size as usize) < SIZES.len()
+                && FPS.contains(&self.fps)
+                && (1..=150).contains(&self.rate),
+            "无效的视频参数"
+        );
+        Ok(self)
+    }
+}
+pub fn profile(mode: Settings) -> (usize, usize, u32, u32) {
+    let (w, h, _) = SIZES[mode.size as usize];
+    (w, h, mode.fps, mode.rate)
+}
+#[cfg(windows)]
+async fn capture(
+    c: &Connection,
+    mode: Settings,
+    screen: Display,
+    color: ColorMode,
+    rate: u32,
+    delay: &watch::Sender<u64>,
+    follows_desktop: &std::sync::atomic::AtomicBool,
+) -> Result<()> {
+    let (w, h, fps, _) = profile(mode);
+    let vendor = std::env::var("UH_ENCODER").unwrap_or_else(|_| {
+        use windows::Win32::Graphics::Dxgi::*;
+        let vendor = unsafe {
+            CreateDXGIFactory1::<IDXGIFactory1>()
+                .and_then(|f| f.EnumAdapters1(0))
+                .and_then(|a| {
+                    let mut d = DXGI_ADAPTER_DESC1::default();
+                    a.GetDesc1(&mut d)?;
+                    Ok(d)
+                })
+                .map(|d| d.VendorId)
+                .unwrap_or(0)
+        };
+        match vendor {
+            0x10de => "h264_nvenc",
+            0x1002 => "h264_amf",
+            _ => "h264_qsv",
+        }
+        .into()
+    });
+    let vendor = if mode.hevc {
+        vendor.replace("h264_", "hevc_")
+    } else {
+        vendor
+    };
+    let index = screen.index;
+    // The native DXGI shader only samples the desktop texture, without the hardware cursor.
+    let draw_mouse = if mode.target_cursor { "1" } else { "0" };
+    if !mode.target_cursor {
+        follows_desktop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (tx, mut rx) = tokio::sync::watch::channel((Instant::now(), Arc::new(Vec::new())));
+        // SetThreadDesktop changes thread-local OS state. Never return a thread
+        // attached to Winlogon to Tokio's general-purpose blocking pool.
+        let (done, worker) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("gdesk-capture".into())
+            .spawn(move || {
+                let _ = done.send(crate::dxgi::run(index, mode, color, tx));
+            })?;
+        if let Ok(Ok(())) = timeout(Duration::from_secs(2), rx.changed()).await
+            && rx.borrow().1.len() == w * h * 3 / 2
+        {
+            tokio::select! {
+                _=worker=>{},
+                result=encode(c,mode,rate,vendor.clone(),rx,delay)=>return result,
+            }
+        }
+    }
+    follows_desktop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let [r, g, b] = color.levels();
+    let filter = match color {
+        ColorMode::True => {
+            format!("scale={w}:{h}:flags=fast_bilinear:out_color_matrix=bt709,format=nv12")
+        }
+        ColorMode::Gray => format!(
+            "scale={w}:{h}:flags=fast_bilinear:out_color_matrix=bt709,format=yuv420p,hue=s=0,format=nv12"
+        ),
+        _ => format!(
+            "scale={w}:{h}:flags=fast_bilinear,format=rgb24,lutrgb=r=round(val*{r}/255)*255/{r}:g=round(val*{g}/255)*255/{g}:b=round(val*{b}/255)*255/{b},scale=out_color_matrix=bt709,format=nv12"
+        ),
+    };
+    let mut grab = ffmpeg()?;
+    grab.args([
+        "-filter_threads",
+        "4",
+        "-f",
+        "lavfi",
+        "-i",
+        &format!("ddagrab=output_idx={index}:framerate={fps}:draw_mouse={draw_mouse}:dup_frames=0"),
+        "-vf",
+        &format!("hwdownload,format=bgra,{filter}"),
+    ]);
+    let size = w * h * 3 / 2;
+    let (_source, mut raw, first) = match first_frame(grab, size).await {
+        Ok(pair) => pair,
+        Err(_) if index == 0 => {
+            let mut gdi = ffmpeg()?;
+            gdi.args([
+                "-f",
+                "gdigrab",
+                "-draw_mouse",
+                draw_mouse,
+                "-framerate",
+                &fps.min(60).to_string(),
+                "-i",
+                "desktop",
+                "-vf",
+                &filter,
+            ]);
+            first_frame(gdi, size).await?
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Keep the last image for exact duplicate detection, including GDI polling.
+    let (latest, rx) = tokio::sync::watch::channel((Instant::now(), Arc::new(first)));
+    let grab_frames = async {
+        let mut next = vec![0; size];
+        loop {
+            match read_frame(raw, next).await {
+                Ok(pair) => (raw, next) = pair,
+                Err(e) => break Err(e),
+            }
+            if *latest.borrow().1.as_ref() != next {
+                let old = latest.send_replace((Instant::now(), Arc::new(next))).1;
+                next = Arc::try_unwrap(old).unwrap_or_else(|_| vec![0; size]);
+            }
+        }
+    };
+    tokio::select! {
+        res = grab_frames => res,
+        res = encode(c, mode, rate, vendor, rx,delay) => res,
+    }
+}
+
+// A larger kernel pipe avoids thousands of cross-process handoffs per frame.
+// Keep its capacity below one frame at 720p and above. The ACK window still bounds
+// the number of submitted frames independently of OS pipe capacity.
+#[cfg(windows)]
+fn frame_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+    use std::{os::windows::io::FromRawHandle, ptr};
+    let (mut r, mut w) = (ptr::null_mut(), ptr::null_mut());
+    // SAFETY: CreatePipe returns two distinct owned handles on success. Each File
+    // closes exactly one handle, including on early cancellation of an encoder.
+    unsafe {
+        if windows_sys::Win32::System::Pipes::CreatePipe(&mut r, &mut w, ptr::null(), 512 * 1024)
+            == 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((
+            std::fs::File::from_raw_handle(r),
+            std::fs::File::from_raw_handle(w),
+        ))
+    }
+}
+// A single NV12 frame spans many Windows pipe reads. Schedule the complete
+// read as one blocking job so small chunks never bounce through the runtime.
+async fn read_frame(
+    mut pipe: std::fs::File,
+    mut bytes: Vec<u8>,
+) -> Result<(std::fs::File, Vec<u8>)> {
+    tokio::task::spawn_blocking(move || {
+        std::io::Read::read_exact(&mut pipe, &mut bytes)?;
+        Ok((pipe, bytes))
+    })
+    .await?
+}
+
+#[cfg(windows)]
+async fn first_frame(
+    mut cmd: Command,
+    size: usize,
+) -> Result<(tokio::process::Child, std::fs::File, Vec<u8>)> {
+    let (pipe, out) = frame_pipe()?;
+    let child = cmd
+        .stdout(out)
+        .args([
+            "-fps_mode",
+            "passthrough",
+            "-threads",
+            "1",
+            "-f",
+            "rawvideo",
+            "pipe:1",
+        ])
+        .spawn()?;
+    drop(cmd);
+    let (pipe, bytes) = timeout(Duration::from_secs(4), read_frame(pipe, vec![0; size])).await??;
+    Ok((child, pipe, bytes))
+}
+
+async fn encode(
+    c: &Connection,
+    mode: Settings,
+    rate: u32,
+    vendor: String,
+    mut rx: watch::Receiver<Captured>,
+
+    delay: &watch::Sender<u64>,
+) -> Result<()> {
+    let (w, h, fps, _) = profile(mode);
+    let fallback = (vendor != "libx264").then(|| "libx264".to_owned());
+    for enc in std::iter::once(vendor).chain(fallback) {
+        let hevc = enc.starts_with("hevc_") || enc == "libx265";
+        let mut cmd = ffmpeg()?;
+        let (input, mut writer) = frame_pipe()?;
+        cmd.stdin(input).args([
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "-s",
+            &format!("{w}x{h}"),
+            "-r",
+            &fps.to_string(),
+            "-i",
+            "pipe:0",
+            "-fps_mode",
+            "passthrough",
+            "-c:v",
+            &enc,
+        ]);
+        if enc == "libx265" {
+            cmd.args([
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-x265-params",
+                "log-level=error:frame-threads=1",
+            ]);
+        }
+        if enc.ends_with("_amf") {
+            cmd.args(["-usage", "ultralowlatency", "-async_depth", "1"]);
+        }
+        if enc.ends_with("_qsv") {
+            cmd.args(["-async_depth", "1", "-look_ahead", "0"]);
+        }
+        if enc == "libx264" {
+            cmd.args([
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "21",
+                "-sc_threshold",
+                "0",
+            ]);
+        }
+        if enc.ends_with("_nvenc") {
+            cmd.args([
+                "-rc",
+                "vbr",
+                "-cq",
+                "21",
+                "-rc-lookahead",
+                "0",
+                "-preset",
+                "p2",
+                "-tune",
+                "ull",
+                "-zerolatency",
+                "1",
+                "-delay",
+                "0",
+            ]);
+        }
+        // A bitrate selection is a ceiling. Avoid spending the full target on a
+        // tiny changed area. Reliable streams restart with an IDR on reconfiguration.
+        let average = if enc.ends_with("_nvenc") || enc == "libx264" {
+            "0".to_owned()
+        } else {
+            format!("{rate}M")
+        };
+        cmd.args([
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-g",
+            &(fps * 30).to_string(),
+            "-bf",
+            "0",
+            "-b:v",
+            &average,
+            "-maxrate",
+            &format!("{rate}M"),
+            "-bufsize",
+            &format!("{}k", rate * 150),
+            "-flush_packets",
+            "1",
+            "-f",
+            "nut",
+            "pipe:1",
+        ]);
+        let mut child = cmd.spawn()?;
+        drop(cmd);
+        let mut output = child.stdout.take().unwrap();
+        let (mut stream, mut ack) = c.open_bi().await?;
+        stream.set_priority(-2)?;
+        write(&mut stream, &Settings { hevc, rate, ..mode }).await?;
+        // Bound the entire pipeline, including QUIC retransmits and decoder buffering.
+        // Never discard arbitrary compressed bytes from a reference chain.
+        let rx = &mut rx;
+        let feed = async move {
+            let mut pending = VecDeque::<Instant>::new();
+            let mut first = true;
+            let mut primed = false;
+            // Two outstanding frames cover fast paths. Leave room for a third
+            // when the round trip alone exceeds one frame interval.
+            let in_flight = if c.rtt() <= Duration::from_secs_f64(1.0 / fps as f64) {
+                2
+            } else {
+                3
+            };
+            loop {
+                if !first {
+                    tokio::select! {
+                        biased;
+                        result=ack.read_u8(),if !pending.is_empty()=>{
+                            result?;
+                            primed=true;
+                            let elapsed=pending.pop_front().unwrap().elapsed();
+                            // The reverse path of the decode ACK is approximated by half the RTT.
+                            delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);
+                            continue;
+                        }
+                        _=tokio::time::sleep(Duration::from_secs(6)),if !primed=>anyhow::bail!("首帧解码超时"),
+                        changed=rx.changed(),if primed && pending.len()<in_flight=>changed?,
+                    }
+                }
+                first = false;
+                let (stamp, frame) = rx.borrow_and_update().clone();
+                let (pipe, result) = tokio::task::spawn_blocking(move || {
+                    let result = std::io::Write::write_all(&mut writer, &frame);
+                    (writer, result)
+                })
+                .await?;
+                if let Err(e) = result {
+                    break Err::<(), anyhow::Error>(e.into());
+                }
+                writer = pipe;
+                pending.push_back(stamp);
+            }
+        };
+        tokio::select! {
+            res = feed => { if c.close_reason().is_some() {return res;} },
+            res = tokio::io::copy(&mut output, &mut stream) => {res?;}
+        }
+    }
+    anyhow::bail!("采集或编码失败")
+}
+// Only count time after compressed data arrived. Quiet desktops and gaps
+// between network bursts should not be interpreted as slow decoder output.
+#[derive(Default)]
+struct DecodeHealth {
+    warmed: bool,
+    slow: u8,
+}
+impl DecodeHealth {
+    fn observe(&mut self, since_packet: Duration, fps: u32) -> bool {
+        if !self.warmed {
+            self.warmed = true;
+            return false;
+        }
+        let budget = Duration::from_millis((1500 / fps as u64).max(25));
+        if since_packet > budget {
+            self.slow = self.slow.saturating_add(2);
+        } else {
+            self.slow = self.slow.saturating_sub(1);
+        }
+        self.slow >= 8
+    }
+}
+
+async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
+    let mut incoming = c.accept_bi().await?;
+    let mut software = false;
+    loop {
+        let (mut ack, mut stream) = incoming;
+        let mode = read::<Settings>(&mut stream).await?.checked()?;
+        let (w, h, fps, _) = profile(mode);
+        {
+            let mut panel = p.lock().unwrap();
+            panel.video.software = software;
+            panel.video.delay_ms = None;
+        }
+        let (mut stdout, out) = frame_pipe()?;
+        let mut child = ffmpeg()?
+            .stdout(out)
+            .stdin(Stdio::piped())
+            .args([
+                "-fflags",
+                "+noparse+nofillin",
+                "-flags",
+                "low_delay",
+                "-probesize",
+                "32",
+                "-fpsprobesize",
+                "0",
+                "-analyzeduration",
+                "1",
+                "-threads",
+                "1",
+                "-hwaccel",
+                if software {
+                    "none"
+                } else if cfg!(target_os = "macos") {
+                    "videotoolbox"
+                } else {
+                    "d3d11va"
+                },
+                "-f",
+                "nut",
+                "-i",
+                "pipe:0",
+                "-fps_mode",
+                "passthrough",
+                "-threads",
+                "1",
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "nv12",
+                "pipe:1",
+            ])
+            .spawn()?;
+        let mut stdin = child.stdin.take().unwrap();
+
+        let last_packet = Mutex::new(Instant::now());
+        let received = std::sync::atomic::AtomicU64::new(0);
+        let pump = async {
+            let mut buf = vec![0; 65536];
+            while let Ok(Some(n)) = stream.read(&mut buf).await {
+                *last_packet.lock().unwrap() = Instant::now();
+                crate::trace("rx", n as u64);
+                received.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                if stdin.write_all(&buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        };
+        let stats = async {
+            let mut start = Instant::now();
+            let mut last = p.lock().unwrap().decoded;
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let elapsed = start.elapsed().as_secs_f64();
+                start = Instant::now();
+                let bytes = received.swap(0, std::sync::atomic::Ordering::Relaxed);
+                let mut panel = p.lock().unwrap();
+
+                panel.video.mbps = bytes as f64 * 8e-6 / elapsed;
+                panel.video.rtt = c.rtt();
+                panel.info = format!(
+                    "{w} × {h}   {}   {:.1} FPS   {:.2} Mbps   RTT {} ms",
+                    if mode.hevc { "HEVC" } else { "H.264" },
+                    (panel.decoded - last) as f64 / elapsed,
+                    bytes as f64 * 8e-6 / elapsed,
+                    c.rtt().as_millis()
+                );
+                last = panel.decoded;
+            }
+        };
+        let mut fallback = false;
+        let frames = async {
+            let mut health = DecodeHealth::default();
+            let mut bytes = vec![0; w * h * 3 / 2];
+            while let Ok(pair) = read_frame(stdout, bytes).await {
+                (stdout, bytes) = pair;
+                crate::trace("decode", 0);
+                if !software && health.observe(last_packet.lock().unwrap().elapsed(), fps) {
+                    fallback = true;
+                    break;
+                }
+                // Acknowledge a complete decode before waiting for UI locks or a new buffer.
+                if ack.write_u8(1).await.is_err() {
+                    break;
+                }
+                let (old, repaint) = {
+                    let mut panel = p.lock().unwrap();
+                    panel.video.actual = mode;
+                    panel.decoded += 1;
+                    let old = panel.frame.replace(crate::renderer::Frame {
+                        size: [w, h],
+                        data: bytes,
+                    });
+                    (old, panel.repaint.clone())
+                };
+                if let Some((ctx, id)) = repaint {
+                    ctx.request_repaint_of(id);
+                }
+                bytes = old
+                    .filter(|f| f.size == [w, h])
+                    .map(|f| f.data)
+                    .unwrap_or_else(|| vec![0; w * h * 3 / 2]);
+            }
+        };
+        incoming = tokio::select! {
+            _ = stats => unreachable!(),
+            next = c.accept_bi() => next?,
+            _ = pump => c.accept_bi().await?,
+            _ = frames => {
+                if !software && fallback {
+                    let refresh=p.lock().unwrap().controls.clone();
+                    if let Some(tx)=refresh {
+                        crate::trace("cpu",1);
+                        software=true;
+                        tx.send(Action::Refresh)?;
+                    }
+                }
+                c.accept_bi().await?
+            },
+        };
+    }
+}
+#[cfg(windows)]
+use crate::desktop::input_name;
+#[cfg(target_os = "macos")]
+use mac::input_name;
+pub async fn run(
+    caller: bool,
+    c: &Connection,
+    p: &PanelRef,
+    rx: &mut mpsc::UnboundedReceiver<Action>,
+) -> Result<()> {
+    let mut sound = None;
+    if caller {
+        let (mut tx, mut b) = c.open_bi().await?;
+        tx.set_priority(10)?;
+        let mode = p.lock().unwrap().profile.mode.unwrap_or_else(|| {
+            if c.remote_address().ip().is_loopback() {
+                Settings::relay()
+            } else {
+                Settings::default()
+            }
+        });
+        write(
+            &mut tx,
+            &VideoHello {
+                mode,
+                capture_issues: true,
+                enhanced: true,
+            },
+        )
+        .await?;
+        // The host can spend up to 60 seconds waiting for local consent.
+        let screens = tokio::time::timeout(Duration::from_secs(70), read(&mut b))
+            .await
+            .map_err(|_| anyhow::anyhow!("等待对端确认桌面连接超时"))??;
+        {
+            let mut panel = p.lock().unwrap();
+            panel.screens = match screens {
+                Screens::Legacy(names) => names,
+                Screens::Enhanced { screens, mac } => {
+                    panel.enhanced = true;
+                    panel.mac_host = mac;
+                    screens
+                }
+            };
+            panel.video.started = Some(Instant::now());
+            panel.video.relay = c.remote_address().ip().is_loopback();
+            panel.video.mode = mode;
+            panel.video.rtt = c.rtt();
+        }
+        let (motion, mut moves) = tokio::sync::watch::channel(Position::default());
+        p.lock().unwrap().motion = Some(motion);
+        let controls = async {
+            let mut tail = None;
+            let mut pending = VecDeque::new();
+            loop {
+                // Repair a lost final hover without queuing every intermediate move.
+                let a = tokio::select! {
+                    a=async {match pending.pop_front(){Some(a)=>Some(a),None=>rx.recv().await}}=>{
+                        let Some(a)=a else {break};
+                        pending.push_front(a);
+                        // Coalesce queued input up to the latest release during backpressure.
+                        while let Ok(next)=rx.try_recv(){
+                            if matches!(next,Action::Release){
+                                pending.retain(|a|!matches!(a,Action::Button(..)|Action::Key(..)|Action::Move(_)|Action::Wheel(..)|Action::Scroll(..)|Action::Release));
+                            }
+                            pending.push_back(next);
+                        }
+                        pending.pop_front().unwrap()
+                    },
+                    Ok(())=moves.changed()=>{
+                        let pos=*moves.borrow_and_update();
+                        let packet=pos.packet();
+                        let size=if pos.relative {13} else {12};
+                        if c.send_datagram(packet[..size].to_vec().into()).is_err(){write(&mut tx,&Action::Move(pos)).await?;tail=None;continue;}
+                        tail=Some(pos);
+                        continue;
+                    }
+                    _=tokio::time::sleep(Duration::from_millis(12)),if tail.is_some()=>Action::Move(tail.take().unwrap()),
+                };
+                if matches!(a, Action::Release | Action::PointerMode { .. }) {
+                    tail = None;
+                }
+                if let Action::Sound(enable) = a {
+                    sound = enable.then(|| crate::audio::Audio::start(c.clone(), true));
+                }
+                write(&mut tx, &a).await?;
+            }
+            Ok(())
+        };
+        let replies = async {
+            loop {
+                match read::<Reply>(&mut b).await? {
+                    Reply::Cursor(shape) => {
+                        let mut panel = p.lock().unwrap();
+                        panel.video.cursor = shape;
+                        let repaint = panel.repaint.clone();
+                        drop(panel);
+                        if let Some((ctx, id)) = repaint {
+                            ctx.request_repaint_of(id);
+                        }
+                    }
+                    Reply::Delay(ms) => {
+                        crate::trace("delay", ms);
+                        p.lock().unwrap().video.delay_ms = Some(ms);
+                    }
+                    Reply::CaptureIssue(issue) => {
+                        p.lock().unwrap().video.pause_reason = Some(issue)
+                    }
+                    Reply::Paused(value) => {
+                        crate::trace("paused", value as u64);
+                        let mut panel = p.lock().unwrap();
+                        panel.video.paused = value;
+                        panel.video.pause_reason = None;
+                        panel.video.delay_ms = None;
+                        panel.video.mbps = 0.;
+                        panel.video.fps = 0.;
+                        if value {
+                            panel.frame = None;
+                        }
+                    }
+                    Reply::Blocked(value) => {
+                        crate::trace("blocked", value as u64);
+                        p.lock().unwrap().video.blocked = value;
+                    }
+                    Reply::Clipboard(text) => {
+                        if !p.lock().unwrap().view_only {
+                            p.lock().unwrap().clip_status = crate::clipboard::legacy_write(text);
+                        }
+                    }
+                }
+            }
+        };
+        tokio::select! {_=crate::clipboard::run(c,p,true)=>unreachable!(),res=render(c,p)=>res,res=controls=>res,res=replies=>res}
+    } else {
+        let (mut tx, mut b) = c.accept_bi().await?;
+        let hello = read::<VideoHello>(&mut b).await?;
+        let mut mode = hello.mode.checked()?;
+        let display_power = crate::power::Awake::request(true);
+        if display_power.is_none() {
+            eprintln!("无法请求显示器保持唤醒");
+        }
+        let mut color = ColorMode::default();
+        #[cfg(windows)]
+        let outputs = waking_displays(displays).await.unwrap_or_else(|_| {
+            use windows_sys::Win32::UI::WindowsAndMessaging::*;
+            unsafe {
+                vec![Display {
+                    index: 0,
+                    x: GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    y: GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    w: GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    h: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                }]
+            }
+        });
+        #[cfg(target_os = "macos")]
+        let outputs = waking_displays(displays).await?;
+        let mut screen = outputs[0];
+        let names: Vec<_> = outputs
+            .iter()
+            .enumerate()
+            .map(|(i, d)| (d.index, format!("屏幕 {} · {}×{}", i + 1, d.w, d.h)))
+            .collect();
+        if hello.enhanced {
+            write(
+                &mut tx,
+                &Screens::Enhanced {
+                    screens: names,
+                    mac: cfg!(target_os = "macos"),
+                },
+            )
+            .await?;
+            p.lock().unwrap().enhanced = true;
+        } else {
+            write(&mut tx, &names).await?;
+        }
+        let (worker, mut blocked_rx, mut cursor_rx) = InputWorker::spawn();
+        let (delay, mut samples) = watch::channel(0u64);
+        let mut tick = tokio::time::interval(Duration::from_millis(300));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cursor_tick = tokio::time::interval(Duration::from_millis(16));
+        cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut paused = false;
+        let mut reported = None;
+        #[cfg(target_os = "macos")]
+        let (audio_tx, audio_rx) = watch::channel(None);
+        // Retain partial control packets across a capture restart, including a lock transition.
+        use futures_util::StreamExt;
+        let mut actions =
+            std::pin::pin!(futures_util::stream::unfold(b, |mut stream| async move {
+                Some((read::<Action>(&mut stream).await, stream))
+            }));
+        let mut clips = std::pin::pin!(crate::clipboard::run(c, p, false));
+        let mut retry = tokio::time::Instant::now();
+        loop {
+            let mut issue = CaptureIssue::Video;
+            let capture = async {
+                if retry > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(retry).await;
+                }
+                #[cfg(target_os = "macos")]
+                let mut audio = audio_rx.clone();
+                let desktop = input_name().inspect_err(|_| issue = CaptureIssue::DesktopAccess)?;
+                // Native duplication follows Winlogon in place. Only external
+                // grabbers and ScreenCaptureKit are tied to the original source.
+                let follows_desktop = std::sync::atomic::AtomicBool::new(false);
+                let changed = async {
+                    let mut failures = 0;
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        let current = input_name();
+                        failures = if current.is_err() { failures + 1 } else { 0 };
+                        if needs_restart(
+                            current.as_ref().ok() == Some(&desktop),
+                            follows_desktop.load(std::sync::atomic::Ordering::Relaxed),
+                            failures,
+                        ) {
+                            break if failures > 0 {
+                                CaptureIssue::DesktopAccess
+                            } else {
+                                CaptureIssue::DesktopChanged
+                            };
+                        }
+                    }
+                };
+                tokio::pin!(changed);
+                let max = profile(mode).3;
+                let mut rate = max;
+                loop {
+                    #[cfg(windows)]
+                    let video = capture(c, mode, screen, color, rate, &delay, &follows_desktop);
+                    #[cfg(target_os = "macos")]
+                    let video = async {
+                        loop {
+                            let sender = audio.borrow_and_update().clone();
+                            tokio::select! {
+                                result=capture(c,mode,screen,color,rate,&delay,sender)=>return result,
+                                res=audio.changed()=>res?,
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        reason=&mut changed=>{issue=reason;anyhow::bail!("桌面切换或采集权限不足")},
+                        res=video=>break res,
+                        next=adapt(c,rate,max)=>rate=next,
+                    }
+                }
+            };
+            let commands = async {
+                loop {
+                    let action = loop {
+                        let pos = tokio::select! {
+                            a=actions.next()=>break a.unwrap()?,
+                            _=cursor_tick.tick(),if !paused && mode.cursor_updates=>{
+                                worker.send(InputCmd::PollCursor);
+                                continue;
+                            }
+                            Ok(())=cursor_rx.changed(),if !paused && mode.cursor_updates=>{
+                                let shape=*cursor_rx.borrow_and_update();
+                                if mode.relative_input || shape!=CursorShape::Hidden {
+                                    write(&mut tx,&Reply::Cursor(shape)).await?;
+                                }
+                                continue;
+                            }
+                            Ok(())=blocked_rx.changed()=>{
+                                let is_blocked=*blocked_rx.borrow_and_update();
+                                write(&mut tx,&Reply::Blocked(is_blocked)).await?;
+                                continue;
+                            }
+                            // Resume only after the viewer acknowledges a freshly decoded frame.
+                            ready=samples.changed(),if paused=>{
+                                ready?;
+                                paused=false;
+                                reported=None;
+                                write(&mut tx,&Reply::Paused(false)).await?;
+                                continue;
+                            }
+                            _=tick.tick(),if !paused=>{
+                                if samples.has_changed()? {
+                                    let ms=*samples.borrow_and_update();
+                                    write(&mut tx,&Reply::Delay(ms)).await?;
+                                }
+                                continue;
+                            }
+                            d=c.read_datagram()=>Position::parse(&d?),
+                        };
+                        if let Some(pos) = pos {
+                            break Action::Move(pos);
+                        }
+                    };
+                    if paused
+                        && !matches!(
+                            action,
+                            Action::Release
+                                | Action::PointerMode { .. }
+                                | Action::Mode(_)
+                                | Action::Color(_)
+                                | Action::Sound(_)
+                                | Action::Screen(_)
+                                | Action::CtrlAltDel
+                                | Action::Refresh
+                        )
+                    {
+                        continue;
+                    }
+                    match action {
+                        Action::PointerMode { seq, relative } => {
+                            worker.send(InputCmd::PointerMode { seq, relative });
+                        }
+                        Action::Move(pos) => {
+                            worker.send(InputCmd::Move { pos, screen });
+                        }
+                        Action::Button(_, _, pos) => {
+                            worker.send(InputCmd::Button {
+                                action,
+                                pos,
+                                screen,
+                            });
+                        }
+                        Action::Wheel(delta, pos) => {
+                            worker.send(InputCmd::Wheel {
+                                delta,
+                                horizontal: false,
+                                pixels: false,
+                                pos,
+                                screen,
+                            });
+                        }
+                        Action::Scroll(x, y, pos) => {
+                            for (horizontal, delta) in [(false, y), (true, x)] {
+                                if delta != 0 {
+                                    worker.send(InputCmd::Wheel {
+                                        delta,
+                                        horizontal,
+                                        pixels: true,
+                                        pos,
+                                        screen,
+                                    });
+                                }
+                            }
+                        }
+                        Action::CtrlAltDel => {
+                            worker.send(InputCmd::CtrlAltDel);
+                        }
+                        Action::Sound(enable) => {
+                            #[cfg(windows)]
+                            {
+                                sound =
+                                    enable.then(|| crate::audio::Audio::start(c.clone(), false));
+                            }
+                            #[cfg(target_os = "macos")]
+                            audio_tx.send_replace(if enable {
+                                Some(Arc::new(Mutex::new(crate::audio::Sender::new(c.clone())?)))
+                            } else {
+                                None
+                            });
+                        }
+                        Action::Refresh => return Ok((mode, screen, color)),
+                        Action::Mode(m) => {
+                            return Ok::<_, anyhow::Error>((m.checked()?, screen, color));
+                        }
+                        Action::Color(new) => return Ok((mode, screen, new)),
+                        Action::Screen(i) => {
+                            if let Some(s) = outputs.iter().find(|d| d.index == i) {
+                                return Ok((mode, *s, color));
+                            }
+                        }
+                        Action::Clipboard(text) => {
+                            if let Ok(mut cb) = arboard::Clipboard::new() {
+                                let _ = cb.set_text(text);
+                            }
+                        }
+                        Action::Copy => {
+                            if let Ok(text) = crate::clipboard::legacy_read() {
+                                write(&mut tx, &Reply::Clipboard(text)).await?;
+                            }
+                        }
+                        a => {
+                            worker.send(InputCmd::Action(a));
+                        }
+                    }
+                }
+            };
+            tokio::select! {
+                _=&mut clips=>unreachable!(),
+                res=capture=>{
+                    if c.close_reason().is_some(){return res;}
+                    // Capture loss is local to video. Keep the control stream and QUIC alive.
+                    worker.send(InputCmd::Action(Action::Release));
+                    retry=tokio::time::Instant::now()+if issue == CaptureIssue::DesktopChanged { Duration::ZERO } else { Duration::from_millis(300) };
+                    samples.borrow_and_update();
+                    if !paused {
+                        paused=true;
+                        write(&mut tx,&Reply::Paused(true)).await?;
+                    }
+                    if reported!=Some(issue){
+                        if let Err(e)=res {eprintln!("画面采集中断 {e:#}");}
+                        reported=Some(issue);
+                        if hello.capture_issues {write(&mut tx,&Reply::CaptureIssue(issue)).await?;}
+                    }
+                },
+                res=commands=>(mode,screen,color)=res?,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_transition_keeps_native_stream_but_reports_access_loss() {
+        assert!(!needs_restart(false, true, 0));
+        assert!(needs_restart(false, false, 0));
+        assert!(!needs_restart(true, false, 0));
+        assert!(!needs_restart(false, true, 1));
+        assert!(needs_restart(false, true, 2));
+    }
+
+    #[tokio::test]
+    async fn display_appears_after_wake() {
+        let mut attempts = 0;
+        let screens = waking_displays(|| {
+            attempts += 1;
+            match attempts {
+                1 => anyhow::bail!("waking"),
+                2 => Ok(vec![]),
+                _ => Ok(vec![Display {
+                    index: 1,
+                    x: 0,
+                    y: 0,
+                    w: 800,
+                    h: 600,
+                }]),
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(screens[0].index, 1);
+        assert_eq!(attempts, 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disconnect_releases_drag_and_side_buttons() {
+        RECORDED.set(Some(Vec::new()));
+        {
+            let mut input = Input::default();
+            for button in [0, 3, 4] {
+                input.apply(Action::Button(button, true, Position::default()), None);
+            }
+        }
+        let events = RECORDED.take().unwrap();
+        assert_eq!(events.len(), 6);
+        let buttons: Vec<_> = events
+            .iter()
+            .map(|e| unsafe { (e.Anonymous.mi.dwFlags, e.Anonymous.mi.mouseData) })
+            .collect();
+        assert_eq!(
+            buttons[1..3],
+            [(MOUSEEVENTF_XDOWN, 1), (MOUSEEVENTF_XDOWN, 2)]
+        );
+        for up in [
+            (MOUSEEVENTF_LEFTUP, 0),
+            (MOUSEEVENTF_XUP, 1),
+            (MOUSEEVENTF_XUP, 2),
+        ] {
+            assert!(buttons[3..].contains(&up));
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn alt_focus_release_is_idempotent() {
+        RECORDED.set(Some(Vec::new()));
+        let mut input = Input::default();
+        input.apply(Action::Key(18, true), None);
+        input.apply(Action::Release, None);
+        input.apply(Action::Release, None);
+        drop(input);
+        let events = RECORDED.take().unwrap();
+        assert_eq!(events.len(), 2);
+        unsafe {
+            assert_eq!(events[0].Anonymous.ki.wScan, events[1].Anonymous.ki.wScan);
+            assert_ne!(events[1].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
+        }
+    }
+    #[test]
+    fn independent_settings() {
+        for (i, &(w, h, _)) in SIZES.iter().enumerate() {
+            assert_eq!((w % 4, h % 2), (0, 0));
+            for &fps in FPS {
+                for hevc in [false, true] {
+                    let m = Settings {
+                        size: i as u8,
+                        fps,
+                        rate: 47,
+                        hevc,
+                        target_cursor: hevc,
+                        cursor_updates: true,
+                        relative_input: true,
+                    };
+                    let wire = serde_json::to_vec(&m).unwrap();
+                    assert_eq!(
+                        serde_json::from_slice::<Settings>(&wire)
+                            .unwrap()
+                            .checked()
+                            .unwrap(),
+                        m
+                    );
+                    assert_eq!(profile(m), (w, h, fps, 47));
+                }
+            }
+        }
+        for bad in [
+            Settings {
+                size: 255,
+                ..Default::default()
+            },
+            Settings {
+                rate: 0,
+                ..Default::default()
+            },
+            Settings {
+                fps: 0,
+                ..Default::default()
+            },
+        ] {
+            assert!(bad.checked().is_err());
+        }
+    }
+
+    #[test]
+    fn decoder_switch_ignores_startup_and_isolated_spikes() {
+        let mut health = DecodeHealth::default();
+        for ms in [700, 5, 9, 80, 6, 4, 8, 14] {
+            assert!(!health.observe(Duration::from_millis(ms), 60));
+        }
+        for _ in 0..3 {
+            assert!(!health.observe(Duration::from_millis(80), 60));
+        }
+        assert!(health.observe(Duration::from_millis(80), 60));
+    }
+
+    #[test]
+    fn relative_motion_recovers_loss_without_replaying_clicks() {
+        let mut track = PointerTrack::default();
+        let pos = |seq, x, y| Position {
+            seq,
+            x,
+            y,
+            relative: true,
+        };
+        assert_eq!(track.advance(pos(2, 120, 0)), None);
+        track.reset(1, true);
+        let packet = pos(3, 900, (-70i16) as u16).packet();
+        assert_eq!(
+            track.advance(Position::parse(&packet).unwrap()),
+            Some((900, -70))
+        );
+        assert_eq!(track.advance(pos(2, 120, 0)), None);
+        assert_eq!(track.advance(pos(3, 900, 0)), None);
+        assert_eq!(track.advance(pos(4, 902, 0)), Some((2, 70)));
+        track.reset(5, false);
+        assert_eq!(track.advance(pos(6, 999, 2)), None);
+        track.reset(7, true);
+        assert_eq!(track.advance(pos(8, 65535, 1)), Some((-1, 1)));
+        assert_eq!(track.advance(pos(9, 10, 0)), Some((11, -1)));
+    }
+
+    #[test]
+    fn pointer_datagrams_and_reliable_clicks_preserve_coordinates() -> Result<()> {
+        let point = Position {
+            relative: false,
+            seq: 0x100000001,
+            x: 65535,
+            y: 17,
+        };
+        let packet = point.packet();
+        assert!(Position::parse(&packet[..11]).is_none());
+        assert_eq!(Position::parse(&packet).unwrap().packet(), packet);
+        for down in [true, false] {
+            let bytes = serde_json::to_vec(&Action::Button(1, down, point))?;
+            let Action::Button(1, pressed, pos) = serde_json::from_slice(&bytes)? else {
+                panic!()
+            };
+            assert_eq!(pressed, down);
+            assert_eq!(pos.packet(), packet);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "opens a temporary Windows popup and moves the pointer without clicking"]
+    fn native_menu_hover() {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            UI::WindowsAndMessaging::*,
+        };
+        unsafe {
+            let mut saved = POINT::default();
+            assert_ne!(GetCursorPos(&mut saved), 0);
+            let window = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!window.is_null());
+            let menu = CreatePopupMenu();
+            assert!(!menu.is_null());
+            AppendMenuW(menu, MF_STRING, 1, windows_sys::core::w!("UDPHole hover 1"));
+            AppendMenuW(menu, MF_STRING, 2, windows_sys::core::w!("UDPHole hover 2"));
+            let handle = window as usize;
+            let popup = menu as usize;
+            let probe = std::thread::spawn(move || {
+                let menu = popup as HMENU;
+                let mut hits = 0;
+                for item in [0, 1] {
+                    let mut rect = RECT::default();
+                    for _ in 0..50 {
+                        if GetMenuItemRect(null_mut(), menu, item, &mut rect) != 0
+                            && rect.right > rect.left
+                        {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if rect.right <= rect.left {
+                        break;
+                    }
+                    let screen = Display {
+                        index: 0,
+                        x: rect.left,
+                        y: rect.top,
+                        w: rect.right - rect.left,
+                        h: rect.bottom - rect.top,
+                    };
+                    if !(Position {
+                        relative: false,
+                        seq: 1,
+                        x: 32768,
+                        y: 32768,
+                    })
+                    .place(screen)
+                    {
+                        break;
+                    }
+                    for _ in 0..50 {
+                        std::thread::sleep(Duration::from_millis(5));
+                        let state = GetMenuState(menu, item, MF_BYPOSITION);
+                        if state != u32::MAX && state & MF_HILITE != 0 {
+                            hits += 1;
+                            break;
+                        }
+                    }
+                }
+                PostMessageW(handle as _, WM_CANCELMODE, 0, 0);
+                hits
+            });
+            TrackPopupMenu(
+                menu,
+                TPM_NONOTIFY | TPM_RETURNCMD,
+                120,
+                120,
+                0,
+                window,
+                null(),
+            );
+            let result = probe.join();
+            DestroyMenu(menu);
+            DestroyWindow(window);
+            SetCursorPos(saved.x, saved.y);
+            assert_eq!(result.unwrap(), 2);
+        }
+    }
+
+    fn test_encoder() -> String {
+        if cfg!(windows) {
+            "h264_qsv".into()
+        } else {
+            "libx264".into()
+        }
+    }
+    #[tokio::test]
+    #[ignore = "FFmpeg loopback latency benchmark"]
+    async fn interactive_latency() -> Result<()> {
+        let (_a, _b, client, host) = crate::tests::pair().await?;
+        let p = PanelRef::default();
+        let mode = Settings::default();
+        let (w, h, _, rate) = profile(mode);
+        let make = |i: usize| {
+            let mut pixels = vec![128; w * h * 3 / 2];
+            for row in pixels[..w * h].chunks_exact_mut(w).skip(i % 600).take(48) {
+                row[..256].fill(32);
+            }
+            (Instant::now(), Arc::new(pixels))
+        };
+        let (tx, rx) = watch::channel(make(0));
+        let (delay, mut samples) = watch::channel(0);
+        let check = async {
+            samples.changed().await?;
+            let mut timings = Vec::new();
+            for i in 1..=80 {
+                tokio::time::sleep(Duration::from_millis(8)).await;
+                tx.send_replace(make(i));
+                samples.changed().await?;
+                timings.push(*samples.borrow_and_update());
+            }
+            timings.sort_unstable();
+            eprintln!(
+                "1080p loopback capture to decoded ACK: median {}ms p95 {}ms",
+                timings[40], timings[75]
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res=encode(&host,mode,rate,test_encoder(),rx,&delay)=>res?,
+            res=render(&client,&p)=>res?,
+            res=timeout(Duration::from_secs(45),check)=>res??,
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and platform video codecs"]
+    async fn isolated_frames_and_latest_image() -> Result<()> {
+        isolated_frames(test_encoder(), false).await
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx265"]
+    async fn mac_hevc_loopback() -> Result<()> {
+        isolated_frames("libx265".into(), true).await
+    }
+    async fn isolated_frames(encoder: String, hevc: bool) -> Result<()> {
+        let (_a, _b, client, host) = crate::tests::pair().await?;
+        let p = PanelRef::default();
+        let (w, h, _, rate) = profile(Settings::relay());
+        let frame = |value| {
+            let mut bytes = vec![128; w * h * 3 / 2];
+            bytes[..w * h].fill(value);
+            (Instant::now(), Arc::new(bytes))
+        };
+        let (tx, rx) = tokio::sync::watch::channel(frame(16));
+        let (delay, samples) = watch::channel(0);
+        let check = async {
+            while p.lock().unwrap().decoded == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            assert_eq!(p.lock().unwrap().decoded, 1);
+            assert!(*samples.borrow() > 0);
+            // No await between updates. The encoder must see only the last version.
+            for y in [32, 48, 80, 128, 160, 200, 235] {
+                tx.send_replace(frame(y));
+            }
+            while p.lock().unwrap().decoded < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let panel = p.lock().unwrap();
+            assert_eq!(panel.decoded, 2);
+            assert_eq!(panel.video.actual.hevc, hevc);
+            assert!(panel.frame.as_ref().unwrap().data[w * h / 2] > 220);
+        };
+        tokio::select! {
+            res=encode(&host,Settings{hevc,..Settings::relay()},rate,encoder,rx,&delay)=>res?,
+            res=render(&client,&p)=>res?,
+            res=timeout(Duration::from_secs(15),check)=>res?,
+        }
+        Ok(())
+    }
+}

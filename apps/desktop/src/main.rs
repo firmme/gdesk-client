@@ -1,0 +1,635 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+use anyhow::Result;
+use ed25519_dalek::SigningKey;
+use futures_util::{SinkExt, StreamExt};
+use protocol::*;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+mod admin;
+mod assist;
+mod audio;
+mod clipboard;
+#[cfg(windows)]
+mod desktop;
+#[cfg(windows)]
+mod dxgi;
+mod gestures;
+#[cfg_attr(target_os = "macos", path = "macos/identity.rs")]
+mod identity;
+#[cfg_attr(target_os = "macos", path = "macos/instance.rs")]
+mod instance;
+mod mapping;
+mod net;
+mod power;
+mod preferences;
+mod punch;
+mod renderer;
+#[cfg_attr(target_os = "macos", path = "macos/service.rs")]
+mod service;
+mod shortcuts;
+mod tools;
+mod ui;
+mod video;
+const APP_NAME: &str = "GDesk";
+const URL: &str = "wss://udphole.gblg.fun";
+const HOST: &str = "udphole.gblg.fun";
+#[derive(Clone)]
+struct Switch {
+    peer: String,
+    affected: Vec<(String, String)>,
+}
+fn kind_name(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Desktop => "远程桌面",
+        Kind::Assist => "远程协助",
+        Kind::Files => "文件",
+        Kind::Terminal => "终端",
+        Kind::Tcp => "端口映射",
+        Kind::Benchmark => "测速",
+    }
+}
+#[derive(Default)]
+struct Model {
+    assist: assist::Access,
+    codes: HashMap<String, String>,
+    benchmarks: HashMap<String, String>,
+    preferences: preferences::Store,
+    controller: Option<(String, String)>,
+    switch: Option<Switch>,
+    failure: Option<String>,
+    pending: HashMap<String, Instant>,
+    permit: admin::Permit,
+    unattended: admin::Unattended,
+    host_power: Option<power::Awake>,
+    panels: HashMap<String, tools::PanelRef>,
+    peers: Vec<Device>,
+    session_peers: HashMap<String, String>,
+    sessions: HashMap<String, String>,
+    cancellations: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    log: Vec<String>,
+    online: bool,
+    revoked: bool,
+}
+const REVOKED: &str = "此设备的访问权限已被管理员撤销，已停止自动重连。请联系管理员核对设备 ID。";
+type Shared = Arc<Mutex<Model>>;
+fn note(state: &Shared, text: impl Into<String>) {
+    let text = text.into();
+    eprintln!("{text}");
+    let mut s = state.lock().unwrap();
+    s.log.push(text);
+    if s.log.len() > 40 {
+        s.log.remove(0);
+    }
+    if std::env::args().any(|x| x == "--diagnostic") {
+        let _ = std::fs::write(identity::home().join("diagnostic.log"), s.log.join("\n"));
+    } else if service::is_host() {
+        let _ = std::fs::write(identity::home().join("service.log"), s.log.join("\n"));
+    }
+}
+fn trace(tag: &str, val: u64) {
+    use std::io::Write;
+    static LOG: std::sync::OnceLock<Option<(Instant, Mutex<std::io::BufWriter<std::fs::File>>)>> =
+        std::sync::OnceLock::new();
+    if let Some((start, file)) = LOG.get_or_init(|| {
+        if !std::env::args().any(|a| a == "--frame-stats") {
+            return None;
+        }
+        let f = std::fs::File::create(identity::home().join("frame-stats.csv")).ok()?;
+        Some((Instant::now(), Mutex::new(std::io::BufWriter::new(f))))
+    }) {
+        let mut out = file.lock().unwrap();
+        let _ = writeln!(out, "{},{},{}", start.elapsed().as_micros(), tag, val);
+        if matches!(tag, "delay" | "paused" | "blocked" | "cpu") {
+            let _ = out.flush();
+        }
+    }
+}
+fn interactive_admin() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        false
+    }
+    #[cfg(windows)]
+    {
+        admin::elevated() && !service::is_host() && !desktop::is_system()
+    }
+}
+fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--install-service") {
+        return service::install_with_feedback();
+    }
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--uninstall-service") {
+        return service::uninstall();
+    }
+    #[cfg(windows)]
+    if std::env::args().any(|a| a == "--service") {
+        return service::run_service();
+    }
+    let diag = std::env::args().any(|x| x == "--diagnostic");
+    let Some(_instance) = instance::acquire(diag)? else {
+        return Ok(());
+    };
+    let rt = tokio::runtime::Runtime::new()?;
+    let _guard = rt.enter();
+    let key = Arc::new(identity::load(URL)?);
+    let id = hex::encode(key.verifying_key());
+    let state = Shared::default();
+    if !diag && !service::is_host() && !interactive_admin() {
+        {
+            let mut model = state.lock().unwrap();
+            model.assist = assist::Access::load();
+            model.preferences = preferences::Store::load();
+        }
+        match admin::Unattended::load() {
+            Ok(policy) => state.lock().unwrap().set_unattended(policy),
+            Err(e) => note(&state, format!("无人值守未启用：读取设置失败 ({e})")),
+        }
+    }
+    if service::is_host() {
+        let guard = power::Awake::request(false);
+        if guard.is_none() {
+            note(&state, "无法阻止系统自动睡眠");
+        }
+        state.lock().unwrap().host_power = guard;
+    }
+    let (tx, mut rx) = mpsc::channel(64);
+    let view = state.clone();
+    #[cfg(windows)]
+    let name = std::env::var("COMPUTERNAME")?;
+    #[cfg(target_os = "macos")]
+    let name = service::computer_name();
+    note(&state, format!("{name} {id}"));
+    let name = identity::display_identity(&name, URL);
+    let task = rt.spawn(async move {
+        loop {
+            let res = run(&name, key.clone(), &view, &mut rx, diag).await;
+            {
+                let mut v = view.lock().unwrap();
+                v.permit.cancel();
+                v.online = false;
+                v.peers.clear();
+                v.cancellations.clear();
+                v.sessions.clear();
+                v.controller = None;
+                v.pending.clear();
+                v.codes.clear();
+                v.switch = None;
+                v.session_peers.clear();
+                v.panels.clear();
+                v.revoked = res.is_ok();
+            }
+            if let Err(e) = res {
+                note(&view, format!("断线 {e}"))
+            } else {
+                note(&view, REVOKED);
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        }
+    });
+    if service::is_host() {
+        #[cfg(windows)]
+        service::control_notice(state.clone());
+        rt.block_on(std::future::pending::<()>());
+    } else if diag {
+        rt.block_on(async {
+            let args: Vec<_> = std::env::args().collect();
+            let preview = args.get(3).is_some_and(|s| s == "--first-frame");
+            let mut sent = false;
+            let mut sample = None;
+            let mut started = false;
+            let mut first_count = 0;
+            let start = Instant::now();
+            while start.elapsed().as_secs()
+                < std::env::var("UH_SECONDS")
+                    .ok()
+                    .and_then(|x| x.parse().ok())
+                    .unwrap_or(900)
+            {
+                if state.lock().unwrap().revoked {
+                    break;
+                }
+                if let Some(target) = args.get(2)
+                    && !sent
+                {
+                    let p = state
+                        .lock()
+                        .unwrap()
+                        .peers
+                        .iter()
+                        .find(|p| p.online && p.name.eq_ignore_ascii_case(target))
+                        .cloned();
+                    if let Some(p) = p {
+                        sent = true;
+                        sample = Some(Instant::now());
+                        let _ = tx
+                            .send(Msg::Open {
+                                peer: p.id,
+                                kind: if preview {
+                                    Kind::Desktop
+                                } else {
+                                    Kind::Benchmark
+                                },
+                            })
+                            .await;
+                    }
+                }
+                if preview && sent {
+                    let panel = state.lock().unwrap().panels.values().next().cloned();
+                    if let Some(p) = panel {
+                        let image = {
+                            let mut panel = p.lock().unwrap();
+                            panel.frame.take()
+                        };
+                        if !started {
+                            let Some(img) = image else {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                                continue;
+                            };
+                            note(
+                                &state,
+                                format!(
+                                    "首帧 {}×{}，从发起连接 {} ms",
+                                    img.size[0],
+                                    img.size[1],
+                                    sample.unwrap().elapsed().as_millis()
+                                ),
+                            );
+                            first_count = p.lock().unwrap().decoded;
+                            sample = Some(Instant::now());
+                        }
+                        started = true;
+                        if sample.unwrap().elapsed().as_secs() >= 6 {
+                            let (info, count) = {
+                                let panel = p.lock().unwrap();
+                                (panel.info.clone(), panel.decoded)
+                            };
+                            let elapsed = sample.unwrap().elapsed().as_secs_f64();
+                            note(
+                                &state,
+                                format!(
+                                    "连续解码 {info} · {elapsed:.2}s 平均 {:.2} FPS",
+                                    (count - first_count) as f64 / elapsed
+                                ),
+                            );
+                            break;
+                        }
+                    }
+                }
+                if sent
+                    && state
+                        .lock()
+                        .unwrap()
+                        .log
+                        .iter()
+                        .any(|m| m.contains("Mbps") || m.contains("失败"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(if preview { 10 } else { 200 })).await;
+            }
+            let sessions: Vec<_> = state.lock().unwrap().sessions.keys().cloned().collect();
+            for sid in sessions {
+                let _ = tx.send(Msg::Stop(sid)).await;
+            }
+            for _ in 0..60 {
+                if state.lock().unwrap().sessions.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+    } else {
+        let result = ui::show(state, tx, id, task.abort_handle());
+        task.abort();
+        drop(_guard);
+        rt.shutdown_timeout(Duration::from_secs(2));
+        return result;
+    }
+    task.abort();
+    let _ = rt.block_on(task);
+    Ok(())
+}
+fn remove_session(state: &Shared, sid: &str) -> Option<String> {
+    let mut v = state.lock().unwrap();
+    if let Some(cancel) = v.cancellations.remove(sid) {
+        let _ = cancel.send(());
+    }
+    if v.controller.as_ref().is_some_and(|(id, _)| id == sid) {
+        v.controller = None;
+    }
+    v.panels.remove(sid);
+    v.session_peers.remove(sid);
+    v.sessions.remove(sid)
+}
+
+fn session_hint(reason: &str) -> &'static str {
+    if reason.contains("协助") {
+        "协助未建立，请检查验证码、对端开关及客户端版本。"
+    } else if reason.contains("对端授权") {
+        "对端授权未通过或已超时，请重试并让对方在 GDesk 中确认。"
+    } else if reason.contains("录屏") {
+        "屏幕采集未授权，请在对端 Mac 的「诊断 → 连接前检查」开启录屏权限。"
+    } else if reason.contains("超时") {
+        "建立连接超时，请检查双方网络与设备在线状态。"
+    } else if reason.contains("FFmpeg") || reason.contains("ffmpeg") {
+        "视频初始化失败，请在「诊断」中检查 FFmpeg。"
+    } else if reason.contains("启动") {
+        "会话启动失败，请检查双方版本和网络后重试。"
+    } else {
+        "会话中断，请在对端确认连接请求、访问权限与网络状态。"
+    }
+}
+fn peer_stopped(state: &Shared, sid: &str) {
+    if let Some(label) = remove_session(state, sid) {
+        if label.ends_with(" · 远程协助 · 正在连接…") {
+            state.lock().unwrap().failure = Some(session_hint("协助").into());
+        } else if label.ends_with("正在连接…") {
+            state.lock().unwrap().failure =
+                Some("会话启动中断，请检查对端是否在线并确认访问请求。".into());
+        }
+        note(
+            state,
+            format!("连接失败或已中断，对端离线或会话被取消 · {label}"),
+        );
+    }
+}
+
+struct Tasks(tokio::task::JoinSet<()>);
+struct Revoked;
+async fn run(
+    name: &str,
+    key: Arc<SigningKey>,
+    state: &Shared,
+    cmd: &mut mpsc::Receiver<Msg>,
+    diag: bool,
+) -> Result<Revoked> {
+    let (mut ws, _) = connect_async(format!("{URL}/v1/ws")).await?;
+    let (out, mut outgoing) = mpsc::channel(128);
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    tick.reset();
+    let mut last = Instant::now();
+    let mut tasks = Tasks(tokio::task::JoinSet::new());
+    let mut handles = HashMap::<String, (mpsc::Sender<Msg>, String)>::new();
+    loop {
+        let m = tokio::select! {
+        _=tick.tick()=>{anyhow::ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping}
+        Some(m)=cmd.recv()=>m,
+        Some(m)=outgoing.recv()=>m,
+        Some(_)=tasks.0.join_next()=>continue,
+        frame=ws.next()=>{
+        let Some(Ok(Message::Text(t)))=frame else{anyhow::bail!("连接关闭")};
+        last=Instant::now();
+        match serde_json::from_str::<Msg>(&t)?{
+        Msg::Challenge(nonce)=>Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true},
+        Msg::Revoked=>return Ok(Revoked),
+        Msg::Peers(p)=>{note(state,format!("设备列表更新，同组设备 {} 台，在线 {} 台",p.len(),p.iter().filter(|x|x.online).count()));
+        handles.retain(|sid,(_,peer)| {
+            let online=p.iter().any(|d| d.id==*peer && d.online);
+            if !online {peer_stopped(state,sid);}
+            online
+        });
+        let mut v=state.lock().unwrap();v.peers=p;v.online=true;continue},
+        Msg::Prepare{sid,peer,kind,caller,ticket}=>{
+        let reject = if kind==Kind::Assist && !caller && !state.lock().unwrap().assist.enabled() {true} else if interactive_admin(){
+            !admin::eligible(kind,caller,diag)
+        }else{!caller && diag && kind!=Kind::Benchmark};
+        if reject{Msg::Closed(sid)}else{
+        let code=if caller && kind==Kind::Assist {state.lock().unwrap().codes.remove(&peer)}else{None};
+        let (tx,rx)=mpsc::channel(8);let v=state.clone();let id=sid.clone();let done=out.clone();
+        let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route:std::env::var("UH_ROUTE").unwrap_or("auto".into())};
+        let (cancel,stop)=tokio::sync::oneshot::channel();
+        handles.insert(sid.clone(),(tx,r.peer.clone()));
+        {
+            let mut model=state.lock().unwrap();
+            model.cancellations.insert(sid.clone(),cancel);
+            model.session_peers.insert(sid.clone(),r.peer.clone());
+            if caller {
+                let name=model.peers.iter().find(|d|d.id==r.peer).map(|d|d.name.as_str()).unwrap_or(&r.peer);
+                let label=format!("{name} · {} · 正在连接…",kind_name(kind));
+                model.pending.remove(&r.peer);
+                model.failure=None;
+                model.sessions.insert(sid,label);
+            }
+        }
+        tasks.0.spawn(async move{
+        // Drop the session before acknowledging Stop. The coordinator remains responsive
+        // while Windows releases capture, decoder and input resources.
+        let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code)=>result};
+        let removed=remove_session(&v,&id);
+        if let Err(e)=res{
+            if caller && removed.is_some(){
+                let hint=if kind==Kind::Assist && e.to_string().contains("对端授权") {session_hint("协助")}else{session_hint(&e.to_string())};
+                v.lock().unwrap().failure=Some(hint.into());
+            }
+            note(&v,format!("会话失败 {e:#}"))
+        }
+        let _=done.send(Msg::Closed(id)).await;
+        });
+        continue}
+        }
+        Msg::Stop(sid)=>{
+            handles.remove(&sid);
+            peer_stopped(state,&sid);
+            continue
+        }
+        m@Msg::Route{..}|m@Msg::Start(_)=>{let sid=match &m{Msg::Start(s)|Msg::Route{sid:s,..}=>s,_=>unreachable!()};
+        if let Some((ch,_))=handles.get(sid){let _=ch.try_send(m);}continue}
+        Msg::Conflict{peer,affected}=>{
+            let mut v=state.lock().unwrap();
+            v.pending.remove(&peer);
+            v.switch=Some(Switch{peer,affected});continue
+        }
+        Msg::Error(e)=>{
+            let mut v=state.lock().unwrap();
+            v.pending.clear();v.codes.clear();
+            v.failure=Some(match e.as_str(){
+                "等待旧桌面断开超时"=>"切换超时，请在原被控端断开桌面并检查网络后重试。".into(),
+                "客户端版本不兼容"=>"请先更新双方客户端再使用远程协助或端口映射。".into(),
+                "远程协助桌面忙"=>"该桌面正在使用或存在控制冲突，请结束原连接后再试。".into(),
+                "设备不可用"=>"设备验证失败，请在管理后台检查分组与授权。".into(),
+                "会话过多"=>"连接数已达上限，请在设备详情断开空闲会话后重试。".into(),
+                _ if e.contains("离线")=>"对端已离线，请在目标设备启动服务或客户端后重试。".into(),
+                _ if e.contains("自己")=>"不能连接本机，请选择另一台设备。".into(),
+                _ if e.contains("切换")=>"桌面正在切换，请稍后重试。".into(),
+                _=>"协调服务未能建立连接，请检查设备授权与版本，详见诊断。".into(),
+            });
+            drop(v);note(state,e);continue
+        }
+        _=>continue
+        }}};
+        if let Msg::Stop(sid) = &m {
+            remove_session(state, sid);
+            handles.remove(sid);
+        }
+        if let Msg::Closed(sid) = &m {
+            handles.remove(sid);
+        }
+        timeout(
+            Duration::from_secs(4),
+            ws.send(Message::Text(serde_json::to_string(&m)?.into())),
+        )
+        .await??;
+    }
+}
+async fn session(
+    r: net::Request,
+    mut rx: mpsc::Receiver<Msg>,
+    v: &Shared,
+    code: Option<String>,
+) -> Result<()> {
+    let needs_consent =
+        !service::is_host() && !r.caller && r.kind != Kind::Benchmark && r.kind != Kind::Tcp;
+    let mut consent_guard = if needs_consent && r.kind.is_desktop() {
+        Some(
+            admin::DESKTOP
+                .try_lock()
+                .map_err(|_| anyhow::anyhow!("已有连接正在等待确认或使用本机"))?,
+        )
+    } else {
+        None
+    };
+    let link = timeout(Duration::from_secs(12), net::connect(&r, &mut rx, v))
+        .await
+        .map_err(|_| anyhow::anyhow!("连接超时，请检查对端是否在线"))??;
+    tokio::select! {
+        _ = link.conn.closed() => anyhow::bail!("连接失败，对端已断开"),
+        result = timeout(Duration::from_secs(8), async {
+            r.out.send(Msg::Ready(r.sid.clone())).await?;
+            anyhow::ensure!(matches!(rx.recv().await, Some(Msg::Start(id)) if id == r.sid), "会话启动失败");
+            Ok::<_, anyhow::Error>(())
+        }) => result.map_err(|_| anyhow::anyhow!("等待会话启动超时"))??,
+    }
+    let allow_unattended = |model: &Model| {
+        let authorized_group_peer = model.online
+            && !model.revoked
+            && model.peers.iter().any(|p| p.online && p.id == r.peer)
+            && model.cancellations.contains_key(&r.sid);
+        model
+            .unattended
+            .allows(r.kind, r.caller, authorized_group_peer)
+    };
+    let assisted = r.kind == Kind::Assist;
+    let verified = if assisted {
+        match assist::exchange(&link.conn, r.caller, code, v).await {
+            Ok(ok) => ok,
+            Err(e) => {
+                link.conn.close(1u32.into(), b"consent");
+                return Err(e);
+            }
+        }
+    } else {
+        false
+    };
+    let unattended = needs_consent && allow_unattended(&v.lock().unwrap());
+    #[cfg(target_os = "macos")]
+    if (verified || unattended) && r.kind.is_desktop() {
+        if !service::screen_access() {
+            link.conn.close(2u32.into(), b"screen");
+            anyhow::bail!("被控 Mac 尚未授权 GDesk 录屏");
+        }
+    }
+    if needs_consent && !unattended && !verified {
+        if consent_guard.is_none() {
+            consent_guard = Some(
+                admin::DESKTOP
+                    .try_lock()
+                    .map_err(|_| anyhow::anyhow!("已有连接正在等待确认或使用本机"))?,
+            );
+        }
+        if let Err(e) = admin::authorize(v, &r.peer, r.kind, &link.conn).await {
+            link.conn.close(1u32.into(), b"consent");
+            return Err(e);
+        }
+    }
+    let label = format!(
+        "{:?} {} · {} · {} ms",
+        r.kind,
+        if r.caller { "发起" } else { "接入" },
+        link.path,
+        link.conn.rtt().as_millis()
+    );
+    let peer_name = v
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|d| d.id == r.peer)
+        .map(|d| d.name.clone())
+        .unwrap_or_default();
+    let label = if verified {
+        format!("{peer_name} · {label} · 验证码协助")
+    } else if unattended {
+        format!("{peer_name} · {label} · 无人值守")
+    } else {
+        format!("{peer_name} · {label}")
+    };
+    note(v, &label);
+    {
+        let mut model = v.lock().unwrap();
+        anyhow::ensure!(model.cancellations.contains_key(&r.sid), "连接已取消");
+        anyhow::ensure!(
+            !unattended || allow_unattended(&model),
+            "无人值守授权已变更"
+        );
+        if !r.caller && r.kind.is_desktop() {
+            anyhow::ensure!(!assisted || model.assist.enabled(), "远程协助已关闭");
+            model.controller = Some((r.sid.clone(), peer_name.clone()));
+        }
+        model.sessions.insert(
+            r.sid.clone(),
+            format!(
+                "{peer_name} · {} · {}",
+                kind_name(r.kind),
+                if r.caller { "发起" } else { "接入" }
+            ),
+        );
+    }
+    if !r.kind.is_desktop() {
+        drop(consent_guard.take());
+    }
+    let c = &link.conn;
+    match r.kind {
+        Kind::Benchmark => {
+            if r.caller {
+                let start = Instant::now();
+                let mut tx = c.open_uni().await?;
+                let buf = vec![0x5a; 65536];
+                for _ in 0..64 {
+                    tx.write_all(&buf).await?;
+                }
+                tx.finish()?;
+                let hash = c.accept_uni().await?.read_to_end(32).await?;
+                anyhow::ensure!(hash == blake3::hash(&vec![0x5a; 4194304]).as_bytes());
+                let result = format!(
+                    "上传 {:.2} Mbps   ·   延迟 {} ms",
+                    33.554432 / start.elapsed().as_secs_f64(),
+                    c.rtt().as_millis()
+                );
+                v.lock()
+                    .unwrap()
+                    .benchmarks
+                    .insert(r.peer.clone(), result.clone());
+                note(v, result);
+            } else {
+                let bytes = c.accept_uni().await?.read_to_end(4194304).await?;
+                let mut tx = c.open_uni().await?;
+                tx.write_all(blake3::hash(&bytes).as_bytes()).await?;
+                tx.finish()?;
+                let _ = tx.stopped().await?;
+            }
+            Ok(())
+        }
+        _ => tools::run(&r, c, v).await,
+    }
+}
+
+#[cfg(test)]
+mod tests;

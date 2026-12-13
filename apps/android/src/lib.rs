@@ -1,0 +1,357 @@
+use anyhow::{Result, bail, ensure};
+use ed25519_dalek::SigningKey;
+use futures_util::{SinkExt, StreamExt};
+use jni::{
+    JNIEnv,
+    objects::{JByteArray, JObject, JString, JValue},
+};
+use protocol::*;
+use serde_json::{Value, json};
+use std::{
+    cell::RefCell,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::mpsc,
+    time::timeout,
+};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+mod client;
+#[path = "../../desktop/src/mapping.rs"]
+mod mapping;
+#[path = "../../desktop/src/net.rs"]
+mod net;
+mod nut;
+#[path = "../../desktop/src/punch.rs"]
+mod punch;
+const URL: &str = "wss://udphole.gblg.fun";
+const HOST: &str = "udphole.gblg.fun";
+type Shared = ();
+fn note(_: &Shared, _: impl Into<String>) {}
+
+// One foreground controller. A generation prevents stale Activities from sending input.
+static ACTIVE: Mutex<Option<(i64, mpsc::Sender<String>)>> = Mutex::new(None);
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_fun_gblg_udphole_Main_command(
+    mut env: JNIEnv,
+    _: JObject,
+    id: i64,
+    cmd: JString,
+) {
+    let Ok(cmd) = env.get_string(&cmd) else {
+        return;
+    };
+    let cmd: String = cmd.into();
+    let mut active = ACTIVE.lock().unwrap();
+    if let Some((generation, tx)) = &*active
+        && *generation == id
+        && (cmd == "stop" || tx.try_send(cmd).is_err())
+    {
+        *active = None;
+    }
+}
+type Event<'a> = dyn Fn(&str, &[u8]) -> Result<()> + 'a;
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_fun_gblg_udphole_Main_runClient(
+    env: JNIEnv,
+    obj: JObject,
+    id: i64,
+    seed: JByteArray,
+) {
+    let Ok(bytes) = env.convert_byte_array(seed) else {
+        return;
+    };
+    let Ok(seed) = <[u8; 32]>::try_from(bytes) else {
+        return;
+    };
+    let key = Arc::new(SigningKey::from_bytes(&seed));
+    let (tx, rx) = mpsc::channel(256);
+    *ACTIVE.lock().unwrap() = Some((id, tx));
+    let env = RefCell::new(env);
+    let event = |text: &str, bytes: &[u8]| -> Result<()> {
+        let mut env = env.borrow_mut();
+        env.with_local_frame(8, |env| -> Result<()> {
+            let s = env.new_string(text)?;
+            let b = env.byte_array_from_slice(bytes)?;
+            env.call_method(
+                &obj,
+                "event",
+                "(JLjava/lang/String;[B)V",
+                &[JValue::Long(id), JValue::Object(&s), JValue::Object(&b)],
+            )?;
+            Ok(())
+        })
+    };
+    let result = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(anyhow::Error::from)
+        .and_then(|rt| rt.block_on(coordinate(key, rx, &event)));
+    if let Err(e) = result {
+        let _ = event(&format!("error {e:#}"), &[]);
+    }
+    let mut active = ACTIVE.lock().unwrap();
+    if active
+        .as_ref()
+        .is_some_and(|(generation, _)| *generation == id)
+    {
+        *active = None;
+    }
+}
+
+async fn coordinate(
+    key: Arc<SigningKey>,
+    mut cmd: mpsc::Receiver<String>,
+    event: &Event<'_>,
+) -> Result<()> {
+    event(&format!("id {}", hex::encode(key.verifying_key())), &[])?;
+    let (mut ws, _) = tokio::select! {
+        result=timeout(Duration::from_secs(10),connect_async(format!("{URL}/v1/ws")))=>result??,
+        _=cmd.recv()=>return Ok(())
+    };
+    let (out, mut outgoing) = mpsc::channel(16);
+    let (route, routes) = mpsc::channel(16);
+    let mut routes = Some(routes);
+    let (input, actions) = mpsc::channel(256);
+    let mut actions = Some(actions);
+    let mut tick = tokio::time::interval(Duration::from_secs(3));
+    tick.reset();
+    let mut last = Instant::now();
+    let mut requested: Option<String> = None;
+    let mut requested_kind = Kind::Desktop;
+    let mut pending = None;
+    let mut mode = Value::Null;
+    let mut route_mode = String::new();
+    let mut session: Option<std::pin::Pin<Box<dyn Future<Output = Result<()>> + '_>>> = None;
+    let mut sid = String::new();
+    loop {
+        let msg = tokio::select! {
+            _=tick.tick()=>{ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping},
+            cmd=cmd.recv()=>{
+                let Some(cmd)=cmd else{return Ok(())};
+                if let Some(options)=cmd.strip_prefix("open ") {
+                    let (peer,path,kind,settings): (String,String,Kind,Value)=serde_json::from_str(options)?;
+                    ensure!(requested.is_none() && peer.len()==64);
+                    ensure!(kind!=Kind::Tcp);
+                    requested_kind=kind;
+                    requested=Some(peer.clone());
+                    mode=settings;
+                    route_mode=path;
+                    if kind==Kind::Desktop {Msg::Connect{peer,replace:vec![]}} else {Msg::Open{peer,kind}}
+                } else if cmd=="confirm" {
+                    let Some(replace)=pending.take() else {continue};
+                    Msg::Connect{peer:requested.clone().unwrap(),replace}
+                } else {
+                    if session.is_some(){input.try_send(cmd)?;}
+                    continue
+                }
+            },
+            Some(msg)=outgoing.recv()=>msg,
+            result=async {session.as_mut().unwrap().await},if session.is_some()=>{
+                result?;
+                return Ok(())
+            },
+            frame=ws.next()=>{
+                let Some(Ok(Message::Text(t)))=frame else{bail!("协调连接已关闭")};
+                last=Instant::now();
+                match serde_json::from_str::<Msg>(&t)?{
+                    Msg::Challenge(nonce)=>Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true},
+                    Msg::Conflict{peer,affected} if requested_kind==Kind::Desktop && requested.as_ref()==Some(&peer) && session.is_none()=>{
+                        event(&format!("conflict {}",serde_json::to_string(&affected)?),&[])?;
+                        pending=Some(affected.into_iter().map(|(id,_)|id).collect());
+                        continue
+                    }
+                    Msg::Revoked=>{event("revoked",&[])?;return Ok(())},
+                    Msg::Peers(p)=>{
+                        let mut devices = serde_json::to_value(&p)?;
+                        for (i, d) in p.iter().enumerate() {
+                            if d.role.as_deref() != Some("svc") {
+                                // Same 12-digit assistance number as desktop assist::machine.
+                                devices[i]["number"] = json!(blake3::hash(d.id.as_bytes()).to_hex()[..12].to_ascii_uppercase());
+                            }
+                        }
+                        event(&format!("peers {devices}"),&[])?;
+                        continue
+                    },
+                    Msg::Prepare{sid:id,peer,ticket,kind,caller:true} if kind==requested_kind && session.is_none() && requested.as_ref()==Some(&peer)=>{
+                        sid=id.clone();
+                        let request=net::Request{sid:id,peer,ticket,kind,caller:true,key:key.clone(),out:out.clone(),route:route_mode.clone()};
+                        session=Some(Box::pin(outbound(request,routes.take().unwrap(),actions.take().unwrap(),mode.take(),event)));
+                        continue
+                    }
+                    Msg::Prepare{sid,..}=>Msg::Closed(sid),
+                    Msg::Stop(id) if id==sid=>bail!("会话已结束"),
+                    m@Msg::Route{..}|m@Msg::Start(_)=>{
+                        if matches!(&m,Msg::Route{sid:s,..}|Msg::Start(s) if *s==sid){route.try_send(m)?;}
+                        continue
+                    }
+                    Msg::Error(e)=>bail!("{e}"),
+                    _=>continue
+                }
+            }
+        };
+        timeout(
+            Duration::from_secs(4),
+            ws.send(Message::Text(serde_json::to_string(&msg)?.into())),
+        )
+        .await??;
+    }
+}
+async fn read(rx: &mut quinn::RecvStream) -> Result<Value> {
+    let n = rx.read_u32().await? as usize;
+    ensure!(n <= 4194304);
+    let mut b = vec![0; n];
+    rx.read_exact(&mut b).await?;
+    Ok(serde_json::from_slice(&b)?)
+}
+async fn write(tx: &mut quinn::SendStream, text: &str) -> Result<()> {
+    tx.write_u32(text.len() as u32).await?;
+    tx.write_all(text.as_bytes()).await?;
+    Ok(())
+}
+async fn outbound(
+    r: net::Request,
+    mut routes: mpsc::Receiver<Msg>,
+    actions: mpsc::Receiver<String>,
+    mode: Value,
+    event: &Event<'_>,
+) -> Result<()> {
+    ensure!(r.caller);
+    let link = timeout(Duration::from_secs(12), net::connect(&r, &mut routes, &())).await??;
+    r.out.send(Msg::Ready(r.sid.clone())).await?;
+    ensure!(
+        matches!(timeout(Duration::from_secs(8),routes.recv()).await?, Some(Msg::Start(id)) if id==r.sid),
+        "等待会话启动超时"
+    );
+    let c = &link.conn;
+    event(
+        &format!("path {}", link.path.split_whitespace().next().unwrap_or("")),
+        &[],
+    )?;
+    let work = async {
+        match r.kind {
+            Kind::Desktop => control(c, actions, mode, event).await,
+            Kind::Assist => {
+                let mut options = mode;
+                let code = options["code"].take();
+                let code = code.as_str().unwrap_or_default();
+                ensure!(code.len() <= 64);
+                let mut stream = c.open_uni().await?;
+                stream.write_all(code.as_bytes()).await?;
+                stream.finish()?;
+                control(c, actions, options, event).await
+            }
+            Kind::Files => client::files(c, actions, event).await,
+            Kind::Terminal => client::terminal(c, actions, event).await,
+            Kind::Benchmark => {
+                timeout(Duration::from_secs(60), client::benchmark(c, event)).await?
+            }
+            Kind::Tcp => bail!("不支持端口映射"),
+        }
+    };
+    let result = tokio::select! { res=work=>res, _=c.closed()=>Err(anyhow::anyhow!("对端已断开")) };
+    if let Some(quinn::ConnectionError::ApplicationClosed(close)) = c.close_reason() {
+        match close.reason.as_ref() {
+            b"consent" => bail!("对端未授权或协助验证码无效"),
+            b"screen" => bail!("对端 Mac 未授权录屏"),
+            _ => {}
+        }
+    }
+    result
+}
+
+async fn control(
+    c: &quinn::Connection,
+    mut actions: mpsc::Receiver<String>,
+    mode: Value,
+    event: &Event<'_>,
+) -> Result<()> {
+    let (mut tx, mut rx) = c.open_bi().await?;
+    let mut hello = mode;
+    hello["enhanced"] = json!(true);
+    hello["capture_issues"] = json!(true);
+    write(&mut tx, &hello.to_string()).await?;
+    let screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
+    event(&format!("screens {screens}"), &[])?;
+    let (acks, mut decoded) = mpsc::channel::<String>(16);
+    let controls = async {
+        while let Some(s) = actions.recv().await {
+            if s.starts_with("ack ") {
+                acks.try_send(s)?;
+            } else {
+                write(&mut tx, &s).await?;
+            }
+        }
+        Ok(())
+    };
+    let replies = async {
+        loop {
+            let v = read(&mut rx).await?;
+            if v.is_object() {
+                event(&format!("status {v}"), &[])?;
+            }
+        }
+    };
+    let audio = async {
+        let mut previous = None;
+        loop {
+            let packet = match c.read_datagram().await {
+                Ok(packet) => packet,
+                Err(e) => return Err::<(), anyhow::Error>(e.into()),
+            };
+            if !(5..=1100).contains(&packet.len()) {
+                continue;
+            }
+            let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
+            if previous.is_some_and(|p| seq <= p) {
+                continue;
+            }
+            previous = Some(seq);
+            event("audio", &packet[4..])?;
+        }
+    };
+    let video = async {
+        for generation in 1u64.. {
+            let (mut ack, mut stream) = c.accept_bi().await?;
+            read(&mut stream).await?;
+            let mut d = nut::Demux::default();
+            let mut first = true;
+            let frames = async {
+                loop {
+                    let data = match d.frame(&mut stream).await {
+                        Ok(data) => data,
+                        Err(e) if e.downcast_ref::<std::io::Error>().is_some() => {
+                            return Ok::<_, anyhow::Error>(());
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if first {
+                        event(
+                            &format!("video {generation} {} {}", d.width, d.height),
+                            &d.config,
+                        )?;
+                        first = false;
+                    }
+                    event("frame", &data)?;
+                }
+            };
+            let feedback = async {
+                let expected = format!("ack {generation}");
+                while let Some(id) = decoded.recv().await {
+                    if id == expected && ack.write_u8(1).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::select! {res=frames=>res?,_=feedback=>{}}
+        }
+        Ok(())
+    };
+    tokio::select! {res=controls=>res,res=replies=>res,res=video=>res,res=audio=>res}
+}
+
+#[cfg(test)]
+mod tests;

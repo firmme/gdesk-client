@@ -1,0 +1,86 @@
+package fun.gblg.udphole;
+
+import android.graphics.*;
+import android.graphics.drawable.Drawable;
+
+// 24-unit monochrome icons for the session controls.
+final class Symbol extends Drawable {
+    enum Kind { SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP }
+    private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Kind kind;
+    Symbol(Kind kind,int size) {
+        this.kind=kind;
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(1.7f);
+        p.setStrokeCap(Paint.Cap.ROUND);
+        p.setStrokeJoin(Paint.Join.ROUND);
+        p.setColor(Color.WHITE);
+        setBounds(0,0,size,size);
+    }
+    @Override public void setAlpha(int a){p.setAlpha(a);}
+    @Override public void setColorFilter(ColorFilter f){p.setColorFilter(f);}
+    @Override public int getOpacity(){return PixelFormat.TRANSLUCENT;}
+    private void line(Canvas c,float... points){c.drawLines(points,p);}
+    @Override public void draw(Canvas c) {
+        c.save();
+        c.translate(getBounds().left,getBounds().top);
+        c.scale(getBounds().width()/24f,getBounds().height()/24f);
+        switch(kind) {
+            case SETTINGS:
+                for(int y:new int[]{7,17}) {
+                    c.drawRoundRect(2,y-3,22,y+3,3,3,p);
+                    c.drawCircle(y==7?6:18,y,1,p);
+                }
+                break;
+            case KEYBOARD:
+                c.drawRoundRect(1,5,23,19,2,2,p);
+                for(int i=4;i<=20;i+=4) for(int j=9;j<=12;j+=3) c.drawPoint(i,j,p);
+                c.drawLine(8,15.5f,16,15.5f,p);
+                break;
+            case DESKTOP: case DISPLAY: case WINDOWS: case IMAGE:
+                c.drawRoundRect(2,4,22,18,2,2,p);
+                if(kind==Kind.WINDOWS) line(c,12,4,12,18,2,11,22,11);
+                else if(kind==Kind.IMAGE) {
+                    c.drawCircle(8,9,1.6f,p);
+                    line(c,5,18,14,9,14,9,22,16);
+                } else line(c,12,18,12,21,6,21,18,21);
+                break;
+            case EXIT:
+                line(c,12,7,12,3,12,3,4,3,4,3,4,21,4,21,12,21,12,21,12,17,
+                    9,12,22,12,18,8,22,12,18,16,22,12);
+                break;
+            case ROTATE: case REFRESH:
+                c.drawArc(2,2,22,22,188,125,false,p);
+                c.drawArc(2,2,22,22,8,125,false,p);
+                line(c,19,2,19,6,19,6,15,6,5,22,5,18,5,18,9,18);
+                if(kind==Kind.ROTATE) c.drawRoundRect(9,7,15,17,1,1,p);
+                break;
+            case SOUND:
+                line(c,2,9,6,9,6,9,12,4,12,4,12,20,12,20,6,15,6,15,2,15,2,15,2,9);
+                for(int r:new int[]{5,9}) c.drawArc(12-r,12-r,12+r,12+r,-45,90,false,p);
+                break;
+            case EYE:
+                Path eye=new Path();
+                eye.moveTo(1,12); eye.quadTo(12,-3,23,12); eye.quadTo(12,27,1,12);
+                c.drawPath(eye,p); c.drawCircle(12,12,3,p);
+                break;
+            case CLIP:
+                c.drawRoundRect(4,4,20,22,2,2,p);
+                c.drawRoundRect(9,2,15,6,1,1,p);
+                line(c,8,11,16,11,8,15,14,15);
+                break;
+            case COLOR:
+                c.drawCircle(12,8,5,p); c.drawCircle(8,15,5,p); c.drawCircle(16,15,5,p);
+                break;
+            case FIT:
+                for(int i=0;i<4;i++) {line(c,3,9,3,3,3,3,9,3);c.rotate(90,12,12);}
+                break;
+            case HELP:
+                c.drawCircle(12,12,10,p);
+                c.drawArc(9,6,15,12,180,270,false,p);
+                line(c,12,12,12,14); c.drawPoint(12,17,p);
+                break;
+        }
+        c.restore();
+    }
+}

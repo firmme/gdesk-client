@@ -1,0 +1,181 @@
+use anyhow::Result;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use serde::{Deserialize, Serialize};
+pub fn token() -> String {
+    hex::encode(rand::random::<[u8; 32]>())
+}
+pub fn sign(k: &SigningKey, msg: &str) -> String {
+    hex::encode(k.sign(msg.as_bytes()).to_bytes())
+}
+pub fn verify(id: &str, msg: &str, sig: &str) -> Result<()> {
+    let mut bytes = [0; 32];
+    hex::decode_to_slice(id, &mut bytes)?;
+    VerifyingKey::from_bytes(&bytes)?
+        .verify_strict(msg.as_bytes(), &Signature::from_slice(&hex::decode(sig)?)?)?;
+    Ok(())
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub online: bool,
+    // Untrusted display hints. Authentication and authorization always use id.
+    #[serde(default)]
+    pub machine: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum Kind {
+    Assist,
+    Desktop,
+    Files,
+    Terminal,
+    Tcp,
+    Benchmark,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum Msg {
+    Challenge(String),
+    Hello {
+        id: String,
+        name: String,
+        sig: String,
+        version: u16,
+        #[serde(default)]
+        assistance: bool,
+    },
+    Peers(Vec<Device>),
+    Open {
+        peer: String,
+        kind: Kind,
+    },
+    Connect {
+        peer: String,
+        replace: Vec<String>,
+    },
+    Conflict {
+        peer: String,
+        affected: Vec<(String, String)>,
+    },
+    Prepare {
+        sid: String,
+        peer: String,
+        kind: Kind,
+        caller: bool,
+        ticket: String,
+    },
+    Route {
+        sid: String,
+        cert: String,
+        addresses: Vec<std::net::SocketAddr>,
+        sig: String,
+    },
+    Ready(String),
+    Start(String),
+    Stop(String),
+    Closed(String),
+    Error(String),
+    Revoked,
+    Ping,
+    Pong,
+}
+pub fn proof(sid: &str, cert: &str, addresses: &[std::net::SocketAddr]) -> String {
+    format!("udphole/1/{sid}/{cert}/{addresses:?}")
+}
+#[derive(Clone, Serialize, Debug)]
+pub struct Session {
+    pub sid: String,
+    pub from: String,
+    pub to: String,
+    pub kind: Kind,
+    pub active: bool,
+}
+impl Kind {
+    pub fn is_desktop(self) -> bool {
+        matches!(self, Self::Desktop | Self::Assist)
+    }
+}
+impl Session {
+    pub fn has(&self, id: &str) -> bool {
+        self.from == id || self.to == id
+    }
+    pub fn other(&self, id: &str) -> Option<&str> {
+        if self.from == id {
+            Some(&self.to)
+        } else if self.to == id {
+            Some(&self.from)
+        } else {
+            None
+        }
+    }
+}
+pub fn conflicts<'a>(
+    from: &str,
+    to: &str,
+    kind: Kind,
+    sessions: impl Iterator<Item = &'a Session>,
+) -> Result<Vec<String>, &'static str> {
+    if from == to {
+        return Err("不能连接自己");
+    }
+    if !kind.is_desktop() {
+        return Ok(vec![]);
+    }
+    // A desktop has at most one controller. Follow parents from the caller
+    // to find a cycle, cutting only the edge entering the caller.
+    let mut parents = std::collections::HashMap::new();
+    for s in sessions.filter(|s| s.kind.is_desktop()) {
+        parents.insert(s.to.as_str(), s);
+    }
+    let mut affected = vec![];
+    if let Some(old) = parents.get(to) {
+        affected.push(old.sid.clone());
+    }
+    let mut cursor = from;
+    for _ in 0..parents.len() {
+        let Some(edge) = parents.get(cursor) else {
+            break;
+        };
+        if edge.from == to {
+            affected.push(parents[from].sid.clone());
+            break;
+        }
+        cursor = &edge.from;
+    }
+    affected.sort();
+    Ok(affected)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn arbitration() {
+        let list = ["b", "c"].map(|x| Session {
+            sid: x.into(),
+            from: "a".into(),
+            to: x.into(),
+            kind: Kind::Desktop,
+            active: true,
+        });
+        let check = |a, b| conflicts(a, b, Kind::Desktop, list.iter());
+        assert!(check("a", "d").unwrap().is_empty());
+        assert!(check("b", "d").unwrap().is_empty());
+        assert_eq!(check("d", "b").unwrap(), ["b"]);
+        assert!(check("d", "a").unwrap().is_empty());
+        assert_eq!(check("b", "a").unwrap(), ["b"]);
+        assert!(
+            conflicts("b", "c", Kind::Files, list.iter())
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
+    fn challenge_replay() {
+        let k = SigningKey::generate(&mut rand::rngs::OsRng);
+        let id = hex::encode(k.verifying_key());
+        let sig = sign(&k, "a");
+        assert!(verify(&id, "a", &sig).is_ok());
+        assert!(verify(&id, "b", &sig).is_err());
+    }
+}

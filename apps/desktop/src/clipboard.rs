@@ -1,0 +1,587 @@
+//! Each viewer can opt in to future clipboard changes. Use a separate
+//! low-priority stream so a screenshot cannot queue in front of key-up.
+use crate::tools::PanelRef;
+use anyhow::{Context, Result};
+use futures_util::StreamExt;
+use image::{ImageDecoder, ImageEncoder};
+use std::{io::Cursor, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+const MAX: usize = 32 * 1024 * 1024;
+const PIXELS: u64 = 24_000_000;
+pub const TEXT: u8 = 1;
+pub const IMAGE: u8 = 2;
+#[cfg(target_os = "macos")]
+#[path = "macos/clipboard.rs"]
+mod mac;
+
+#[cfg(target_os = "macos")]
+pub fn sequence() -> u32 {
+    mac::Pasteboard::General.count()
+}
+#[cfg(windows)]
+pub fn sequence() -> u32 {
+    unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+fn encode(img: arboard::ImageData<'_>) -> Result<Vec<u8>> {
+    anyhow::ensure!(
+        (img.width as u64).saturating_mul(img.height as u64) <= PIXELS,
+        "图像尺寸过大"
+    );
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes).write_image(
+        &img.bytes,
+        img.width as _,
+        img.height as _,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(bytes)
+}
+fn decode(bytes: &[u8]) -> Result<arboard::ImageData<'static>> {
+    let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
+    let (w, h) = decoder.dimensions();
+    anyhow::ensure!(
+        w as u64 * h as u64 <= PIXELS && decoder.color_type() == image::ColorType::Rgba8
+    );
+    let mut rgba = vec![0; decoder.total_bytes() as usize];
+    decoder.read_image(&mut rgba)?;
+    Ok(arboard::ImageData {
+        width: w as _,
+        height: h as _,
+        bytes: rgba.into(),
+    })
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Request {
+    Send,
+    Fetch,
+    Test,
+}
+
+const FETCH: u8 = 4;
+const TEST: u8 = 5;
+const STATUS: u8 = 6;
+const MANUAL: u8 = 8;
+const NOTICE: u8 = 16;
+
+#[cfg(target_os = "macos")]
+fn snapshot(flags: u8) -> Result<(u8, Vec<u8>)> {
+    mac::Pasteboard::General.read(flags)
+}
+
+#[cfg(windows)]
+fn snapshot(flags: u8) -> Result<(u8, Vec<u8>)> {
+    let mut cb = arboard::Clipboard::new().context("读取失败，无法打开剪贴板")?;
+    let mut failure = None;
+    if flags & IMAGE != 0 {
+        match cb.get_image() {
+            Ok(img) => return Ok((IMAGE, encode(img)?)),
+            Err(arboard::Error::ContentNotAvailable) => {}
+            Err(e) => failure = Some(e),
+        }
+    }
+    if flags & TEXT != 0 {
+        match cb.get_text() {
+            Ok(text) => return Ok((TEXT, text.into_bytes())),
+            Err(arboard::Error::ContentNotAvailable) => {}
+            Err(e) => failure = Some(e),
+        }
+    }
+    if let Some(e) = failure {
+        anyhow::bail!("读取失败，请检查剪贴板访问权限（{e}）")
+    }
+    anyhow::bail!("剪贴板为空或格式不支持，请复制已启用的文本或图片")
+}
+
+pub fn legacy_read() -> Result<String> {
+    let (_, bytes) = snapshot(TEXT)?;
+    let text = String::from_utf8(bytes)?;
+    anyhow::ensure!(
+        serde_json::to_vec(&text)?.len() < 4_194_240,
+        "旧版对端文本过长"
+    );
+    Ok(text)
+}
+pub fn legacy_write(text: String) -> String {
+    if text.is_empty() {
+        return "对端未返回可用文本".into();
+    }
+    match apply(TEXT, text.into_bytes()) {
+        Ok(_) => "已获取文本".into(),
+        Err(e) => format!("写入失败 {e}"),
+    }
+}
+
+fn probe() -> String {
+    #[cfg(target_os = "macos")]
+    if mac::test_write().is_err() {
+        return "临时剪贴板写入失败".into();
+    }
+    match snapshot(TEXT | IMAGE) {
+        Ok((TEXT, _)) => "可读取文本".into(),
+        Ok(_) => "可读取图片".into(),
+        Err(e) => e.to_string(),
+    }
+}
+
+async fn packet(tx: &mut quinn::SendStream, kind: u8, data: &[u8]) -> Result<()> {
+    anyhow::ensure!(data.len() <= MAX);
+    tokio::time::timeout(Duration::from_secs(45), async {
+        tx.write_u8(kind).await?;
+        tx.write_u32(data.len() as u32).await?;
+        tx.write_all(data).await?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .context("对端未响应，剪贴板发送超时")??;
+    Ok(())
+}
+
+trait Board: Clone + Send + Sync + 'static {
+    fn count(&self) -> u32;
+    fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)>;
+    fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32>;
+    fn test(&self) -> String;
+}
+#[derive(Clone)]
+struct SystemBoard;
+impl Board for SystemBoard {
+    fn count(&self) -> u32 {
+        sequence()
+    }
+    fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)> {
+        snapshot(flags)
+    }
+    fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32> {
+        apply(kind, data)
+    }
+    fn test(&self) -> String {
+        probe()
+    }
+}
+
+async fn manual(board: impl Board, tx: &mut quinn::SendStream) -> Result<Option<String>> {
+    match tokio::task::spawn_blocking(move || board.read(TEXT | IMAGE)).await? {
+        Ok((kind, data)) if data.len() <= MAX => {
+            packet(tx, MANUAL | kind, &data).await?;
+            Ok(None)
+        }
+        Ok(_) => Ok(Some("超过 32 MiB".into())),
+        Err(e) => Ok(Some(e.to_string())),
+    }
+}
+#[cfg(target_os = "macos")]
+fn apply(kind: u8, bytes: Vec<u8>) -> Result<u32> {
+    mac::Pasteboard::General.write(kind, bytes)
+}
+
+#[cfg(windows)]
+fn apply(kind: u8, bytes: Vec<u8>) -> Result<u32> {
+    let mut cb = arboard::Clipboard::new()?;
+    match kind {
+        TEXT => cb.set_text(String::from_utf8(bytes)?)?,
+        IMAGE => cb.set_image(decode(&bytes)?)?,
+        _ => anyhow::bail!("无效格式"),
+    }
+    Ok(sequence())
+}
+async fn receive(rx: &mut quinn::RecvStream) -> Result<(u8, Vec<u8>)> {
+    let kind = rx.read_u8().await?;
+    let n = rx.read_u32().await? as usize;
+    anyhow::ensure!(n <= MAX);
+    let mut bytes = vec![0; n];
+    rx.read_exact(&mut bytes).await?;
+    Ok((kind, bytes))
+}
+async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bool) -> Result<()> {
+    let mut tick = tokio::time::interval(Duration::from_millis(120));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let (mut tx, mut rx) = if caller {
+        while {
+            let panel = p.lock().unwrap();
+            panel.clipboard == 0 && panel.clip_request.is_none()
+        } {
+            tick.tick().await;
+        }
+        c.open_bi().await?
+    } else {
+        c.accept_bi().await?
+    };
+    // Share bandwidth with video (-2) so a busy encoder cannot starve
+    // the clipboard handshake. Input remains higher priority (+10).
+    tx.set_priority(-2)?;
+    // Opening a QUIC stream alone doesn't mean an older host can consume it.
+    const HELLO: &[u8; 4] = b"CLP1";
+    let mut hello = [0; 4];
+    if caller {
+        tx.write_all(HELLO).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(5), rx.read_exact(&mut hello))
+        .await
+        .map_err(|_| anyhow::anyhow!("对端未响应，请确认双方均已更新"))??;
+    anyhow::ensure!(&hello == HELLO);
+    if !caller {
+        tx.write_all(HELLO).await?;
+    }
+    let mut incoming = std::pin::pin!(futures_util::stream::unfold(rx, |mut rx| async move {
+        Some((receive(&mut rx).await, rx))
+    }));
+    let enhanced = p.lock().unwrap().enhanced;
+    let mut flags = 0;
+    let mut last = board.count();
+    let mut retry = (0, 0);
+    let mut pending = None;
+    let mut local = String::new();
+    loop {
+        let incoming_packet = tokio::select! {
+            incoming_packet=incoming.next()=>incoming_packet,
+            _=tick.tick()=>None
+        };
+        if let Some(packet_in) = incoming_packet {
+            let (kind, data) = packet_in?;
+            let manual_data = kind == (MANUAL | TEXT) || kind == (MANUAL | IMAGE);
+            if !caller && kind == 0 && data.len() == 1 {
+                flags = data[0] & 3;
+                last = board.count();
+            } else if enhanced && !caller && kind == FETCH {
+                if let Some(error) = manual(board.clone(), &mut tx).await? {
+                    packet(&mut tx, STATUS, error.as_bytes()).await?;
+                }
+            } else if enhanced && !caller && kind == TEST {
+                let report = tokio::task::spawn_blocking({
+                    let board = board.clone();
+                    move || board.test()
+                })
+                .await?;
+                packet(&mut tx, STATUS, report.as_bytes()).await?;
+            } else if enhanced && caller && matches!(kind, STATUS | NOTICE) {
+                let mut panel = p.lock().unwrap();
+                if kind == STATUS {
+                    pending = None;
+                }
+                if !panel.view_only {
+                    let prefix = if kind == STATUS {
+                        std::mem::take(&mut local)
+                    } else {
+                        String::new()
+                    };
+                    panel.clip_status = format!(
+                        "{prefix}对端 · {}",
+                        String::from_utf8_lossy(&data[..data.len().min(512)])
+                    );
+                }
+            } else {
+                let allowed = if manual_data {
+                    enhanced && (!caller || matches!(pending, Some((Request::Fetch, _))))
+                } else {
+                    matches!(kind, TEXT | IMAGE)
+                        && flags & kind != 0
+                        && (!caller || p.lock().unwrap().clipboard & kind != 0)
+                };
+                if !allowed || (caller && p.lock().unwrap().view_only) {
+                    continue;
+                }
+                if manual_data && caller {
+                    pending = None;
+                }
+                let status = match tokio::task::spawn_blocking({
+                    let board = board.clone();
+                    move || board.write(kind & 3, data)
+                })
+                .await?
+                {
+                    Ok(n) => {
+                        last = n;
+                        "已写入剪贴板".to_owned()
+                    }
+                    Err(e) => format!("写入失败 {e}"),
+                };
+                if !caller && enhanced {
+                    packet(
+                        &mut tx,
+                        if manual_data { STATUS } else { NOTICE },
+                        status.as_bytes(),
+                    )
+                    .await?;
+                } else if pending.is_none() {
+                    p.lock().unwrap().clip_status = status;
+                }
+            }
+        } else {
+            if caller {
+                let (requested, baseline) = {
+                    let mut panel = p.lock().unwrap();
+                    (panel.clipboard, panel.clip_baseline.take())
+                };
+                if requested != flags || baseline.is_some() {
+                    flags = requested;
+                    last = baseline.unwrap_or_else(|| board.count());
+                    packet(&mut tx, 0, &[flags]).await?;
+                }
+                if let Some((_, start)) = pending
+                    && std::time::Instant::now().duration_since(start) > Duration::from_secs(12)
+                {
+                    anyhow::bail!("{local}对端未响应，请重连后重试")
+                }
+                let request = {
+                    let mut panel = p.lock().unwrap();
+                    if panel.view_only {
+                        panel.clip_request = None;
+                        pending = None;
+                    }
+                    if pending.is_none() {
+                        panel.clip_request.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(request) = request {
+                    local.clear();
+                    match request {
+                        Request::Test => {
+                            local = format!(
+                                "本机 · {}\n",
+                                tokio::task::spawn_blocking({
+                                    let board = board.clone();
+                                    move || board.test()
+                                })
+                                .await?
+                            );
+                            packet(&mut tx, TEST, &[]).await?;
+                        }
+                        Request::Fetch => packet(&mut tx, FETCH, &[]).await?,
+                        Request::Send => {
+                            if let Some(error) = manual(board.clone(), &mut tx).await? {
+                                p.lock().unwrap().clip_status = error;
+                                continue;
+                            }
+                        }
+                    }
+                    pending = Some((request, std::time::Instant::now()));
+                }
+            }
+            if flags == 0 {
+                continue;
+            }
+            let current = board.count();
+            if current == last || current == 0 {
+                continue;
+            }
+            let result = tokio::task::spawn_blocking({
+                let board = board.clone();
+                move || board.read(flags)
+            })
+            .await?;
+            if board.count() != current || (caller && flags != p.lock().unwrap().clipboard) {
+                continue;
+            }
+            // Some owners publish the change before rendering the data.
+            if retry.0 != current {
+                retry = (current, 0);
+            }
+            if result.is_err() && retry.1 < 2 {
+                retry.1 += 1;
+                continue;
+            }
+            last = current;
+            let (status, failed) = match result {
+                Ok((kind, bytes)) if bytes.len() <= MAX => {
+                    packet(&mut tx, kind, &bytes).await?;
+                    ("已发送".to_owned(), false)
+                }
+                Ok(_) => ("超过 32 MiB，已跳过".into(), true),
+                Err(e) => (e.to_string(), true),
+            };
+            if !caller && enhanced && failed {
+                packet(&mut tx, NOTICE, status.as_bytes()).await?;
+            }
+            if pending.is_none() {
+                p.lock().unwrap().clip_status = status;
+            }
+        }
+    }
+}
+pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool) {
+    if let Err(e) = sync(SystemBoard, c, p, caller).await {
+        let mut panel = p.lock().unwrap();
+        panel.clip_closed = true;
+        panel.clipboard = 0;
+        panel.clip_status = format!("剪贴板连接中断 {e}，请重新连接");
+    }
+    std::future::pending::<()>().await
+}
+#[tokio::test]
+async fn automatic_stream_requires_opt_in_and_can_be_disabled() -> Result<()> {
+    let (_a, _b, c, d) = crate::tests::pair().await?;
+    let panel = PanelRef::default();
+    let copy = panel.clone();
+    let task = tokio::spawn(async move { sync(SystemBoard, &c, &copy, true).await });
+    // Simulated peer verifies the handshake and immediately disables sync.
+    // Never send anything to the system clipboard during this test.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), d.accept_bi())
+            .await
+            .is_err()
+    );
+    panel.lock().unwrap().clipboard = TEXT | IMAGE;
+    let (mut tx, mut rx) = tokio::time::timeout(Duration::from_secs(3), d.accept_bi()).await??;
+    let mut header = [0; 4];
+    rx.read_exact(&mut header).await?;
+    assert_eq!(&header, b"CLP1");
+    tx.write_all(b"CLP1").await?;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), receive(&mut rx)).await??,
+        (0, vec![3])
+    );
+    panel.lock().unwrap().clipboard = 0;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), receive(&mut rx)).await??,
+        (0, vec![0])
+    );
+    task.abort();
+    Ok(())
+}
+#[test]
+fn png_roundtrip() {
+    let img = arboard::ImageData {
+        width: 2,
+        height: 1,
+        bytes: vec![0, 5, 6, 255, 255, 128, 0, 0].into(),
+    };
+    assert_eq!(
+        decode(&encode(img.clone()).unwrap()).unwrap().bytes,
+        img.bytes
+    );
+    assert!(decode(b"invalid").is_err());
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::time::{sleep, timeout};
+
+    #[derive(Default)]
+    struct State {
+        count: u32,
+        kind: u8,
+        data: Vec<u8>,
+        fail: bool,
+        busy_reads: usize,
+    }
+    #[derive(Default, Clone)]
+    struct Memory(Arc<Mutex<State>>);
+    impl Board for Memory {
+        fn count(&self) -> u32 {
+            self.0.lock().unwrap().count
+        }
+        fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)> {
+            let mut state = self.0.lock().unwrap();
+            if state.busy_reads > 0 {
+                state.busy_reads -= 1;
+                anyhow::bail!("busy");
+            }
+            anyhow::ensure!(state.kind & flags != 0, "格式不支持");
+            Ok((state.kind, state.data.clone()))
+        }
+        fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32> {
+            let mut state = self.0.lock().unwrap();
+            anyhow::ensure!(!state.fail, "busy");
+            if kind == IMAGE {
+                decode(&data)?;
+            }
+            state.kind = kind;
+            state.data = data;
+            state.count += 1;
+            Ok(state.count)
+        }
+        fn test(&self) -> String {
+            "测试已响应".into()
+        }
+    }
+    async fn until(check: impl Fn() -> bool) -> Result<()> {
+        timeout(Duration::from_secs(4), async {
+            while !check() {
+                sleep(Duration::from_millis(10)).await
+            }
+        })
+        .await?;
+        Ok(())
+    }
+    #[tokio::test]
+    async fn manual_and_automatic_both_directions() -> Result<()> {
+        let (_a, _b, c, d) = crate::tests::pair().await?;
+        let viewer = Memory::default();
+        let host = Memory::default();
+        let p = PanelRef::default();
+        let h = PanelRef::default();
+        p.lock().unwrap().enhanced = true;
+        h.lock().unwrap().enhanced = true;
+        let request = |r| {
+            let mut panel = p.lock().unwrap();
+            panel.clip_status.clear();
+            panel.clip_request = Some(r);
+        };
+        let status = |text: &str| p.lock().unwrap().clip_status.contains(text);
+        let check = async {
+            request(Request::Test);
+            until(|| status("对端 · 测试已响应")).await?;
+            assert_eq!((viewer.count(), host.count()), (0, 0));
+            request(Request::Fetch);
+            until(|| status("格式不支持")).await?;
+            assert_eq!(viewer.count(), 0);
+            let png = encode(arboard::ImageData {
+                width: 1,
+                height: 1,
+                bytes: vec![1, 2, 3, 255].into(),
+            })?;
+            for auto in [false, true] {
+                if auto {
+                    viewer.write(TEXT, b"old local".to_vec())?;
+                    host.write(TEXT, b"old remote".to_vec())?;
+                    p.lock().unwrap().clipboard = TEXT | IMAGE;
+                    sleep(Duration::from_millis(850)).await;
+                    assert_eq!(viewer.read(TEXT)?.1, b"old local");
+                    assert_eq!(host.read(TEXT)?.1, b"old remote");
+                }
+                for (kind, bytes) in [(TEXT, "测试🍎".as_bytes().to_vec()), (IMAGE, png.clone())]
+                {
+                    for (src, dst, op) in [
+                        (&viewer, &host, Request::Send),
+                        (&host, &viewer, Request::Fetch),
+                    ] {
+                        if auto {
+                            src.0.lock().unwrap().busy_reads = 2;
+                        }
+                        let before = dst.count();
+                        let n = src.write(kind, bytes.clone())?;
+                        if !auto {
+                            request(op);
+                            until(|| status("已写入")).await?;
+                        }
+                        until(|| dst.count() > before).await?;
+                        assert_eq!(dst.read(kind)?.1, bytes);
+                        assert_eq!(src.count(), n);
+                    }
+                }
+            }
+            sleep(Duration::from_millis(800)).await;
+            assert_eq!((viewer.count(), host.count()), (9, 9));
+            host.0.lock().unwrap().fail = true;
+            request(Request::Send);
+            until(|| status("写入失败")).await?;
+            Ok(())
+        };
+        tokio::select! {
+            res=sync(viewer.clone(),&c,&p,true)=>res,
+            res=sync(host.clone(),&d,&h,false)=>res,
+            res=check=>res,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn private_pasteboard_round_trip() {
+    mac::test_write().unwrap();
+}

@@ -1,0 +1,810 @@
+//! Windows Service manager (`--service`) and interactive SYSTEM host (`--service-host`).
+//! Running as a LocalSystem service allows spawning the host inside the active
+//! interactive session with SYSTEM privileges so UAC and Winlogon (lock/logon)
+//! desktops can be captured and controlled without interruption.
+use crate::desktop::wide;
+use anyhow::{Context, Result};
+use std::{
+    path::PathBuf,
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    time::Duration,
+};
+use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::*};
+use windows_sys::Win32::{
+    Foundation::*,
+    Security::*,
+    System::{RemoteDesktop::*, Services::*, Threading::*},
+};
+
+const SERVICE_NAME: &str = "UDPHole";
+const DISPLAY_NAME: &str = "GDesk Remote Desktop Service";
+const DESCRIPTION: &str = "GDesk remote desktop host with UAC and logon screen support.";
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const INVALID_SESSION: u32 = 0xFFFF_FFFF;
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+pub fn is_host() -> bool {
+    static VALUE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *VALUE.get_or_init(|| std::env::args().any(|a| a == "--service-host"))
+}
+
+pub fn is_service_mode() -> bool {
+    is_host() || std::env::args().any(|a| a == "--service")
+}
+
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("UDPHole")
+}
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn upgrade_from(command: &str, current: &str) -> Option<String> {
+    let exe = command
+        .trim()
+        .strip_suffix("--service")?
+        .trim()
+        .trim_matches('"');
+    let stem = std::path::Path::new(exe)
+        .file_stem()?
+        .to_str()?
+        .to_ascii_lowercase();
+    let Some(version) = stem
+        .strip_prefix("udphole-")
+        .and_then(|s| semver::Version::parse(s).ok())
+    else {
+        return Some("旧版（无版本号）".to_owned());
+    };
+    (version < semver::Version::parse(current).ok()?).then(|| format!("v{version}"))
+}
+
+#[test]
+fn version_check() {
+    let check = |name: &str| {
+        upgrade_from(
+            &format!(r#""C:\Program Files\UDPHole\{name}.exe" --service"#),
+            "0.10.0",
+        )
+    };
+    assert_eq!(check("UDPHole-0.9.1").as_deref(), Some("v0.9.1"));
+    assert!(check("UDPHole").is_some());
+    assert!(check("UDPHole-0.10.0").is_none());
+    assert!(check("UDPHole-0.11.0").is_none());
+}
+
+pub fn status() -> String {
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return "无法查询".into();
+        }
+        let svc = OpenServiceW(scm, wide(SERVICE_NAME).as_ptr(), SERVICE_QUERY_STATUS);
+        let err = GetLastError();
+        CloseServiceHandle(scm);
+        if svc.is_null() {
+            return if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                "未安装"
+            } else {
+                "无法查询"
+            }
+            .into();
+        }
+        let mut s = SERVICE_STATUS::default();
+        let ok = QueryServiceStatus(svc, &mut s);
+        CloseServiceHandle(svc);
+        if ok == 0 {
+            return "无法查询".into();
+        }
+        match s.dwCurrentState {
+            SERVICE_RUNNING => "运行中",
+            SERVICE_STOPPED => "已停止",
+            SERVICE_START_PENDING => "启动中",
+            SERVICE_STOP_PENDING => "停止中",
+            SERVICE_PAUSED => "已暂停",
+            _ => "状态切换中",
+        }
+        .into()
+    }
+}
+
+pub fn startup_notice() -> Result<Option<String>> {
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let svc = OpenServiceW(scm, wide(SERVICE_NAME).as_ptr(), SERVICE_QUERY_CONFIG);
+        let err = GetLastError();
+        CloseServiceHandle(scm);
+        if svc.is_null() {
+            if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                return Ok(Some(format!("未安装 Windows 服务。是否安装 v{VERSION}？")));
+            }
+            return Err(std::io::Error::from_raw_os_error(err as i32).into());
+        }
+        let config = service_config(svc);
+        CloseServiceHandle(svc);
+        let (command, _) = config?;
+        let Some(old) = upgrade_from(&command, VERSION) else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "当前服务为{old}。是否升级到 v{VERSION}？升级将重启服务并断开服务上的连接。"
+        )))
+    }
+}
+
+mod ffmpeg;
+pub use ffmpeg::find_ffmpeg;
+
+pub fn request_install(source: Result<PathBuf>) -> Result<()> {
+    let exe = std::env::current_exe()?;
+    let source = source.or_else(|e| ffmpeg::choose(&e))?;
+
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            wide("runas").as_ptr(),
+            wide(
+                exe.to_str()
+                    .ok_or_else(|| anyhow::anyhow!("程序路径无效"))?,
+            )
+            .as_ptr(),
+            wide(&format!(
+                r#"--install-service --feedback --ffmpeg "{}""#,
+                source.display()
+            ))
+            .as_ptr(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    anyhow::ensure!(
+        result as isize > 32,
+        "已取消或无法启动安装程序，仍可使用普通模式。"
+    );
+    Ok(())
+}
+
+pub fn install_with_feedback() -> Result<()> {
+    let result = install();
+    if std::env::args().any(|a| a == "--feedback") {
+        let (text, icon) = match &result {
+            Ok(()) => (
+                format!(
+                    "服务 v{VERSION} 已启动。FFmpeg 编码验证通过。请将服务加入可信组，同组客户端将优先连接服务。"
+                ),
+                MB_ICONINFORMATION,
+            ),
+            Err(e) => (format!("服务安装失败：{e:#}"), MB_ICONERROR),
+        };
+        unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(&text).as_ptr(),
+                wide("GDesk 服务").as_ptr(),
+                MB_OK | icon,
+            );
+        }
+    }
+    result
+}
+
+fn create_build_dir() -> Result<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::{Security::Authorization::*, Storage::FileSystem::CreateDirectoryW};
+    let mut path = [0u16; 260];
+    let hr = unsafe {
+        SHGetFolderPathW(
+            null_mut(),
+            CSIDL_PROGRAM_FILES as i32,
+            null_mut(),
+            0,
+            path.as_mut_ptr(),
+        )
+    };
+    anyhow::ensure!(hr == 0, "无法定位 Program Files ({hr})");
+    let dir = PathBuf::from(String::from_utf16(
+        &path[..path.iter().position(|&c| c == 0).unwrap()],
+    )?)
+    .join("UDPHole");
+    std::fs::create_dir_all(&dir)?;
+    anyhow::ensure!(
+        std::fs::symlink_metadata(&dir)?.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            == 0,
+        "服务目录不能是重解析点"
+    );
+    // Create a fresh directory atomically. Never overwrite a prior service image.
+    let build = dir.join(format!("{VERSION}-{:032x}", rand::random::<u128>()));
+    unsafe {
+        let mut descriptor = null_mut();
+        let acl = wide("O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)");
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            acl.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            null_mut(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let attrs = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let ok = CreateDirectoryW(
+            wide(build.to_str().context("服务路径无效")?).as_ptr(),
+            &attrs,
+        );
+        let err = std::io::Error::last_os_error();
+        LocalFree(descriptor);
+        if ok == 0 {
+            return Err(err.into());
+        }
+    }
+    Ok(build)
+}
+
+fn stage(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
+    use std::fs::File;
+    let target = build.join(format!("UDPHole-{VERSION}.exe"));
+    let media = build.join("ffmpeg.exe");
+    // Create new files with the destination ACL, without importing source permissions.
+    for (from, to) in [
+        (std::env::current_exe()?, &target),
+        (source.to_owned(), &media),
+    ] {
+        std::io::copy(&mut File::open(&from)?, &mut File::create_new(to)?)
+            .with_context(|| format!("复制 {} 失败", from.display()))?;
+    }
+    ffmpeg::probe(&media).context("FFmpeg H.264 编码失败")?;
+    Ok(target)
+}
+
+fn service_binary() -> Result<PathBuf> {
+    let mut args = std::env::args_os();
+    let source = if args.any(|a| a == "--ffmpeg") {
+        ffmpeg::resolve(&PathBuf::from(
+            args.next().context("找不到 FFmpeg，请提供完整路径")?,
+        ))?
+    } else {
+        find_ffmpeg()?
+    };
+    let build = create_build_dir().context("无法创建受保护的服务目录")?;
+    let result = stage(&build, &source);
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&build);
+    }
+    result
+}
+
+fn stop_for_update(svc: SC_HANDLE) -> Result<()> {
+    unsafe {
+        let mut status = SERVICE_STATUS::default();
+        for _ in 0..100 {
+            if QueryServiceStatus(svc, &mut status) == 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            match status.dwCurrentState {
+                SERVICE_STOPPED => return Ok(()),
+                SERVICE_STOP_PENDING | SERVICE_START_PENDING => {}
+                _ => {
+                    if ControlService(svc, SERVICE_CONTROL_STOP, &mut status) == 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+    anyhow::bail!("等待旧服务停止超时")
+}
+
+fn service_config(svc: SC_HANDLE) -> Result<(String, u32)> {
+    // QueryServiceConfigW returns at most 8 KiB, including the path string.
+    let mut buf = [0u64; 1024];
+    let config = buf.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+    let mut needed = 0;
+    unsafe {
+        if QueryServiceConfigW(svc, config, size_of_val(&buf) as u32, &mut needed) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok((
+            windows::core::PCWSTR((*config).lpBinaryPathName).to_string()?,
+            (*config).dwStartType,
+        ))
+    }
+}
+
+fn configure(svc: SC_HANDLE, bin: &[u16], start_type: u32) -> Result<()> {
+    unsafe {
+        if ChangeServiceConfigW(
+            svc,
+            SERVICE_NO_CHANGE,
+            start_type,
+            SERVICE_NO_CHANGE,
+            bin.as_ptr(),
+            null(),
+            null_mut(),
+            null(),
+            null(),
+            null(),
+            null(),
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
+fn service_state(svc: SC_HANDLE) -> Result<u32> {
+    let mut status = SERVICE_STATUS::default();
+    if unsafe { QueryServiceStatus(svc, &mut status) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(status.dwCurrentState)
+}
+
+fn start_and_wait(svc: SC_HANDLE) -> Result<()> {
+    if unsafe { StartServiceW(svc, 0, null()) } == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    for _ in 0..100 {
+        match service_state(svc)? {
+            SERVICE_RUNNING => return Ok(()),
+            SERVICE_START_PENDING => std::thread::sleep(Duration::from_millis(100)),
+            state => anyhow::bail!("服务启动异常 (状态 {state})"),
+        }
+    }
+    anyhow::bail!("等待服务启动超时")
+}
+
+fn update_service(svc: SC_HANDLE, bin: &[u16]) -> Result<()> {
+    let (old, start_type) = service_config(svc)?;
+    let running = match service_state(svc)? {
+        SERVICE_RUNNING => true,
+        SERVICE_STOPPED => false,
+        _ => anyhow::bail!("旧服务正在切换状态或已暂停，请稍后重试"),
+    };
+    if running {
+        stop_for_update(svc).context("无法停止旧服务")?;
+    }
+    let change = configure(svc, bin, SERVICE_AUTO_START).context("更新服务配置失败");
+    let changed = change.is_ok();
+    if let Err(error) = change.and_then(|_| start_and_wait(svc).context("启动新服务失败")) {
+        let rollback = || -> Result<()> {
+            if changed {
+                configure(svc, &wide(&old), start_type)?;
+                stop_for_update(svc)?;
+            }
+            if running {
+                start_and_wait(svc)?;
+            }
+            Ok(())
+        };
+        rollback().with_context(|| format!("{error:#}，恢复旧服务失败"))?;
+        return Err(error.context("已恢复旧服务"));
+    }
+    Ok(())
+}
+
+fn install() -> Result<()> {
+    anyhow::ensure!(
+        crate::admin::elevated(),
+        "安装服务需要管理员权限，请以管理员身份运行后重试"
+    );
+    let exe = service_binary()?;
+    let bin = format!("\"{}\" --service", exe.display());
+    let name = crate::desktop::wide(SERVICE_NAME);
+    let display = crate::desktop::wide(DISPLAY_NAME);
+    let bin_w = crate::desktop::wide(&bin);
+    let mut desc_w = crate::desktop::wide(DESCRIPTION);
+
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS);
+        anyhow::ensure!(
+            !scm.is_null(),
+            "打开服务管理器失败: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut svc = OpenServiceW(scm, name.as_ptr(), SERVICE_ALL_ACCESS);
+        let result = if svc.is_null() {
+            let err = GetLastError();
+            if err != ERROR_SERVICE_DOES_NOT_EXIST {
+                CloseServiceHandle(scm);
+                return Err(std::io::Error::from_raw_os_error(err as i32).into());
+            }
+            svc = CreateServiceW(
+                scm,
+                name.as_ptr(),
+                display.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                bin_w.as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+            );
+            if svc.is_null() {
+                let err = std::io::Error::last_os_error();
+                CloseServiceHandle(scm);
+                anyhow::bail!("创建服务失败: {err}");
+            }
+            let result = start_and_wait(svc).context("启动服务失败");
+            if result.is_err() {
+                let _ = stop_for_update(svc);
+                DeleteService(svc);
+            }
+            result
+        } else {
+            update_service(svc, &bin_w)
+        };
+        if result.is_ok() {
+            let desc = SERVICE_DESCRIPTIONW {
+                lpDescription: desc_w.as_mut_ptr(),
+            };
+            ChangeServiceConfig2W(svc, SERVICE_CONFIG_DESCRIPTION, (&raw const desc).cast());
+        }
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        result
+    }
+}
+
+pub fn uninstall() -> Result<()> {
+    anyhow::ensure!(
+        crate::admin::elevated(),
+        "卸载服务需要管理员权限，请以管理员身份运行后重试"
+    );
+    let name = crate::desktop::wide(SERVICE_NAME);
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS);
+        anyhow::ensure!(
+            !scm.is_null(),
+            "打开服务管理器失败: {}",
+            std::io::Error::last_os_error()
+        );
+        let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_ALL_ACCESS);
+        if svc.is_null() {
+            let err = GetLastError();
+            CloseServiceHandle(scm);
+            if err == ERROR_SERVICE_DOES_NOT_EXIST {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "打开服务失败: {}",
+                std::io::Error::from_raw_os_error(err as i32)
+            );
+        }
+        let mut status = SERVICE_STATUS::default();
+        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
+        for _ in 0..20 {
+            if QueryServiceStatus(svc, &mut status) == 0 || status.dwCurrentState == SERVICE_STOPPED
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let ok = DeleteService(svc) != 0;
+        let err = std::io::Error::last_os_error();
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        anyhow::ensure!(ok, "删除服务失败: {err}");
+    }
+    Ok(())
+}
+
+pub fn run_service() -> Result<()> {
+    let mut name = crate::desktop::wide(SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: null_mut(),
+            lpServiceProc: None,
+        },
+    ];
+    let ok = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) != 0 };
+    anyhow::ensure!(
+        ok,
+        "StartServiceCtrlDispatcherW 失败: {}",
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
+fn set_status(state: u32, exit_code: u32) {
+    let handle = STATUS_HANDLE.load(Ordering::Acquire) as SERVICE_STATUS_HANDLE;
+    if handle.is_null() {
+        return;
+    }
+    let controls = if state == SERVICE_RUNNING {
+        SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE
+    } else {
+        0
+    };
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: controls,
+        dwWin32ExitCode: exit_code,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: 3000,
+    };
+    unsafe {
+        SetServiceStatus(handle, &status);
+    }
+}
+
+unsafe extern "system" fn service_control_handler(
+    control: u32,
+    _event_type: u32,
+    _event_data: *mut core::ffi::c_void,
+    _context: *mut core::ffi::c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP_REQUESTED.store(true, Ordering::Release);
+            set_status(SERVICE_STOP_PENDING, NO_ERROR);
+            NO_ERROR
+        }
+        SERVICE_CONTROL_INTERROGATE | SERVICE_CONTROL_SESSIONCHANGE => NO_ERROR,
+        _ => ERROR_CALL_NOT_IMPLEMENTED,
+    }
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
+    STOP_REQUESTED.store(false, Ordering::Release);
+    let name = crate::desktop::wide(SERVICE_NAME);
+    let handle = unsafe {
+        RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_control_handler), null_mut())
+    };
+    if handle.is_null() {
+        return;
+    }
+    STATUS_HANDLE.store(handle as usize, Ordering::Release);
+    set_status(SERVICE_START_PENDING, NO_ERROR);
+    set_status(SERVICE_RUNNING, NO_ERROR);
+
+    supervise_host();
+
+    set_status(SERVICE_STOPPED, NO_ERROR);
+}
+
+fn active_session_id() -> Option<u32> {
+    unsafe {
+        let console = WTSGetActiveConsoleSessionId();
+        let mut sessions: *mut WTS_SESSION_INFOW = null_mut();
+        let mut count = 0u32;
+        if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut sessions, &mut count) != 0
+            && !sessions.is_null()
+        {
+            let slice = std::slice::from_raw_parts(sessions, count as usize);
+            let mut active_any = None;
+            let mut console_active = false;
+            for s in slice {
+                if s.SessionId == 0 {
+                    continue;
+                }
+                if s.State == WTSActive {
+                    if s.SessionId == console {
+                        console_active = true;
+                        break;
+                    }
+                    if active_any.is_none() {
+                        active_any = Some(s.SessionId);
+                    }
+                }
+            }
+            WTSFreeMemory(sessions.cast());
+            if console_active {
+                return Some(console);
+            }
+            if let Some(id) = active_any {
+                return Some(id);
+            }
+        }
+        (console != INVALID_SESSION).then_some(console)
+    }
+}
+
+fn spawn_host_in_session(session_id: u32) -> Result<HANDLE> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe.parent().map(PathBuf::from).unwrap_or_default();
+    let exe_w = crate::desktop::wide(&exe.to_string_lossy());
+    let mut cmd_w = crate::desktop::wide(&format!("\"{}\" --service-host", exe.display()));
+    let dir_w = crate::desktop::wide(&exe_dir.to_string_lossy());
+    let mut desktop_w = crate::desktop::wide("winsta0\\default");
+
+    unsafe {
+        let mut token = null_mut();
+        anyhow::ensure!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut token) != 0,
+            "OpenProcessToken 失败: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut dup = null_mut();
+        let dup_ok = DuplicateTokenEx(
+            token,
+            MAXIMUM_ALLOWED,
+            null(),
+            SecurityIdentification,
+            TokenPrimary,
+            &mut dup,
+        ) != 0;
+        CloseHandle(token);
+        anyhow::ensure!(
+            dup_ok,
+            "DuplicateTokenEx 失败: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let set_ok = SetTokenInformation(
+            dup,
+            TokenSessionId,
+            (&raw const session_id).cast(),
+            size_of::<u32>() as u32,
+        ) != 0;
+        if !set_ok {
+            let err = std::io::Error::last_os_error();
+            CloseHandle(dup);
+            anyhow::bail!("SetTokenInformation(TokenSessionId) 失败: {err}");
+        }
+
+        let si = STARTUPINFOW {
+            cb: size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: desktop_w.as_mut_ptr(),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let ok = CreateProcessAsUserW(
+            dup,
+            exe_w.as_ptr(),
+            cmd_w.as_mut_ptr(),
+            null(),
+            null(),
+            0,
+            CREATE_NO_WINDOW,
+            null(),
+            if dir_w.len() > 1 {
+                dir_w.as_ptr()
+            } else {
+                null()
+            },
+            &si,
+            &mut pi,
+        ) != 0;
+        let err = std::io::Error::last_os_error();
+        CloseHandle(dup);
+        anyhow::ensure!(ok, "CreateProcessAsUserW 失败: {err}");
+        CloseHandle(pi.hThread);
+        Ok(pi.hProcess)
+    }
+}
+
+fn terminate_child(child: HANDLE) {
+    unsafe {
+        let _ = TerminateProcess(child, 0);
+        WaitForSingleObject(child, 2000);
+        CloseHandle(child);
+    }
+}
+
+fn supervise_host() {
+    let mut current: Option<(u32, HANDLE)> = None;
+    while !STOP_REQUESTED.load(Ordering::Acquire) {
+        let desired = active_session_id();
+        if let Some((sid, child)) = current {
+            let exited = unsafe { WaitForSingleObject(child, 300) } == WAIT_OBJECT_0;
+            if exited {
+                unsafe {
+                    CloseHandle(child);
+                }
+                current = None;
+                std::thread::sleep(Duration::from_millis(800));
+                continue;
+            }
+            if desired.is_some_and(|d| d != sid) {
+                terminate_child(child);
+                current = None;
+                continue;
+            }
+        } else if let Some(sid) = desired {
+            match spawn_host_in_session(sid) {
+                Ok(child) => current = Some((sid, child)),
+                Err(_) => std::thread::sleep(Duration::from_secs(1)),
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    if let Some((_, child)) = current {
+        terminate_child(child);
+    }
+}
+
+// The service host runs on WinSta0\Default even when no foreground app is
+// running. Keep its notification independent of the capture/input threads.
+pub(crate) fn control_notice(state: crate::Shared) {
+    std::thread::spawn(move || unsafe {
+        let mut window: HWND = null_mut();
+        let mut current = None;
+        let mut started = std::time::Instant::now();
+        let mut compact = false;
+        loop {
+            let active = state.lock().unwrap().controller.clone();
+            if current != active {
+                started = std::time::Instant::now();
+            }
+            let shrink = active.is_some() && started.elapsed().as_secs() >= 10;
+            if current != active || compact != shrink {
+                compact = shrink;
+                if !window.is_null() {
+                    DestroyWindow(window);
+                    window = null_mut();
+                }
+                current = active;
+                if let Some((sid, name)) = &current {
+                    let name: String = name.chars().filter(|c| !c.is_control()).take(9).collect();
+                    let title = if compact {
+                        wide("被控中 · 断开")
+                    } else {
+                        wide(&format!(
+                            "{} 正在控制本机  ·  断开",
+                            name.replace('&', "&&")
+                        ))
+                    };
+                    window = CreateWindowExW(
+                        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                        wide("BUTTON").as_ptr(),
+                        title.as_ptr(),
+                        WS_POPUP | WS_VISIBLE,
+                        20,
+                        50,
+                        if compact { 146 } else { 312 },
+                        34,
+                        null_mut(),
+                        null_mut(),
+                        null_mut(),
+                        null(),
+                    );
+                    if window.is_null() {
+                        crate::note(&state, "无法显示控制提示，已断开桌面");
+                        crate::remove_session(&state, sid);
+                    }
+                }
+            }
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                if msg.hwnd == window
+                    && matches!(msg.message, WM_LBUTTONUP | WM_CLOSE)
+                    && let Some((sid, _)) = &current
+                {
+                    crate::remove_session(&state, sid);
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(if window.is_null() {
+                150
+            } else {
+                16
+            }));
+        }
+    });
+}

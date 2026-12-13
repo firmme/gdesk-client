@@ -1,0 +1,17 @@
+[workspace]
+members=["apps/android","apps/desktop","crates/protocol"]
+resolver="2"
+[workspace.dependencies]
+anyhow="1"
+tokio={version="1",features=["full"]}
+serde={version="1",features=["derive"]}
+serde_json="1"
+protocol={path="crates/protocol"}
+hex="0.4"
+ed25519-dalek={version="2",features=["rand_core"]}
+rand="0.8"
+futures-util="0.3"
+[profile.dev]
+debug=0
+[profile.release]
+strip=true
