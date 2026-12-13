@@ -280,7 +280,7 @@ public final class Main extends Activity {
             .setPositiveButton("知道了",null).show());
         try {
             String version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;
-            new Updates(this,card(info),prefs,version);
+            updateControl=new Updates(this,card(info),prefs,version);
         } catch(android.content.pm.PackageManager.NameNotFoundException ignored) {}
     }
 
@@ -515,8 +515,10 @@ public final class Main extends Activity {
                 ","+JSONObject.quote(kind)+","+options+"]");
     }
     void sendTool(String message) {if (peer!=null && work.active()) command(session,message);}
+    private Updates updateControl;
     @Override protected void onActivityResult(int request,int result,Intent data) {
         super.onActivityResult(request,result,data);
+        if(request==Updates.INSTALL_SETTINGS) { if(updateControl!=null) updateControl.afterInstallPermission(); return; }
         if(work!=null) work.picked(request,result,data);
     }
 

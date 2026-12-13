@@ -320,17 +320,14 @@ impl App {
                 Err(e) => m.failure = Some(format!("更新设置保存失败 · {e}")),
             }
         }
-        let check = ui
-            .add_enabled(!m.updates.checking, egui::Button::new("检查更新"))
-            .clicked();
+        let idle = !m.updates.checking && !m.updates.installing && !m.updates.restart;
+        let check = ui.add_enabled(idle, egui::Button::new("检查更新")).clicked();
+        let install = m.updates.available.is_some()
+            && ui.add_enabled(idle, egui::Button::new("更新并重启")).clicked();
         ui.weak(&m.updates.status);
-        if let Some((_, url)) = &m.updates.available {
-            ui.hyperlink_to("下载安装包", url);
-        }
         drop(m);
-        if check {
-            updates::check(&self.state);
-        }
+        if check { updates::check(&self.state); }
+        if install { updates::start(&self.state); }
         ui.separator();
         if admin::elevated() { return; }
         ui.heading("连接设置");
@@ -492,6 +489,7 @@ impl App {
         online_local: bool,
         revoked: bool,
     ) {
+        let mut install_update = false;
         let login = {
             let mut m = self.state.lock().unwrap();
             if let Some(url) = m.auth_url.take() {
@@ -501,12 +499,10 @@ impl App {
             if m.updates.prompt {
                 egui::Modal::new("update".into()).show(ctx, |ui| {
                     ui.heading(&m.updates.status);
-                    ui.label("在浏览器下载安装包，退出 GDesk 后替换当前版本。");
+                    ui.label("GDesk 会在应用内下载并验证更新，安装后自动重启。");
                     ui.horizontal(|ui| {
-                        if ui.button("下载更新").clicked() {
-                            if let Some((_, url)) = &m.updates.available {
-                                ctx.open_url(egui::OpenUrl::new_tab(url));
-                            }
+                        if ui.button("更新并重启").clicked() {
+                            install_update = true;
                             m.updates.prompt = false;
                         }
                         if ui.button("稍后").clicked() {
@@ -517,6 +513,7 @@ impl App {
             }
             m.account_ready && m.user.is_none()
         };
+        if install_update { updates::start(&self.state); }
         let (controller, switch, failure, pending) = {
             let mut m = self.state.lock().unwrap();
             let count = m.pending.len();

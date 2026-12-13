@@ -128,6 +128,7 @@ fn interactive_admin() -> bool {
     }
 }
 fn main() -> Result<()> {
+    if updates::helper_mode() { return Ok(()); }
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--install-service") {
         return service::install_with_feedback();
@@ -155,7 +156,9 @@ fn main() -> Result<()> {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(false);
         state.lock().unwrap().updates.disabled = disabled;
-        if !disabled {
+        let failure = updates::take_failure();
+        if let Some(ref message) = failure { state.lock().unwrap().updates.status = message.clone(); }
+        if !disabled && failure.is_none() {
             updates::check(&state);
         }
     }
