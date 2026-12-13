@@ -90,6 +90,7 @@ pub struct Panel {
     pub file_root: Option<String>,
     pub entries: Vec<(String, bool, u64)>,
     pub frame: Option<crate::renderer::Frame>,
+    pub spare: Option<crate::renderer::Frame>,
     pub decoded: u64,
     pub info: String,
     pub screens: Vec<(u32, String)>,

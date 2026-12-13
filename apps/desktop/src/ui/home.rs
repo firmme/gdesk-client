@@ -9,6 +9,7 @@ const RADIUS: u8 = if cfg!(windows) { 5 } else { 11 };
 
 #[derive(Default)]
 pub(super) struct Home {
+    local_name: String,
     pin: String,
     confirm: Option<(String, Msg)>,
     query: String,
@@ -16,6 +17,10 @@ pub(super) struct Home {
     pins: HashSet<String>,
     endpoint: HashMap<String, String>,
     diagnostics: bool,
+    #[cfg(target_os = "macos")]
+    permissions: Option<(Instant, bool, bool)>,
+    partner: Option<String>,
+    reveal: bool,
     page: Page,
     machine_input: String,
     code: String,
@@ -39,6 +44,10 @@ impl Home {
             .unwrap_or_default();
         Self {
             pins,
+            #[cfg(windows)]
+            local_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
+            #[cfg(target_os = "macos")]
+            local_name: service::computer_name(),
             ..Default::default()
         }
     }
@@ -66,7 +75,15 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
     let at = |x, y| center + vec2(x, y) * size;
     let line = Stroke::new((size / 16.).clamp(1.5, 2.5), BLUE);
     let rect = |x, y, w, h| egui::Rect::from_min_size(at(x, y), vec2(w, h) * size);
-    if group
+    if group[0].controller_only() {
+        p.rect_stroke(
+            rect(-0.29, -0.49, 0.58, 0.98),
+            3.,
+            line,
+            egui::StrokeKind::Inside,
+        );
+        p.line_segment([at(-0.09, 0.34), at(0.09, 0.34)], line);
+    } else if group
         .iter()
         .any(|d| matches!(d.role.as_deref(), Some("win" | "svc")))
     {
@@ -367,30 +384,32 @@ impl App {
         }
         ui.weak("仅限同账号前台客户端。关闭后不影响桌面、无人值守和后台服务。");
         if m.assist.enabled() {
-            ui.add_enabled_ui(guard.is_some(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.home.fixed)
-                            .password(true)
-                            .hint_text("固定验证码 · 至少 8 位")
-                            .desired_width(185.),
-                    );
-                    let set = ui.button("设置固定码").clicked();
-                    let reset = m.assist.fixed() && ui.button("恢复临时码").clicked();
-                    if set || reset {
-                        let code = if reset { "" } else { self.home.fixed.trim() };
-                        self.home.feedback = if set && code.is_empty() {
-                            "请输入固定验证码".into()
-                        } else {
-                            match m.assist.configure(true, Some(code)) {
-                                Ok(()) => {
-                                    self.home.fixed.clear();
-                                    "验证码已更新".into()
+            ui.collapsing("验证码设置", |ui| {
+                ui.add_enabled_ui(guard.is_some(), |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.home.fixed)
+                                .password(true)
+                                .hint_text("固定验证码 · 至少 8 位")
+                                .desired_width(185.),
+                        );
+                        let set = ui.button("设置固定码").clicked();
+                        let reset = m.assist.fixed() && ui.button("恢复临时码").clicked();
+                        if set || reset {
+                            let code = if reset { "" } else { self.home.fixed.trim() };
+                            self.home.feedback = if set && code.is_empty() {
+                                "请输入固定验证码".into()
+                            } else {
+                                match m.assist.configure(true, Some(code)) {
+                                    Ok(()) => {
+                                        self.home.fixed.clear();
+                                        "验证码已更新".into()
+                                    }
+                                    Err(e) => e.to_string(),
                                 }
-                                Err(e) => e.to_string(),
-                            }
-                        };
-                    }
+                            };
+                        }
+                    });
                 });
             });
         }
@@ -627,86 +646,179 @@ impl App {
     }
     fn assistance(&mut self, ui: &mut egui::Ui, peers: &[Device], online: bool) {
         ui.heading("远程协助");
-        ui.weak("输入同账号设备的机器码。验证码留空时，由对方确认本次控制。");
-        ui.add_space(6.);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.home.machine_input)
-                .hint_text("对方机器码")
-                .margin(10.),
-        );
-        ui.add(
-            egui::TextEdit::singleline(&mut self.home.code)
-                .password(true)
-                .hint_text("验证码（选填）")
-                .margin(10.),
-        );
-        let input = self.home.machine_input.trim().to_ascii_uppercase();
-        let mut matches = peers.iter().filter(|d| {
-            !d.controller_only()
-                && assist::machine(&d.id) == input
-                && d.role.as_deref() != Some("svc")
-                && d.id != self.id
-        });
-        let target = matches.next().filter(|_| matches.next().is_none());
-        if let Some(d) = target {
-            ui.label(format!("{} · {}", d.name, self::online(d)));
-        } else if !input.is_empty() {
-            ui.weak("未找到唯一的同账号前台设备，请核对机器码。");
-        }
-        if let Some(d) = target {
-            let mut m = self.state.lock().unwrap();
-            if ui
-                .add_enabled(
-                    online && d.online && !m.pending.contains_key(&d.id),
-                    primary("发起协助").min_size(vec2(132., 38.)),
-                )
-                .clicked()
-            {
-                m.codes
-                    .insert(d.id.clone(), self.home.code.trim().to_owned());
-                self.home.code.clear();
-                drop(m);
-                self.connect(&d.id, Kind::Assist, vec![]);
-            }
-        }
-        ui.add_space(12.);
-        ui.separator();
-        ui.heading("接受协助");
-        self.access_settings(ui);
-        let mut m = self.state.lock().unwrap();
-        if m.assist.enabled() && m.controller.is_none() {
+        ui.add_space(10.);
+        card(ui, Icon::Monitor, "本设备", |ui| {
+            self.access_settings(ui);
+            ui.separator();
             let machine = assist::machine(&self.id);
-            Frame::new()
-                .fill(Color32::from_rgb(235, 244, 255))
-                .inner_margin(18.)
-                .corner_radius(12.)
-                .show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("本机机器码");
-                        ui.label(RichText::new(&machine).monospace().size(22.).color(BLUE));
-                        if ui.small_button("复制").clicked() {
-                            ui.ctx().copy_text(machine);
-                        }
-                    });
-                    if m.assist.fixed() {
-                        ui.label("固定验证码已启用");
-                    } else {
-                        let (code, left) = m.assist.current();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("临时验证码");
-                            ui.label(RichText::new(code).monospace().size(22.).color(INK));
-                            ui.weak(format!("{left} 秒后更新"));
-                        });
-                        if ui.small_button("立即更换").clicked() {
-                            m.assist.rotate();
-                        }
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("本设备 ID");
+                ui.label(
+                    RichText::new(&machine)
+                        .monospace()
+                        .size(22.)
+                        .strong()
+                        .color(INK),
+                );
+                if ui.button("复制 ID").clicked() {
+                    ui.ctx().copy_text(machine.clone());
+                }
+            });
+            let mut m = self.state.lock().unwrap();
+            if !m.assist.enabled() || m.controller.is_some() {
+                self.home.reveal = false;
+                return;
+            }
+            if m.assist.fixed() {
+                ui.label("已启用固定验证码");
+            } else {
+                let (code, left) = m.assist.current();
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("临时验证码");
+                    ui.label(
+                        RichText::new(if self.home.reveal {
+                            code
+                        } else {
+                            "••••••••"
+                        })
+                        .monospace()
+                        .size(20.)
+                        .color(INK),
+                    );
+                    if ui
+                        .button(if self.home.reveal { "隐藏" } else { "显示" })
+                        .clicked()
+                    {
+                        self.home.reveal = !self.home.reveal;
                     }
-                    ui.weak("仅向信任的人提供验证码。验证成功后可控制键鼠并访问剪贴板。");
+                    if ui
+                        .button("复制并分享")
+                        .on_hover_text("复制本设备 ID 和临时验证码，仅发给信任的人")
+                        .clicked()
+                    {
+                        ui.ctx()
+                            .copy_text(format!("GDesk 设备 ID {machine}  临时验证码 {code}"));
+                    }
                 });
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!("{left} 秒后或验证成功后更新"));
+                    if ui.small_button("立即刷新").clicked() {
+                        m.assist.rotate();
+                    }
+                });
+            }
+        });
+        let mut start = false;
+        card(ui, Icon::Route, "远控伙伴设备", |ui| {
+            ui.weak("输入同账号电脑的设备 ID，使用验证码或请对方确认。");
+            ui.horizontal_wrapped(|ui| {
+                let input = ui.add(
+                    egui::TextEdit::singleline(&mut self.home.machine_input)
+                        .hint_text("伙伴的 12 位设备 ID")
+                        .margin(10.)
+                        .desired_width(206.),
+                );
+                start = ui
+                    .add_enabled(
+                        online && !self.home.machine_input.trim().is_empty(),
+                        primary("连接").min_size(vec2(98., 36.)),
+                    )
+                    .clicked()
+                    || input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            });
+            let input = self
+                .home
+                .machine_input
+                .trim()
+                .replace(' ', "")
+                .to_ascii_uppercase();
+            let mut matches = peers.iter().filter(|d| {
+                !d.controller_only()
+                    && d.role.as_deref() != Some("svc")
+                    && d.id != self.id
+                    && (self.machine.is_none() || self.machine != d.machine)
+                    && assist::machine(&d.id) == input
+            });
+            let target = matches.next().filter(|_| matches.next().is_none());
+            if let Some(d) = target {
+                let pending = self.state.lock().unwrap().pending.contains_key(&d.id);
+                ui.label(format!(
+                    "{} · {}",
+                    d.name,
+                    if pending {
+                        "正在连接…"
+                    } else {
+                        self::online(d)
+                    }
+                ));
+                if start && online && d.online && !pending {
+                    self.home.code.clear();
+                    self.home.partner = Some(d.id.clone());
+                }
+            } else if !input.is_empty() {
+                ui.weak("请核对设备 ID，仅支持同账号的其他电脑前台客户端。");
+            }
+        });
+        if let Some(id) = self.home.partner.clone() {
+            let Some(d) = peers
+                .iter()
+                .find(|d| d.id == id && d.online && online && !d.controller_only())
+            else {
+                self.home.partner = None;
+                self.home.code.clear();
+                return;
+            };
+            let response = egui::Modal::new("assist-code".into()).show(ui.ctx(), |ui| {
+                ui.set_width(350.);
+                ui.heading(format!("连接 {}", d.name));
+                ui.weak(format!("伙伴设备 ID  {}", assist::machine(&id)));
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.home.code)
+                        .password(true)
+                        .hint_text("输入伙伴的验证码")
+                        .margin(10.)
+                        .desired_width(f32::INFINITY),
+                );
+                let valid = (8..=64).contains(&self.home.code.len())
+                    && self.home.code.bytes().all(|b| b.is_ascii_graphic());
+                if !valid && !self.home.code.is_empty() {
+                    ui.weak("请输入 8 至 64 位字母、数字或英文符号");
+                }
+                ui.horizontal_wrapped(|ui| {
+                    let verify = ui.add_enabled(valid, primary("验证并连接")).clicked()
+                        || valid && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let ask = ui.button("请对方接受").clicked();
+                    if verify || ask {
+                        let code = if ask {
+                            String::new()
+                        } else {
+                            std::mem::take(&mut self.home.code)
+                        };
+                        self.state.lock().unwrap().codes.insert(id.clone(), code);
+                        self.connect(&id, Kind::Assist, vec![]);
+                        ui.close();
+                    }
+                    if ui.button("取消").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            if response.should_close() {
+                self.home.partner = None;
+                self.home.code.clear();
+            }
         }
     }
     pub(super) fn connect(&self, peer: &str, kind: Kind, replace: Vec<String>) {
         let mut m = self.state.lock().unwrap();
+        if peer == self.id
+            || m.peers
+                .iter()
+                .any(|d| d.id == peer && self.machine.is_some() && d.machine == self.machine)
+        {
+            m.failure = Some("无法连接本机".into());
+            return;
+        }
         if m.peers.iter().any(|d| d.id == peer && d.controller_only()) {
             m.failure = Some("移动端仅可发起连接".into());
             return;
@@ -891,7 +1003,54 @@ impl App {
                                 }
                             }
                         }
-                        if ui.button("诊断").clicked() {
+                        #[cfg(windows)]
+                        let (critical, warning, summary) = {
+                            if self.service_state.0.elapsed() >= Duration::from_secs(2) {
+                                self.service_state = (Instant::now(), service::status());
+                            }
+                            (
+                                false,
+                                self.service_state.1 != "运行中",
+                                format!("Windows 服务 · {}", self.service_state.1),
+                            )
+                        };
+                        #[cfg(target_os = "macos")]
+                        let (critical, warning, summary) = {
+                            if self
+                                .home
+                                .permissions
+                                .is_none_or(|x| x.0.elapsed() >= Duration::from_secs(2))
+                            {
+                                self.home.permissions = Some((
+                                    Instant::now(),
+                                    service::screen_access(),
+                                    service::accessibility(),
+                                ));
+                            }
+                            let (_, screen, input) = self.home.permissions.unwrap();
+                            (
+                                !screen,
+                                !input,
+                                (if !screen {
+                                    "屏幕录制未授权"
+                                } else if !input {
+                                    "辅助功能未授权"
+                                } else {
+                                    "屏幕录制与辅助功能已授权"
+                                })
+                                .to_string(),
+                            )
+                        };
+                        let button = if critical {
+                            egui::Button::new(RichText::new("诊断 !").color(Color32::WHITE))
+                                .fill(Color32::from_rgb(185, 38, 48))
+                        } else if warning {
+                            egui::Button::new(RichText::new("诊断 !").color(INK))
+                                .fill(Color32::from_rgb(255, 207, 77))
+                        } else {
+                            egui::Button::new("诊断")
+                        };
+                        if ui.add(button).on_hover_text(summary).clicked() {
                             self.home.diagnostics = true;
                         }
                         admin::unattended_menu(ui, &self.state, &mut self.unattended_error);
@@ -979,10 +1138,22 @@ impl App {
                 },
             );
         }
+        let local = Device {
+            id: self.id.clone(),
+            machine: self.machine.clone(),
+            online: online_local,
+            name: self.home.local_name.clone(),
+            role: Some(if cfg!(windows) { "win" } else { "mac" }.into()),
+        };
         let mut groups = machine_groups(peers);
-        groups.retain(|g| self.machine.is_none() || g[0].machine != self.machine);
+        if let Some(group) = groups.iter_mut().find(|g| key(g[0]) == key(&local)) {
+            group.insert(0, &local);
+        } else {
+            groups.push(vec![&local]);
+        }
         groups.sort_by_key(|g| {
             (
+                g[0].id == self.id,
                 !self.home.pins.contains(key(g[0])),
                 !g.iter().any(|d| d.online),
                 g[0].name.to_lowercase(),
@@ -994,7 +1165,12 @@ impl App {
             self.home.selected = key(group[0]).to_owned();
         }
         let query = self.home.query.trim().to_lowercase();
-        groups.retain(|g| g.iter().any(|d| d.name.to_lowercase().contains(&query)));
+        groups.retain(|g| {
+            g.iter().any(|d| {
+                d.name.to_lowercase().contains(&query)
+                    || (d.id == self.id && "本机".contains(&query))
+            })
+        });
         if !admin::elevated() && !revoked {
             egui::SidePanel::left("devices")
                 .resizable(false)
@@ -1026,22 +1202,20 @@ impl App {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 if groups.is_empty() {
-                                    ui.weak(if query.is_empty() {
-                                        if peers.iter().any(Device::controller_only) {
-                                            "移动端仅可发起连接，可在账号中管理。"
-                                        } else {
-                                            "请在其他电脑登录同一账号。"
-                                        }
-                                    } else {
-                                        "没有匹配的设备"
-                                    });
+                                    ui.weak("没有匹配的设备");
                                 }
                                 for group in &groups {
                                     let d = group[0];
                                     let id = key(d);
                                     let selected =
                                         self.home.page == Page::Devices && self.home.selected == id;
-                                    let available = group.iter().any(|d| d.online);
+                                    let local = d.id == self.id;
+                                    let readonly = local || d.controller_only();
+                                    let available = if local {
+                                        d.online
+                                    } else {
+                                        group.iter().any(|d| d.online)
+                                    };
                                     let connecting =
                                         group.iter().any(|d| pending.contains_key(&d.id));
                                     let (r, _) = ui.allocate_exact_size(
@@ -1091,7 +1265,17 @@ impl App {
                                     text.text(
                                         body.left_center() + vec2(67., 12.),
                                         egui::Align2::LEFT_CENTER,
-                                        if available { "在线" } else { "离线" },
+                                        if d.controller_only() {
+                                            if available {
+                                                "移动端 · 在线"
+                                            } else {
+                                                "移动端 · 离线"
+                                            }
+                                        } else if available {
+                                            "在线"
+                                        } else {
+                                            "离线"
+                                        },
                                         egui::FontId::proportional(13.),
                                         color,
                                     );
@@ -1100,17 +1284,23 @@ impl App {
                                             .id_salt(("connect", id))
                                             .max_rect(btn.shrink2(vec2(7., 16.))),
                                     );
-                                    let clicked = action
-                                        .add_enabled(
-                                            online_local && available && !connecting,
-                                            primary("连接"),
-                                        )
-                                        .clicked();
+                                    let clicked = if readonly {
+                                        action.link(if local { "本机" } else { "详情" }).clicked()
+                                    } else {
+                                        action
+                                            .add_enabled(
+                                                online_local && available && !connecting,
+                                                primary("连接"),
+                                            )
+                                            .clicked()
+                                    };
                                     if clicked || row.clicked() {
                                         self.home.selected = id.into();
+                                        self.home.reveal = false;
                                         self.home.page = Page::Devices;
                                     }
-                                    if (clicked || row.double_clicked())
+                                    if !readonly
+                                        && (clicked || row.double_clicked())
                                         && online_local
                                         && available
                                         && !connecting
@@ -1142,6 +1332,7 @@ impl App {
                             BLUE,
                         );
                         if response.clicked() {
+                            self.home.reveal = false;
                             self.home.page = page;
                         }
                     }
@@ -1184,7 +1375,9 @@ impl App {
                 if login {
                     ui.add_space(32.);
                     card(ui, Icon::User, "登录 GDesk", |ui| self.account(ui));
-                    return;
+                    if self.home.selected != key(&local) {
+                        return;
+                    }
                 }
                 let Some(group) = groups.iter().find(|g| key(g[0]) == self.home.selected) else {
                     ui.vertical_centered(|ui| {
@@ -1216,6 +1409,25 @@ impl App {
                     .show(ui, |ui| {
                         let d = group[0];
                         let id = key(d);
+                        if d.id == self.id || d.controller_only() {
+                            ui.heading(if d.id == self.id {
+                                "本机 · 设备信息"
+                            } else {
+                                "移动端 · 设备信息"
+                            });
+                            cover(ui, d);
+                            if d.controller_only() {
+                                ui.weak("移动端仅可发起连接。");
+                            }
+                            if let Some(machine) = &d.machine {
+                                ui.label(format!("设备 ID  {machine}"));
+                            }
+                            for x in group {
+                                ui.label(format!("{} · {}", role(x), online(x)));
+                                ui.monospace(&x.id);
+                            }
+                            return;
+                        }
                         let pinned = self.home.pins.contains(id);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("设备详情").color(Color32::GRAY));
@@ -1370,65 +1582,138 @@ impl App {
                     });
             });
         if self.home.diagnostics {
+            let mut open = true;
             egui::Window::new("诊断")
-                .open(&mut self.home.diagnostics)
+                .open(&mut open)
                 .default_width(510.)
                 .vscroll(true)
                 .show(ctx, |ui| {
-                    if let Some(machine) = &self.machine {
-                        ui.label(format!("本机设备 ID  {machine}"));
-                        if ui.button("复制设备 ID").clicked() {
-                            ctx.copy_text(machine.clone());
-                        }
-                    }
-                    ui.label("前台公钥");
-                    ui.monospace(&self.id);
-                    if ui.button("复制公钥").clicked() {
-                        ctx.copy_text(self.id.clone());
-                    }
-                    if !admin::elevated() {
-                        ui.hyperlink_to("设备管理后台", "https://udphole.gblg.fun/admin");
-                    }
-                    #[cfg(windows)]
-                    {
-                        if self.service_state.0.elapsed() >= Duration::from_secs(2) {
-                            self.service_state = (Instant::now(), service::status());
-                        }
-                        ui.label(format!("Windows 服务 · {}", self.service_state.1));
-                        ui.collapsing("控制管理员程序",|ui|{
+                    self.diagnostic_contents(ui, online_local, sessions);
+                });
+            self.home.diagnostics = open;
+        }
+    }
+
+    fn diagnostic_contents(
+        &mut self,
+        ui: &mut egui::Ui,
+        online_local: bool,
+        sessions: &HashMap<String, String>,
+    ) {
+        ui.heading("权限与服务");
+        ui.colored_label(
+            if online_local {
+                GREEN
+            } else {
+                Color32::DARK_RED
+            },
+            if online_local {
+                "●  协调服务已连接"
+            } else {
+                "○  协调服务离线"
+            },
+        );
+        #[cfg(windows)]
+        {
+            ui.colored_label(
+                if self.service_state.1 == "运行中" {
+                    GREEN
+                } else {
+                    Color32::from_rgb(153, 94, 0)
+                },
+                format!("Windows 服务 · {}", self.service_state.1),
+            );
+            ui.collapsing("控制管理员程序",|ui|{
                             ui.label("退出被控电脑上的客户端，右键 GDesk 选择「以管理员身份运行」，在本机确认 UAC 后重新连接。登录、锁屏和 UAC 安全桌面需要安装后台服务。");
                         });
-                        if ui.button("安装、更新或重装服务").clicked() {
-                            self.notice = service::startup_notice().unwrap_or_else(|e|{
-                                note(&self.state,format!("检查服务失败：{e}"));
-                                None
-                            }).or_else(||Some("重新安装将断开现有服务连接，保留服务身份。".into()));
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    self.checks.button(ui);
-                    ui.collapsing("FFmpeg 与编码器", |ui| {
-                        match service::find_ffmpeg() {
-                            Ok(path) => ui.label(path.display().to_string()),
-                            Err(e) => ui.label(e.to_string()),
-                        };
-                        ui.label("编码格式和硬件解码状态可在远程工具条的「更多」中查看。");
-                    });
-                    ui.separator();
-                    for (sid, label) in sessions {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(label);
-                            if ui.button("断开").clicked() {
-                                remove_session(&self.state, sid);
-                            }
-                        });
-                    }
-                    ui.heading("连接日志");
-                    let log = self.state.lock().unwrap().log.clone();
-                    for line in log.iter().rev() {
-                        ui.small(line);
+            if ui.button("安装、更新或重装服务").clicked() {
+                self.notice = service::startup_notice()
+                    .unwrap_or_else(|e| {
+                        note(&self.state, format!("检查服务失败：{e}"));
+                        None
+                    })
+                    .or_else(|| Some("重新安装将断开现有服务连接，保留服务身份。".into()));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Some((_, screen, input)) = self.home.permissions {
+                for (name, ok) in [("屏幕录制", screen), ("辅助功能", input)] {
+                    ui.colored_label(
+                        if ok { GREEN } else { Color32::DARK_RED },
+                        format!("{} · {}", name, if ok { "已授权" } else { "未授权" }),
+                    );
+                }
+            }
+            self.checks.button(ui);
+        }
+        ui.separator();
+        ui.strong(format!("当前会话 · {}", sessions.len()));
+        for (sid, label) in sessions {
+            ui.push_id(sid, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(label);
+                    if ui.button("断开").clicked() {
+                        remove_session(&self.state, sid);
                     }
                 });
+                let panel = self.state.lock().unwrap().panels.get(sid).cloned();
+                if let Some(panel) = panel
+                    && let Ok(p) = panel.try_lock()
+                    && p.video.started.is_some()
+                {
+                    let v = &p.video;
+                    ui.small(format!(
+                        "{} · {} · {}解码",
+                        resolution(v.actual),
+                        codec(v.actual),
+                        if v.software { "软件" } else { "硬件" }
+                    ));
+                    ui.small(format!(
+                        "绘制 {:.0} / {} FPS   接收 {:.2} Mbps   当前上限 {} Mbps",
+                        v.fps, v.mode.fps, v.mbps, v.actual.rate
+                    ));
+                    let delay = v
+                        .delay_ms
+                        .map_or_else(|| "等待采样".into(), |ms| format!("{ms} ms"));
+                    ui.small(format!(
+                        "网络往返 {} ms   采集到解码 {delay}",
+                        v.rtt.as_millis()
+                    ));
+                    ui.weak("静止画面会跳过重复帧，帧率和码率会随画面变化。");
+                }
+            });
         }
+        ui.separator();
+        ui.collapsing("本机标识与管理", |ui| {
+            if let Some(machine) = &self.machine {
+                ui.label(format!("设备 ID  {machine}"));
+                if ui.button("复制设备 ID").clicked() {
+                    ui.ctx().copy_text(machine.clone());
+                }
+            }
+            ui.label("前台公钥");
+            ui.monospace(&self.id);
+            if ui.button("复制公钥").clicked() {
+                ui.ctx().copy_text(self.id.clone());
+            }
+            if !admin::elevated() {
+                ui.hyperlink_to("设备管理后台", "https://udphole.gblg.fun/admin");
+            }
+        });
+        ui.collapsing("FFmpeg 与编码器", |ui| {
+            match service::find_ffmpeg() {
+                Ok(path) => ui.label(path.display().to_string()),
+                Err(e) => ui.label(e.to_string()),
+            };
+            ui.label("编码格式和硬件解码状态可在远程工具条的「更多」中查看。");
+        });
+        ui.separator();
+        ui.collapsing("连接日志 · 最新在前", |ui| {
+            let log = self.state.lock().unwrap().log.clone();
+            for line in log.iter().rev() {
+                ui.small(line);
+            }
+        });
     }
 }

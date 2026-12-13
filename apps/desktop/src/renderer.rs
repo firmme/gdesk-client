@@ -39,6 +39,9 @@ struct Renderer {
     size: [usize; 2],
     pipeline: RenderPipeline,
     textures: [Texture; 2],
+    // Keep the upload alive if egui discards a layout pass before prepare.
+    pending: std::sync::Mutex<Option<Frame>>,
+    spare: std::sync::Mutex<Option<Frame>>,
     group: BindGroup,
 }
 const SHADER: &str = r#"
@@ -147,6 +150,8 @@ impl Renderer {
             crop,
             pipeline,
             textures,
+            pending: Default::default(),
+            spare: Default::default(),
             group,
         }
     }
@@ -154,7 +159,7 @@ impl Renderer {
 struct Draw {
     crop: Crop,
     renderer: Arc<Renderer>,
-    image: Option<Frame>,
+    uploaded: std::sync::atomic::AtomicBool,
     draws: Arc<AtomicU64>,
 }
 impl ew::CallbackTrait for Draw {
@@ -177,7 +182,7 @@ impl ew::CallbackTrait for Draw {
             0,
             params.map(f32::to_ne_bytes).as_flattened(),
         );
-        if let Some(f) = &self.image {
+        if let Some(f) = self.renderer.pending.lock().unwrap().take() {
             let [w, h] = f.size;
             let (y, uv) = f.data.split_at(w * h);
             for (t, plane) in self.renderer.textures.iter().zip([y, uv]) {
@@ -192,6 +197,9 @@ impl ew::CallbackTrait for Draw {
                     t.size(),
                 );
             }
+            // write_texture has copied both planes. Return the allocation to the decoder.
+            *self.renderer.spare.lock().unwrap() = Some(f);
+            self.uploaded.store(true, Ordering::Relaxed);
         }
         Vec::new()
     }
@@ -204,7 +212,7 @@ impl ew::CallbackTrait for Draw {
         pass.set_pipeline(&self.renderer.pipeline);
         pass.set_bind_group(0, &self.renderer.group, &[]);
         pass.draw(0..3, 0..1);
-        if self.image.is_some() {
+        if self.uploaded.swap(false, Ordering::Relaxed) {
             self.draws.fetch_add(1, Ordering::Relaxed);
             #[cfg(not(test))]
             crate::trace("draw", 0);
@@ -212,6 +220,9 @@ impl ew::CallbackTrait for Draw {
     }
 }
 impl Surface {
+    pub fn take_spare(&self) -> Option<Frame> {
+        self.state.as_ref()?.spare.lock().unwrap().take()
+    }
     pub fn draws(&self) -> u64 {
         self.draws.load(Ordering::Relaxed)
     }
@@ -227,6 +238,9 @@ impl Surface {
             self.state = Some(Arc::new(Renderer::new(gpu, f.size)));
         }
         let renderer = self.state.clone()?;
+        if image.is_some() {
+            *renderer.pending.lock().unwrap() = image;
+        }
         let dim = egui::vec2(renderer.size[0] as _, renderer.size[1] as _);
         let sz = dim * (ui.available_size() / dim).min_elem().max(0.01);
         let (rect, response) = ui.allocate_exact_size(sz, egui::Sense::click_and_drag());
@@ -235,7 +249,7 @@ impl Surface {
             Draw {
                 crop: self.crop,
                 renderer,
-                image,
+                uploaded: Default::default(),
                 draws: self.draws.clone(),
             },
         ));

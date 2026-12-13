@@ -101,7 +101,11 @@ pub fn status() -> String {
             return "无法查询".into();
         }
         match s.dwCurrentState {
-            SERVICE_RUNNING => "运行中",
+            SERVICE_RUNNING => match startup_notice() {
+                Ok(None) => "运行中",
+                Ok(Some(_)) => "运行中 · 服务版本待更新",
+                Err(_) => "运行中 · 无法检查版本",
+            },
             SERVICE_STOPPED => "已停止",
             SERVICE_START_PENDING => "启动中",
             SERVICE_STOP_PENDING => "停止中",

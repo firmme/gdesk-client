@@ -113,7 +113,7 @@ pub fn show(
 fn machine_groups(peers: &[Device]) -> Vec<Vec<&Device>> {
     let mut groups: Vec<Vec<&Device>> = Vec::new();
     let mut index = HashMap::new();
-    for peer in peers.iter().filter(|d| !d.controller_only()) {
+    for peer in peers {
         let key = peer.machine.as_ref().unwrap_or(&peer.id);
         let i = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
@@ -143,7 +143,8 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
     assert_eq!(groups[0][0].id, "svc");
     peers[2].name = "Android".into();
     peers[2].role = None;
-    assert_eq!(machine_groups(&peers).len(), 1);
+    assert_eq!(machine_groups(&peers).len(), 2);
+    assert!(machine_groups(&peers)[1][0].controller_only());
     peers[1].online = false;
     assert_eq!(machine_groups(&peers)[0][0].id, "svc");
 }
@@ -420,10 +421,8 @@ impl eframe::App for App {
                     }
                     // Release the frame slot before the viewport draws and swaps.
                     let mut view = view.lock().unwrap();
-                    let Ok(mut p) = panel.try_lock() else {
-                        ctx.request_repaint();
-                        return;
-                    };
+                    // A skipped viewport pass presents an empty frame during decode contention.
+                    let mut p = panel.lock().unwrap();
                     let kind = p.kind.unwrap();
                     ctx.request_repaint_after(Duration::from_millis(if kind == Kind::Desktop {
                         250
@@ -969,12 +968,15 @@ impl View {
                 codec(a)
             ));
         }
-        ui.weak(if p.video.software {
-            "CPU 解码"
-        } else {
-            "硬件解码"
-        })
-        .on_hover_text("默认硬解。持续过慢时，本次连接自动切换为 CPU 解码。");
+        if ui
+            .checkbox(&mut p.video.software, "使用 CPU 解码")
+            .on_hover_text(
+                "只对本次连接生效。硬件解码持续过慢时会自动切换，取消勾选可重试硬件解码。",
+            )
+            .changed()
+        {
+            send(p, Action::Refresh);
+        }
     }
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &mut Panel, name: &str, full: bool) {
         ui.spacing_mut().item_spacing.x = 8.;
@@ -1232,6 +1234,9 @@ impl View {
             );
         }
         p.repaint = Some((ui.ctx().clone(), ui.ctx().viewport_id()));
+        if p.spare.is_none() {
+            p.spare = self.surface.take_spare();
+        }
         let Some(resp) = self.surface.paint(ui, gpu, p.frame.take()) else {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.4);

@@ -291,6 +291,24 @@ impl Drop for Input {
     }
 }
 // Restart only after sustained congestion or long stable recovery. Each restart sends an IDR.
+fn recovered_rate(rate: u32, max: u32, baseline: Duration) -> (u32, u32) {
+    // Changing the target restarts capture and forces a keyframe. Recover in
+    // fewer steps on low RTT paths after several seconds without congestion.
+    if baseline <= Duration::from_millis(10) {
+        (25, (rate + (rate / 2).max(2)).min(max))
+    } else {
+        (100, (rate + 1).min(max))
+    }
+}
+
+#[test]
+fn low_latency_rate_recovery_is_bounded() {
+    assert_eq!(recovered_rate(1, 30, Duration::ZERO), (25, 3));
+    assert_eq!(recovered_rate(20, 30, Duration::from_millis(4)), (25, 30));
+    assert_eq!(recovered_rate(29, 30, Duration::ZERO), (25, 30));
+    assert_eq!(recovered_rate(20, 30, Duration::from_millis(50)), (100, 21));
+}
+
 async fn adapt(c: &Connection, rate: u32, max: u32) -> u32 {
     let mut previous = c.stats().path;
     let mut baseline = c.rtt();
@@ -313,8 +331,9 @@ async fn adapt(c: &Connection, rate: u32, max: u32) -> u32 {
         if bad >= 6 && rate > 1 {
             return (rate * 2 / 3).max(1);
         }
-        if good >= 100 && rate < max {
-            return (rate + 1).min(max);
+        let (threshold, target) = recovered_rate(rate, max, baseline);
+        if good >= threshold && rate < max {
+            return target;
         }
     }
 }
@@ -774,11 +793,21 @@ async fn capture(
     mode: Settings,
     screen: Display,
     color: ColorMode,
-    rate: u32,
     delay: &watch::Sender<u64>,
     follows_desktop: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
-    let (w, h, fps, _) = profile(mode);
+    let (w, h, fps, max) = profile(mode);
+    // Keep DXGI duplication (or the fallback grabber) alive across bitrate
+    // changes. The new encoder seeds its IDR from the latest complete frame.
+    let stream = |vendor: String, rx: watch::Receiver<Captured>| async move {
+        let mut rate = max;
+        loop {
+            tokio::select! {
+                res=encode(c,mode,rate,vendor.clone(),rx.clone(),delay)=>return res,
+                next=adapt(c,rate,max)=>rate=next,
+            }
+        }
+    };
     let vendor = std::env::var("UH_ENCODER").unwrap_or_else(|_| {
         use windows::Win32::Graphics::Dxgi::*;
         let vendor = unsafe {
@@ -823,7 +852,7 @@ async fn capture(
         {
             tokio::select! {
                 _=worker=>{},
-                result=encode(c,mode,rate,vendor.clone(),rx,delay)=>return result,
+                result=stream(vendor.clone(),rx)=>return result,
             }
         }
     }
@@ -890,7 +919,7 @@ async fn capture(
     };
     tokio::select! {
         res = grab_frames => res,
-        res = encode(c, mode, rate, vendor, rx,delay) => res,
+        res = stream(vendor,rx) => res,
     }
 }
 
@@ -1069,27 +1098,23 @@ async fn encode(
             let mut pending = VecDeque::<Instant>::new();
             let mut first = true;
             let mut primed = false;
-            // Two outstanding frames cover fast paths. Leave room for a third
-            // when the round trip alone exceeds one frame interval.
-            let in_flight = if c.rtt() <= Duration::from_secs_f64(1.0 / fps as f64) {
-                2
-            } else {
-                3
-            };
+            let interval = Duration::from_secs_f64(1.0 / fps as f64);
+            let mut window = FrameWindow::default();
             loop {
                 if !first {
                     tokio::select! {
                         biased;
                         result=ack.read_u8(),if !pending.is_empty()=>{
                             result?;
-                            primed=true;
                             let elapsed=pending.pop_front().unwrap().elapsed();
+                            if primed {window.observe(elapsed,interval);}
+                            primed=true;
                             // The reverse path of the decode ACK is approximated by half the RTT.
                             delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);
                             continue;
                         }
                         _=tokio::time::sleep(Duration::from_secs(6)),if !primed=>anyhow::bail!("首帧解码超时"),
-                        changed=rx.changed(),if primed && pending.len()<in_flight=>changed?,
+                        changed=rx.changed(),if primed && pending.len()<window.limit(c.rtt(),interval)=>changed?,
                     }
                 }
                 first = false;
@@ -1113,6 +1138,46 @@ async fn encode(
     }
     anyhow::bail!("采集或编码失败")
 }
+// A short network RTT can hide two frame periods spent encoding and
+// decoding. Allow one more frame only after repeated late ACKs. Back off
+// when the pipeline is overloaded so latency cannot keep growing.
+#[derive(Default)]
+struct FrameWindow {
+    late: u8,
+}
+impl FrameWindow {
+    fn observe(&mut self, elapsed: Duration, interval: Duration) {
+        if elapsed >= interval * 3 {
+            self.late = 0;
+        } else if elapsed >= interval * 2 {
+            self.late = (self.late + 1).min(6);
+        } else {
+            self.late = self.late.saturating_sub(1);
+        }
+    }
+    fn limit(&self, rtt: Duration, interval: Duration) -> usize {
+        if rtt > interval || self.late >= 4 {
+            3
+        } else {
+            2
+        }
+    }
+}
+
+#[test]
+fn frame_window_uses_decode_acks_and_bounds_backlog() {
+    let mut window = FrameWindow::default();
+    let frame = Duration::from_millis(16);
+    for _ in 0..4 {
+        assert_eq!(window.limit(Duration::ZERO, frame), 2);
+        window.observe(frame * 2, frame);
+    }
+    assert_eq!(window.limit(Duration::ZERO, frame), 3);
+    window.observe(frame * 4, frame);
+    assert_eq!(window.limit(Duration::ZERO, frame), 2);
+    assert_eq!(window.limit(frame * 2, frame), 3);
+}
+
 // Only count time after compressed data arrived. Quiet desktops and gaps
 // between network bursts should not be interpreted as slow decoder output.
 #[derive(Default)]
@@ -1138,16 +1203,15 @@ impl DecodeHealth {
 
 async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
     let mut incoming = c.accept_bi().await?;
-    let mut software = false;
     loop {
         let (mut ack, mut stream) = incoming;
         let mode = read::<Settings>(&mut stream).await?.checked()?;
         let (w, h, fps, _) = profile(mode);
-        {
+        let software = {
             let mut panel = p.lock().unwrap();
-            panel.video.software = software;
             panel.video.delay_ms = None;
-        }
+            panel.video.software
+        };
         let (mut stdout, out) = frame_pipe()?;
         let mut child = ffmpeg()?
             .stdout(out)
@@ -1232,7 +1296,10 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
             while let Ok(pair) = read_frame(stdout, bytes).await {
                 (stdout, bytes) = pair;
                 crate::trace("decode", 0);
-                if !software && health.observe(last_packet.lock().unwrap().elapsed(), fps) {
+                if !software
+                    && health.observe(last_packet.lock().unwrap().elapsed(), fps)
+                    && p.lock().unwrap().controls.is_some()
+                {
                     fallback = true;
                     break;
                 }
@@ -1248,7 +1315,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                         size: [w, h],
                         data: bytes,
                     });
-                    (old, panel.repaint.clone())
+                    (old.or_else(|| panel.spare.take()), panel.repaint.clone())
                 };
                 if let Some((ctx, id)) = repaint {
                     ctx.request_repaint_of(id);
@@ -1268,7 +1335,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                     let refresh=p.lock().unwrap().controls.clone();
                     if let Some(tx)=refresh {
                         crate::trace("cpu",1);
-                        software=true;
+                        p.lock().unwrap().video.software=true;
                         tx.send(Action::Refresh)?;
                     }
                 }
@@ -1503,26 +1570,24 @@ pub async fn run(
                     }
                 };
                 tokio::pin!(changed);
-                let max = profile(mode).3;
-                let mut rate = max;
-                loop {
-                    #[cfg(windows)]
-                    let video = capture(c, mode, screen, color, rate, &delay, &follows_desktop);
-                    #[cfg(target_os = "macos")]
-                    let video = async {
-                        loop {
-                            let sender = audio.borrow_and_update().clone();
-                            tokio::select! {
-                                result=capture(c,mode,screen,color,rate,&delay,sender)=>return result,
-                                res=audio.changed()=>res?,
-                            }
+                #[cfg(windows)]
+                let video = capture(c, mode, screen, color, &delay, &follows_desktop);
+                #[cfg(target_os = "macos")]
+                let video = async {
+                    let max = profile(mode).3;
+                    let mut rate = max;
+                    loop {
+                        let sender = audio.borrow_and_update().clone();
+                        tokio::select! {
+                            result=capture(c,mode,screen,color,rate,&delay,sender)=>return result,
+                            res=audio.changed()=>res?,
+                            next=adapt(c,rate,max)=>rate=next,
                         }
-                    };
-                    tokio::select! {
-                        reason=&mut changed=>{issue=reason;anyhow::bail!("桌面切换或采集权限不足")},
-                        res=video=>break res,
-                        next=adapt(c,rate,max)=>rate=next,
                     }
+                };
+                tokio::select! {
+                    reason=&mut changed=>{issue=reason;anyhow::bail!("桌面切换或采集权限不足")},
+                    res=video=>res,
                 }
             };
             let commands = async {
@@ -1971,6 +2036,65 @@ mod tests {
             "libx264".into()
         }
     }
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and platform video codecs"]
+    async fn continuous_desktop_motion() -> Result<()> {
+        let (_a, _b, client, host) = crate::tests::pair().await?;
+        let p = PanelRef::default();
+        p.lock().unwrap().video.software = std::env::var_os("UH_TEST_CPU_DECODE").is_some();
+        let mode = Settings {
+            rate: 30,
+            ..Default::default()
+        };
+        let (w, h, fps, rate) = profile(mode);
+        let images: Vec<_> = (0..8)
+            .map(|i| {
+                let mut data = vec![128; w * h * 3 / 2];
+                for (y, row) in data[..w * h].chunks_exact_mut(w).enumerate() {
+                    for (x, pixel) in row.iter_mut().enumerate() {
+                        *pixel = 16 + ((x / 8 + y / 8 + i * 3) % 16 * 13) as u8;
+                    }
+                }
+                Arc::new(data)
+            })
+            .collect();
+        let (tx, rx) = watch::channel((Instant::now(), images[0].clone()));
+        let (delay, mut samples) = watch::channel(0);
+        let check = async {
+            samples.changed().await?;
+            let mut tick = tokio::time::interval(Duration::from_secs_f64(1. / fps as f64));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let start = Instant::now();
+            let mut timings = vec![];
+            let mut i = 0;
+            while start.elapsed() < Duration::from_secs(5) {
+                tokio::select! {
+                    _=tick.tick()=>{
+                        i+=1;
+                        tx.send_replace((Instant::now(),images[i%images.len()].clone()));
+                    }
+                    res=samples.changed()=>{res?;timings.push(*samples.borrow_and_update());}
+                }
+            }
+            let decoded = p.lock().unwrap().decoded - 1;
+            anyhow::ensure!(decoded > 0 && !timings.is_empty());
+            timings.sort_unstable();
+            eprintln!(
+                "1080p motion: {i} submitted, {:.1} decoded fps, median {}ms p95 {}ms",
+                decoded as f64 / start.elapsed().as_secs_f64(),
+                timings[timings.len() / 2],
+                timings[timings.len() * 95 / 100]
+            );
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res=encode(&host,mode,rate,test_encoder(),rx,&delay)=>res?,
+            res=render(&client,&p)=>res?,
+            res=timeout(Duration::from_secs(20),check)=>res??,
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "FFmpeg loopback latency benchmark"]
     async fn interactive_latency() -> Result<()> {

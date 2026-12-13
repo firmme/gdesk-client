@@ -22,6 +22,7 @@ impl eframe::App for Test {
             let [w, h] = image.size;
             self.done.store(
                 self.surface.draws() == 1
+                    && self.surface.take_spare().is_some()
                     && image[(w / 2, h / 2)].to_array().iter().all(|x| *x > 245),
                 Ordering::SeqCst,
             );
@@ -38,6 +39,7 @@ impl eframe::App for Test {
                 row[..32].fill(235);
             }
             if self.count == 1 {
+                ctx.request_discard("Exercise a skipped first paint");
                 self.surface.crop.pinch(egui::Vec2::ZERO, 2.);
             }
             data.extend(vec![128; 64 * 32]);

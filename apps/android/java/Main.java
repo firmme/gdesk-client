@@ -134,7 +134,7 @@ public final class Main extends Activity {
     private void buildHome(LinearLayout list) {
         home.setBackgroundColor(PAPER);
         header=row(list);
-        heading=label(header,"可控设备",22,TEXT);
+        heading=label(header,"我的设备",22,TEXT);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
         grow(heading);
         Artwork find=new Artwork(this,Artwork.Icon.SEARCH,TEXT);
@@ -386,13 +386,12 @@ public final class Main extends Activity {
         scroll.scrollTo(0,0);
         boolean mine=tab==2;
         assistance.setVisibility(tab==1?View.VISIBLE:View.GONE);
-        if(tab!=1) verification.setText("");
         info.setVisibility(mine?View.VISIBLE:View.GONE);
         devices.setVisibility(tab==0?View.VISIBLE:View.GONE);
         for(int i=1;i<header.getChildCount();i++) header.getChildAt(i).setVisibility(tab!=0?View.GONE:View.VISIBLE);
         if(tab==0 && search.length()>0) search.setVisibility(View.VISIBLE);
         if(tab!=0) {search.setVisibility(View.GONE); search.setText("");}
-        heading.setText(new String[]{"可控设备","远程协助","我的"}[tab]);
+        heading.setText(new String[]{"我的设备","远程协助","我的"}[tab]);
         nav.removeAllViews();
         for(int i=0;i<3;i++) {
             final int n=i;
@@ -423,7 +422,9 @@ public final class Main extends Activity {
         box.addView(cover,dp(121),-1);
         cover.addView(new Artwork(this,machine,index));
         TextView badge=new TextView(this);
-        badge.setText(online?"在线":"离线");
+        boolean local=key.equals(identity.getText().toString());
+        boolean mobile=d.optBoolean("controllerOnly");
+        badge.setText(local?"本机":online?"在线":"离线");
         badge.setTextSize(10);
         badge.setTextColor(Color.WHITE);
         badge.setBackground(shape(0x990e1724,12));
@@ -445,7 +446,7 @@ public final class Main extends Activity {
         title.setPadding(0,0,0,dp(5));
         LinearLayout detail=row(body);
         detail.addView(new Artwork(this,service || "win".equals(role)?Artwork.Icon.WINDOWS:Artwork.Icon.DEVICES,BLUE),dp(18),dp(18));
-        String platform=service || "win".equals(role)?"Windows":"mac".equals(role)?"macOS":"客户端";
+        String platform=mobile?"移动端":service || "win".equals(role)?"Windows":"mac".equals(role)?"macOS":"客户端";
         String meta=platform+(members.size()>1?(service?" · 服务":" · 前台"):"");
         if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
         TextView caption=label(detail,"  "+meta,11,SUB);
@@ -455,6 +456,18 @@ public final class Main extends Activity {
         more.setPadding(dp(11),0,dp(11),0);
         more.setContentDescription(name+" 更多");
         box.addView(more,dp(46),dp(48));
+        if(local || mobile) {
+            more.setOnClickListener(v->{
+                guidePanel.removeAllViews();
+                detail(local?"本机 · 设备信息":"移动端 · 设备信息",guidePanel);
+                label(guidePanel,name+"  ·  "+(online?"在线":"离线"),17,TEXT);
+                label(guidePanel,"移动端仅可发起连接",14,SUB);
+                label(guidePanel,"设备公钥",14,SUB);
+                label(guidePanel,key,14,TEXT).setTextIsSelectable(true);
+            });
+            box.setOnClickListener(v->more.performClick());
+            return;
+        }
         more.setOnClickListener(v->{
             guidePanel.removeAllViews();
             detail(name,guidePanel);
@@ -521,7 +534,7 @@ public final class Main extends Activity {
         });
     }
     private LinearLayout assistance;
-    private EditText number,verification;
+    private EditText number;
     private TextView match;
 
     private EditText inputField(String title,String hint) {
@@ -542,55 +555,67 @@ public final class Main extends Activity {
         assistance=column();
         list.addView(assistance);
         assistance.setPadding(0,dp(18),0,0);
-        number=inputField("设备号","输入对方的 12 位机器码");
+        label(assistance,"远控伙伴设备",20,TEXT);
+        number=inputField("伙伴的设备 ID","输入对方的 12 位设备 ID");
         number.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS|
                 android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         match=label(assistance,"",13,SUB);
-        verification=inputField("验证码","填写验证码或留空等待对方确认");
-        verification.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        verification.setSaveEnabled(false);
         number.addTextChangedListener(new android.text.TextWatcher() {
             public void beforeTextChanged(CharSequence s,int start,int count,int after) {}
             public void onTextChanged(CharSequence s,int start,int before,int count) {}
             public void afterTextChanged(android.text.Editable s) {
-                verification.setText("");
                 findTarget();
             }
         });
         Button submit=button(assistance,"发起远程协助",()->{
             JSONObject target=findTarget();
             if(target==null) {number.requestFocus();return;}
-            String code=verification.getText().toString().trim();
-            if(!code.isEmpty() && !code.matches("[!-~]{8,64}")) {
-                verification.setError("请输入 8 至 64 位字母、数字或英文符号");return;
-            }
-            verification.setText("");
-            assistCode=code;
-            connect(target.optString("id"),false);
+            String key=target.optString("id");
+            EditText code=new EditText(this);
+            code.setSingleLine();
+            code.setHint("伙伴的验证码");
+            code.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+            code.setSaveEnabled(false);
+            android.app.AlertDialog prompt=new android.app.AlertDialog.Builder(this)
+                .setTitle("连接 "+target.optString("name")).setMessage(target.optString("number"))
+                .setView(code).setNegativeButton("取消",null)
+                .setNeutralButton("请对方接受",(dlg,which)->{assistCode="";connect(key,false);})
+                .setPositiveButton("验证并连接",null).create();
+            dialog=prompt;
+            prompt.show();
+            prompt.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener(v->{
+                String value=code.getText().toString();
+                if(!value.matches("[!-~]{8,64}")){
+                    code.setError("请输入 8 至 64 位字母、数字或英文符号");return;
+                }
+                prompt.dismiss();
+                assistCode=value;
+                connect(key,false);
+            });
         });
         style(submit,BLUE,12);
         submit.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(52));
         lp.topMargin=dp(24);
         submit.setLayoutParams(lp);
-        label(assistance,"请在对方桌面端的「远程协助」中查看机器码和验证码。仅支持同一账号的在线客户端。",13,SUB);
+        label(assistance,"请在对方桌面端的「远程协助」中查看设备 ID 和验证码。仅支持同一账号的在线客户端。",13,SUB);
     }
 
     private JSONObject findTarget() {
         String value=number.getText().toString().trim().replace(" ","").toUpperCase(java.util.Locale.ROOT);
         match.setTextColor(SUB);
         if(!value.matches("[A-F0-9]{12}")) {
-            match.setText(value.isEmpty()?"请输入同账号设备的机器码":"设备号应为 12 位数字或 A–F 字母");
+            match.setText(value.isEmpty()?"请输入同账号电脑的设备 ID":"设备 ID 应为 12 位数字或 A–F 字母");
             return null;
         }
         JSONObject result=null;
         for(int i=0;i<peers.length();i++) {
             JSONObject d=peers.optJSONObject(i);
             if(d==null || d.optBoolean("controllerOnly") || !value.equals(d.optString("number")) || "svc".equals(d.optString("role"))) continue;
-            if(result!=null) {match.setText("设备号不唯一，请核对");return null;}
+            if(result!=null) {match.setText("设备 ID 不唯一，请核对");return null;}
             result=d;
         }
-        if(result==null) {match.setText("未找到同账号客户端，请核对设备号");return null;}
+        if(result==null) {match.setText("未找到同账号客户端，请核对设备 ID");return null;}
         boolean online=result.optBoolean("online");
         match.setTextColor(online?BLUE:SUB);
         match.setText(result.optString("name")+(online?" · 在线":" · 离线"));
@@ -609,7 +634,7 @@ public final class Main extends Activity {
     private boolean available(String key) {
         for(int i=0;i<peers.length();i++){
             JSONObject d=peers.optJSONObject(i);
-            if(d!=null && key.equals(d.optString("id")) && d.optBoolean("online") && !d.optBoolean("controllerOnly")) return true;
+            if(d!=null && !key.equals(identity.getText().toString()) && key.equals(d.optString("id")) && d.optBoolean("online") && !d.optBoolean("controllerOnly")) return true;
         }
         toast(accountReady?"设备已离线或不可用":"正在更新设备列表，请稍后重试");
         return false;
@@ -654,15 +679,24 @@ public final class Main extends Activity {
         devices.removeAllViews();
         if(tab==1) {findTarget();return;}
         if(tab==2 || inDetail) return;
-        if(accountReady && user==0 && peers.length()==0){lightButton(devices,"登录 GDesk · 关联设备",this::openAccount);return;}
+        if(accountReady && user==0 && peers.length()==0){lightButton(devices,"登录 GDesk · 关联设备",this::openAccount);}
         String query=search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
         java.util.Map<String,java.util.List<JSONObject>> groups=new java.util.LinkedHashMap<>();
         for(int i=0;i<peers.length();i++) {
             JSONObject d=peers.optJSONObject(i);
-            if(d==null || d.optBoolean("controllerOnly")) continue;
+            if(d==null || d.optString("id").equals(identity.getText().toString())) continue;
             String machine=d.isNull("machine")?"":d.optString("machine");
             if(machine.isEmpty()) machine=d.optString("id");
             groups.computeIfAbsent(machine,k->new java.util.ArrayList<>()).add(d);
+        }
+        String localId=identity.getText().toString();
+        if(!localId.isEmpty()) {
+            java.util.Map<String,Object> info=new java.util.HashMap<>();
+            info.put("id",localId);
+            info.put("name",android.os.Build.MODEL);
+            info.put("controllerOnly",true);
+            info.put("online",accountReady);
+            groups.put(localId,java.util.Collections.singletonList(new JSONObject(info)));
         }
         int total=0;
         for(int section=0;section<2;section++) {
@@ -679,7 +713,7 @@ public final class Main extends Activity {
                     for(JSONObject d:members) {
                         String id=d.optString("id");
                         pinned|=prefs.getBoolean("pin"+id,false);
-                        matches|=(d.optString("name")+" "+id+" "+machine).toLowerCase(java.util.Locale.ROOT).contains(query);
+                        matches|=(id.equals(localId) && "本机".contains(query)) || (d.optString("name")+" "+id+" "+machine).toLowerCase(java.util.Locale.ROOT).contains(query);
                         int score=(d.optBoolean("online")?4:0)+(preferred.equals(id)?2:0)+("svc".equals(d.optString("role"))?1:0);
                         if(score>best) {best=score;selected=d;}
                     }
@@ -1125,7 +1159,6 @@ public final class Main extends Activity {
         if (dialog!=null) {dialog.dismiss(); dialog=null;}
         listening=false;
         assistCode=null;
-        verification.setText("");
         work.close();
         accountReady=false;
         refreshAccount();
@@ -1249,7 +1282,7 @@ public final class Main extends Activity {
             catch(ActivityNotFoundException e){toast("请安装浏览器");}
             return;
         }
-        if (s.startsWith("id ")) identity.setText(s.substring(3));
+        if (s.startsWith("id ")) {identity.setText(s.substring(3));renderPeers();}
         if (s.startsWith("error ")) fail(id, s.substring(6));
         if (s.equals("revoked")) fail(id, "本机权限已撤销，请联系管理员");
         if (s.startsWith("speed ") && work.active()) {

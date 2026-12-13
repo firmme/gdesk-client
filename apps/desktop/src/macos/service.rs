@@ -82,6 +82,10 @@ fn lan_test() -> std::io::Result<()> {
     Ok(())
 }
 
+pub fn accessibility() -> bool {
+    unsafe { uh_accessibility(false) }
+}
+
 impl Checks {
     pub fn show(&mut self, ctx: &eframe::egui::Context) {
         use eframe::egui;
