@@ -104,10 +104,24 @@ public final class DeviceTest extends Instrumentation {
             long id=(long)get(app,"session");
             String device="{\"id\":\"test1\",\"machine\":\"one\",\"role\":\"win\",\"online\":true,\"number\":\"0123456789AB\",\"name\":\"PC\"}";
             String service="{\"id\":\"test2\",\"machine\":\"one\",\"role\":\"svc\",\"online\":true,\"name\":\"PC\"}";
-            String legacy="{\"id\":\"test3\",\"machine\":null,\"online\":true,\"name\":\"PC\"}";
-            event.invoke(app,id,"peers ["+device+","+service+","+legacy+"]",new byte[0]);
+            String legacy="{\"id\":\"synthetic\",\"machine\":null,\"online\":true,\"name\":\"PC\"}";
+            String mobile="{\"id\":\"phone\",\"controllerOnly\":true,\"online\":true,\"name\":\"Android\"}";
+            event.invoke(app,id,"peers ["+device+","+service+","+legacy+","+mobile+"]",new byte[0]);
             waitForIdleSync();
             if(((ViewGroup)get(app,"devices")).getChildCount()!=3) throw new Exception("machine groups");
+            ViewGroup nav=(ViewGroup)get(app,"nav");
+            tap(nav.getChildAt(2));
+            ViewGroup profile=(ViewGroup)get(app,"info");
+            ViewGroup actions=(ViewGroup)profile.getChildAt(1);
+            for(int i=0;i<4;i++) {
+                tap(actions.getChildAt(i));
+                ViewGroup page=(ViewGroup)get(app,i==0?"accountPanel":i==1?"updatePanel":"guidePanel");
+                if(!page.isShown() || profile.isShown() || nav.isShown()) throw new Exception("profile detail "+i);
+                runOnMainSync(app::onBackPressed);
+                waitForIdleSync();
+                if(!profile.isShown() || !nav.isShown()) throw new Exception("profile back");
+            }
+            tap(nav.getChildAt(0));
             android.widget.EditText number=(android.widget.EditText)get(app,"number");
             android.widget.TextView match=(android.widget.TextView)get(app,"match");
             runOnMainSync(()->number.setText("0123456789ab"));

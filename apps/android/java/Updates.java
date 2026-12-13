@@ -38,14 +38,18 @@ final class Updates {
     Updates(Main app,LinearLayout parent,SharedPreferences prefs,String version) {
         this.app=app;
         this.version=version;
-        CheckBox automatic=new CheckBox(app);
+        Switch automatic=new Switch(app);
+        automatic.setMinHeight(app.dp(52));
+        automatic.setTrackTintList(android.content.res.ColorStateList.valueOf(0xffcadcf2));
+        automatic.setThumbTintList(new android.content.res.ColorStateList(
+            new int[][]{new int[]{android.R.attr.state_checked},new int[]{}},new int[]{Main.BLUE,0xff8999aa}));
         automatic.setText("启动时自动检查更新");
-        automatic.setTextColor(Main.MUTED);
+        automatic.setTextColor(Main.TEXT);
         automatic.setChecked(prefs.getBoolean("autoUpdate",true));
         automatic.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean("autoUpdate",on).apply());
         parent.addView(automatic);
-        app.button(parent,"检查更新",()->check(true));
-        status=app.label(parent,"当前版本 v"+version,13,Main.MUTED);
+        app.lightButton(parent,"检查更新",()->check(true));
+        status=app.label(parent,"",14,Main.SUB);
         if(automatic.isChecked()) check(false);
     }
 

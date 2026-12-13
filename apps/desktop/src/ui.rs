@@ -28,7 +28,7 @@ pub fn show(
         },
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon.clone())
-            .with_decorations(false)
+            .with_decorations(cfg!(target_os = "macos"))
             .with_inner_size([1020., 700.])
             .with_min_inner_size([760., 500.]),
         ..Default::default()
@@ -113,7 +113,7 @@ pub fn show(
 fn machine_groups(peers: &[Device]) -> Vec<Vec<&Device>> {
     let mut groups: Vec<Vec<&Device>> = Vec::new();
     let mut index = HashMap::new();
-    for peer in peers {
+    for peer in peers.iter().filter(|d| !d.controller_only()) {
         let key = peer.machine.as_ref().unwrap_or(&peer.id);
         let i = *index.entry(key).or_insert_with(|| {
             groups.push(Vec::new());
@@ -141,6 +141,9 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
     let groups = machine_groups(&peers);
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0][0].id, "svc");
+    peers[2].name = "Android".into();
+    peers[2].role = None;
+    assert_eq!(machine_groups(&peers).len(), 1);
     peers[1].online = false;
     assert_eq!(machine_groups(&peers)[0][0].id, "svc");
 }

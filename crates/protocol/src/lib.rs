@@ -25,6 +25,33 @@ pub struct Device {
     #[serde(default)]
     pub role: Option<String>,
 }
+impl Device {
+    pub fn controller_only(&self) -> bool {
+        // Older hubs forward Android's fixed Hello name without a role.
+        matches!(self.role.as_deref(), Some("android" | "ios" | "mobile"))
+            || (self.role.is_none() && self.name == "Android")
+    }
+}
+
+#[test]
+fn mobile_is_not_a_host() {
+    let mut d = Device {
+        id: String::new(),
+        name: "Android".into(),
+        online: true,
+        machine: None,
+        role: None,
+    };
+    assert!(d.controller_only());
+    d.role = Some("win".into());
+    assert!(!d.controller_only());
+    d.name = "Phone".into();
+    d.role = Some("android".into());
+    assert!(d.controller_only());
+    d.role = None;
+    assert!(!d.controller_only());
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Kind {
     Assist,

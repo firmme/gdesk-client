@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 export MACOSX_DEPLOYMENT_TARGET=14.0
+signing_identity=489423F80AAFE25506C67570AD2D6087FF1FA930
+if ! security find-identity -v -p codesigning | grep -Fi "$signing_identity" >/dev/null; then
+    echo "GDesk release signing identity not available in this Mac keychain; no ad-hoc release will be built." >&2
+    exit 1
+fi
 if command -v brew >/dev/null && brew --prefix --installed opus >/dev/null 2>&1; then
     export OPUS_LIB_DIR="$(brew --prefix opus)"
 fi
@@ -33,8 +38,8 @@ cat >"$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 plutil -lint "$app/Contents/Info.plist"
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app"
-codesign --verify --strict "$app"
+codesign --force --sign "$signing_identity" "$app"
+codesign --verify --strict --deep "$app"
 echo "已生成 $app"
 arch=$(uname -m)
 case "$arch" in

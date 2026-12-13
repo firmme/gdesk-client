@@ -11,12 +11,10 @@ try {
         !(Select-String -Path apps/android/Cargo.toml -SimpleMatch ('version="'+$version+'"'))) {
         throw "Align desktop, Android Cargo and AndroidManifest versions first"
     }
-    if ($Draft -and !$env:GDESK_KEYSTORE) {throw "Release keystore required for a draft"}
     if ($Draft -and (git status --porcelain)) {throw "Commit and push the release checkout first"}
     & ./deploy/windows/build.ps1
     & ./apps/android/build.ps1 -Sdk $Sdk
     # The Windows build already produces a ZIP containing GDesk.exe.
-    Copy-Item dist/GDesk-Android.apk dist/GDesk-Android-arm64.apk
     $assets=@('dist/GDesk-Windows-x64.zip','dist/GDesk-Android-arm64.apk')
     foreach ($arch in 'arm64','x64') {
         $path="dist/GDesk-macOS-$arch.zip"

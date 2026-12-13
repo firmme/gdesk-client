@@ -24,6 +24,6 @@ GDesk 是一款跨设备远程桌面客户端，支持远程操作、文件传�
 启动默认在后台检查 GitHub 最新稳定版。关闭自动检查后仍可手动检查。Windows 和 macOS 点「更新并重启」后，应用下载并验证官方 ZIP，替换后自动重启；失败保留旧版。Windows 后台服务是独立安装，不静默替换。Android 在应用内下载并验证 APK，再交由系统确认安装；可能需要先允许 GDesk 安装未知应用。覆盖安装要求相同签名和递增的 versionCode。
 
 1. 统一两个 Cargo.toml 与 AndroidManifest.xml 的版本，递增 versionCode，更新 Cargo.lock。提交并推送已测试的客户端源码。
-2. 分别在原生 Apple Silicon 和 Intel Mac 运行 bash deploy/macos/build.sh。正式分发前配置 CODESIGN_IDENTITY、完成签名和公证检查。将两个 GDesk-macOS-*.zip 复制到 Windows 客户端仓库 dist 目录。
-3. 在 Windows 使用 PowerShell 7 执行 ./deploy/release.ps1。默认仅在 dist 生成本机可构建的包及 SHA256SUMS，未配置签名时使用本地 Android 测试密钥。正式版请设置 GDESK_KEYSTORE、GDESK_STORE_PASSWORD、GDESK_KEY_ALIAS、GDESK_KEY_PASSWORD，使用与已发布 APK 一致的私有密钥。勿将密钥或口令提交到仓库。
+2. 分别在原生 Apple Silicon 和 Intel Mac 运行 bash deploy/macos/build.sh。构建脚本要求当前钥匙串包含与已发布 GDesk 相同的固定签名身份，缺失会报错；本地签名不等于 Apple 公证。将两个 GDesk-macOS-*.zip 复制到 Windows 客户端仓库 dist 目录。
+3. 在 Windows 使用 PowerShell 7 执行 ./deploy/release.ps1。默认仅在 dist 生成本机可构建的包及 SHA256SUMS，Android 始终要求正式签名，已配置的 Windows 账户会自动加载本机正式密钥。其他构建环境请设置 GDESK_KEYSTORE、GDESK_STORE_PASSWORD、GDESK_KEY_ALIAS、GDESK_KEY_PASSWORD，使用与已发布 APK 一致的私有密钥。勿将密钥或口令提交到仓库。
 4. 后端上线并通过跨端登录测试后，使用已登录 GitHub CLI 的发布账号运行 ./deploy/release.ps1 -Draft。脚本要求四个包齐全，创建 vX.Y.Z 草稿。核对 tag、签名和校验值后在 GitHub 发布为最新正式版。草稿和预发布版不参与更新。

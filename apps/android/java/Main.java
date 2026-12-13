@@ -124,9 +124,9 @@ public final class Main extends Activity {
         parent.addView(box,lp);
         return box;
     }
-    private static final int PAPER=0xffeef3f7, BLUE=0xff1079ec, TEXT=0xff172332, SUB=0xff596b7c;
+    static final int PAPER=0xffeef3f7, BLUE=0xff1079ec, TEXT=0xff172332, SUB=0xff596b7c;
     private LinearLayout info,header,nav;
-    private TextView heading,filter;
+    private TextView heading,filter,detailTitle;
     private ScrollView scroll;
     private int tab,scope;
     private static final String[] FILTERS={"全部设备","仅在线","仅置顶"};
@@ -176,12 +176,77 @@ public final class Main extends Activity {
         info=column();
         list.addView(info);
         buildProfile();
+        detailPage=column();
+        list.addView(detailPage);
+        detailTitle=new TextView(this);
+        detailTitle.setTextSize(21);
+        detailTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        detailTitle.setTextColor(TEXT);
+        detailTitle.setGravity(Gravity.CENTER_VERTICAL);
+        detailTitle.setOnClickListener(v->showTab(tab));
+        detailPage.addView(detailTitle,new LinearLayout.LayoutParams(-1,dp(62)));
+        accountPanel=lightCard(detailPage);
+        updatePanel=lightCard(detailPage);
+        guidePanel=column();
+        detailPage.addView(guidePanel);
+        refreshAccount();
+        try {
+            String version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;
+            label(updatePanel,"GDesk  v"+version,19,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+            updateControl=new Updates(this,updatePanel,prefs,version);
+        } catch(android.content.pm.PackageManager.NameNotFoundException ignored) {}
         nav=row(home);
         nav.setBackgroundColor(0xfff9fcfe);
-        showTab(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()?2:0);
+        showTab(0);
+        if(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()) openAccount();
     }
 
-    private LinearLayout accountPanel;
+    private LinearLayout accountPanel,updatePanel,guidePanel,detailPage;
+    private boolean inDetail;
+    private LinearLayout lightCard(LinearLayout parent) {
+        LinearLayout panel=card(parent);
+        panel.setBackground(shape(Color.WHITE,20));
+        return panel;
+    }
+    Button lightButton(LinearLayout parent,String text,Runnable action) {
+        Button b=button(parent,text,action);
+        style(b,0xffeaf3ff,13);
+        b.setTextColor(0xff105cbb);
+        b.setPadding(dp(10),0,dp(10),0);
+        boolean inline=parent.getOrientation()==LinearLayout.HORIZONTAL;
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(inline?0:-1,-2,inline?1:0);
+        lp.setMargins(dp(2),dp(5),dp(2),dp(5));
+        b.setLayoutParams(lp);
+        return b;
+    }
+    private void openAccount() {
+        showTab(2);
+        detail("账号与设备",accountPanel);
+    }
+    private void detail(String title,LinearLayout content) {
+        search.setVisibility(View.GONE);
+        getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
+        inDetail=true;
+        scroll.scrollTo(0,0);
+        info.setVisibility(View.GONE);
+        devices.setVisibility(View.GONE);
+        nav.setVisibility(View.GONE);
+        header.setVisibility(View.GONE);
+        detailPage.setVisibility(View.VISIBLE);
+        for(LinearLayout page:new LinearLayout[]{accountPanel,updatePanel,guidePanel})
+            page.setVisibility(page==content?View.VISIBLE:View.GONE);
+        detailTitle.setText("‹   "+title);
+        detailTitle.setContentDescription("返回，"+title);
+    }
+    private void guide(String title,String... sections) {
+        guidePanel.removeAllViews();
+        for(int i=0;i<sections.length;i+=2) {
+            LinearLayout panel=lightCard(guidePanel);
+            label(panel,sections[i],17,BLUE).setTypeface(Typeface.DEFAULT_BOLD);
+            label(panel,sections[i+1],15,TEXT).setLineSpacing(dp(4),1);
+        }
+        detail(title,guidePanel);
+    }
     private boolean accountReady,confirming;
     private long user;
     private JSONArray providers=new JSONArray();
@@ -192,51 +257,59 @@ public final class Main extends Activity {
     }
     private void refreshAccount(){
         accountPanel.removeAllViews();
-        if(!accountReady){label(accountPanel,"正在连接账号服务…",15,MUTED);return;}
-        label(accountPanel,user==0?"登录 GDesk":"账号 #"+user,18,Color.WHITE);
-        if(user==0) label(accountPanel,"使用同一账号登录各台设备。首次登录将创建账号，另一种登录方式可在登录后关联。",14,MUTED);
+        if(!accountReady){label(accountPanel,"正在连接账号服务…",15,SUB);return;}
+        label(accountPanel,user==0?"登录 GDesk":"账号 #"+user,18,TEXT);
+        if(user==0) label(accountPanel,"使用同一账号登录电脑和手机。",14,SUB);
         for(String p:new String[]{"github","microsoft"}){
             String name=p.equals("github")?"GitHub":"Microsoft";
-            if(providers.toString().contains(p)) label(accountPanel,"已关联 "+name,14,GREEN);
-            else button(accountPanel,(user==0?"使用 "+name+" 登录":"关联 "+name),()->command(session,"login "+p));
+            if(providers.toString().contains(p)) label(accountPanel,"已关联 "+name,14,0xff08775f);
+            else lightButton(accountPanel,(user==0?"使用 "+name+" 登录":"关联 "+name),()->command(session,"login "+p));
         }
         if(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()){
-            label(accountPanel,"在浏览器授权后，输入 8 位确认码",14,MUTED);
+            label(accountPanel,"在浏览器授权后，输入 8 位确认码",14,SUB);
             EditText pin=new EditText(this);
             pin.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
-            pin.setTextColor(Color.WHITE);
+            pin.setTextColor(TEXT);
             pin.setHint("确认码");
-            pin.setHintTextColor(MUTED);
-            accountPanel.addView(pin);
+            pin.setHintTextColor(SUB);
+            pin.setSingleLine();
+            pin.setBackground(shape(PAPER,12));
+            pin.setPadding(dp(14),0,dp(14),0);
+            accountPanel.addView(pin,-1,dp(52));
+            lightButton(accountPanel,"粘贴验证码",()->{
+                ClipData data=getSystemService(ClipboardManager.class).getPrimaryClip();
+                CharSequence raw=data==null || data.getItemCount()==0?null:data.getItemAt(0).getText();
+                String code=raw==null?"":raw.toString().trim();
+                if(code.matches("[0-9]{8}")) {pin.setText(code);pin.setSelection(8);}
+                else toast("请先复制 8 位数字确认码");
+            });
             LinearLayout line=row(accountPanel);
-            button(line,"确认",()->{
+            lightButton(line,"确认",()->{
                 String input=pin.getText().toString().trim();
                 if(!input.matches("[0-9]{8}")){toast("请输入 8 位确认码");return;}
                 confirming=true;
                 command(session,"pin "+input);
             });
-            button(line,"取消",()->{prefs.edit().remove("authorizationUntil").apply();refreshAccount();});
+            lightButton(line,"取消",()->{prefs.edit().remove("authorizationUntil").apply();refreshAccount();});
         }
         if(user==0)return;
-        if(peers.length()>0) button(accountPanel,"管理设备",()->{
+        if(peers.length()>0) lightButton(accountPanel,"管理设备",()->{
             String[] names=new String[peers.length()];
             final JSONArray list=peers;
             for(int i=0;i<names.length;i++){
                 JSONObject peer=list.optJSONObject(i);
-                names[i]=peer.optString("name")+("svc".equals(peer.optString("role"))?" · 服务":"")+" · "+peer.optString("id").substring(0,8);
+                names[i]=peer.optString("name")+(peer.optBoolean("controllerOnly")?" · 仅主控":"svc".equals(peer.optString("role"))?" · 服务":"")+" · "+peer.optString("id").substring(0,8);
             }
             new android.app.AlertDialog.Builder(this).setTitle("选择要移除的设备").setItems(names,(d,i)->
                 confirmAction("移除 "+names[i]+" 并断开其会话？",()->command(session,"remove "+list.optJSONObject(i).optString("id")))).show();
         });
         LinearLayout line=row(accountPanel);
-        button(line,"退出登录",()->confirmAction("退出本机并断开会话？",()->command(session,"logout")));
-        button(line,"注销账号",()->confirmAction("重新授权并输入确认码后将永久注销账号，解除所有登录关联并断开全部设备。",()->
+        lightButton(line,"退出登录",()->confirmAction("退出本机并断开会话？",()->command(session,"logout")));
+        lightButton(line,"注销账号",()->confirmAction("重新授权并输入确认码后将永久注销账号，解除所有登录关联并断开全部设备。",()->
             command(session,"delete "+providers.optString(0))));
     }
 
     private void buildProfile() {
-        accountPanel=card(info);
-        refreshAccount();
         LinearLayout hero=card(info);
         android.graphics.drawable.GradientDrawable gradient=new android.graphics.drawable.GradientDrawable(
                 android.graphics.drawable.GradientDrawable.Orientation.TL_BR,new int[]{0xff1156bc,0xff147ecf});
@@ -271,17 +344,17 @@ public final class Main extends Activity {
         LinearLayout actions=card(info);
         actions.setBackground(shape(Color.WHITE,20));
         actions.setPadding(dp(6),dp(4),dp(6),dp(4));
-        profileAction(actions,Symbol.Kind.REFRESH,"重新连接","重新连接服务并更新设备列表",this::restart);
-        profileAction(actions,Symbol.Kind.HELP,"手势指南","移动、拖拽、滚动与缩放",()->dialog=new android.app.AlertDialog.Builder(this)
-            .setTitle("桌面手势").setMessage("滑动鼠标\n单指滑动移动指针，轻点左击，按住后滑动拖拽。\n\n触屏\n轻点定位，单指滑动拖拽，长按右击。\n\n双指上下滚动，捏合缩放，放大后双指平移。")
-            .setPositiveButton("知道了",null).show());
-        profileAction(actions,Symbol.Kind.KEYBOARD,"键盘使用","输入法、快捷键与电脑键盘",()->dialog=new android.app.AlertDialog.Builder(this)
-            .setTitle("远程输入").setMessage("先点选电脑上的输入位置，再打开键盘。\n\n输入法\n用手机输入文字，点击粘贴会覆盖电脑剪贴板。\n\n快捷键\n轻点即可发送完整组合键。\n\n电脑键盘\n先点选 Ctrl、Shift 等修饰键，再点目标键。发送后自动取消选中。")
-            .setPositiveButton("知道了",null).show());
-        try {
-            String version=getPackageManager().getPackageInfo(getPackageName(),0).versionName;
-            updateControl=new Updates(this,card(info),prefs,version);
-        } catch(android.content.pm.PackageManager.NameNotFoundException ignored) {}
+        profileAction(actions,Symbol.Kind.USER,"账号与设备","登录、关联和管理设备",this::openAccount);
+        profileAction(actions,Symbol.Kind.REFRESH,"软件更新","版本与自动检查",()->detail("软件更新",updatePanel));
+        profileAction(actions,Symbol.Kind.HELP,"手势指南","指针、触屏与缩放",()->guide("手势指南",
+            "滑动鼠标","单指滑动移动指针，轻点左击，按住后滑动拖拽。",
+            "触屏","轻点定位，单指滑动拖拽，长按右击。",
+            "滚动与缩放","双指上下滚动，捏合缩放。放大后双指平移。"));
+        profileAction(actions,Symbol.Kind.KEYBOARD,"键盘使用","输入法与快捷键",()->guide("键盘使用",
+            "输入法","点选电脑上的输入位置，再打开手机键盘。粘贴会覆盖电脑剪贴板。",
+            "快捷键","轻点快捷键即可发送完整组合键。",
+            "电脑键盘","先选 Ctrl、Shift 等修饰键，再点目标键。发送后自动取消选中。"));
+        profileAction(actions,Symbol.Kind.ROTATE,"重新连接","刷新设备列表",this::restart);
     }
 
     private void profileAction(LinearLayout parent,Symbol.Kind icon,String title,String hint,Runnable action) {
@@ -299,11 +372,16 @@ public final class Main extends Activity {
         text.setPadding(dp(12),0,dp(4),0);
         line.addView(text,new LinearLayout.LayoutParams(0,-2,1));
         label(text,title,16,TEXT).setPadding(0,0,0,dp(3));
-        label(text,hint,12,SUB).setPadding(0,0,0,0);
+        if(!hint.isEmpty()) label(text,hint,12,SUB).setPadding(0,0,0,0);
         line.addView(new Artwork(this,Artwork.Icon.NEXT,SUB),dp(18),dp(18));
     }
 
     private void showTab(int index) {
+        if(inDetail) getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
+        inDetail=false;
+        detailPage.setVisibility(View.GONE);
+        header.setVisibility(View.VISIBLE);
+        nav.setVisibility(View.VISIBLE);
         tab=index;
         scroll.scrollTo(0,0);
         boolean mine=tab==2;
@@ -312,6 +390,7 @@ public final class Main extends Activity {
         info.setVisibility(mine?View.VISIBLE:View.GONE);
         devices.setVisibility(tab==0?View.VISIBLE:View.GONE);
         for(int i=1;i<header.getChildCount();i++) header.getChildAt(i).setVisibility(tab!=0?View.GONE:View.VISIBLE);
+        if(tab==0 && search.length()>0) search.setVisibility(View.VISIBLE);
         if(tab!=0) {search.setVisibility(View.GONE); search.setText("");}
         heading.setText(new String[]{"可控设备","远程协助","我的"}[tab]);
         nav.removeAllViews();
@@ -367,7 +446,8 @@ public final class Main extends Activity {
         LinearLayout detail=row(body);
         detail.addView(new Artwork(this,service || "win".equals(role)?Artwork.Icon.WINDOWS:Artwork.Icon.DEVICES,BLUE),dp(18),dp(18));
         String platform=service || "win".equals(role)?"Windows":"mac".equals(role)?"macOS":"客户端";
-        String meta=speeds.getOrDefault(key,platform+(members.size()>1?(service?" · 服务":" · 前台"):""));
+        String meta=platform+(members.size()>1?(service?" · 服务":" · 前台"):"");
+        if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
         TextView caption=label(detail,"  "+meta,11,SUB);
         caption.setSingleLine();
         caption.setPadding(0,0,0,0);
@@ -376,48 +456,63 @@ public final class Main extends Activity {
         more.setContentDescription(name+" 更多");
         box.addView(more,dp(46),dp(48));
         more.setOnClickListener(v->{
-            java.util.ArrayList<String> names=new java.util.ArrayList<>();
-            if (online) {
-                java.util.Collections.addAll(names,"连接桌面","仅观看","文件管理","终端","上传测速 · 4 MiB");
-                if (!service) names.add("发起远程协助");
-            }
-            if(members.size()>1) names.add("切换连接端");
-            java.util.Collections.addAll(names,"连接线路",pinned?"取消置顶":"置顶设备","复制完整公钥","恢复连接默认值");
-            choose(name,names.toArray(new String[0]),n->{
-                switch(names.get(n)) {
-                    case "连接桌面": connect(key,false); break;
-                    case "仅观看": connect(key,true); break;
-                    case "文件管理": openTool(key,"Files",name); break;
-                    case "终端": openTool(key,"Terminal",name); break;
-                    case "上传测速 · 4 MiB": openTool(key,"Benchmark",name); break;
-                    case "发起远程协助": showTab(1); number.setText(d.optString("number")); break;
-                    case "切换连接端":
-                        String[] choices=new String[members.size()];
-                        for(int i=0;i<choices.length;i++) {
-                            JSONObject item=members.get(i);
-                            choices[i]=("svc".equals(item.optString("role"))?"后台服务":"前台客户端")+
-                                (item.optBoolean("online")?" · 在线":" · 离线")+" · "+item.optString("id").substring(0,8);
-                        }
-                        choose("选择连接端",choices,i->{
-                            JSONObject item=members.get(i);
-                            if(!item.optBoolean("online")) {toast("该连接端离线");return;}
-                            prefs.edit().putString("endpoint"+machine,item.optString("id")).apply();
-                            renderPeers();
+            guidePanel.removeAllViews();
+            detail(name,guidePanel);
+            label(guidePanel,platform+"  ·  "+(service?"后台服务":"前台客户端")+"  ·  "+(online?"在线":"离线"),14,SUB);
+            if(online) {
+                LinearLayout tools=menuCard();
+                profileAction(tools,Symbol.Kind.DESKTOP,"连接桌面","",()->connect(key,false));
+                profileAction(tools,Symbol.Kind.EYE,"仅观看","",()->connect(key,true));
+                profileAction(tools,Symbol.Kind.FOLDER,"文件管理","",()->openTool(key,"Files",name));
+                profileAction(tools,Symbol.Kind.TERMINAL,"终端","",()->openTool(key,"Terminal",name));
+                profileAction(tools,Symbol.Kind.SPEED,"上传测速",lastSpeed(key),()->openTool(key,"Benchmark",name));
+                for(JSONObject item:members) {
+                    if(item.optBoolean("online") && item.has("number")) {
+                        profileAction(tools,Symbol.Kind.HELP,"发起远程协助","",()->{
+                            showTab(1);
+                            number.setText(item.optString("number"));
                         });
                         break;
-                    case "连接线路": choose("连接线路",ROUTES,i->{
-                        prefs.edit().putInt("route"+key,i).apply(); renderPeers();
-                    }); break;
-                    case "复制完整公钥": copy(key); toast("已复制设备公钥"); break;
-                    case "恢复连接默认值":
-                        prefs.edit().remove("quality"+key).remove("direct"+key).remove("color"+key).remove("route"+key).apply();
-                        renderPeers(); break;
-                    default:
-                        SharedPreferences.Editor edit=prefs.edit();
-                        for(JSONObject item:members) edit.remove("pin"+item.optString("id"));
-                        edit.putBoolean("pin"+machine,!pinned).apply();
-                        renderPeers();
+                    }
                 }
+            } else if(prefs.contains("speed"+key)) {
+                label(guidePanel,lastSpeed(key),15,TEXT);
+            }
+            LinearLayout options=menuCard();
+            if(members.size()>1) {
+                for(JSONObject item:members) {
+                    String id=item.optString("id");
+                    if(id.equals(key) || !item.optBoolean("online")) continue;
+                    profileAction(options,Symbol.Kind.ROTATE,"切换到"+("svc".equals(item.optString("role"))?"后台服务":"前台客户端"),id.substring(0,Math.min(id.length(),8)),()->{
+                        prefs.edit().putString("endpoint"+machine,id).apply();
+                        showTab(0);
+                    });
+                }
+            }
+            profileAction(options,Symbol.Kind.SETTINGS,"连接线路",ROUTES[prefs.getInt("route"+key,0)],()->{
+                guidePanel.removeAllViews();
+                detail("连接线路",guidePanel);
+                LinearLayout routes=menuCard();
+                for(int i=0;i<ROUTES.length;i++){
+                    final int routeIndex=i;
+                    profileAction(routes,Symbol.Kind.SETTINGS,ROUTES[i],i==prefs.getInt("route"+key,0)?"当前线路":"",()->{
+                        prefs.edit().putInt("route"+key,routeIndex).apply();
+                        showTab(0);
+                        toast("已选择"+ROUTES[routeIndex]);
+                    });
+                }
+            });
+            profileAction(options,Symbol.Kind.PIN,pinned?"取消置顶":"置顶设备","",()->{
+                SharedPreferences.Editor edit=prefs.edit();
+                for(JSONObject item:members) edit.remove("pin"+item.optString("id"));
+                edit.putBoolean("pin"+machine,!pinned).apply();
+                showTab(0);
+            });
+            profileAction(options,Symbol.Kind.CLIP,"复制公钥",key.substring(0,Math.min(key.length(),8))+"…",()->{copy(key);toast("已复制设备公钥");});
+            profileAction(options,Symbol.Kind.REFRESH,"恢复连接默认值","画质、色彩、触控与线路",()->{
+                prefs.edit().remove("quality"+key).remove("direct"+key).remove("color"+key).remove("route"+key).apply();
+                showTab(0);
+                toast("已恢复默认值");
             });
         });
         box.setOnClickListener(v->{
@@ -491,7 +586,7 @@ public final class Main extends Activity {
         JSONObject result=null;
         for(int i=0;i<peers.length();i++) {
             JSONObject d=peers.optJSONObject(i);
-            if(d==null || !value.equals(d.optString("number")) || "svc".equals(d.optString("role"))) continue;
+            if(d==null || d.optBoolean("controllerOnly") || !value.equals(d.optString("number")) || "svc".equals(d.optString("role"))) continue;
             if(result!=null) {match.setText("设备号不唯一，请核对");return null;}
             result=d;
         }
@@ -503,11 +598,44 @@ public final class Main extends Activity {
     }
     private String assistCode;
     private Workbench work;
-    private final java.util.Map<String,String> speeds=new java.util.HashMap<>();
+    private LinearLayout menuCard() {
+        LinearLayout box=lightCard(guidePanel);
+        box.setPadding(dp(4),dp(4),dp(4),dp(4));
+        return box;
+    }
+    private String lastSpeed(String key) {
+        return prefs.contains("speed"+key)?"上次 "+prefs.getString("speed"+key,""):"4 MiB";
+    }
+    private boolean available(String key) {
+        for(int i=0;i<peers.length();i++){
+            JSONObject d=peers.optJSONObject(i);
+            if(d!=null && key.equals(d.optString("id")) && d.optBoolean("online") && !d.optBoolean("controllerOnly")) return true;
+        }
+        toast(accountReady?"设备已离线或不可用":"正在更新设备列表，请稍后重试");
+        return false;
+    }
+    private String toolName;
+    private void speedResult(String key,String name,String result) {
+        prefs.edit().putString("speed"+key,result).apply();
+        restart();
+        guidePanel.removeAllViews();
+        detail("测速完成",guidePanel);
+        LinearLayout card=lightCard(guidePanel);
+        label(card,name,19,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+        label(card,"上传速度  ·  4 MiB",14,SUB);
+        String[] fields=result.split("·",2);
+        label(card,fields[0].trim(),30,BLUE).setTypeface(Typeface.DEFAULT_BOLD);
+        if(fields.length==2) label(card,"往返延迟  "+fields[1].trim(),16,TEXT);
+        lightButton(card,"重新测速",()->openTool(key,"Benchmark",name));
+        lightButton(card,"返回设备列表",()->showTab(0));
+    }
     private void openTool(String key,String kind,String name) {
+        if(!available(key)) return;
+        toolName=name;
+        showTab(0);
         peer=key;
-        showHome(false);
         work.open(kind,name);
+        showHome(false);
         startRequest(kind,"{}");
     }
     private void startRequest(String kind,String options) {
@@ -525,13 +653,13 @@ public final class Main extends Activity {
     private void renderPeers() {
         devices.removeAllViews();
         if(tab==1) {findTarget();return;}
-        if(tab==2) return;
-        if(accountReady && user==0 && peers.length()==0){primary(button(devices,"登录 GDesk · 关联设备",()->showTab(2)));return;}
+        if(tab==2 || inDetail) return;
+        if(accountReady && user==0 && peers.length()==0){lightButton(devices,"登录 GDesk · 关联设备",this::openAccount);return;}
         String query=search.getText().toString().trim().toLowerCase(java.util.Locale.ROOT);
         java.util.Map<String,java.util.List<JSONObject>> groups=new java.util.LinkedHashMap<>();
         for(int i=0;i<peers.length();i++) {
             JSONObject d=peers.optJSONObject(i);
-            if(d==null) continue;
+            if(d==null || d.optBoolean("controllerOnly")) continue;
             String machine=d.isNull("machine")?"":d.optString("machine");
             if(machine.isEmpty()) machine=d.optString("id");
             groups.computeIfAbsent(machine,k->new java.util.ArrayList<>()).add(d);
@@ -567,8 +695,8 @@ public final class Main extends Activity {
             }
         }
         if (total==0 && status.getVisibility()==View.GONE) {
-            label(devices,peers.length()==0?"还没有同账号设备":"没有匹配的设备",17,TEXT);
-            label(devices,peers.length()==0?"请在目标电脑登录同一个 GDesk 账号。":"请检查设备状态、筛选条件或搜索内容。",14,SUB);
+            label(devices,groups.isEmpty()?"还没有可控电脑":"没有匹配的设备",17,TEXT);
+            label(devices,groups.isEmpty()?"请在电脑登录同一账号。移动端仅可发起连接。":"请检查设备状态、筛选条件或搜索内容。",14,SUB);
         }
     }
 
@@ -578,6 +706,8 @@ public final class Main extends Activity {
     }
 
     private void connect(String key, boolean only) {
+        if(!available(key)) {assistCode=null;return;}
+        if(inDetail) showTab(0);
         getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
         peer = key;
         route = delay = issue = "";
@@ -973,6 +1103,7 @@ public final class Main extends Activity {
         if (panel.isShown()) {panel.setVisibility(View.GONE); return;}
         if (work.active() && work.up()) return;
         if (peer != null) restart();
+        else if(inDetail) showTab(tab);
         else if(tab!=0) showTab(0);
         else super.onBackPressed();
     }
@@ -1122,8 +1253,7 @@ public final class Main extends Activity {
         if (s.startsWith("error ")) fail(id, s.substring(6));
         if (s.equals("revoked")) fail(id, "本机权限已撤销，请联系管理员");
         if (s.startsWith("speed ") && work.active()) {
-            speeds.put(peer,s.substring(6));
-            restart();
+            speedResult(peer,toolName,s.substring(6));
             return;
         }
         if (work.active() && work.update(s)) return;

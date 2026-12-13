@@ -5,7 +5,7 @@ import android.graphics.drawable.Drawable;
 
 // 24-unit monochrome icons for the session controls.
 final class Symbol extends Drawable {
-    enum Kind { SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP }
+    enum Kind { USER, FOLDER, TERMINAL, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP }
     private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Kind kind;
     Symbol(Kind kind,int size) {
@@ -26,6 +26,26 @@ final class Symbol extends Drawable {
         c.translate(getBounds().left,getBounds().top);
         c.scale(getBounds().width()/24f,getBounds().height()/24f);
         switch(kind) {
+            case USER:
+                c.drawCircle(12,7,4,p);
+                c.drawArc(4,14,20,28,180,180,false,p);
+                break;
+            case FOLDER:
+                c.drawRoundRect(2,7,22,20,2,2,p);
+                line(c,3,7,3,4,3,4,10,4,10,4,13,7);
+                break;
+            case TERMINAL:
+                c.drawRoundRect(2,4,22,20,3,3,p);
+                line(c,6,9,9,12,9,12,6,15,12,15,17,15);
+                break;
+            case SPEED:
+                c.drawArc(2,3,22,23,140,260,false,p);
+                line(c,12,13,17,8,6,20,18,20);
+                c.drawCircle(12,13,1,p);
+                break;
+            case PIN:
+                line(c,7,3,17,3,9,3,8,11,15,3,16,11,8,11,5,15,16,11,19,15,5,15,19,15,12,15,12,22);
+                break;
             case SETTINGS:
                 for(int y:new int[]{7,17}) {
                     c.drawRoundRect(2,y-3,22,y+3,3,3,p);

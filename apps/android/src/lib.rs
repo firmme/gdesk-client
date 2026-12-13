@@ -181,7 +181,8 @@ async fn coordinate(
                     Msg::Peers(p)=>{
                         let mut devices = serde_json::to_value(&p)?;
                         for (i, d) in p.iter().enumerate() {
-                            if d.role.as_deref() != Some("svc") {
+                            devices[i]["controllerOnly"] = json!(d.controller_only());
+                            if !d.controller_only() && d.role.as_deref() != Some("svc") {
                                 // Same 12-digit assistance number as desktop assist::machine.
                                 devices[i]["number"] = json!(blake3::hash(d.id.as_bytes()).to_hex()[..12].to_ascii_uppercase());
                             }

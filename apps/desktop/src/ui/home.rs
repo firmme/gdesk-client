@@ -50,6 +50,9 @@ fn online(d: &Device) -> &'static str {
     if d.online { "在线" } else { "离线" }
 }
 fn role(d: &Device) -> &'static str {
+    if d.controller_only() {
+        return "移动端 · 仅主控";
+    }
     match d.role.as_deref() {
         Some("svc") => "后台服务",
         _ => "前台客户端",
@@ -145,17 +148,214 @@ fn cover(ui: &mut egui::Ui, d: &Device) {
         Color32::WHITE,
     );
 }
+#[derive(Clone, Copy)]
+enum Icon {
+    User,
+    Update,
+    Settings,
+    Lock,
+    Monitor,
+    Terminal,
+    Folder,
+    Route,
+    Speed,
+    Paste,
+}
+
+fn icon(ui: &egui::Ui, center: egui::Pos2, kind: Icon, color: Color32) {
+    let p = ui.painter();
+    let at = |x, y| center + vec2(x, y);
+    let stroke = Stroke::new(1.7_f32, color);
+    let line = |x, y, u, v| {
+        p.line_segment([at(x, y), at(u, v)], stroke);
+    };
+    let rect = |x, y, w, h| {
+        p.rect_stroke(
+            egui::Rect::from_min_size(at(x, y), vec2(w, h)),
+            2.,
+            stroke,
+            egui::StrokeKind::Middle,
+        );
+    };
+    match kind {
+        Icon::User => {
+            p.circle_stroke(at(0., -4.), 3.5, stroke);
+            p.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+                [at(-7., 8.), at(0., -4.), at(7., 8.)],
+                false,
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+        }
+        Icon::Update => {
+            line(0., -8., 0., 3.);
+            line(-4., -1., 0., 3.);
+            line(4., -1., 0., 3.);
+            line(-7., 4., -7., 7.);
+            line(7., 4., 7., 7.);
+            line(-7., 7., 7., 7.);
+        }
+        Icon::Settings => {
+            for (x, y) in [(-3., -4.), (3., 4.)] {
+                line(-8., y, x - 2.5, y);
+                line(x + 2.5, y, 8., y);
+                p.circle_stroke(at(x, y), 2.5, stroke);
+            }
+        }
+        Icon::Lock => {
+            rect(-7., -1., 14., 10.);
+            line(0., 3., 0., 5.);
+            p.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+                [at(-4., -1.), at(0., -15.), at(4., -1.)],
+                false,
+                Color32::TRANSPARENT,
+                stroke,
+            ));
+        }
+        Icon::Monitor => {
+            rect(-8., -7., 16., 11.);
+            line(0., 4., 0., 8.);
+            line(-5., 8., 5., 8.);
+        }
+        Icon::Terminal => {
+            line(-7., -5., -2., 0.);
+            line(-2., 0., -7., 5.);
+            line(0., 5., 7., 5.);
+        }
+        Icon::Folder => {
+            rect(-8., -4., 16., 11.);
+            line(-7., -4., -7., -7.);
+            line(-7., -7., -2., -7.);
+            line(-2., -7., 1., -4.);
+        }
+        Icon::Route => {
+            rect(-8., -7., 6., 6.);
+            rect(2., 1., 6., 6.);
+            line(-5., -1., -5., 4.);
+            line(-5., 4., 2., 4.);
+        }
+        Icon::Speed => {
+            p.circle_stroke(center, 8., stroke);
+            line(0., 1., 4., -4.);
+            p.circle_filled(at(0., 1.), 1.7, color);
+        }
+        Icon::Paste => {
+            rect(-6., -6., 12., 14.);
+            rect(-3., -8., 6., 4.);
+            line(-3., 0., 3., 0.);
+            line(-3., 4., 1., 4.);
+        }
+    }
+}
+
+fn action(ui: &mut egui::Ui, symbol: Icon, title: &str, enabled: bool, primary: bool) -> bool {
+    let width = title.chars().count() as f32 * 16. + 48.;
+    let mut button = egui::Button::new(RichText::new(format!("      {title}")).color(if primary {
+        Color32::WHITE
+    } else {
+        INK
+    }))
+    .min_size(vec2(width, 38.));
+    if primary {
+        button = button.fill(BLUE);
+    }
+    let response = ui.add_enabled(enabled, button);
+    icon(
+        ui,
+        response.rect.left_center() + vec2(17., 0.),
+        symbol,
+        if !enabled {
+            Color32::GRAY
+        } else if primary {
+            Color32::WHITE
+        } else {
+            BLUE
+        },
+    );
+    response.clicked()
+}
+
+fn card(ui: &mut egui::Ui, symbol: Icon, title: &str, draw: impl FnOnce(&mut egui::Ui)) {
+    Frame::new()
+        .fill(Color32::WHITE)
+        .stroke(Stroke::new(1_f32, Color32::from_rgb(222, 231, 242)))
+        .corner_radius(14.)
+        .inner_margin(16.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 9.;
+            ui.spacing_mut().button_padding = vec2(10., 6.);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(34., 34.), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(r, 10., Color32::from_rgb(231, 242, 255));
+                icon(ui, r.center(), symbol, BLUE);
+                ui.label(RichText::new(title).size(18.).strong().color(INK));
+            });
+            draw(ui);
+        });
+    ui.add_space(9.);
+}
+
+fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
+    let (r, mut response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), 32.), egui::Sense::click());
+    if response.clicked() {
+        *value = !*value;
+        response.mark_changed();
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, title)
+    });
+    let p = ui.painter();
+    if response.hovered() || response.has_focus() {
+        p.rect_filled(r, 6., Color32::from_rgb(243, 248, 254));
+    }
+    p.text(
+        r.left_center(),
+        egui::Align2::LEFT_CENTER,
+        title,
+        egui::FontId::proportional(15.),
+        INK,
+    );
+    let center = r.right_center() - vec2(21., 0.);
+    let track = egui::Rect::from_center_size(center, vec2(40., 22.));
+    p.rect_filled(
+        track,
+        11.,
+        if *value {
+            BLUE
+        } else {
+            Color32::from_rgb(167, 181, 198)
+        },
+    );
+    let t = ui.ctx().animate_bool(response.id, *value);
+    p.circle_filled(center + vec2(18. * t - 9., 0.), 8., Color32::WHITE);
+    response.changed()
+}
+
+#[test]
+fn pin_requires_eight_ascii_digits() {
+    assert!(valid_pin("00001234"));
+    for invalid in ["1234", "123456789", "abcd1234", "１２３４"] {
+        assert!(!valid_pin(invalid));
+    }
+}
+
+fn valid_pin(input: &str) -> bool {
+    input.len() == 8 && input.bytes().all(|b| b.is_ascii_digit())
+}
+
 impl App {
     fn access_settings(&mut self, ui: &mut egui::Ui) {
         let mut m = self.state.lock().unwrap();
         let mut enabled = m.assist.enabled();
         let guard = admin::DESKTOP.try_lock().ok();
         if ui
-            .add_enabled(
-                guard.is_some(),
-                egui::Checkbox::new(&mut enabled, "允许本机接收远程协助"),
-            )
-            .changed()
+            .add_enabled_ui(guard.is_some(), |ui| {
+                toggle(ui, &mut enabled, "允许本机接收远程协助")
+            })
+            .inner
         {
             self.home.feedback = match m.assist.configure(enabled, None) {
                 Ok(()) => String::new(),
@@ -165,7 +365,7 @@ impl App {
         if guard.is_none() {
             ui.weak("请先结束当前接入请求或控制会话，再修改授权。");
         }
-        ui.weak("仅限同账号前台客户端。关闭此项不改变常规桌面、无人值守和后台服务权限。");
+        ui.weak("仅限同账号前台客户端。关闭后不影响桌面、无人值守和后台服务。");
         if m.assist.enabled() {
             ui.add_enabled_ui(guard.is_some(), |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -200,7 +400,7 @@ impl App {
     }
     fn account(&mut self, ui: &mut egui::Ui) {
         let mut m = self.state.lock().unwrap();
-        ui.heading("GDesk 账号");
+
         if !m.online || !m.account_ready {
             ui.weak("正在连接账号服务…");
             return;
@@ -216,8 +416,7 @@ impl App {
                     .join("、")
             ));
         } else {
-            ui.label("登录后，这台设备将加入你的账号。其他设备使用同一账号登录即可互相访问。");
-            ui.weak("首次登录会创建账号。要使用另一种登录方式，请先在设置中关联。");
+            ui.weak("同一账号下的电脑可互相访问。首次登录将创建账号。");
         }
         ui.horizontal_wrapped(|ui| {
             for (p, title) in [("github", "GitHub"), ("microsoft", "Microsoft")] {
@@ -238,7 +437,7 @@ impl App {
             }
         });
         if m.awaiting_pin {
-            ui.label("在系统浏览器完成授权，然后输入 8 位确认码（10 分钟内有效）。");
+            ui.label("浏览器授权后输入 8 位确认码 · 10 分钟有效");
             ui.horizontal_wrapped(|ui| {
                 let field = ui.add(
                     egui::TextEdit::singleline(&mut self.home.pin)
@@ -246,10 +445,31 @@ impl App {
                         .char_limit(8)
                         .desired_width(112.),
                 );
-                if ui.button("确认").clicked()
+                let mut paste = false;
+                field.context_menu(|ui| {
+                    if ui.button("粘贴").clicked() {
+                        paste = true;
+                        ui.close();
+                    }
+                    if ui.button("清空").clicked() {
+                        self.home.pin.clear();
+                        ui.close();
+                    }
+                });
+                if self::action(ui, Icon::Paste, "粘贴验证码", true, false) || paste {
+                    match clipboard::legacy_read() {
+                        Ok(text) if valid_pin(text.trim()) => {
+                            self.home.pin = text.trim().to_owned();
+                            m.auth_error.clear();
+                            field.request_focus();
+                        }
+                        _ => m.auth_error = "请先复制 8 位数字确认码".into(),
+                    }
+                }
+                if ui.add(primary("确认")).clicked()
                     || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
-                    if self.home.pin.len() == 8 {
+                    if valid_pin(&self.home.pin) {
                         action = Some(Msg::ConfirmAccount(std::mem::take(&mut self.home.pin)));
                     } else {
                         m.auth_error = "请输入 8 位确认码".into();
@@ -309,39 +529,65 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        self.account(ui);
-        ui.separator();
-        ui.heading(format!("软件更新 · v{}", updates::CURRENT));
+        ui.label(RichText::new("设置").size(25.).strong().color(INK));
+        ui.add_space(10.);
+        card(ui, Icon::User, "GDesk 账号", |ui| self.account(ui));
+        if !admin::elevated() {
+            card(ui, Icon::Settings, "默认连接", |ui| {
+                self.connection_settings(ui)
+            });
+            card(ui, Icon::Lock, "远程协助", |ui| {
+                self.access_settings(ui)
+            });
+        }
+        card(
+            ui,
+            Icon::Update,
+            &format!("软件更新   v{}", updates::CURRENT),
+            |ui| self.update_settings(ui),
+        );
+    }
+    fn update_settings(&mut self, ui: &mut egui::Ui) {
         let mut m = self.state.lock().unwrap();
         let mut enabled = !m.updates.disabled;
-        if ui.checkbox(&mut enabled, "启动时自动检查更新").changed() {
+        if toggle(ui, &mut enabled, "启动时自动检查更新") {
             match preferences::save("disable-updates.json", &!enabled) {
                 Ok(()) => m.updates.disabled = !enabled,
                 Err(e) => m.failure = Some(format!("更新设置保存失败 · {e}")),
             }
         }
         let idle = !m.updates.checking && !m.updates.installing && !m.updates.restart;
-        let check = ui.add_enabled(idle, egui::Button::new("检查更新")).clicked();
+        let check = ui
+            .add_enabled(idle, egui::Button::new("检查更新"))
+            .clicked();
         let install = m.updates.available.is_some()
-            && ui.add_enabled(idle, egui::Button::new("更新并重启")).clicked();
-        ui.weak(&m.updates.status);
+            && ui
+                .add_enabled(idle, egui::Button::new("更新并重启"))
+                .clicked();
+        if m.updates.checking || m.updates.installing {
+            ui.spinner();
+        }
+        if !m.updates.status.is_empty() {
+            ui.weak(&m.updates.status);
+        }
         drop(m);
-        if check { updates::check(&self.state); }
-        if install { updates::start(&self.state); }
-        ui.separator();
-        if admin::elevated() { return; }
-        ui.heading("连接设置");
-        ui.weak("新连接使用以下默认值。远程桌面中调整的参数会单独记在该设备上。");
-        ui.add_space(8.);
+        if check {
+            updates::check(&self.state);
+        }
+        if install {
+            updates::start(&self.state);
+        }
+    }
+    fn connection_settings(&mut self, ui: &mut egui::Ui) {
         let mut m = self.state.lock().unwrap();
         let mut p = m.preferences.defaults;
-        ui.checkbox(&mut p.watch, "默认以观看模式打开");
-        ui.checkbox(&mut p.sound, "接收远程声音");
-        ui.checkbox(&mut p.stats, "显示帧率、延迟与码率");
-        ui.checkbox(&mut p.zoom, "触控板捏合缩放远端内容");
+        toggle(ui, &mut p.watch, "仅观看");
+        toggle(ui, &mut p.sound, "接收远程声音");
+        toggle(ui, &mut p.stats, "显示帧率、延迟与码率");
+        toggle(ui, &mut p.zoom, "触控板捏合缩放");
         ui.separator();
         let mut auto = p.mode.is_none();
-        if ui.checkbox(&mut auto, "按连接方式自动选择画质").changed() {
+        if toggle(ui, &mut auto, "自动选择画质") {
             p.mode = (!auto).then(video::Settings::default);
         }
         if let Some(mode) = &mut p.mode {
@@ -372,14 +618,12 @@ impl App {
             m.preferences.defaults = p;
             m.save_preferences();
         }
-        ui.weak(format!(
-            "已保存 {} 个设备配置，可在设备详情中恢复默认。",
-            m.preferences.devices.len()
-        ));
-        drop(m);
-        ui.separator();
-        ui.heading("远程协助");
-        self.access_settings(ui);
+        if !m.preferences.devices.is_empty() {
+            ui.weak(format!(
+                "{} 台设备使用独立配置",
+                m.preferences.devices.len()
+            ));
+        }
     }
     fn assistance(&mut self, ui: &mut egui::Ui, peers: &[Device], online: bool) {
         ui.heading("远程协助");
@@ -398,7 +642,10 @@ impl App {
         );
         let input = self.home.machine_input.trim().to_ascii_uppercase();
         let mut matches = peers.iter().filter(|d| {
-            assist::machine(&d.id) == input && d.role.as_deref() != Some("svc") && d.id != self.id
+            !d.controller_only()
+                && assist::machine(&d.id) == input
+                && d.role.as_deref() != Some("svc")
+                && d.id != self.id
         });
         let target = matches.next().filter(|_| matches.next().is_none());
         if let Some(d) = target {
@@ -460,6 +707,10 @@ impl App {
     }
     pub(super) fn connect(&self, peer: &str, kind: Kind, replace: Vec<String>) {
         let mut m = self.state.lock().unwrap();
+        if m.peers.iter().any(|d| d.id == peer && d.controller_only()) {
+            m.failure = Some("移动端仅可发起连接".into());
+            return;
+        }
         let msg = if kind == Kind::Desktop {
             Msg::Connect {
                 peer: peer.into(),
@@ -513,7 +764,9 @@ impl App {
             }
             m.account_ready && m.user.is_none()
         };
-        if install_update { updates::start(&self.state); }
+        if install_update {
+            updates::start(&self.state);
+        }
         let (controller, switch, failure, pending) = {
             let mut m = self.state.lock().unwrap();
             let count = m.pending.len();
@@ -564,7 +817,7 @@ impl App {
             }
         }
         egui::TopBottomPanel::top("local")
-            .frame(Frame::new().fill(Color32::WHITE).inner_margin(14.))
+            .frame(Frame::new().fill(Color32::WHITE).inner_margin(10.))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.image((self.app_icon.id(), vec2(30., 30.)));
@@ -594,14 +847,49 @@ impl App {
                                 !ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
                             ))
                         };
-                        if ui.button("×").on_hover_text("关闭").clicked() {
-                            ctx.send_viewport_cmd(Cmd::Close);
-                        }
-                        if ui.button("□").on_hover_text("最大化 / 还原").clicked() {
-                            maximize();
-                        }
-                        if ui.button("−").on_hover_text("最小化").clicked() {
-                            ctx.send_viewport_cmd(Cmd::Minimized(true));
+                        if !cfg!(target_os = "macos") {
+                            for (i, title) in ["关闭", "最大化 / 还原", "最小化"].iter().enumerate()
+                            {
+                                let (r, response) =
+                                    ui.allocate_exact_size(vec2(46., 36.), egui::Sense::click());
+                                let hot = response.hovered();
+                                if hot {
+                                    ui.painter().rect_filled(
+                                        r,
+                                        5.,
+                                        if i == 0 {
+                                            Color32::from_rgb(207, 49, 59)
+                                        } else {
+                                            Color32::from_gray(235)
+                                        },
+                                    );
+                                }
+                                let stroke = Stroke::new(
+                                    1.6_f32,
+                                    if hot && i == 0 { Color32::WHITE } else { INK },
+                                );
+                                let b = egui::Rect::from_center_size(r.center(), vec2(13., 13.));
+                                let p = ui.painter();
+                                match i {
+                                    0 => {
+                                        p.line_segment([b.left_top(), b.right_bottom()], stroke);
+                                        p.line_segment([b.left_bottom(), b.right_top()], stroke);
+                                    }
+                                    1 => {
+                                        p.rect_stroke(b, 1., stroke, egui::StrokeKind::Middle);
+                                    }
+                                    _ => {
+                                        p.line_segment([b.left_center(), b.right_center()], stroke);
+                                    }
+                                }
+                                if response.on_hover_text(*title).clicked() {
+                                    match i {
+                                        0 => ctx.send_viewport_cmd(Cmd::Close),
+                                        1 => maximize(),
+                                        _ => ctx.send_viewport_cmd(Cmd::Minimized(true)),
+                                    }
+                                }
+                            }
                         }
                         if ui.button("诊断").clicked() {
                             self.home.diagnostics = true;
@@ -700,7 +988,7 @@ impl App {
                 g[0].name.to_lowercase(),
             )
         });
-        if self.home.selected.is_empty()
+        if !groups.iter().any(|g| key(g[0]) == self.home.selected)
             && let Some(group) = groups.first()
         {
             self.home.selected = key(group[0]).to_owned();
@@ -739,7 +1027,11 @@ impl App {
                             .show(ui, |ui| {
                                 if groups.is_empty() {
                                     ui.weak(if query.is_empty() {
-                                        "请在其他设备登录同一账号。"
+                                        if peers.iter().any(Device::controller_only) {
+                                            "移动端仅可发起连接，可在账号中管理。"
+                                        } else {
+                                            "请在其他电脑登录同一账号。"
+                                        }
                                     } else {
                                         "没有匹配的设备"
                                     });
@@ -835,22 +1127,36 @@ impl App {
                             });
                     });
                     ui.separator();
-                    for (page, title) in [(Page::Assist, "远程协助"), (Page::Settings, "设置")]
-                    {
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 34.],
-                                egui::Button::new(title).selected(self.home.page == page),
-                            )
-                            .clicked()
-                        {
+                    for (page, title, symbol) in [
+                        (Page::Assist, "远程协助", Icon::Lock),
+                        (Page::Settings, "设置", Icon::Settings),
+                    ] {
+                        let response = ui.add_sized(
+                            [ui.available_width(), 36.],
+                            egui::Button::new(title).selected(self.home.page == page),
+                        );
+                        icon(
+                            ui,
+                            response.rect.left_center() + vec2(22., 0.),
+                            symbol,
+                            BLUE,
+                        );
+                        if response.clicked() {
                             self.home.page = page;
                         }
                     }
                 });
         }
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(Color32::WHITE).inner_margin(26.))
+            .frame(
+                Frame::new()
+                    .fill(if self.home.page == Page::Settings || login {
+                        Color32::from_rgb(246, 248, 252)
+                    } else {
+                        Color32::WHITE
+                    })
+                    .inner_margin(22.),
+            )
             .show(ctx, |ui| {
                 if revoked {
                     ui.heading("设备已撤销");
@@ -864,7 +1170,8 @@ impl App {
                 }
                 if self.home.page != Page::Devices {
                     egui::ScrollArea::vertical()
-                        .id_salt("options")
+                        .id_salt(("options", self.home.page as u8))
+                        .auto_shrink([false, true])
                         .show(ui, |ui| {
                             if self.home.page == Page::Settings {
                                 self.settings(ui)
@@ -876,7 +1183,7 @@ impl App {
                 }
                 if login {
                     ui.add_space(32.);
-                    self.account(ui);
+                    card(ui, Icon::User, "登录 GDesk", |ui| self.account(ui));
                     return;
                 }
                 let Some(group) = groups.iter().find(|g| key(g[0]) == self.home.selected) else {
@@ -974,20 +1281,20 @@ impl App {
                         );
                         ui.add_space(12.);
                         ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .add_enabled(
-                                    online_local && peer.online && !pending.contains_key(&peer.id),
-                                    primary("连接远程桌面").min_size(vec2(145., 40.)),
-                                )
-                                .clicked()
-                            {
+                            if action(
+                                ui,
+                                Icon::Monitor,
+                                "连接桌面",
+                                online_local && peer.online && !pending.contains_key(&peer.id),
+                                true,
+                            ) {
                                 self.connect(&peer.id, Kind::Desktop, vec![]);
                             }
-                            for (title, kind) in [
-                                ("终端", Kind::Terminal),
-                                ("文件", Kind::Files),
-                                ("端口映射", Kind::Tcp),
-                                ("测速", Kind::Benchmark),
+                            for (title, kind, symbol) in [
+                                ("终端", Kind::Terminal, Icon::Terminal),
+                                ("文件", Kind::Files, Icon::Folder),
+                                ("端口映射", Kind::Tcp, Icon::Route),
+                                ("测速", Kind::Benchmark, Icon::Speed),
                             ] {
                                 let target = if kind == Kind::Tcp {
                                     group
@@ -998,15 +1305,15 @@ impl App {
                                 } else {
                                     peer
                                 };
-                                if ui
-                                    .add_enabled(
-                                        online_local
-                                            && target.online
-                                            && !pending.contains_key(&target.id),
-                                        egui::Button::new(title).min_size(vec2(60., 40.)),
-                                    )
-                                    .clicked()
-                                {
+                                if action(
+                                    ui,
+                                    symbol,
+                                    title,
+                                    online_local
+                                        && target.online
+                                        && !pending.contains_key(&target.id),
+                                    false,
+                                ) {
                                     self.connect(&target.id, kind, vec![]);
                                 }
                             }

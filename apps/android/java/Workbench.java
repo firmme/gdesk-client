@@ -65,7 +65,7 @@ final class Workbench {
         else if(tool.equals("Terminal")) terminal();
         else {
             page.addView(new ProgressBar(app));
-            app.label(page,"将发送 4 MiB 测试数据，完成后结果会显示在设备卡片中。",15,Main.MUTED);
+            app.label(page,"上传测试  ·  4 MiB",16,Main.MUTED);
         }
     }
     private LinearLayout strip() {
@@ -99,6 +99,8 @@ final class Workbench {
         EditText line=new EditText(app);
         line.setSingleLine();
         line.setHint("输入命令");
+        line.setTextColor(Color.WHITE);
+        line.setHintTextColor(Main.MUTED);
         line.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         line.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND);
         row.addView(line);
@@ -273,7 +275,7 @@ final class Workbench {
         });
     }
     boolean update(String s) throws JSONException {
-        if(s.startsWith("path ")) status.setText(s.substring(5)+" · 已建立连接");
+        if(s.startsWith("path ")) status.setText(s.substring(5)+("Benchmark".equals(kind)?" · 正在测速":" · 已连接，等待电脑响应"));
         else if(s.startsWith("terminal ") && "Terminal".equals(kind)) {
             output.setText(s.substring(9));
             ScrollView scroll=(ScrollView)output.getParent().getParent();

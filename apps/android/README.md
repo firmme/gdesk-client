@@ -52,7 +52,7 @@ adb devices -l
 ./apps/android/build.ps1 -Install
 ```
 
-输出 dist/GDesk-Android.apk，使用当前用户 .android/udphole-debug.jks 调试签名，仅供测试。安装时请在真机确认系统提示。覆盖安装应使用同一签名。
+默认输出 dist/GDesk-Android-arm64.apk，并验证签名与已发布 APK 一致。配置过的 Windows 账户自动加载本机正式密钥；其他构建环境可设置 GDESK_KEYSTORE、GDESK_STORE_PASSWORD、GDESK_KEY_ALIAS、GDESK_KEY_PASSWORD。签名不可用时直接报错。仅需测试签名时，显式运行 ./apps/android/build.ps1 -DebugSigning，输出 dist/GDesk-Android-debug.apk；它不能覆盖安装正式版。
 
 ## 本地验证
 
