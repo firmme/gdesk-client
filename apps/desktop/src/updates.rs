@@ -6,7 +6,7 @@ pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const API: &str = "https://api.github.com/repos/firmme/gdesk-client/releases/latest";
 const DOWNLOAD: &str = "https://github.com/firmme/gdesk-client/releases/download";
 const ASSET: &str = if cfg!(windows) {
-    "GDesk-Windows-x64.exe"
+    "GDesk-Windows-x64.zip"
 } else if cfg!(target_arch = "aarch64") {
     "GDesk-macOS-arm64.zip"
 } else {
@@ -95,6 +95,7 @@ fn release_selection() {
     assert!(select(make("v0.3.0", ASSET)).unwrap().is_none());
     assert!(select(make("v9.0.0-rc.1", ASSET)).unwrap().is_none());
     assert!(select(make("v9.0.0", "other")).is_err());
+    assert!(select(make("v9.0.0", "GDesk-Windows-x64.exe")).is_err());
     assert!(
         select(make("v9.0.0", ASSET))
             .unwrap()

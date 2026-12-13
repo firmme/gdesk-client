@@ -21,7 +21,7 @@ GDesk 是一款跨设备远程桌面客户端，支持远程操作、文件传�
 
 ## 检查更新与发布
 
-启动默认在后台检查 GitHub 最新稳定版。关闭自动检查后仍可手动检查。选择下载后由系统浏览器获取对应安装包，用户确认安装或替换。Windows 后台服务可从新版客户端重新安装。Android 覆盖安装要求相同签名和递增的 versionCode。
+启动默认在后台检查 GitHub 最新稳定版。关闭自动检查后仍可手动检查。选择下载后由系统浏览器获取对应安装包，用户确认安装或替换。Windows 下载 GDesk-Windows-x64.zip，解压后运行 GDesk.exe；后台服务可从新版客户端重新安装。Android 覆盖安装要求相同签名和递增的 versionCode。
 
 1. 统一两个 Cargo.toml 与 AndroidManifest.xml 的版本，递增 versionCode，更新 Cargo.lock。提交并推送已测试的客户端源码。
 2. 分别在原生 Apple Silicon 和 Intel Mac 运行 bash deploy/macos/build.sh。正式分发前配置 CODESIGN_IDENTITY、完成签名和公证检查。将两个 GDesk-macOS-*.zip 复制到 Windows 客户端仓库 dist 目录。

@@ -9,5 +9,6 @@ try {
  New-Item -Type Directory -Force dist | Out-Null
  $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
  Copy-Item (Join-Path $targetDir "release/gdesk-desktop.exe") dist/GDesk.exe
- Get-FileHash dist/GDesk.exe
+ Compress-Archive -LiteralPath dist/GDesk.exe -DestinationPath dist/GDesk-Windows-x64.zip -CompressionLevel Optimal -Force
+ Get-FileHash dist/GDesk.exe,dist/GDesk-Windows-x64.zip
 } finally {Pop-Location}
