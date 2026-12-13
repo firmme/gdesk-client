@@ -298,6 +298,12 @@ impl eframe::App for App {
             self.connection.abort();
             return;
         }
+        updates::started();
+        if self.state.lock().unwrap().updates.restart {
+            self.connection.abort();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
         let (online, peers, sessions, session_peers, panels, revoked) = {
             let m = self.state.lock().unwrap();
             (

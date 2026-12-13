@@ -1,6 +1,9 @@
 use super::*;
 use semver::Version;
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+mod install;
 
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 const API: &str = "https://api.github.com/repos/firmme/gdesk-client/releases/latest";
@@ -12,14 +15,25 @@ const ASSET: &str = if cfg!(windows) {
 } else {
     "GDesk-macOS-x64.zip"
 };
+const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 
 #[derive(Default)]
 pub struct Updates {
     pub disabled: bool,
     pub checking: bool,
+    pub installing: bool,
+    pub restart: bool,
     pub status: String,
-    pub available: Option<(String, String)>,
+    pub available: Option<Available>,
     pub prompt: bool,
+}
+
+#[derive(Clone)]
+pub struct Available {
+    version: Version,
+    url: String,
+    size: u64,
+    digest: [u8; 32],
 }
 #[derive(Deserialize)]
 struct Release {
@@ -31,35 +45,83 @@ struct Release {
 #[derive(Deserialize)]
 struct Asset {
     name: String,
+    size: u64,
+    digest: Option<String>,
 }
-fn select(r: Release) -> Result<Option<(String, String)>> {
+fn select(r: Release) -> Result<Option<Available>> {
     let v = Version::parse(r.tag_name.trim_start_matches('v'))?;
     if r.draft || r.prerelease || !v.pre.is_empty() || v <= Version::parse(CURRENT)? {
         return Ok(None);
     }
+    anyhow::ensure!(r.tag_name == format!("v{v}"), "无效的发布版本");
+    let mut matches = r.assets.into_iter().filter(|a| a.name == ASSET);
+    let a = matches
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("当前平台安装包尚未发布"))?;
     anyhow::ensure!(
-        r.tag_name == format!("v{v}") && r.assets.iter().any(|a| a.name == ASSET),
-        "当前平台安装包尚未发布"
+        matches.next().is_none() && a.size > 0 && a.size <= MAX_PACKAGE,
+        "安装包信息无效"
     );
-    Ok(Some((v.to_string(), format!("{DOWNLOAD}/v{v}/{ASSET}"))))
+    let mut digest = [0; 32];
+    hex::decode_to_slice(
+        a.digest
+            .as_deref()
+            .and_then(|d| d.strip_prefix("sha256:"))
+            .ok_or_else(|| anyhow::anyhow!("发布未提供 SHA-256 校验值"))?,
+        &mut digest,
+    )?;
+    let url = format!("{DOWNLOAD}/v{v}/{ASSET}");
+    Ok(Some(Available {
+        version: v,
+        url,
+        size: a.size,
+        digest,
+    }))
 }
-async fn latest() -> Result<Option<(String, String)>> {
-    let response = reqwest::Client::builder()
+fn client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
         .user_agent(concat!("GDesk/", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(12))
-        .build()?
+        .connect_timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(180))
+        .redirect(reqwest::redirect::Policy::custom(|a| {
+            let url = a.url();
+            if a.previous().len() <= 5
+                && url.scheme() == "https"
+                && matches!(
+                    url.host_str(),
+                    Some(
+                        "github.com"
+                            | "api.github.com"
+                            | "release-assets.githubusercontent.com"
+                            | "objects.githubusercontent.com"
+                    )
+                )
+            {
+                a.follow()
+            } else {
+                a.error("拒绝非 GitHub 更新地址")
+            }
+        }))
+        .build()?)
+}
+async fn latest() -> Result<Option<Available>> {
+    let mut response = client()?
         .get(API)
+        .timeout(Duration::from_secs(15))
         .send()
-        .await?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        anyhow::bail!("尚无公开正式版")
+        .await?
+        .error_for_status()?;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(body.len() + chunk.len() <= 2 * 1024 * 1024, "发布数据过大");
+        body.extend_from_slice(&chunk);
     }
-    select(response.error_for_status()?.json().await?)
+    select(serde_json::from_slice(&body)?)
 }
 pub fn check(state: &Shared) {
     {
         let mut m = state.lock().unwrap();
-        if m.updates.checking {
+        if m.updates.checking || m.updates.installing || m.updates.restart {
             return;
         }
         m.updates.checking = true;
@@ -74,9 +136,9 @@ pub fn check(state: &Shared) {
         u.available = None;
         u.prompt = false;
         match result {
-            Ok(Some((version, url))) => {
-                u.status = format!("发现新版本 v{version}");
-                u.available = Some((version, url));
+            Ok(Some(a)) => {
+                u.status = format!("发现新版本 v{}", a.version);
+                u.available = Some(a);
                 u.prompt = true;
             }
             Ok(None) => u.status = "已是最新版本".into(),
@@ -84,23 +146,114 @@ pub fn check(state: &Shared) {
         }
     });
 }
+
+async fn download(a: &Available, stage: &std::path::Path, state: &Shared) -> Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut response = client()?.get(&a.url).send().await?.error_for_status()?;
+    anyhow::ensure!(
+        response.content_length().is_none_or(|n| n == a.size),
+        "安装包大小与发布信息不符"
+    );
+    let mut f = tokio::fs::File::create(stage.join("download.zip")).await?;
+    let mut size = 0;
+    let mut shown = 0;
+    let mut digest = Sha256::new();
+    while let Some(chunk) = response.chunk().await? {
+        size += chunk.len() as u64;
+        anyhow::ensure!(size <= a.size, "安装包超出声明大小");
+        f.write_all(&chunk).await?;
+        digest.update(&chunk);
+        let percent = size * 100 / a.size;
+        if percent > shown {
+            shown = percent;
+            state.lock().unwrap().updates.status = format!("正在下载 v{} · {percent}%", a.version);
+        }
+    }
+    f.sync_all().await?;
+    let calculated: [u8; 32] = digest.finalize().into();
+    anyhow::ensure!(
+        size == a.size && calculated == a.digest,
+        "安装包 SHA-256 或大小校验失败"
+    );
+    Ok(())
+}
+
+fn active(m: &Model) -> bool {
+    !m.sessions.is_empty()
+        || !m.panels.is_empty()
+        || m.controller.is_some()
+        || !m.pending.is_empty()
+}
+
+pub fn start(state: &Shared) {
+    let a = {
+        let mut m = state.lock().unwrap();
+        if m.updates.installing || m.updates.checking || m.updates.restart {
+            return;
+        }
+        m.updates.prompt = false;
+        if active(&m) {
+            m.updates.status = "请先结束当前远程会话，再安装更新".into();
+            return;
+        }
+        let Some(a) = m.updates.available.clone() else {
+            return;
+        };
+        m.updates.installing = true;
+        m.updates.status = format!("准备下载 v{}", a.version);
+        a
+    };
+    let state = state.clone();
+    tokio::spawn(async move {
+        let result = async {
+            let stage = install::Stage::new()?;
+            download(&a, stage.dir.path(), &state).await?;
+            state.lock().unwrap().updates.status = "正在验证更新包…".into();
+            let stage = tokio::task::spawn_blocking(move || stage.unpack(a)).await??;
+            let mut m = state.lock().unwrap();
+            anyhow::ensure!(!active(&m), "期间建立了远程会话，请结束后重试");
+            stage.launch()?;
+            m.updates.restart = true;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        let mut m = state.lock().unwrap();
+        m.updates.installing = false;
+        m.updates.status = match result {
+            Ok(()) => "正在重启以完成更新…".into(),
+            Err(e) => format!("更新未安装 · {e}"),
+        };
+    });
+}
+
+pub use install::{helper_mode, started, take_failure};
+
 #[test]
 fn release_selection() {
-    let make = |v: &str, name: &str| Release {
+    let make = |v: &str, name: &str, digest: Option<String>| Release {
         tag_name: v.into(),
         draft: false,
         prerelease: false,
-        assets: vec![Asset { name: name.into() }],
+        assets: vec![Asset {
+            name: name.into(),
+            size: 3,
+            digest,
+        }],
     };
-    assert!(select(make("v0.3.0", ASSET)).unwrap().is_none());
-    assert!(select(make("v9.0.0-rc.1", ASSET)).unwrap().is_none());
-    assert!(select(make("v9.0.0", "other")).is_err());
-    assert!(select(make("v9.0.0", "GDesk-Windows-x64.exe")).is_err());
+    let digest = || Some(format!("sha256:{}", "ab".repeat(32)));
+    assert!(select(make("v0.3.0", ASSET, digest())).unwrap().is_none());
     assert!(
-        select(make("v9.0.0", ASSET))
+        select(make("v9.0.0-rc.1", ASSET, digest()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(select(make("v9.0.0", "GDesk-Windows-x64.exe", digest())).is_err());
+    assert!(select(make("v9.0.0", ASSET, None)).is_err());
+    assert!(
+        select(make("v9.0.0", ASSET, digest()))
             .unwrap()
             .unwrap()
-            .1
+            .url
             .ends_with(ASSET)
     );
 }

@@ -42,4 +42,4 @@ case "$arch" in
     x86_64) arch=x64 ;;
     *) echo "Unsupported CPU: $arch" >&2; exit 1 ;;
 esac
-ditto -c -k --keepParent "$app" "dist/GDesk-macOS-$arch.zip"
+ditto -c -k --norsrc --noextattr --keepParent "$app" "dist/GDesk-macOS-$arch.zip"
