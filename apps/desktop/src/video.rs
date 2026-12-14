@@ -811,6 +811,9 @@ pub struct Settings {
     pub hevc: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit: Option<Fit>,
+    /// Logical source dimensions, used only in a host video-stream header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<[u32; 2]>,
     #[serde(default)]
     pub target_cursor: bool,
     #[serde(default)]
@@ -826,6 +829,7 @@ impl Default for Settings {
             rate: 10,
             hevc: false,
             fit: None,
+            source_size: None,
             target_cursor: false,
             cursor_updates: true,
             relative_input: true,
@@ -840,6 +844,7 @@ impl Settings {
             rate: 3,
             hevc: false,
             fit: None,
+            source_size: None,
             target_cursor: false,
             cursor_updates: true,
             relative_input: true,
@@ -876,6 +881,7 @@ impl Settings {
 
     fn for_screen(self, screen: Display) -> Self {
         Self {
+            source_size: Some([screen.w.max(1) as u32, screen.h.max(1) as u32]),
             fit: self
                 .fit
                 .map(|fit| fit.for_source(screen.w.max(1) as u32, screen.h.max(1) as u32)),
@@ -1339,16 +1345,64 @@ impl DecodeHealth {
     }
 }
 
+// Older hosts report actual display dimensions in the screen name, but
+// their encoded video can still be a fixed (stretched) preset. Unparseable
+// labels intentionally fall back to the declared encoded size.
+fn source_geometry(
+    mode: Settings,
+    screens: &[(u32, String)],
+    selected: Option<u32>,
+) -> Option<[u32; 2]> {
+    let valid = |[w, h]: [u32; 2]| w > 0 && h > 0 && w <= 32768 && h <= 32768;
+    mode.source_size.filter(|size| valid(*size)).or_else(|| {
+        let (_, title) = match selected {
+            Some(id) => screens.iter().find(|(index, _)| *index == id)?,
+            None => screens.first()?,
+        };
+        let (_, dimensions) = title.rsplit_once(" · ")?;
+        let (w, h) = dimensions.split_once('×')?;
+        let size = [w.trim().parse().ok()?, h.trim().parse().ok()?];
+        valid(size).then_some(size)
+    })
+}
+
+#[test]
+fn source_geometry_repairs_legacy_aspect_without_guessing() {
+    let screens = vec![
+        (0, "屏幕 1 · 2560×1600".to_owned()),
+        (2, "屏幕 2 · 1080×1920".to_owned()),
+    ];
+    let mode = Settings::default(); // encoded 1920 by 1080, potentially stretched
+    assert_eq!(source_geometry(mode, &screens, None), Some([2560, 1600]));
+    assert_eq!(source_geometry(mode, &screens, Some(2)), Some([1080, 1920]));
+    assert_eq!(source_geometry(mode, &screens, Some(99)), None);
+    assert_eq!(source_geometry(mode, &[(0, "Display".into())], None), None);
+    assert_eq!(
+        source_geometry(
+            Settings {
+                source_size: Some([3440, 1440]),
+                ..mode
+            },
+            &screens,
+            None
+        ),
+        Some([3440, 1440])
+    );
+}
+
 async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
     let mut incoming = c.accept_bi().await?;
     loop {
         let (mut ack, mut stream) = incoming;
         let mode = read::<Settings>(&mut stream).await?.checked()?;
         let (w, h, fps, _) = profile(mode);
-        let software = {
+        let (software, source_size) = {
             let mut panel = p.lock().unwrap();
             panel.video.delay_ms = None;
-            panel.video.software
+            (
+                panel.video.software,
+                source_geometry(mode, &panel.screens, panel.selected_screen),
+            )
         };
         let (mut stdout, out) = frame_pipe()?;
         let mut child = ffmpeg()?
@@ -1451,6 +1505,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                     panel.decoded += 1;
                     let old = panel.frame.replace(crate::renderer::Frame {
                         size: [w, h],
+                        source_size,
                         data: bytes,
                     });
                     (old.or_else(|| panel.spare.take()), panel.repaint.clone())
@@ -2058,6 +2113,7 @@ mod tests {
                         rate: 47,
                         hevc,
                         fit: None,
+                        source_size: None,
                         target_cursor: hevc,
                         cursor_updates: true,
                         relative_input: true,

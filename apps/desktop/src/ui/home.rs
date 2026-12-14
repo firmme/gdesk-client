@@ -7,63 +7,90 @@ const GREEN: Color32 = Color32::from_rgb(13, 126, 87);
 const INK: Color32 = Color32::from_rgb(29, 43, 62);
 const RADIUS: u8 = if cfg!(windows) { 5 } else { 11 };
 
-fn existing_session(state: &Shared, peer: &str, kind: Kind) -> Option<String> {
-    let candidates = {
-        let m = state.lock().unwrap();
-        m.panels
-            .iter()
-            .filter(|(sid, _)| m.session_peers.get(*sid).is_some_and(|id| id == peer))
-            .map(|(sid, panel)| (sid.clone(), panel.clone()))
-            .collect::<Vec<_>>()
+// Exact endpoints always win. Only desktop windows can reuse the sibling
+// foreground/service endpoint from the same known machine group.
+fn same_connect_target(model: &Model, requested: &str, existing: &str, kind: Kind) -> bool {
+    if requested == existing {
+        return true;
+    }
+    if kind != Kind::Desktop || model.user.is_none() {
+        return false;
+    }
+    let Some(a) = model.peers.iter().find(|d| d.id == requested) else {
+        return false;
     };
-    // A viewport callback can already hold its panel while acquiring the model.
-    // Inspect candidate panels only after releasing the model lock.
-    candidates
-        .into_iter()
-        .filter(|(_, panel)| panel.lock().unwrap().requested_kind == Some(kind))
-        .map(|(sid, _)| sid)
-        .min()
+    let Some(b) = model.peers.iter().find(|d| d.id == existing) else {
+        return false;
+    };
+    a.machine.is_some()
+        && a.machine == b.machine
+        && matches!(
+            (a.role.as_deref(), b.role.as_deref()),
+            (Some("svc"), Some("win")) | (Some("win"), Some("svc"))
+        )
+}
+
+fn existing_session(model: &Model, peer: &str, kind: Kind) -> Option<String> {
+    model
+        .outbound_sessions
+        .iter()
+        .filter(|(_, (id, action))| *action == kind && same_connect_target(model, peer, id, kind))
+        .min_by_key(|(sid, (id, _))| (id != peer, !model.panels.contains_key(*sid), *sid))
+        .map(|(sid, _)| sid.clone())
+}
+
+fn connect_pending(model: &Model, peer: &str, kind: Kind) -> bool {
+    model.pending_kind.iter().any(|(id, action)| {
+        *action == kind
+            && model.pending.contains_key(id)
+            && same_connect_target(model, peer, id, kind)
+    })
 }
 
 #[test]
-fn existing_session_matches_peer_and_original_action() {
-    let state = Shared::default();
-    let mut m = state.lock().unwrap();
-    for (sid, peer, requested_kind) in [
-        ("desktop", "pc", Kind::Desktop),
-        ("assist", "pc", Kind::Assist),
-        ("files", "pc", Kind::Files),
-        ("other", "other-pc", Kind::Terminal),
+fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
+    let mut model = Model::default();
+    model.user = Some(1);
+    for (id, role, machine) in [
+        ("win", "win", Some("pc")),
+        ("svc", "svc", Some("pc")),
+        ("other", "win", None),
     ] {
-        m.session_peers.insert(sid.into(), peer.into());
-        m.panels.insert(
-            sid.into(),
-            Arc::new(Mutex::new(Panel {
-                kind: Some(if requested_kind.is_desktop() {
-                    Kind::Desktop
-                } else {
-                    requested_kind
-                }),
-                requested_kind: Some(requested_kind),
-                ..Default::default()
-            })),
-        );
+        model.peers.push(Device {
+            id: id.into(),
+            name: id.into(),
+            online: true,
+            machine: machine.map(str::to_owned),
+            role: Some(role.into()),
+            last_seen: None,
+            last_ip: None,
+        });
     }
-    drop(m);
+    model
+        .outbound_sessions
+        .insert("desktop-svc".into(), ("svc".into(), Kind::Desktop));
+    model
+        .outbound_sessions
+        .insert("port-svc".into(), ("svc".into(), Kind::Tcp));
     assert_eq!(
-        existing_session(&state, "pc", Kind::Desktop).as_deref(),
-        Some("desktop")
+        existing_session(&model, "win", Kind::Desktop).as_deref(),
+        Some("desktop-svc")
     );
+    assert_eq!(existing_session(&model, "win", Kind::Tcp), None);
+    assert_eq!(existing_session(&model, "other", Kind::Desktop), None);
+    model
+        .outbound_sessions
+        .insert("desktop-exact".into(), ("win".into(), Kind::Desktop));
     assert_eq!(
-        existing_session(&state, "pc", Kind::Assist).as_deref(),
-        Some("assist")
+        existing_session(&model, "win", Kind::Desktop).as_deref(),
+        Some("desktop-exact")
     );
-    assert_eq!(
-        existing_session(&state, "pc", Kind::Files).as_deref(),
-        Some("files")
-    );
-    assert_eq!(existing_session(&state, "pc", Kind::Terminal), None);
-    assert_eq!(existing_session(&state, "other-pc", Kind::Desktop), None);
+    model.pending.insert("svc".into(), Instant::now());
+    model.pending_kind.insert("svc".into(), Kind::Desktop);
+    assert!(connect_pending(&model, "win", Kind::Desktop));
+    assert!(!connect_pending(&model, "win", Kind::Terminal));
+    model.user = None;
+    assert!(existing_session(&model, "win", Kind::Tcp).is_none());
 }
 
 #[derive(Default)]
@@ -897,17 +924,17 @@ impl App {
             }
         }
     }
-    fn focus_existing(&self, ctx: &egui::Context, peer: &str, kind: Kind) -> bool {
-        if let Some(sid) = existing_session(&self.state, peer, kind) {
-            use egui::ViewportCommand as Cmd;
-            let id = egui::ViewportId::from_hash_of(&sid);
-            ctx.send_viewport_cmd_to(id, Cmd::Visible(true));
-            ctx.send_viewport_cmd_to(id, Cmd::Minimized(false));
-            ctx.send_viewport_cmd_to(id, Cmd::Focus);
-            ctx.request_repaint_of(id);
+    fn request_focus(ctx: &egui::Context, model: &mut Model, peer: &str, kind: Kind) -> bool {
+        if let Some(sid) = existing_session(model, peer, kind) {
+            model.focus_requests.insert(sid);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
             return true;
         }
         false
+    }
+
+    fn focus_existing(&self, ctx: &egui::Context, peer: &str, kind: Kind) -> bool {
+        Self::request_focus(ctx, &mut self.state.lock().unwrap(), peer, kind)
     }
 
     pub(super) fn connect(
@@ -917,11 +944,14 @@ impl App {
         kind: Kind,
         replace: Vec<String>,
     ) {
-        if self.focus_existing(ctx, peer, kind) {
-            self.state.lock().unwrap().codes.remove(peer);
+        let mut m = self.state.lock().unwrap();
+        if Self::request_focus(ctx, &mut m, peer, kind) {
+            m.codes.remove(peer);
             return;
         }
-        let mut m = self.state.lock().unwrap();
+        if connect_pending(&m, peer, kind) {
+            return;
+        }
         if peer == self.id
             || m.peers
                 .iter()
@@ -955,6 +985,7 @@ impl App {
             m.connecting_viewport = Some(viewport_pixels(ctx));
         }
         m.pending.insert(peer.to_owned(), Instant::now());
+        m.pending_kind.insert(peer.to_owned(), kind);
     }
 
     pub(super) fn home(
@@ -1337,6 +1368,12 @@ impl App {
                                     };
                                     let connecting =
                                         group.iter().any(|d| pending.contains_key(&d.id));
+                                    let active_desktop = {
+                                        let m = self.state.lock().unwrap();
+                                        group.iter().any(|d| {
+                                            existing_session(&m, &d.id, Kind::Desktop).is_some()
+                                        })
+                                    };
                                     let (r, _) = ui.allocate_exact_size(
                                         vec2(ui.available_width(), 64.),
                                         egui::Sense::hover(),
@@ -1408,8 +1445,13 @@ impl App {
                                     } else {
                                         action
                                             .add_enabled(
-                                                online_local && available && !connecting,
-                                                primary("连接"),
+                                                active_desktop
+                                                    || (online_local && available && !connecting),
+                                                primary(if active_desktop {
+                                                    "打开"
+                                                } else {
+                                                    "连接"
+                                                }),
                                             )
                                             .clicked()
                                     };
@@ -1420,12 +1462,29 @@ impl App {
                                     }
                                     if !readonly
                                         && (clicked || row.double_clicked())
-                                        && online_local
-                                        && available
-                                        && !connecting
+                                        && (active_desktop
+                                            || (online_local && available && !connecting))
                                     {
-                                        self.home.endpoint.remove(id);
-                                        if let Some(target) = group.iter().find(|x| x.online) {
+                                        let target = self
+                                            .home
+                                            .endpoint
+                                            .get(id)
+                                            .and_then(|selected| {
+                                                group.iter().find(|d| &d.id == selected)
+                                            })
+                                            .filter(|d| d.online || active_desktop)
+                                            .or_else(|| {
+                                                group.iter().find(|d| {
+                                                    existing_session(
+                                                        &self.state.lock().unwrap(),
+                                                        &d.id,
+                                                        Kind::Desktop,
+                                                    )
+                                                    .is_some()
+                                                })
+                                            })
+                                            .or_else(|| group.iter().find(|d| d.online));
+                                        if let Some(target) = target {
                                             self.home
                                                 .endpoint
                                                 .insert(id.to_owned(), target.id.clone());
@@ -1645,12 +1704,22 @@ impl App {
                             m.save_preferences();
                         }
                         ui.add_space(12.);
+                        let active_desktop =
+                            existing_session(&self.state.lock().unwrap(), &peer.id, Kind::Desktop)
+                                .is_some();
                         ui.horizontal_wrapped(|ui| {
                             if action(
                                 ui,
                                 Icon::Monitor,
-                                "连接桌面",
-                                online_local && peer.online && !pending.contains_key(&peer.id),
+                                if active_desktop {
+                                    "打开桌面窗口"
+                                } else {
+                                    "连接桌面"
+                                },
+                                active_desktop
+                                    || (online_local
+                                        && peer.online
+                                        && !pending.contains_key(&peer.id)),
                                 true,
                             ) {
                                 self.connect(ui.ctx(), &peer.id, Kind::Desktop, vec![]);

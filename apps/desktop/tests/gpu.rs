@@ -49,6 +49,7 @@ impl eframe::App for Test {
                     frame.wgpu_render_state().unwrap(),
                     (self.count == 1).then_some(renderer::Frame {
                         size: [64, 64],
+                        source_size: None,
                         data,
                     }),
                 )

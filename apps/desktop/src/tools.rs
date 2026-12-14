@@ -96,6 +96,7 @@ pub struct Panel {
     pub decoded: u64,
     pub info: String,
     pub screens: Vec<(u32, String)>,
+    pub selected_screen: Option<u32>,
 }
 pub type PanelRef = Arc<Mutex<Panel>>;
 pub async fn write<T: Serialize>(s: &mut SendStream, v: &T) -> Result<()> {
@@ -112,7 +113,12 @@ pub async fn read<T: serde::de::DeserializeOwned>(s: &mut RecvStream) -> Result<
     s.read_exact(&mut b).await?;
     Ok(serde_json::from_slice(&b)?)
 }
-pub async fn run(r: &net::Request, c: &Connection, state: &Shared, audit_supported: bool) -> Result<()> {
+pub async fn run(
+    r: &net::Request,
+    c: &Connection,
+    state: &Shared,
+    audit_supported: bool,
+) -> Result<()> {
     let p = PanelRef::default();
     let (tx, mut rx) = mpsc::channel(512);
     {
@@ -120,7 +126,10 @@ pub async fn run(r: &net::Request, c: &Connection, state: &Shared, audit_support
         panel.tx = Some(tx);
         panel.requested_kind = Some(r.kind);
         if audit_supported && !r.caller {
-            panel.opened = Some(crate::audit::Opened { sid: r.sid.clone(), tx: r.out.clone() });
+            panel.opened = Some(crate::audit::Opened {
+                sid: r.sid.clone(),
+                tx: r.out.clone(),
+            });
         }
         panel.kind = Some(if r.kind.is_desktop() {
             Kind::Desktop

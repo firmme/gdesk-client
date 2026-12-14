@@ -7,12 +7,14 @@ use std::sync::{
 use wgpu::*;
 pub struct Frame {
     pub size: [usize; 2],
+    pub source_size: Option<[u32; 2]>,
     pub data: Vec<u8>,
 }
 #[derive(Default)]
 pub struct Surface {
     pub crop: Crop,
     state: Option<Arc<Renderer>>,
+    source_size: Option<[u32; 2]>,
     draws: Arc<AtomicU64>,
 }
 #[derive(Default, Clone, Copy)]
@@ -219,6 +221,29 @@ impl ew::CallbackTrait for Draw {
         }
     }
 }
+fn display_rect(canvas: egui::Rect, size: [usize; 2], source: Option<[u32; 2]>) -> egui::Rect {
+    let source = source
+        .map(|[w, h]| [w as usize, h as usize])
+        .unwrap_or(size);
+    let dim = egui::vec2(source[0].max(1) as f32, source[1].max(1) as f32);
+    let fitted = dim * (canvas.size().max(egui::Vec2::ZERO) / dim).min_elem();
+    egui::Rect::from_center_size(canvas.center(), fitted)
+}
+
+#[test]
+fn source_aspect_is_centered_and_letterbox_is_outside_pointer_region() {
+    let canvas = egui::Rect::from_min_size(egui::pos2(0., 0.), egui::vec2(1000., 600.));
+    let r = display_rect(canvas, [1920, 1080], Some([2560, 1600]));
+    assert_eq!(r.size(), egui::vec2(960., 600.));
+    assert_eq!(r.center(), canvas.center());
+    assert!(!r.contains(egui::pos2(10., 300.)));
+    assert_eq!((r.center() - r.min) / r.size(), egui::vec2(0.5, 0.5));
+    let portrait = display_rect(canvas, [1920, 1080], Some([1080, 1920]));
+    assert_eq!(portrait.size(), egui::vec2(337.5, 600.));
+    let fallback = display_rect(canvas, [1920, 1080], None);
+    assert!((fallback.width() / fallback.height() - 16. / 9.).abs() < 1e-5);
+}
+
 impl Surface {
     pub fn take_spare(&self) -> Option<Frame> {
         self.state.as_ref()?.spare.lock().unwrap().take()
@@ -238,12 +263,17 @@ impl Surface {
             self.state = Some(Arc::new(Renderer::new(gpu, f.size)));
         }
         let renderer = self.state.clone()?;
-        if image.is_some() {
-            *renderer.pending.lock().unwrap() = image;
+        if let Some(image) = image {
+            self.source_size = image.source_size;
+            *renderer.pending.lock().unwrap() = Some(image);
         }
-        let dim = egui::vec2(renderer.size[0] as _, renderer.size[1] as _);
-        let sz = dim * (ui.available_size() / dim).min_elem().max(0.01);
-        let (rect, response) = ui.allocate_exact_size(sz, egui::Sense::click_and_drag());
+        let (canvas, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let rect = display_rect(canvas, renderer.size, self.source_size);
+        let response = ui.interact(
+            rect,
+            ui.id().with("remote-image"),
+            egui::Sense::click_and_drag(),
+        );
         ui.painter().add(ew::Callback::new_paint_callback(
             rect,
             Draw {

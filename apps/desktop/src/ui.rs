@@ -276,6 +276,7 @@ struct View {
     pasted: bool,
     audio: bool,
     initialized: bool,
+    focus_after_restore: Option<RestoreFocus>,
     viewport_candidate: Option<([u32; 2], Instant)>,
     show_stats: bool,
     hidden: bool,
@@ -315,6 +316,44 @@ fn send(p: &Panel, a: Action) {
         let _ = tx.try_send(a);
     }
 }
+struct RestoreFocus {
+    since: Instant,
+    attempts: u8,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum FocusStep {
+    Finish,
+    Wait,
+    Request,
+}
+
+impl RestoreFocus {
+    fn next(&mut self, minimized: bool, focused: bool) -> FocusStep {
+        if focused || self.since.elapsed() > Duration::from_secs(1) || self.attempts == 2 {
+            return FocusStep::Finish;
+        }
+        if minimized {
+            return FocusStep::Wait;
+        }
+        self.attempts += 1;
+        FocusStep::Request
+    }
+}
+
+#[test]
+fn restored_viewport_waits_for_unminimize_and_retries_focus_once() {
+    let mut focus = RestoreFocus {
+        since: Instant::now(),
+        attempts: 0,
+    };
+    assert_eq!(focus.next(true, false), FocusStep::Wait);
+    assert_eq!(focus.next(false, false), FocusStep::Request);
+    assert_eq!(focus.next(false, false), FocusStep::Request);
+    assert_eq!(focus.next(false, false), FocusStep::Finish);
+    assert_eq!(focus.next(false, true), FocusStep::Finish);
+}
+
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         // A child can request close while only its parent is repainting.
@@ -439,8 +478,19 @@ impl eframe::App for App {
                 .and_then(|id| peers.iter().find(|d| &d.id == id))
                 .map(|d| d.name.clone())
                 .unwrap_or_else(|| title.clone());
+            let viewport = egui::ViewportId::from_hash_of(&sid);
+            // A minimized native child may not repaint. Restore it from the
+            // root after the deferred viewport has been registered, then let
+            // the child focus on its first non-minimized frame.
+            let focus = self.state.lock().unwrap().focus_requests.remove(&sid);
+            if focus {
+                view.lock().unwrap().focus_after_restore = Some(RestoreFocus {
+                    since: Instant::now(),
+                    attempts: 0,
+                });
+            }
             ctx.show_viewport_deferred(
-                egui::ViewportId::from_hash_of(&sid),
+                viewport,
                 egui::ViewportBuilder::default()
                     .with_title(title)
                     .with_min_inner_size([650., 360.])
@@ -455,6 +505,22 @@ impl eframe::App for App {
                     }
                     // Release the frame slot before the viewport draws and swaps.
                     let mut view = view.lock().unwrap();
+                    if let Some(restore) = &mut view.focus_after_restore {
+                        let step = ctx.input(|i| {
+                            restore.next(
+                                i.viewport().minimized == Some(true),
+                                i.viewport().focused.unwrap_or(i.focused),
+                            )
+                        });
+                        match step {
+                            FocusStep::Finish => view.focus_after_restore = None,
+                            FocusStep::Wait => ctx.request_repaint_after(Duration::from_millis(50)),
+                            FocusStep::Request => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                                ctx.request_repaint_after(Duration::from_millis(100));
+                            }
+                        }
+                    }
                     // A skipped viewport pass presents an empty frame during decode contention.
                     let mut p = panel.lock().unwrap();
                     let kind = p.kind.unwrap();
@@ -534,6 +600,11 @@ impl eframe::App for App {
                     }
                 },
             );
+            if focus {
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Minimized(false));
+                ctx.request_repaint_of(viewport);
+            }
         }
     }
 }
@@ -1075,6 +1146,7 @@ impl View {
         ui.menu_button("显示器", |ui| {
             for (i, name) in &p.screens {
                 if ui.button(name).clicked() {
+                    p.selected_screen = Some(*i);
                     send(p, Action::Screen(*i));
                     ui.close();
                 }

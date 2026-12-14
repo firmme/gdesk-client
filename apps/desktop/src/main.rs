@@ -73,6 +73,9 @@ struct Model {
     switch: Option<Switch>,
     failure: Option<String>,
     pending: HashMap<String, Instant>,
+    pending_kind: HashMap<String, Kind>,
+    outbound_sessions: HashMap<String, (String, Kind)>,
+    focus_requests: std::collections::HashSet<String>,
     permit: admin::Permit,
     unattended: admin::Unattended,
     host_power: Option<power::Awake>,
@@ -208,6 +211,9 @@ fn main() -> Result<()> {
                 v.sessions.clear();
                 v.controller = None;
                 v.pending.clear();
+                v.pending_kind.clear();
+                v.outbound_sessions.clear();
+                v.focus_requests.clear();
                 v.codes.clear();
                 v.switch = None;
                 v.session_peers.clear();
@@ -355,6 +361,8 @@ fn remove_session(state: &Shared, sid: &str) -> Option<String> {
         v.controller = None;
     }
     v.panels.remove(sid);
+    v.outbound_sessions.remove(sid);
+    v.focus_requests.remove(sid);
     v.session_peers.remove(sid);
     v.sessions.remove(sid)
 }
@@ -496,7 +504,9 @@ async fn run(
                 let name=model.peers.iter().find(|d|d.id==r.peer).map(|d|d.name.as_str()).unwrap_or(&r.peer);
                 let label=format!("{name} · {} · 正在连接…",kind_name(kind));
                 model.pending.remove(&r.peer);
+                model.pending_kind.remove(&r.peer);
                 model.failure=None;
+                model.outbound_sessions.insert(sid.clone(), (r.peer.clone(), kind));
                 model.sessions.insert(sid,label);
             }
         }
@@ -526,11 +536,12 @@ async fn run(
         Msg::Conflict{peer,affected}=>{
             let mut v=state.lock().unwrap();
             v.pending.remove(&peer);
+            v.pending_kind.remove(&peer);
             v.switch=Some(Switch{peer,affected});continue
         }
         Msg::Error(e)=>{
             let mut v=state.lock().unwrap();
-            v.pending.clear();v.codes.clear();
+            v.pending.clear();v.pending_kind.clear();v.codes.clear();
             v.failure=Some(match e.as_str(){
                 "等待旧桌面断开超时"=>"切换超时，请在原被控端断开桌面并检查网络后重试。".into(),
                 "客户端版本不兼容"=>"请先更新双方客户端再使用远程协助或端口映射。".into(),
