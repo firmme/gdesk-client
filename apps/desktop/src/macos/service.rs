@@ -82,6 +82,26 @@ fn lan_test() -> std::io::Result<()> {
     Ok(())
 }
 
+fn local_network_setting_supported() -> bool {
+    static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SUPPORTED.get_or_init(|| {
+        std::process::Command::new("/usr/bin/sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .split('.')
+                    .next()?
+                    .trim()
+                    .parse::<u32>()
+                    .ok()
+            })
+            .is_none_or(|major| major >= 15)
+    })
+}
+
 pub fn accessibility() -> bool {
     unsafe { uh_accessibility(false) }
 }
@@ -156,16 +176,41 @@ impl Checks {
             ui.label(&self.result);
         }
         ui.separator();
-        ui.heading("局域网直连 · 双方");
-        ui.label("测试会发送一次本地组播，系统可能询问是否允许访问局域网。");
+        ui.heading("局域网访问 · 直连");
+        let supported = local_network_setting_supported();
+        if supported {
+            ui.label("需在参与局域网直连的 Mac 上允许 GDesk。未授权时可试用中继。");
+            ui.label("系统设置 → 隐私与安全性 → 本地网络 → GDesk");
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("打开系统设置").clicked()
+                    && let Err(e) = std::process::Command::new("/usr/bin/open")
+                        .args(["-b", "com.apple.systempreferences"])
+                        .spawn()
+                {
+                    self.lan = format!("无法打开系统设置：{e}");
+                }
+                ui.hyperlink_to(
+                    "Apple 操作说明",
+                    "https://support.apple.com/guide/mac-help/mchla4f49138/mac",
+                );
+            });
+            ui.weak("如果列表没有 GDesk，可先点击下方测试，允许系统提示。");
+        } else {
+            ui.label("macOS 15 以下没有单独的「本地网络」开关。");
+        }
+        ui.weak("只在测试按钮点击后发送一次本地组播，用于触发可能的授权提示。");
         if ui.button("测试局域网").clicked() {
             self.lan = match lan_test() {
-                Ok(()) => "测试包已提交，无法据此确认授权或对端可达。".into(),
-                Err(e) => format!("测试未通（{e}），请检查网络和系统设置，无法确定是否拒绝授权。"),
+                Ok(()) => "本机已提交测试包；不代表系统已授权，也不代表对端可达。".into(),
+                Err(e) => format!("测试未通（{e}），请检查局域网连接和系统设置。"),
             };
         }
         ui.label(if self.lan.is_empty() {
-            "尚未测试"
+            if supported {
+                "权限状态：请以系统设置为准"
+            } else {
+                "尚未测试"
+            }
         } else {
             &self.lan
         });
