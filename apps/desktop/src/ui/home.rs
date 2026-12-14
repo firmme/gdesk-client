@@ -1548,6 +1548,9 @@ impl App {
                             }
                             for x in group {
                                 ui.label(format!("{} · {}", role(x), online(x)));
+                                if x.id != self.id {
+                                    ui.weak(crate::audit::presence(x));
+                                }
                                 ui.monospace(&x.id);
                             }
                             return;
@@ -1615,6 +1618,7 @@ impl App {
                                 }
                             ),
                         );
+                        ui.weak(crate::audit::presence(peer));
                         ui.add_space(8.);
                         let mut route = self.state.lock().unwrap().preferences.route(&peer.id);
                         let before_route = route;

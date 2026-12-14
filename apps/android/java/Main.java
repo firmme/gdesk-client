@@ -1297,7 +1297,11 @@ public final class Main extends Activity {
         assistCode=null;
         work.close();
         accountReady=false;
+        auditSupported=false;
+        connectionAudit=null;
+        feishuConfigured=null;
         refreshAccount();
+        renderConnectionAudit();
         peers=new JSONArray();
         command(session, "stop");
         session = 0;
