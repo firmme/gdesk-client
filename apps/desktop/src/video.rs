@@ -2419,7 +2419,12 @@ mod tests {
     async fn isolated_frames(encoder: String, hevc: bool) -> Result<()> {
         let (_a, _b, client, host) = crate::tests::pair().await?;
         let p = PanelRef::default();
-        let (w, h, _, rate) = profile(Settings::relay());
+        let mode = Settings {
+            hevc,
+            source_size: Some([2560, 1600]),
+            ..Settings::relay()
+        };
+        let (w, h, _, rate) = profile(mode);
         let frame = |value| {
             let mut bytes = vec![128; w * h * 3 / 2];
             bytes[..w * h].fill(value);
@@ -2445,10 +2450,13 @@ mod tests {
             let panel = p.lock().unwrap();
             assert_eq!(panel.decoded, 2);
             assert_eq!(panel.video.actual.hevc, hevc);
-            assert!(panel.frame.as_ref().unwrap().data[w * h / 2] > 220);
+            let frame = panel.frame.as_ref().unwrap();
+            assert_eq!(frame.size, [w, h]);
+            assert_eq!(frame.source_size, Some([2560, 1600]));
+            assert!(frame.data[w * h / 2] > 220);
         };
         tokio::select! {
-            res=encode(&host,Settings{hevc,..Settings::relay()},rate,encoder,rx,&delay)=>res?,
+            res=encode(&host,mode,rate,encoder,rx,&delay)=>res?,
             res=render(&client,&p)=>res?,
             res=timeout(Duration::from_secs(15),check)=>res?,
         }
