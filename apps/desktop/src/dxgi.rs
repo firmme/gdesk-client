@@ -301,6 +301,56 @@ unsafe fn gdi_capture(
     }
 }
 
+const INITIAL_SEED_DELAY: Duration = Duration::from_millis(60);
+const REOPEN_SEED_DELAY: Duration = Duration::from_millis(120);
+
+/// Tracks whether a freshly opened DXGI duplication session has captured a real
+/// frame yet, and when a static desktop should be seeded via GDI.
+///
+/// Newly created `IDXGIOutputDuplication` instances frequently yield an initial
+/// pointer-only notification (`LastPresentTime == 0`) whose texture is still
+/// zero-initialized black. Never publish `LastPresentTime == 0` frames.
+struct DuplicationWait {
+    awaiting_frame: bool,
+    waiting_since: Option<Instant>,
+    seed_after: Duration,
+}
+
+impl DuplicationWait {
+    fn new(same_seeded_desktop: bool) -> Self {
+        Self {
+            awaiting_frame: true,
+            waiting_since: None,
+            seed_after: if same_seeded_desktop {
+                REOPEN_SEED_DELAY
+            } else {
+                INITIAL_SEED_DELAY
+            },
+        }
+    }
+
+    fn has_desktop_image(last_present_time: i64) -> bool {
+        last_present_time != 0
+    }
+
+    fn observe_empty(&mut self, started: Instant, now: Instant) -> bool {
+        if !self.awaiting_frame {
+            return false;
+        }
+        let since = *self.waiting_since.get_or_insert(started);
+        now.saturating_duration_since(since) >= self.seed_after
+    }
+
+    fn defer_seed(&mut self, now: Instant) {
+        self.waiting_since = Some(now);
+    }
+
+    fn mark_captured(&mut self) {
+        self.awaiting_frame = false;
+        self.waiting_since = None;
+    }
+}
+
 pub fn run(
     index: u32,
     mode: video::Settings,
@@ -324,6 +374,7 @@ pub fn run(
         let mut last_rect = (0, 0, 0, 0);
         let mut dxgi_failures = 0u32;
         let mut attach_failures = 0;
+        let mut seeded_desktop: Option<String> = None;
         let publish = |captured, next: &mut Vec<u8>| {
             if *tx.borrow().1.as_ref() != *next {
                 let old = tx
@@ -356,7 +407,8 @@ pub fn run(
                         std::thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                    let mut first_frame = true;
+                    let mut wait_state =
+                        DuplicationWait::new(seeded_desktop.as_deref() == Some(desk_name.as_str()));
                     let mut last_desk_check = Instant::now();
                     while !tx.is_closed() {
                         if let Some(wait) = due.checked_duration_since(Instant::now()) {
@@ -371,47 +423,47 @@ pub fn run(
                                 break;
                             }
                         }
+                        let acquire_started = Instant::now();
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                         let mut surface = None;
-                        match desktop.AcquireNextFrame(40, &mut info, &mut surface) {
-                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                                // A newly duplicated static lock screen may not present
-                                // until the next input. Seed it without restarting encoding.
-                                if first_frame {
-                                    if !matches!(
-                                        crate::desktop::sync_thread_desktop(&mut desk_name),
-                                        Ok(false)
-                                    ) {
-                                        break;
-                                    }
-                                    if gdi_capture(
-                                        &mut pipeline,
-                                        last_rect,
-                                        &mut gdi_buf,
-                                        &mut next,
-                                    )
-                                    .is_ok()
-                                    {
-                                        first_frame = false;
-                                        publish(Instant::now(), &mut next);
-                                    }
-                                }
-                                continue;
-                            }
+                        let acquired = match desktop.AcquireNextFrame(40, &mut info, &mut surface) {
+                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => false,
                             Err(_) => {
                                 // Desktop switch (UAC/Winlogon), mode change, or access lost.
                                 // Re-attach and re-duplicate without interrupting the stream.
                                 break;
                             }
-                            Ok(()) => {}
-                        }
-                        if info.LastPresentTime == 0 && !first_frame {
-                            if desktop.ReleaseFrame().is_err() {
+                            Ok(()) => true,
+                        };
+                        if !acquired || !DuplicationWait::has_desktop_image(info.LastPresentTime) {
+                            if acquired && desktop.ReleaseFrame().is_err() {
                                 break;
+                            }
+                            // A newly duplicated static desktop or lock screen may time out
+                            // or emit only pointer notifications (`LastPresentTime == 0`).
+                            // Wait briefly for a real DXGI present, then seed via GDI
+                            // without ever publishing DXGI's uninitialized black texture.
+                            if wait_state.observe_empty(acquire_started, Instant::now()) {
+                                if !matches!(
+                                    crate::desktop::sync_thread_desktop(&mut desk_name),
+                                    Ok(false)
+                                ) {
+                                    break;
+                                }
+                                if gdi_capture(&mut pipeline, last_rect, &mut gdi_buf, &mut next)
+                                    .is_ok()
+                                {
+                                    wait_state.mark_captured();
+                                    seeded_desktop = Some(desk_name.clone());
+                                    publish(Instant::now(), &mut next);
+                                } else {
+                                    wait_state.defer_seed(Instant::now());
+                                }
                             }
                             continue;
                         }
-                        first_frame = false;
+                        wait_state.mark_captured();
+                        seeded_desktop = Some(desk_name.clone());
                         let captured = Instant::now();
                         // Anchor the limiter to the previous deadline so scheduler overshoot does
                         // not turn 60 Hz capture into a series of 17–20 ms waits. Never catch up a backlog.
@@ -463,6 +515,7 @@ pub fn run(
                             if gdi_capture(&mut pipeline, last_rect, &mut gdi_buf, &mut next)
                                 .is_ok()
                             {
+                                seeded_desktop = Some(desk_name.clone());
                                 publish(captured, &mut next);
                             }
                             let elapsed = captured.elapsed();
@@ -476,6 +529,44 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn duplication_skips_zero_present_time_and_seeds_static_desktop() {
+    assert!(!DuplicationWait::has_desktop_image(0));
+    assert!(DuplicationWait::has_desktop_image(1));
+
+    let t0 = Instant::now();
+    let mut initial = DuplicationWait::new(false);
+    // Pointer-only first acquisition at t=0 must not trigger immediate GDI seed.
+    assert!(!initial.observe_empty(t0, t0));
+    assert!(!initial.observe_empty(t0 + Duration::from_millis(40), t0 + Duration::from_millis(40)));
+    // Once past the initial wait on a static desktop, GDI seeding activates.
+    assert!(initial.observe_empty(t0 + Duration::from_millis(60), t0 + Duration::from_millis(60)));
+    // Failed GDI capture throttles retries instead of spinning on every cursor move.
+    initial.defer_seed(t0 + Duration::from_millis(60));
+    assert!(!initial.observe_empty(
+        t0 + Duration::from_millis(70),
+        t0 + Duration::from_millis(70)
+    ));
+    assert!(initial.observe_empty(
+        t0 + Duration::from_millis(120),
+        t0 + Duration::from_millis(120)
+    ));
+    initial.mark_captured();
+    assert!(!initial.observe_empty(
+        t0 + Duration::from_millis(500),
+        t0 + Duration::from_millis(500)
+    ));
+
+    // Re-opening duplication on the same seeded desktop waits longer for DXGI.
+    let mut reopen = DuplicationWait::new(true);
+    assert!(!reopen.observe_empty(t0, t0 + Duration::from_millis(80)));
+    assert!(reopen.observe_empty(
+        t0 + Duration::from_millis(80),
+        t0 + Duration::from_millis(120)
+    ));
 }
 
 #[cfg(test)]
