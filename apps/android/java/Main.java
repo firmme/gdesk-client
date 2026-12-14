@@ -34,6 +34,7 @@ public final class Main extends Activity {
     private boolean foreground, ready;
     boolean isForeground(){return foreground;}
     private int width = 16, height = 9;
+    private int displayWidth = 16, displayHeight = 9;
     private static final int GREEN = 0xff65e1be;
 
     int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
@@ -1237,9 +1238,9 @@ public final class Main extends Activity {
             panel.getLayoutParams().width=panelWidth;
             panel.requestLayout();
         }
-        float scale = Math.min(stage.getWidth()/(float)width, stage.getHeight()/(float)height);
+        float scale = Math.min(stage.getWidth()/(float)displayWidth, stage.getHeight()/(float)displayHeight);
         if (scale <= 0) return;
-        int w = Math.round(width*scale*zoom), h = Math.round(height*scale*zoom);
+        int w = Math.round(displayWidth*scale*zoom), h = Math.round(displayHeight*scale*zoom);
         float dx=Math.max(0,(w-stage.getWidth())/2f), dy=Math.max(0,(h-stage.getHeight())/2f);
         offsetX=Math.max(-dx,Math.min(dx,offsetX));
         offsetY=Math.max(-dy,Math.min(dy,offsetY));
@@ -1359,6 +1360,8 @@ public final class Main extends Activity {
             } else if (message.startsWith("video ")) {
                 String[] parts = message.split(" ");
                 int w = Integer.parseInt(parts[2]), h = Integer.parseInt(parts[3]);
+                int sw = parts.length >= 6 ? Integer.parseInt(parts[4]) : w;
+                int sh = parts.length >= 6 ? Integer.parseInt(parts[5]) : h;
                 if (decoder != null) { decoder.close(); decoder = null; }
                 runOnUiThread(() -> {
                     if (session != id) return;
@@ -1366,6 +1369,8 @@ public final class Main extends Activity {
                     hasFrame = ready = false;
                     width = w;
                     height = h;
+                    displayWidth = sw;
+                    displayHeight = sh;
                     fit();
                 });
                 decoder = new Decoder(surface, w, h, data, new Runnable() {

@@ -1353,16 +1353,12 @@ fn source_geometry(
     screens: &[(u32, String)],
     selected: Option<u32>,
 ) -> Option<[u32; 2]> {
-    let valid = |[w, h]: [u32; 2]| w > 0 && h > 0 && w <= 32768 && h <= 32768;
-    mode.source_size.filter(|size| valid(*size)).or_else(|| {
+    mode.source_size.and_then(valid_display_size).or_else(|| {
         let (_, title) = match selected {
             Some(id) => screens.iter().find(|(index, _)| *index == id)?,
             None => screens.first()?,
         };
-        let (_, dimensions) = title.rsplit_once(" · ")?;
-        let (w, h) = dimensions.split_once('×')?;
-        let size = [w.trim().parse().ok()?, h.trim().parse().ok()?];
-        valid(size).then_some(size)
+        display_size_hint(title)
     })
 }
 

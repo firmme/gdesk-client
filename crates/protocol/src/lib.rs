@@ -9,6 +9,25 @@ pub fn supports_connection_audit(challenge: &str) -> bool {
     challenge.starts_with(CONNECTION_AUDIT_MARKER)
 }
 
+/// Source dimensions included in legacy display labels, when disclosed.
+pub fn display_size_hint(label: &str) -> Option<[u32; 2]> {
+    let (_, size) = label.rsplit_once(" · ")?;
+    let (w, h) = size.split_once('×')?;
+    valid_display_size([w.trim().parse().ok()?, h.trim().parse().ok()?])
+}
+
+pub fn valid_display_size(size: [u32; 2]) -> Option<[u32; 2]> {
+    size.iter().all(|n| (1..=32768).contains(n)).then_some(size)
+}
+
+#[test]
+fn display_size_hint_requires_real_dimensions() {
+    assert_eq!(display_size_hint("屏幕 2 · 1080×1920"), Some([1080, 1920]));
+    assert_eq!(display_size_hint("Display"), None);
+    assert_eq!(display_size_hint("Display · 0×1920"), None);
+    assert_eq!(display_size_hint("Display · 1073741824×1920"), None);
+}
+
 pub fn token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
 }

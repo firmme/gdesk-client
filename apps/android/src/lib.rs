@@ -8,7 +8,7 @@ use jni::{
 use protocol::*;
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -296,6 +296,46 @@ async fn outbound(
     result
 }
 
+fn video_source_size(header: &Value, screens: &Value, selected: Option<u32>) -> Option<[u32; 2]> {
+    header
+        .get("source_size")
+        .and_then(|size| serde_json::from_value::<[u32; 2]>(size.clone()).ok())
+        .and_then(valid_display_size)
+        .or_else(|| {
+            let entries = screens
+                .as_array()
+                .or_else(|| screens.get("screens")?.as_array())?;
+            let screen = match selected {
+                Some(index) => entries
+                    .iter()
+                    .find(|v| v.get(0).and_then(Value::as_u64) == Some(u64::from(index)))?,
+                None => entries.first()?,
+            };
+            display_size_hint(screen.get(1)?.as_str()?)
+        })
+}
+
+#[test]
+fn android_stream_geometry_prefers_source_then_verified_legacy_display() {
+    let screens = json!({"screens":[[0,"屏幕 1 · 2560×1600"],[2,"屏幕 2 · 1080×1920"]],"mac":true});
+    assert_eq!(
+        video_source_size(&json!({"source_size":[3440,1440]}), &screens, Some(2)),
+        Some([3440, 1440])
+    );
+    assert_eq!(
+        video_source_size(&json!({}), &screens, None),
+        Some([2560, 1600])
+    );
+    assert_eq!(
+        video_source_size(&json!({}), &screens, Some(2)),
+        Some([1080, 1920])
+    );
+    assert_eq!(
+        video_source_size(&json!({}), &json!([[0, "Legacy display"]]), None),
+        None
+    );
+}
+
 async fn control(
     c: &quinn::Connection,
     mut actions: mpsc::Receiver<String>,
@@ -310,11 +350,21 @@ async fn control(
     let screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
     event(&format!("screens {screens}"), &[])?;
     let (acks, mut decoded) = mpsc::channel::<String>(16);
+    let selected = Cell::new(None);
     let controls = async {
         while let Some(s) = actions.recv().await {
             if s.starts_with("ack ") {
                 acks.try_send(s)?;
             } else {
+                if s.starts_with("{\"Screen\":")
+                    && let Ok(value) = serde_json::from_str::<Value>(&s)
+                    && let Some(id) = value
+                        .get("Screen")
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok())
+                {
+                    selected.set(Some(id));
+                }
                 write(&mut tx, &s).await?;
             }
         }
@@ -349,7 +399,8 @@ async fn control(
     let video = async {
         for generation in 1u64.. {
             let (mut ack, mut stream) = c.accept_bi().await?;
-            read(&mut stream).await?;
+            let header = read(&mut stream).await?;
+            let source_size = video_source_size(&header, &screens, selected.get());
             let mut d = nut::Demux::default();
             let mut first = true;
             let frames = async {
@@ -362,8 +413,9 @@ async fn control(
                         Err(e) => return Err(e),
                     };
                     if first {
+                        let [sw, sh] = source_size.unwrap_or([d.width as u32, d.height as u32]);
                         event(
-                            &format!("video {generation} {} {}", d.width, d.height),
+                            &format!("video {generation} {} {} {sw} {sh}", d.width, d.height),
                             &d.config,
                         )?;
                         first = false;
