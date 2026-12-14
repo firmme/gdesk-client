@@ -138,6 +138,10 @@ async fn coordinate(
                     Msg::Authorize{provider:provider.into(),delete:cmd.starts_with("delete ")}
                 } else if let Some(pin)=cmd.strip_prefix("pin ") {
                     Msg::ConfirmAccount(pin.into())
+                } else if let Some(value)=cmd.strip_prefix("feishu-webhook ") {
+                    if !audit_supported {continue;}
+                    let Ok((user,webhook))=serde_json::from_str::<(i64,Option<String>)>(value) else {continue;};
+                    Msg::SetFeishuWebhook{user, webhook:FeishuWebhook(webhook)}
                 } else if cmd=="connection-audit" {
                     if !audit_supported {continue;}
                     Msg::GetConnectionAudit
@@ -174,8 +178,12 @@ async fn coordinate(
                         event(if audit_supported {"auditSupported"} else {"auditUnsupported"},&[])?;
                         Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true}
                     },
-                    Msg::ConnectionAudit{records}=>{
-                        if audit_supported {event(&format!("connection-audit {}",serde_json::to_string(&records)?),&[])?;}
+                    Msg::ConnectionAudit{records,feishu_configured}=>{
+                        if audit_supported {event(&format!("connection-audit {}",json!({"records":records,"feishu":feishu_configured})),&[])?;}
+                        continue
+                    },
+                    Msg::FeishuStatus{configured,error}=>{
+                        if audit_supported {event(&format!("feishu-status {}",json!({"configured":configured,"error":error})),&[])?;}
                         continue
                     },
                     Msg::Conflict{peer,affected} if requested_kind==Kind::Desktop && requested.as_ref()==Some(&peer) && session.is_none()=>{

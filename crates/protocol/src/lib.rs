@@ -85,6 +85,16 @@ pub struct ConnectionRecord {
     pub ended: Option<i64>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FeishuWebhook(pub Option<String>);
+
+impl std::fmt::Debug for FeishuWebhook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FeishuWebhook([redacted])")
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Msg {
     Challenge(String),
@@ -145,6 +155,16 @@ pub enum Msg {
     GetConnectionAudit,
     ConnectionAudit {
         records: Vec<ConnectionRecord>,
+        #[serde(default)]
+        feishu_configured: bool,
+    },
+    SetFeishuWebhook {
+        user: i64,
+        webhook: FeishuWebhook,
+    },
+    FeishuStatus {
+        configured: Option<bool>,
+        error: Option<String>,
     },
     Stop(String),
     Closed(String),

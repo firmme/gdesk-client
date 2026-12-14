@@ -431,12 +431,29 @@ async fn run(
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
             if v.account_ready || v.user!=user {v.awaiting_pin=false;v.auth_error.clear();}
-            if v.user != user {v.audit.records=None;}
+            if v.user != user {
+                v.audit.records=None;
+                v.audit.feishu_configured=None;
+                v.audit.feishu_status.clear();
+            }
             v.account_ready=true;v.user=user;v.providers=providers;continue
         }
-        Msg::ConnectionAudit{records}=>{
+        Msg::ConnectionAudit{records,feishu_configured}=>{
             let mut v=state.lock().unwrap();
-            if audit_supported && v.user.is_some(){v.audit.records=Some(records);}
+            if audit_supported && v.user.is_some(){
+                v.audit.records=Some(records);
+                v.audit.feishu_configured=Some(feishu_configured);
+            }
+            continue
+        }
+        Msg::FeishuStatus{configured,error}=>{
+            let mut v=state.lock().unwrap();
+            if audit_supported && v.user.is_some(){
+                if let Some(enabled)=configured{v.audit.feishu_configured=Some(enabled);}
+                v.audit.feishu_status=error.unwrap_or_else(||{
+                    if configured == Some(true) {"已保存飞书通知".into()} else {"已关闭飞书通知".into()}
+                });
+            }
             continue
         }
         Msg::AuthUrl(url)=>{
@@ -530,7 +547,7 @@ async fn run(
         }
         _=>continue
         }}};
-        if !audit_supported && matches!(m, Msg::GetConnectionAudit | Msg::ConnectionOpened(_)) {
+        if !audit_supported && matches!(m, Msg::GetConnectionAudit | Msg::ConnectionOpened(_) | Msg::SetFeishuWebhook{..}) {
             continue;
         }
         if let Msg::Stop(sid) = &m {

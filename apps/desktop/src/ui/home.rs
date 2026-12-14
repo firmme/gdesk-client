@@ -76,6 +76,7 @@ pub(super) struct Home {
     pins: HashSet<String>,
     endpoint: HashMap<String, String>,
     diagnostics: bool,
+    feishu: crate::audit::FeishuSettings,
     #[cfg(target_os = "macos")]
     permissions: Option<(Instant, bool, bool)>,
     partner: Option<String>,
@@ -607,6 +608,9 @@ impl App {
         card(ui, Icon::User, "GDesk 账号", |ui| self.account(ui));
         card(ui, Icon::Monitor, "连接日志", |ui| {
             crate::audit::settings(ui, &self.state, &self.tx)
+        });
+        card(ui, Icon::Settings, "飞书通知", |ui| {
+            self.home.feishu.show(ui, &self.state, &self.tx)
         });
         if !admin::elevated() {
             card(ui, Icon::Settings, "默认连接", |ui| {
