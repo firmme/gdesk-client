@@ -86,6 +86,7 @@ pub struct Panel {
     pub repaint: Option<(eframe::egui::Context, eframe::egui::ViewportId)>,
     pub tx: Option<mpsc::Sender<Action>>,
     pub kind: Option<Kind>,
+    pub requested_kind: Option<Kind>,
     pub output: String,
     pub file_root: Option<String>,
     pub entries: Vec<(String, bool, u64)>,
@@ -116,6 +117,7 @@ pub async fn run(r: &net::Request, c: &Connection, state: &Shared) -> Result<()>
     {
         let mut panel = p.lock().unwrap();
         panel.tx = Some(tx);
+        panel.requested_kind = Some(r.kind);
         panel.kind = Some(if r.kind.is_desktop() {
             Kind::Desktop
         } else {

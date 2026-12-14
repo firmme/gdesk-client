@@ -7,6 +7,65 @@ const GREEN: Color32 = Color32::from_rgb(13, 126, 87);
 const INK: Color32 = Color32::from_rgb(29, 43, 62);
 const RADIUS: u8 = if cfg!(windows) { 5 } else { 11 };
 
+fn existing_session(state: &Shared, peer: &str, kind: Kind) -> Option<String> {
+    let candidates = {
+        let m = state.lock().unwrap();
+        m.panels
+            .iter()
+            .filter(|(sid, _)| m.session_peers.get(*sid).is_some_and(|id| id == peer))
+            .map(|(sid, panel)| (sid.clone(), panel.clone()))
+            .collect::<Vec<_>>()
+    };
+    // A viewport callback can already hold its panel while acquiring the model.
+    // Inspect candidate panels only after releasing the model lock.
+    candidates
+        .into_iter()
+        .filter(|(_, panel)| panel.lock().unwrap().requested_kind == Some(kind))
+        .map(|(sid, _)| sid)
+        .min()
+}
+
+#[test]
+fn existing_session_matches_peer_and_original_action() {
+    let state = Shared::default();
+    let mut m = state.lock().unwrap();
+    for (sid, peer, requested_kind) in [
+        ("desktop", "pc", Kind::Desktop),
+        ("assist", "pc", Kind::Assist),
+        ("files", "pc", Kind::Files),
+        ("other", "other-pc", Kind::Terminal),
+    ] {
+        m.session_peers.insert(sid.into(), peer.into());
+        m.panels.insert(
+            sid.into(),
+            Arc::new(Mutex::new(Panel {
+                kind: Some(if requested_kind.is_desktop() {
+                    Kind::Desktop
+                } else {
+                    requested_kind
+                }),
+                requested_kind: Some(requested_kind),
+                ..Default::default()
+            })),
+        );
+    }
+    drop(m);
+    assert_eq!(
+        existing_session(&state, "pc", Kind::Desktop).as_deref(),
+        Some("desktop")
+    );
+    assert_eq!(
+        existing_session(&state, "pc", Kind::Assist).as_deref(),
+        Some("assist")
+    );
+    assert_eq!(
+        existing_session(&state, "pc", Kind::Files).as_deref(),
+        Some("files")
+    );
+    assert_eq!(existing_session(&state, "pc", Kind::Terminal), None);
+    assert_eq!(existing_session(&state, "other-pc", Kind::Desktop), None);
+}
+
 #[derive(Default)]
 pub(super) struct Home {
     local_name: String,
@@ -387,11 +446,13 @@ impl App {
             ui.collapsing("验证码设置", |ui| {
                 ui.add_enabled_ui(guard.is_some(), |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.add(
+                        edit_menu(
+                            ui,
                             egui::TextEdit::singleline(&mut self.home.fixed)
                                 .password(true)
                                 .hint_text("固定验证码 · 至少 8 位")
                                 .desired_width(185.),
+                            true,
                         );
                         let set = ui.button("设置固定码").clicked();
                         let reset = m.assist.fixed() && ui.button("恢复临时码").clicked();
@@ -458,24 +519,16 @@ impl App {
         if m.awaiting_pin {
             ui.label("浏览器授权后输入 8 位确认码 · 10 分钟有效");
             ui.horizontal_wrapped(|ui| {
-                let field = ui.add(
+                let field = edit_menu(
+                    ui,
                     egui::TextEdit::singleline(&mut self.home.pin)
                         .hint_text("确认码")
+                        .password(true)
                         .char_limit(8)
                         .desired_width(112.),
+                    true,
                 );
-                let mut paste = false;
-                field.context_menu(|ui| {
-                    if ui.button("粘贴").clicked() {
-                        paste = true;
-                        ui.close();
-                    }
-                    if ui.button("清空").clicked() {
-                        self.home.pin.clear();
-                        ui.close();
-                    }
-                });
-                if self::action(ui, Icon::Paste, "粘贴验证码", true, false) || paste {
+                if self::action(ui, Icon::Paste, "粘贴验证码", true, false) {
                     match clipboard::legacy_read() {
                         Ok(text) if valid_pin(text.trim()) => {
                             self.home.pin = text.trim().to_owned();
@@ -712,11 +765,13 @@ impl App {
         card(ui, Icon::Route, "远控伙伴设备", |ui| {
             ui.weak("输入同账号电脑的设备 ID，使用验证码或请对方确认。");
             ui.horizontal_wrapped(|ui| {
-                let input = ui.add(
+                let input = edit_menu(
+                    ui,
                     egui::TextEdit::singleline(&mut self.home.machine_input)
                         .hint_text("伙伴的 12 位设备 ID")
                         .margin(10.)
                         .desired_width(206.),
+                    false,
                 );
                 start = ui
                     .add_enabled(
@@ -752,8 +807,10 @@ impl App {
                     }
                 ));
                 if start && online && d.online && !pending {
-                    self.home.code.clear();
-                    self.home.partner = Some(d.id.clone());
+                    if !self.focus_existing(ui.ctx(), &d.id, Kind::Assist) {
+                        self.home.code.clear();
+                        self.home.partner = Some(d.id.clone());
+                    }
                 }
             } else if !input.is_empty() {
                 ui.weak("请核对设备 ID，仅支持同账号的其他电脑前台客户端。");
@@ -772,12 +829,14 @@ impl App {
                 ui.set_width(350.);
                 ui.heading(format!("连接 {}", d.name));
                 ui.weak(format!("伙伴设备 ID  {}", assist::machine(&id)));
-                let field = ui.add(
+                let field = edit_menu(
+                    ui,
                     egui::TextEdit::singleline(&mut self.home.code)
                         .password(true)
                         .hint_text("输入伙伴的验证码")
                         .margin(10.)
                         .desired_width(f32::INFINITY),
+                    true,
                 );
                 let valid = (8..=64).contains(&self.home.code.len())
                     && self.home.code.bytes().all(|b| b.is_ascii_graphic());
@@ -795,7 +854,7 @@ impl App {
                             std::mem::take(&mut self.home.code)
                         };
                         self.state.lock().unwrap().codes.insert(id.clone(), code);
-                        self.connect(&id, Kind::Assist, vec![]);
+                        self.connect(ui.ctx(), &id, Kind::Assist, vec![]);
                         ui.close();
                     }
                     if ui.button("取消").clicked() {
@@ -809,7 +868,30 @@ impl App {
             }
         }
     }
-    pub(super) fn connect(&self, peer: &str, kind: Kind, replace: Vec<String>) {
+    fn focus_existing(&self, ctx: &egui::Context, peer: &str, kind: Kind) -> bool {
+        if let Some(sid) = existing_session(&self.state, peer, kind) {
+            use egui::ViewportCommand as Cmd;
+            let id = egui::ViewportId::from_hash_of(&sid);
+            ctx.send_viewport_cmd_to(id, Cmd::Visible(true));
+            ctx.send_viewport_cmd_to(id, Cmd::Minimized(false));
+            ctx.send_viewport_cmd_to(id, Cmd::Focus);
+            ctx.request_repaint_of(id);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn connect(
+        &self,
+        ctx: &egui::Context,
+        peer: &str,
+        kind: Kind,
+        replace: Vec<String>,
+    ) {
+        if self.focus_existing(ctx, peer, kind) {
+            self.state.lock().unwrap().codes.remove(peer);
+            return;
+        }
         let mut m = self.state.lock().unwrap();
         if peer == self.id
             || m.peers
@@ -916,6 +998,7 @@ impl App {
                     }
                     if ui.add(primary("断开并继续")).clicked() {
                         self.connect(
+                            ui.ctx(),
                             &request.peer,
                             Kind::Desktop,
                             request.affected.iter().map(|x| x.0.clone()).collect(),
@@ -1188,11 +1271,13 @@ impl App {
                 .show(ctx, |ui| {
                     ui.add_space(6.);
                     ui.label(RichText::new("设备").size(23.).strong().color(INK));
-                    ui.add(
+                    edit_menu(
+                        ui,
                         egui::TextEdit::singleline(&mut self.home.query)
                             .hint_text("搜索设备名称")
                             .margin(10.)
                             .desired_width(f32::INFINITY),
+                        false,
                     );
                     ui.add_space(3.);
                     let height = (ui.available_height() - 106.).max(60.);
@@ -1310,7 +1395,12 @@ impl App {
                                             self.home
                                                 .endpoint
                                                 .insert(id.to_owned(), target.id.clone());
-                                            self.connect(&target.id, Kind::Desktop, vec![]);
+                                            self.connect(
+                                                ui.ctx(),
+                                                &target.id,
+                                                Kind::Desktop,
+                                                vec![],
+                                            );
                                         }
                                     }
                                 }
@@ -1500,7 +1590,7 @@ impl App {
                                 online_local && peer.online && !pending.contains_key(&peer.id),
                                 true,
                             ) {
-                                self.connect(&peer.id, Kind::Desktop, vec![]);
+                                self.connect(ui.ctx(), &peer.id, Kind::Desktop, vec![]);
                             }
                             for (title, kind, symbol) in [
                                 ("终端", Kind::Terminal, Icon::Terminal),
@@ -1526,7 +1616,7 @@ impl App {
                                         && !pending.contains_key(&target.id),
                                     false,
                                 ) {
-                                    self.connect(&target.id, kind, vec![]);
+                                    self.connect(ui.ctx(), &target.id, kind, vec![]);
                                 }
                             }
                         });

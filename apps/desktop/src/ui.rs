@@ -2,6 +2,33 @@ use super::*;
 mod home;
 use eframe::egui::{self, Color32, Key};
 use tools::{Action, Panel};
+
+// Route through egui's native clipboard events so the selected range,
+// platform clipboard, undo history and text-field filters are preserved.
+fn edit_menu(ui: &mut egui::Ui, edit: egui::TextEdit<'_>, secret: bool) -> egui::Response {
+    let field = ui.add(edit);
+    if field.enabled() {
+        field.context_menu(|ui| {
+            use egui::ViewportCommand as Cmd;
+            if !secret {
+                for (label, command) in [("剪切", Cmd::RequestCut), ("复制", Cmd::RequestCopy)]
+                {
+                    if ui.button(label).clicked() {
+                        field.request_focus();
+                        ui.ctx().send_viewport_cmd(command);
+                        ui.close();
+                    }
+                }
+            }
+            if ui.button("粘贴").clicked() {
+                field.request_focus();
+                ui.ctx().send_viewport_cmd(Cmd::RequestPaste);
+                ui.close();
+            }
+        });
+    }
+    field
+}
 pub fn show(
     state: Shared,
     tx: mpsc::Sender<Msg>,
@@ -362,7 +389,7 @@ impl eframe::App for App {
             && online
             && peers.iter().any(|p| p.online && &p.id == id)
         {
-            self.connect(id, Kind::Desktop, vec![]);
+            self.connect(ctx, id, Kind::Desktop, vec![]);
             self.preview = None;
         }
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -455,16 +482,20 @@ impl eframe::App for App {
                             ui.heading("端口映射");
                             ui.weak("本机监听端口 → 目标设备端口 · 仅回环地址，关闭窗口停止映射");
                             ui.horizontal(|ui| {
-                                ui.add(
+                                edit_menu(
+                                    ui,
                                     egui::TextEdit::singleline(&mut view.local)
                                         .desired_width(120.)
                                         .hint_text("本机端口"),
+                                    false,
                                 );
                                 ui.label("→");
-                                ui.add(
+                                edit_menu(
+                                    ui,
                                     egui::TextEdit::singleline(&mut view.remote)
                                         .desired_width(120.)
                                         .hint_text("目标端口"),
+                                    false,
                                 );
                                 if ui
                                     .add_enabled(p.output.is_empty(), egui::Button::new("开启映射"))
@@ -513,10 +544,12 @@ impl View {
                 ui.monospace(&p.output);
             });
         ui.separator();
-        let edit = ui.add(
+        let edit = edit_menu(
+            ui,
             egui::TextEdit::singleline(&mut self.line)
                 .desired_width(f32::INFINITY)
                 .hint_text("输入命令后按回车"),
+            false,
         );
         if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
             send(p, Action::Text(format!("{}\r", self.line)));
@@ -578,7 +611,7 @@ impl View {
                             send(p, Action::List(dir.clone()));
                         }
                     }
-                    ui.text_edit_singleline(dir);
+                    edit_menu(ui, egui::TextEdit::singleline(dir), false);
                     if ui.button("刷新").clicked() && i == 1 {
                         send(p, Action::List(dir.clone()));
                     }
@@ -657,7 +690,7 @@ impl View {
             ui.label("同名文件保留，未完成的传输可再次点击续传");
         });
         ui.horizontal_wrapped(|ui| {
-            ui.text_edit_singleline(&mut self.path);
+            edit_menu(ui, egui::TextEdit::singleline(&mut self.path), false);
             if ui.button("远程新建目录").clicked() {
                 send(
                     p,
