@@ -1176,6 +1176,9 @@ async fn encode(
         let hevc = enc.starts_with("hevc_") || enc == "libx265";
         let mut cmd = ffmpeg()?;
         let (input, mut writer) = frame_pipe()?;
+        // Capture already produces BT.709 limited-range NV12. Declare it on
+        // the rawvideo input so FFmpeg does not auto-insert a CPU swscale
+        // NV12 -> RGB -> NV12 color-matrix conversion before encoding.
         cmd.stdin(input).args([
             "-f",
             "rawvideo",
@@ -1185,6 +1188,10 @@ async fn encode(
             &format!("{w}x{h}"),
             "-r",
             &fps.to_string(),
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
             "-i",
             "pipe:0",
             "-fps_mode",
