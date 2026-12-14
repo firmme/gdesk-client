@@ -292,10 +292,20 @@ public final class Main extends Activity {
     private JSONArray connectionAudit;
     private Boolean feishuConfigured;
 
-    private String presence(JSONObject device){
-        long activity=device.optLong("last_seen",0);
-        String stamp=activity>0?java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(activity*1000)):"未知";
-        return "最后活动："+stamp+" · IP："+device.optString("last_ip","未知");
+    private static String localStamp(long unixSeconds) {
+        if (unixSeconds <= 0 || unixSeconds > Long.MAX_VALUE / 1000) return "未知";
+        // Resolve the device timezone per format, including the timestamp's DST rule.
+        java.text.DateFormat format = java.text.DateFormat.getDateTimeInstance();
+        format.setTimeZone(java.util.TimeZone.getDefault());
+        return format.format(new java.util.Date(unixSeconds * 1000));
+    }
+    private void showOfflinePresence(LinearLayout panel, JSONObject device) {
+        if (device.optBoolean("online")) return;
+        long activity = device.optLong("last_seen", 0);
+        String ip = device.isNull("last_ip") ? "" : device.optString("last_ip", "").trim();
+        String details = activity > 0 ? "最后活动：" + localStamp(activity) : "";
+        if (!ip.isEmpty()) details += (details.isEmpty() ? "" : " · ") + "IP：" + ip;
+        if (!details.isEmpty()) label(panel, details, 14, SUB);
     }
     private boolean viewingConnectionAudit(){
         return inDetail && detailTitle.getText().toString().equals("‹   连接日志");
@@ -332,7 +342,7 @@ public final class Main extends Activity {
             }
             String status=!entry.isNull("opened")?(entry.isNull("ended")?"已打开":"已结束"):(entry.isNull("ended")?"连接中":"未确认打开");
             label(panel,entry.optString("caller")+" → "+entry.optString("target"),16,TEXT);
-            String stamp=java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(entry.optLong("started")*1000));
+            String stamp=localStamp(entry.optLong("started"));
             label(panel,kind+" · "+status+" · "+stamp,14,SUB);
         }
     }
@@ -573,7 +583,7 @@ public final class Main extends Activity {
                 detail(local?"本机 · 设备信息":"移动端 · 设备信息",guidePanel);
                 label(guidePanel,name+"  ·  "+(online?"在线":"离线"),17,TEXT);
                 label(guidePanel,"移动端仅可发起连接",14,SUB);
-                label(guidePanel,presence(d),14,SUB);
+                showOfflinePresence(guidePanel,d);
                 label(guidePanel,"设备公钥",14,SUB);
                 label(guidePanel,key,14,TEXT).setTextIsSelectable(true);
             });
@@ -584,7 +594,7 @@ public final class Main extends Activity {
             guidePanel.removeAllViews();
             detail(name,guidePanel);
             label(guidePanel,platform+"  ·  "+(service?"后台服务":"前台客户端")+"  ·  "+(online?"在线":"离线"),14,SUB);
-            label(guidePanel,presence(d),14,SUB);
+            showOfflinePresence(guidePanel,d);
             if(online) {
                 LinearLayout tools=menuCard();
                 profileAction(tools,Symbol.Kind.DESKTOP,"连接桌面","",()->connect(key,false));

@@ -590,7 +590,9 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let name = format!("{} · {} · {}", peer.name, role(peer), &peer.id[..8]);
                         ui.label(&name);
-                        ui.weak(crate::audit::presence(peer));
+                        if let Some(presence) = crate::audit::presence(peer) {
+                            ui.weak(presence);
+                        }
                         if ui.button("移除").clicked() {
                             self.home.confirm = Some((
                                 format!("移除 {name} 并断开其所有会话？"),
@@ -883,7 +885,6 @@ impl App {
             let response = egui::Modal::new("assist-code".into()).show(ui.ctx(), |ui| {
                 ui.set_width(350.);
                 ui.heading(format!("连接 {}", d.name));
-                ui.weak(crate::audit::presence(&d));
                 ui.weak(format!("伙伴设备 ID  {}", assist::machine(&id)));
                 let field = edit_menu(
                     ui,
@@ -1242,6 +1243,7 @@ impl App {
                 egui::ViewportId::from_hash_of("controlled"),
                 egui::ViewportBuilder::default()
                     .with_title("远程访问")
+                    .with_has_shadow(true)
                     .with_always_on_top()
                     .with_active(false)
                     .with_decorations(false)
@@ -1249,6 +1251,7 @@ impl App {
                     .with_position([24., 60.])
                     .with_resizable(false),
                 move |ctx, _| {
+                    paint_window_edge(ctx);
                     egui::CentralPanel::default()
                         .frame(
                             Frame::new()
@@ -1607,8 +1610,10 @@ impl App {
                             }
                             for x in group {
                                 ui.label(format!("{} · {}", role(x), online(x)));
-                                if x.id != self.id {
-                                    ui.weak(crate::audit::presence(x));
+                                if x.id != self.id
+                                    && let Some(presence) = crate::audit::presence(x)
+                                {
+                                    ui.weak(presence);
                                 }
                                 ui.monospace(&x.id);
                             }
@@ -1677,7 +1682,9 @@ impl App {
                                 }
                             ),
                         );
-                        ui.weak(crate::audit::presence(peer));
+                        if let Some(presence) = crate::audit::presence(peer) {
+                            ui.weak(presence);
+                        }
                         ui.add_space(8.);
                         let mut route = self.state.lock().unwrap().preferences.route(&peer.id);
                         let before_route = route;

@@ -33,6 +33,51 @@ pub(crate) fn edit_menu(
     }
     field
 }
+// The native compositor handles the drop shadow. One physical-pixel outline
+// keeps a light window visible against light content even without composition.
+fn paint_window_edge(ctx: &egui::Context) {
+    if ctx.input(|i| i.viewport().fullscreen == Some(true) || i.viewport().maximized == Some(true))
+    {
+        return;
+    }
+    let color = if ctx.style().visuals.dark_mode {
+        Color32::from_rgb(89, 99, 115)
+    } else {
+        Color32::from_rgb(156, 167, 183)
+    };
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new("native_window_outline"),
+    ))
+    .rect_stroke(
+        ctx.viewport_rect(),
+        0.0,
+        egui::Stroke::new(1.0 / ctx.pixels_per_point(), color),
+        egui::StrokeKind::Inside,
+    );
+}
+
+#[cfg(windows)]
+fn enable_borderless_shadow(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{Graphics::Dwm::DwmExtendFrameIntoClientArea, UI::Controls::MARGINS};
+    if let Ok(handle) = cc.window_handle()
+        && let RawWindowHandle::Win32(handle) = handle.as_raw()
+    {
+        // Keep the custom header; leave a one-pixel DWM frame at the bottom
+        // rather than asking DWM to draw a caption or composite our content.
+        let margins = MARGINS {
+            cxLeftWidth: 0,
+            cxRightWidth: 0,
+            cyTopHeight: 0,
+            cyBottomHeight: 1,
+        };
+        // The HWND is live for this CreationContext. Older/non-composited
+        // systems may reject this call; the painted outline still works.
+        unsafe { DwmExtendFrameIntoClientArea(handle.hwnd.get() as _, &margins) };
+    }
+}
+
 pub fn show(
     state: Shared,
     tx: mpsc::Sender<Msg>,
@@ -60,6 +105,7 @@ pub fn show(
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon.clone())
             .with_decorations(cfg!(target_os = "macos"))
+            .with_has_shadow(true)
             .with_inner_size([1020., 700.])
             .with_min_inner_size([760., 500.]),
         ..Default::default()
@@ -68,6 +114,8 @@ pub fn show(
         APP_NAME,
         options,
         Box::new(move |cc| {
+            #[cfg(windows)]
+            enable_borderless_shadow(cc);
             let mut fonts = egui::FontDefinitions::default();
             #[cfg(windows)]
             let font = r"C:\Windows\Fonts\msyh.ttc";
@@ -442,6 +490,7 @@ impl eframe::App for App {
         #[cfg(target_os = "macos")]
         self.checks.show(ctx);
         self.home(ctx, &peers, &sessions, &session_peers, online, revoked);
+        paint_window_edge(ctx);
         self.views.retain(|k, view| {
             if panels.contains_key(k) {
                 return true;
@@ -493,6 +542,7 @@ impl eframe::App for App {
                 viewport,
                 egui::ViewportBuilder::default()
                     .with_title(title)
+                    .with_has_shadow(true)
                     .with_min_inner_size([650., 360.])
                     .with_drag_and_drop(true)
                     .with_inner_size([1100., 720.]),
@@ -593,6 +643,7 @@ impl eframe::App for App {
                         }
                         _ => {}
                     });
+                    paint_window_edge(ctx);
                     if view.disconnect {
                         drop(p);
                         remove_session(&state, &sid);

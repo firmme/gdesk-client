@@ -26,24 +26,81 @@ pub async fn opened(panel: &PanelRef) {
 }
 
 fn stamp(unix: i64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(unix) {
-        Ok(d) => format!(
-            "{} {:02}:{:02}:{:02} UTC",
+    let local = time::OffsetDateTime::from_unix_timestamp(unix)
+        .ok()
+        .and_then(|instant| {
+            let offset = time::UtcOffset::local_offset_at(instant).ok()?;
+            instant.checked_to_offset(offset)
+        });
+    match local {
+        Some(d) => format!(
+            "{} {:02}:{:02}:{:02}",
             d.date(),
             d.hour(),
             d.minute(),
             d.second()
         ),
-        Err(_) => "未知".into(),
+        None => "未知".into(),
     }
 }
 
-pub fn presence(device: &Device) -> String {
-    format!(
-        "最后活动：{} · IP：{}",
-        device.last_seen.map(stamp).unwrap_or_else(|| "未知".into()),
-        device.last_ip.as_deref().unwrap_or("未知"),
-    )
+pub fn presence(device: &Device) -> Option<String> {
+    if device.online {
+        return None;
+    }
+    let activity = device
+        .last_seen
+        .map(|at| format!("最后活动：{}", stamp(at)));
+    let address = device
+        .last_ip
+        .as_deref()
+        .filter(|ip| !ip.trim().is_empty())
+        .map(|ip| format!("IP：{ip}"));
+    match (activity, address) {
+        (Some(at), Some(ip)) => Some(format!("{at} · {ip}")),
+        (at, ip) => at.or(ip),
+    }
+}
+
+#[cfg(test)]
+mod display_tests {
+    use super::*;
+
+    #[test]
+    fn online_presence_is_hidden_and_absent_offline_fields_are_not_shown() {
+        let mut device = Device {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            online: true,
+            machine: None,
+            role: None,
+            last_seen: Some(1_767_225_600),
+            last_ip: Some("192.0.2.10".into()),
+        };
+        assert!(presence(&device).is_none());
+        device.online = false;
+        let both = presence(&device).unwrap();
+        assert!(both.starts_with("最后活动：") && both.ends_with("IP：192.0.2.10"));
+        device.last_seen = None;
+        assert_eq!(presence(&device).as_deref(), Some("IP：192.0.2.10"));
+        device.last_ip = None;
+        assert!(presence(&device).is_none());
+    }
+
+    #[test]
+    fn audit_formats_the_viewers_local_time_instead_of_utc() {
+        let winter = 1_767_225_600; // 2026-01-01 00:00 UTC
+        let summer = 1_782_864_000; // 2026-07-01 00:00 UTC
+        let as_local = stamp(winter);
+        assert!(!as_local.contains("UTC"));
+        assert_eq!(stamp(i64::MAX), "未知");
+        #[cfg(unix)]
+        if std::env::var("TZ").as_deref() == Ok("America/Los_Angeles") {
+            assert_eq!(as_local, "2025-12-31 16:00:00");
+            assert_eq!(stamp(summer), "2026-06-30 17:00:00");
+        }
+        let _ = summer;
+    }
 }
 
 pub fn settings(ui: &mut egui::Ui, state: &Shared, tx: &mpsc::Sender<Msg>) {
