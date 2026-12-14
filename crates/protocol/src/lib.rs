@@ -1,6 +1,12 @@
 use anyhow::Result;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+/// Marker in the otherwise opaque challenge understood by existing clients.
+pub const CONNECTION_AUDIT_MARKER: &str = "audit1:";
+pub fn supports_connection_audit(challenge: &str) -> bool {
+    challenge.starts_with(CONNECTION_AUDIT_MARKER)
+}
+
 pub fn token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
 }
@@ -24,6 +30,12 @@ pub struct Device {
     pub machine: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    /// Server-observed last activity in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<i64>,
+    /// Server-observed public/peer address, never sourced from a client hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip: Option<String>,
 }
 impl Device {
     pub fn controller_only(&self) -> bool {
@@ -41,6 +53,8 @@ fn mobile_is_not_a_host() {
         online: true,
         machine: None,
         role: None,
+        last_seen: None,
+        last_ip: None,
     };
     assert!(d.controller_only());
     d.role = Some("win".into());

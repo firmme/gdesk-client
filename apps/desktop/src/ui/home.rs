@@ -1250,6 +1250,8 @@ impl App {
             online: online_local,
             name: self.home.local_name.clone(),
             role: Some(if cfg!(windows) { "win" } else { "mac" }.into()),
+            last_seen: None,
+            last_ip: None,
         };
         let mut groups = machine_groups(peers);
         if let Some(group) = groups.iter_mut().find(|g| key(g[0]) == key(&local)) {

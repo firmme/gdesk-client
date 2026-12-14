@@ -161,6 +161,8 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
         machine: Some("machine".into()),
         role: Some(role.into()),
         online,
+        last_seen: None,
+        last_ip: None,
     };
     let mut peers = [device("ui", true), device("svc", true), device("old", true)];
     peers[2].machine = None;
