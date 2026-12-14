@@ -121,6 +121,8 @@ async fn coordinate(
     let mut last = Instant::now();
     let mut initial = true;
     let mut audit_supported = false;
+    let mut feishu_toggle_supported = false;
+    let mut feishu_subscribed = None;
     let mut requested: Option<String> = None;
     let mut requested_kind = Kind::Desktop;
     let mut pending = None;
@@ -137,6 +139,14 @@ async fn coordinate(
                     Msg::Authorize{provider:provider.into(),delete:cmd.starts_with("delete ")}
                 } else if let Some(pin)=cmd.strip_prefix("pin ") {
                     Msg::ConfirmAccount(pin.into())
+                } else if let Some(value)=cmd.strip_prefix("feishu-subscribe ") {
+                    if !feishu_toggle_supported {continue;}
+                    let Ok(user)=value.parse() else {continue;};
+                    Msg::SubscribeFeishu{user}
+                } else if let Some(value)=cmd.strip_prefix("feishu-change ") {
+                    if !feishu_toggle_supported {continue;}
+                    let Ok((user,change))=serde_json::from_str::<(i64,FeishuChange)>(value) else {continue;};
+                    Msg::ChangeFeishu{user,change}
                 } else if let Some(value)=cmd.strip_prefix("feishu-webhook ") {
                     if !audit_supported {continue;}
                     let Ok((user,webhook))=serde_json::from_str::<(i64,Option<String>)>(value) else {continue;};
@@ -174,7 +184,9 @@ async fn coordinate(
                 match serde_json::from_str::<Msg>(&t)?{
                     Msg::Challenge(nonce)=>{
                         audit_supported=supports_connection_audit(&nonce);
+                        feishu_toggle_supported=supports_feishu_toggle(&nonce);
                         event(if audit_supported {"auditSupported"} else {"auditUnsupported"},&[])?;
+                        if feishu_toggle_supported {event("feishuToggleSupported",&[])?;}
                         Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
@@ -185,6 +197,14 @@ async fn coordinate(
                         if audit_supported {event(&format!("feishu-status {}",json!({"configured":configured,"error":error})),&[])?;}
                         continue
                     },
+                    Msg::AccountFeishu{user,state}=>{
+                        if feishu_toggle_supported {event(&format!("account-feishu {}",json!({"user":user,"state":state})),&[])?;}
+                        continue
+                    },
+                    Msg::AccountFeishuError{user,message}=>{
+                        if feishu_toggle_supported {event(&format!("account-feishu-error {}",json!({"user":user,"message":message})),&[])?;}
+                        continue
+                    },
                     Msg::Conflict{peer,affected} if requested_kind==Kind::Desktop && requested.as_ref()==Some(&peer) && session.is_none()=>{
                         event(&format!("conflict {}",serde_json::to_string(&affected)?),&[])?;
                         pending=Some(affected.into_iter().map(|(id,_)|id).collect());
@@ -192,7 +212,11 @@ async fn coordinate(
                     }
                     Msg::Account{user,providers}=>{
                         event(&format!("account {}",json!({"user":user,"providers":providers})),&[])?;
-                        continue
+                        let previous=feishu_subscribed;
+                        feishu_subscribed=user;
+                        if feishu_toggle_supported && previous!=user && let Some(user)=user {
+                            Msg::SubscribeFeishu{user}
+                        } else {continue}
                     }
                     Msg::AuthUrl(url)=>{event(&format!("auth {url}"),&[])?;continue}
                     Msg::AuthError(error)=>{event(&format!("authError {error}"),&[])?;continue}

@@ -291,6 +291,8 @@ public final class Main extends Activity {
     private boolean auditSupported;
     private JSONArray connectionAudit;
     private Boolean feishuConfigured;
+    private boolean feishuToggleSupported;
+    private JSONObject feishuPrefs;
 
     private static String localStamp(long unixSeconds) {
         if (unixSeconds <= 0 || unixSeconds > Long.MAX_VALUE / 1000) return "未知";
@@ -322,10 +324,7 @@ public final class Main extends Activity {
         if(user==0){label(guidePanel,"登录后查看本账号最近 30 天连接。",15,SUB);return;}
         if(!auditSupported){label(guidePanel,"服务器暂不支持连接日志。",15,SUB);return;}
         lightButton(guidePanel,"刷新",()->{connectionAudit=null;renderConnectionAudit();command(session,"connection-audit");});
-        label(guidePanel,"飞书通知："+(feishuConfigured==null?"未读取":feishuConfigured?"已开启":"未设置"),15,SUB);
-        label(guidePanel,"每次成功打开远程、文件、终端或端口映射时发送一次。",13,SUB);
-        lightButton(guidePanel,Boolean.TRUE.equals(feishuConfigured)?"更换 Webhook":"添加 Webhook",this::editFeishu);
-        if(Boolean.TRUE.equals(feishuConfigured))lightButton(guidePanel,"关闭通知",()->confirmAction("关闭此账号的飞书通知？",()->saveFeishu(null)));
+        renderFeishuSettings();
         if(connectionAudit==null){label(guidePanel,"正在读取连接日志…",15,SUB);return;}
         if(connectionAudit.length()==0)label(guidePanel,"暂无连接记录。",15,SUB);
         for(int i=0;i<connectionAudit.length();i++){
@@ -347,6 +346,46 @@ public final class Main extends Activity {
         }
     }
 
+    private void renderFeishuSettings(){
+        label(guidePanel,"每次成功打开远程、文件、终端或端口映射时发送一次。",13,SUB);
+        final long account=user;
+        if(feishuToggleSupported){
+            label(guidePanel,"同一账号所有设备共享飞书开关。关闭会保留 Webhook。",13,SUB);
+            if(feishuPrefs==null){
+                label(guidePanel,"正在读取账号设置…",15,SUB);
+            }else{
+                boolean has=feishuPrefs.optBoolean("has_webhook");
+                android.widget.Switch toggle=new android.widget.Switch(this);
+                toggle.setText("飞书通知");
+                toggle.setChecked(feishuPrefs.optBoolean("enabled"));
+                toggle.setEnabled(has);
+                guidePanel.addView(toggle);
+                toggle.setOnCheckedChangeListener((b,enabled)->{
+                    toggle.setEnabled(false);
+                    feishuChange(account,"Enable",enabled);
+                });
+                if(!has)label(guidePanel,"先添加 Webhook，再开启。",13,SUB);
+                if(has)lightButton(guidePanel,"移除 Webhook…",()->confirmAction("移除此账号保存的 Webhook？",()->sendFeishuChange(account,"Remove")));
+                lightButton(guidePanel,has?"更换 Webhook":"添加 Webhook",this::editFeishu);
+            }
+            lightButton(guidePanel,"刷新通知状态",()->command(session,"feishu-subscribe "+account));
+        }else{
+            label(guidePanel,"飞书通知："+(feishuConfigured==null?"未读取":feishuConfigured?"已开启":"未设置"),15,SUB);
+            label(guidePanel,"服务器版本较旧，不支持保留 Webhook 的开关。",13,SUB);
+            lightButton(guidePanel,Boolean.TRUE.equals(feishuConfigured)?"更换 Webhook":"添加 Webhook",this::editFeishu);
+            if(Boolean.TRUE.equals(feishuConfigured))lightButton(guidePanel,"关闭并移除 Webhook…",()->confirmAction("关闭通知并删除此账号的 Webhook？",()->{
+                if(user==account)saveFeishu(null);
+            }));
+        }
+    }
+    private void sendFeishuChange(long account,Object payload){
+        if(account==0 || user!=account || !feishuToggleSupported)return;
+        command(session,"feishu-change "+new JSONArray().put(account).put(payload));
+    }
+    private void feishuChange(long account,String op,Object value){
+        try{sendFeishuChange(account,new JSONObject().put(op,value));}
+        catch(JSONException e){toast("通知设置保存失败");}
+    }
     private void saveFeishu(String webhook){
         if(user==0 || !auditSupported)return;
         JSONArray args=new JSONArray().put(user).put(webhook==null?JSONObject.NULL:webhook);
@@ -365,7 +404,10 @@ public final class Main extends Activity {
             .setPositiveButton("保存",(d,i)->{
                 String hook=input.getText().toString().trim();
                 if(hook.isEmpty()){toast("请粘贴 Webhook");return;}
-                if(user==account)saveFeishu(hook);
+                if(user==account){
+                    if(feishuToggleSupported)feishuChange(account,"Save",hook);
+                    else saveFeishu(hook);
+                }
             })
             .setNegativeButton("取消",null).create();
         dialog.setOnDismissListener(d->input.setText(""));
@@ -1309,8 +1351,10 @@ public final class Main extends Activity {
         work.close();
         accountReady=false;
         auditSupported=false;
+        feishuToggleSupported=false;
         connectionAudit=null;
         feishuConfigured=null;
+        feishuPrefs=null;
         refreshAccount();
         renderConnectionAudit();
         peers=new JSONArray();
@@ -1414,7 +1458,30 @@ public final class Main extends Activity {
             auditSupported=s.equals("auditSupported");
             connectionAudit=null;
             feishuConfigured=null;
+            feishuToggleSupported=false;
+            feishuPrefs=null;
             renderConnectionAudit();
+            return;
+        }
+        if(s.equals("feishuToggleSupported")){
+            feishuToggleSupported=true;
+            renderConnectionAudit();
+            return;
+        }
+        if(s.startsWith("account-feishu ")){
+            JSONObject reply=new JSONObject(s.substring("account-feishu ".length()));
+            if(user!=0 && feishuToggleSupported && user==reply.getLong("user")){
+                feishuPrefs=reply.getJSONObject("state");
+                renderConnectionAudit();
+            }
+            return;
+        }
+        if(s.startsWith("account-feishu-error ")){
+            JSONObject reply=new JSONObject(s.substring("account-feishu-error ".length()));
+            if(user!=0 && feishuToggleSupported && user==reply.getLong("user")){
+                toast(reply.getString("message"));
+                renderConnectionAudit();
+            }
             return;
         }
         if(s.startsWith("connection-audit ")){
@@ -1439,7 +1506,7 @@ public final class Main extends Activity {
         if(s.startsWith("account ")){
             JSONObject account=new JSONObject(s.substring(8));
             long next=account.optLong("user",0);
-            if(next!=user){connectionAudit=null;feishuConfigured=null;}
+            if(next!=user){connectionAudit=null;feishuConfigured=null;feishuPrefs=null;}
             user=next;
             renderConnectionAudit();
             providers=account.getJSONArray("providers");

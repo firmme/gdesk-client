@@ -1,6 +1,6 @@
 use crate::{Shared, kind_name, tools::PanelRef};
 use eframe::egui;
-use protocol::{ConnectionRecord, Device, FeishuWebhook, Msg};
+use protocol::{ConnectionRecord, Device, FeishuChange, FeishuPrefs, FeishuWebhook, Msg};
 use tokio::sync::mpsc;
 
 #[derive(Default)]
@@ -8,6 +8,8 @@ pub struct Model {
     pub supported: bool,
     pub records: Option<Vec<ConnectionRecord>>,
     pub feishu_configured: Option<bool>,
+    pub feishu_toggle_supported: bool,
+    pub feishu_prefs: Option<FeishuPrefs>,
     pub feishu_status: String,
 }
 
@@ -151,6 +153,7 @@ pub struct FeishuSettings {
     account: Option<i64>,
     input: String,
     banner: String,
+    confirm_remove: bool,
 }
 
 impl FeishuSettings {
@@ -160,6 +163,7 @@ impl FeishuSettings {
             self.account = m.user;
             self.input.clear();
             self.banner.clear();
+            self.confirm_remove = false;
         }
         let Some(user) = m.user else {
             ui.weak("登录后为此账号设置通知。");
@@ -170,22 +174,81 @@ impl FeishuSettings {
             return;
         }
         ui.weak("远程桌面、文件、终端或端口映射成功打开时发送一次。链接保存在服务器，不会返回给客户端。");
-        let status = match m.audit.feishu_configured {
-            Some(true) => "已开启",
-            Some(false) => "未设置",
-            None => "未读取",
-        };
+        let modern = m.audit.feishu_toggle_supported;
         let mut change = None;
         ui.horizontal_wrapped(|ui| {
-            ui.label(status);
-            if ui.button("读取状态").clicked() && tx.try_send(Msg::GetConnectionAudit).is_err()
-            {
-                self.banner = "连接忙，请重试。".into();
-            }
-            if m.audit.feishu_configured == Some(true) && ui.button("关闭通知").clicked() {
-                change = Some(FeishuWebhook(None));
+            if modern {
+                if let Some(prefs) = m.audit.feishu_prefs {
+                    let mut enabled = prefs.enabled;
+                    if ui
+                        .add_enabled(
+                            prefs.has_webhook,
+                            egui::Checkbox::new(&mut enabled, "飞书通知"),
+                        )
+                        .changed()
+                    {
+                        change = Some(Msg::ChangeFeishu {
+                            user,
+                            change: FeishuChange::Enable(enabled),
+                        });
+                    }
+                    if !prefs.has_webhook {
+                        ui.weak("先添加 Webhook，再开启");
+                    } else if ui.button("移除 Webhook…").clicked() {
+                        self.confirm_remove = true;
+                    }
+                } else {
+                    ui.weak("正在读取账号设置…");
+                }
+                if ui.button("刷新状态").clicked()
+                    && tx.try_send(Msg::SubscribeFeishu { user }).is_err()
+                {
+                    self.banner = "连接忙，请重试。".into();
+                }
+            } else {
+                ui.label(match m.audit.feishu_configured {
+                    Some(true) => "已开启",
+                    Some(false) => "未设置",
+                    None => "未读取",
+                });
+                if ui.button("读取状态").clicked() && tx.try_send(Msg::GetConnectionAudit).is_err()
+                {
+                    self.banner = "连接忙，请重试。".into();
+                }
+                if m.audit.feishu_configured == Some(true)
+                    && ui.button("关闭并移除 Webhook…").clicked()
+                {
+                    self.confirm_remove = true;
+                }
             }
         });
+        if modern {
+            ui.weak("同一账号的所有设备共享此开关。关闭会保留 Webhook。");
+        } else {
+            ui.weak("服务器版本较旧，不支持保留 Webhook 的开关。");
+        }
+        if self.confirm_remove {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("移除此账号保存的 Webhook？");
+                if ui.button("取消").clicked() {
+                    self.confirm_remove = false;
+                }
+                if ui.button("确认移除").clicked() {
+                    self.confirm_remove = false;
+                    change = Some(if modern {
+                        Msg::ChangeFeishu {
+                            user,
+                            change: FeishuChange::Remove,
+                        }
+                    } else {
+                        Msg::SetFeishuWebhook {
+                            user,
+                            webhook: FeishuWebhook(None),
+                        }
+                    });
+                }
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             crate::ui::edit_menu(
                 ui,
@@ -203,11 +266,19 @@ impl FeishuSettings {
                 )
                 .clicked()
             {
-                change = Some(FeishuWebhook(Some(self.input.trim().to_owned())));
+                let webhook = FeishuWebhook(Some(self.input.trim().to_owned()));
+                change = Some(if modern {
+                    Msg::ChangeFeishu {
+                        user,
+                        change: FeishuChange::Save(webhook),
+                    }
+                } else {
+                    Msg::SetFeishuWebhook { user, webhook }
+                });
             }
         });
-        if let Some(webhook) = change {
-            match tx.try_send(Msg::SetFeishuWebhook { user, webhook }) {
+        if let Some(message) = change {
+            match tx.try_send(message) {
                 Ok(()) => {
                     m.audit.feishu_status.clear();
                     self.input.clear();

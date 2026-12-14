@@ -420,6 +420,7 @@ async fn run(
     let mut tasks = Tasks(tokio::task::JoinSet::new());
     let mut handles = HashMap::<String, (mpsc::Sender<Msg>, String)>::new();
     let mut audit_supported = false;
+    let mut feishu_toggle_supported = false;
     loop {
         let m = tokio::select! {
         _=tick.tick()=>{anyhow::ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping}
@@ -432,7 +433,10 @@ async fn run(
         match serde_json::from_str::<Msg>(&t)?{
         Msg::Challenge(nonce)=>{
             audit_supported = supports_connection_audit(&nonce);
-            state.lock().unwrap().audit.supported = audit_supported;
+            feishu_toggle_supported = supports_feishu_toggle(&nonce);
+            let mut v = state.lock().unwrap();
+            v.audit.supported = audit_supported;
+            v.audit.feishu_toggle_supported = feishu_toggle_supported;
             Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true}
         },
         Msg::Account{user,providers}=>{
@@ -441,9 +445,13 @@ async fn run(
             if v.user != user {
                 v.audit.records=None;
                 v.audit.feishu_configured=None;
+                v.audit.feishu_prefs=None;
                 v.audit.feishu_status.clear();
             }
-            v.account_ready=true;v.user=user;v.providers=providers;continue
+            v.account_ready=true;v.user=user;v.providers=providers;
+            if feishu_toggle_supported && let Some(user)=user && v.audit.feishu_prefs.is_none() {
+                Msg::SubscribeFeishu { user }
+            } else {continue}
         }
         Msg::ConnectionAudit{records,feishu_configured}=>{
             let mut v=state.lock().unwrap();
@@ -461,6 +469,19 @@ async fn run(
                     if configured == Some(true) {"已保存飞书通知".into()} else {"已关闭飞书通知".into()}
                 });
             }
+            continue
+        }
+        Msg::AccountFeishu{user,state:prefs}=>{
+            let mut v=state.lock().unwrap();
+            if feishu_toggle_supported && v.user==Some(user) {
+                v.audit.feishu_prefs=Some(prefs);
+                v.audit.feishu_status.clear();
+            }
+            continue
+        }
+        Msg::AccountFeishuError{user,message}=>{
+            let mut v=state.lock().unwrap();
+            if feishu_toggle_supported && v.user==Some(user) {v.audit.feishu_status=message;}
             continue
         }
         Msg::AuthUrl(url)=>{
@@ -562,6 +583,11 @@ async fn run(
                 m,
                 Msg::GetConnectionAudit | Msg::ConnectionOpened(_) | Msg::SetFeishuWebhook { .. }
             )
+        {
+            continue;
+        }
+        if !feishu_toggle_supported
+            && matches!(m, Msg::SubscribeFeishu { .. } | Msg::ChangeFeishu { .. })
         {
             continue;
         }

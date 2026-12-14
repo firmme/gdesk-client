@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 pub mod endpoints;
 /// Marker in the otherwise opaque challenge understood by existing clients.
 pub const CONNECTION_AUDIT_MARKER: &str = "audit1:";
+pub const FEISHU_TOGGLE_MARKER: &str = "audit1:feishu2:";
+pub fn supports_feishu_toggle(challenge: &str) -> bool {
+    challenge.starts_with(FEISHU_TOGGLE_MARKER)
+}
 pub fn supports_connection_audit(challenge: &str) -> bool {
     challenge.starts_with(CONNECTION_AUDIT_MARKER)
 }
@@ -116,6 +120,19 @@ impl std::fmt::Debug for FeishuWebhook {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FeishuPrefs {
+    pub has_webhook: bool,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum FeishuChange {
+    Save(FeishuWebhook),
+    Enable(bool),
+    Remove,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Msg {
     Challenge(String),
@@ -186,6 +203,21 @@ pub enum Msg {
     FeishuStatus {
         configured: Option<bool>,
         error: Option<String>,
+    },
+    SubscribeFeishu {
+        user: i64,
+    },
+    ChangeFeishu {
+        user: i64,
+        change: FeishuChange,
+    },
+    AccountFeishu {
+        user: i64,
+        state: FeishuPrefs,
+    },
+    AccountFeishuError {
+        user: i64,
+        message: String,
     },
     Stop(String),
     Closed(String),
@@ -292,4 +324,13 @@ mod tests {
         assert!(verify(&id, "a", &sig).is_ok());
         assert!(verify(&id, "b", &sig).is_err());
     }
+}
+
+#[test]
+fn feishu_capability_is_additive_and_opaque_to_legacy_clients() {
+    assert!(!supports_feishu_toggle("legacy"));
+    assert!(!supports_feishu_toggle("audit1:existing-opaque-nonce"));
+    let nonce = format!("{FEISHU_TOGGLE_MARKER}{}", token());
+    assert!(supports_connection_audit(&nonce));
+    assert!(supports_feishu_toggle(&nonce));
 }
