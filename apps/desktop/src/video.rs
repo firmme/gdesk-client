@@ -1991,6 +1991,32 @@ mod tests {
             profile(video.preset(8).for_screen(portrait)),
             (1440, 2560, 60, 10)
         );
+        let uhd = Display {
+            w: 3840,
+            h: 2160,
+            ..ultrawide
+        };
+        let uhd_portrait = Display {
+            w: 2160,
+            h: 3840,
+            ..ultrawide
+        };
+        assert_eq!(
+            profile(video.preset(3).for_screen(uhd)),
+            (1360, 764, 60, 10)
+        );
+        assert_eq!(
+            profile(video.preset(3).for_screen(uhd_portrait)),
+            (764, 1360, 60, 10)
+        );
+        assert_eq!(
+            profile(video.preset(11).for_screen(uhd)),
+            (3840, 2160, 60, 10)
+        );
+        assert_eq!(
+            profile(video.preset(11).for_screen(uhd_portrait)),
+            (2160, 3840, 60, 10)
+        );
         let phone = video.viewport([1080, 2400]).for_screen(ultrawide);
         assert_eq!(profile(phone), (1080, 452, 60, 10));
         let fullscreen = video.viewport([2400, 1080]).for_screen(ultrawide);
