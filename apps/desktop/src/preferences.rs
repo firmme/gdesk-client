@@ -16,6 +16,7 @@ pub fn save(name: &str, value: &impl Serialize) -> Result<()> {
 #[serde(default)]
 pub struct Profile {
     pub mode: Option<video::Settings>,
+    pub fit_viewport: bool,
     pub watch: bool,
     pub stats: bool,
     pub sound: bool,

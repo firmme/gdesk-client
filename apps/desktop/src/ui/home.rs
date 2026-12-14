@@ -661,14 +661,34 @@ impl App {
         let mut auto = p.mode.is_none();
         if toggle(ui, &mut auto, "自动选择画质") {
             p.mode = (!auto).then(video::Settings::default);
+            if auto {
+                p.fit_viewport = false;
+            }
         }
         if let Some(mode) = &mut p.mode {
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("res")
-                    .selected_text(resolution(*mode))
+                    .selected_text(resolution_choice(*mode, p.fit_viewport))
                     .show_ui(ui, |ui| {
-                        for (i, (_, _, label)) in video::SIZES.iter().enumerate() {
-                            ui.selectable_value(&mut mode.size, i as u8, *label);
+                        if ui
+                            .selectable_label(p.fit_viewport, "适应本机分辨率")
+                            .clicked()
+                        {
+                            p.fit_viewport = true;
+                            *mode = mode.viewport(viewport_pixels(ui.ctx()));
+                        }
+                        for &i in video::TARGET_SIZES {
+                            let preset = mode.preset(i);
+                            if ui
+                                .selectable_label(
+                                    !p.fit_viewport && mode.size == i,
+                                    resolution_choice(preset, false),
+                                )
+                                .clicked()
+                            {
+                                p.fit_viewport = false;
+                                *mode = preset;
+                            }
                         }
                     });
                 egui::ComboBox::from_id_salt("fps")
@@ -922,6 +942,9 @@ impl App {
             return;
         }
         m.failure = None;
+        if kind.is_desktop() {
+            m.connecting_viewport = Some(viewport_pixels(ctx));
+        }
         m.pending.insert(peer.to_owned(), Instant::now());
     }
 

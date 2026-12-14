@@ -741,12 +741,76 @@ pub const SIZES: &[(usize, usize, &str)] = &[
 pub const FPS: &[u32] = &[
     10, 15, 24, 25, 30, 45, 50, 60, 75, 90, 100, 120, 144, 165, 240,
 ];
+pub const TARGET_SIZES: &[u8] = &[3, 5, 8, 11];
+
+/// Optional on the wire. Legacy viewers send no bound and retain the indexed size.
+/// Legacy hosts ignore this field and use the supplied indexed fallback.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Fit {
+    pub width: u16,
+    pub height: u16,
+    #[serde(default)]
+    pub follow_source: bool,
+}
+
+impl Fit {
+    const MAX_PIXELS: u32 = 3840 * 2160;
+    const MAX_AXIS: u32 = 4096;
+
+    fn valid(self) -> bool {
+        self.width >= 4
+            && self.height >= 2
+            && u32::from(self.width) <= Self::MAX_AXIS
+            && u32::from(self.height) <= Self::MAX_AXIS
+            && u32::from(self.width) * u32::from(self.height) <= Self::MAX_PIXELS
+    }
+
+    // NV12 needs even dimensions; some hardware encoders also require width
+    // divisible by four. Round down instead of exceeding the requested bound.
+    fn fit(source: [u32; 2], bound: [u32; 2]) -> [u16; 2] {
+        let [sw, sh] = source.map(|size| size.max(1) as f64);
+        let [bw, bh] = bound.map(|size| size.clamp(4, Self::MAX_AXIS) as f64);
+        let scale = 1.0_f64
+            .min(bw / sw)
+            .min(bh / sh)
+            .min((f64::from(Self::MAX_PIXELS) / (sw * sh)).sqrt());
+        [
+            ((sw * scale).floor() as u16 / 4 * 4).max(4),
+            ((sh * scale).floor() as u16 / 2 * 2).max(2),
+        ]
+    }
+
+    pub fn viewport(physical: [u32; 2]) -> Self {
+        let [width, height] = Self::fit(physical, physical);
+        Self {
+            width,
+            height,
+            follow_source: false,
+        }
+    }
+
+    fn for_source(self, width: u32, height: u32) -> Self {
+        let mut bound = [u32::from(self.width), u32::from(self.height)];
+        if self.follow_source && (height > width) != (self.height > self.width) {
+            bound.swap(0, 1);
+        }
+        let [width, height] = Self::fit([width, height], bound);
+        Self {
+            width,
+            height,
+            follow_source: false,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub size: u8,
     pub fps: u32,
     pub rate: u32,
     pub hevc: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit: Option<Fit>,
     #[serde(default)]
     pub target_cursor: bool,
     #[serde(default)]
@@ -761,6 +825,7 @@ impl Default for Settings {
             fps: 60,
             rate: 10,
             hevc: false,
+            fit: None,
             target_cursor: false,
             cursor_updates: true,
             relative_input: true,
@@ -774,14 +839,54 @@ impl Settings {
             fps: 30,
             rate: 3,
             hevc: false,
+            fit: None,
             target_cursor: false,
             cursor_updates: true,
             relative_input: true,
         }
     }
+    pub fn preset(self, size: u8) -> Self {
+        let (width, height, _) = SIZES[size as usize];
+        Self {
+            size,
+            fit: Some(Fit {
+                width: width as u16,
+                height: height as u16,
+                follow_source: true,
+            }),
+            ..self
+        }
+    }
+
+    pub fn viewport(self, physical: [u32; 2]) -> Self {
+        let fit = Fit::viewport(physical);
+        // Older hosts understand size only. Use the largest safe preset within
+        // the viewport sorted into landscape coordinates.
+        let [long, short] = [fit.width.max(fit.height), fit.width.min(fit.height)];
+        let size = SIZES
+            .iter()
+            .rposition(|&(w, h, _)| w <= usize::from(long) && h <= usize::from(short))
+            .unwrap_or(0) as u8;
+        Self {
+            size,
+            fit: Some(fit),
+            ..self
+        }
+    }
+
+    fn for_screen(self, screen: Display) -> Self {
+        Self {
+            fit: self
+                .fit
+                .map(|fit| fit.for_source(screen.w.max(1) as u32, screen.h.max(1) as u32)),
+            ..self
+        }
+    }
+
     pub(crate) fn checked(self) -> Result<Self> {
         anyhow::ensure!(
             (self.size as usize) < SIZES.len()
+                && self.fit.is_none_or(Fit::valid)
                 && FPS.contains(&self.fps)
                 && (1..=150).contains(&self.rate),
             "无效的视频参数"
@@ -790,7 +895,13 @@ impl Settings {
     }
 }
 pub fn profile(mode: Settings) -> (usize, usize, u32, u32) {
-    let (w, h, _) = SIZES[mode.size as usize];
+    let (w, h) = mode.fit.map_or_else(
+        || {
+            let (w, h, _) = SIZES[mode.size as usize];
+            (w, h)
+        },
+        |fit| (usize::from(fit.width), usize::from(fit.height)),
+    );
     (w, h, mode.fps, mode.rate)
 }
 #[cfg(windows)]
@@ -1577,6 +1688,7 @@ pub async fn run(
                 // Native duplication follows Winlogon in place. Only external
                 // grabbers and ScreenCaptureKit are tied to the original source.
                 let follows_desktop = std::sync::atomic::AtomicBool::new(false);
+                let mode = mode.for_screen(screen);
                 let changed = async {
                     let mut failures = 0;
                     loop {
@@ -1857,6 +1969,57 @@ mod tests {
         }
     }
     #[test]
+    fn resolution_fits_source_orientation_and_preserves_legacy_sizes() {
+        let video = Settings::default();
+        let ultrawide = Display {
+            index: 0,
+            x: 0,
+            y: 0,
+            w: 3440,
+            h: 1440,
+        };
+        let portrait = Display {
+            w: 1440,
+            h: 2560,
+            ..ultrawide
+        };
+        assert_eq!(profile(video.for_screen(ultrawide)), (1920, 1080, 60, 10));
+        let (w, h, _, _) = profile(video.preset(5).for_screen(ultrawide));
+        assert_eq!((w, h), (1920, 802));
+        assert_eq!(
+            profile(video.preset(8).for_screen(portrait)),
+            (1440, 2560, 60, 10)
+        );
+        let phone = video.viewport([1080, 2400]).for_screen(ultrawide);
+        assert_eq!(profile(phone), (1080, 452, 60, 10));
+        let fullscreen = video.viewport([2400, 1080]).for_screen(ultrawide);
+        assert_eq!(profile(fullscreen), (2400, 1004, 60, 10));
+        let old = r#"{"size":5,"fps":60,"rate":10,"hevc":false}"#;
+        let legacy: Settings = serde_json::from_str(old).unwrap();
+        assert!(legacy.fit.is_none());
+        assert!(
+            !serde_json::to_value(legacy)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .contains_key("fit")
+        );
+        assert!(video.viewport([7680, 4320]).checked().is_ok());
+        assert!(
+            Settings {
+                fit: Some(Fit {
+                    width: 65535,
+                    height: 65535,
+                    follow_source: false
+                }),
+                ..video
+            }
+            .checked()
+            .is_err()
+        );
+    }
+
+    #[test]
     fn independent_settings() {
         for (i, &(w, h, _)) in SIZES.iter().enumerate() {
             assert_eq!((w % 4, h % 2), (0, 0));
@@ -1867,6 +2030,7 @@ mod tests {
                         fps,
                         rate: 47,
                         hevc,
+                        fit: None,
                         target_cursor: hevc,
                         cursor_updates: true,
                         relative_input: true,

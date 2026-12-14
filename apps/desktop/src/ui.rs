@@ -270,6 +270,7 @@ struct View {
     pasted: bool,
     audio: bool,
     initialized: bool,
+    viewport_candidate: Option<([u32; 2], Instant)>,
     show_stats: bool,
     hidden: bool,
     toolbar_until: f64,
@@ -462,6 +463,7 @@ impl eframe::App for App {
                     }
                     central.show(ctx, |ui| match kind {
                         Kind::Desktop => {
+                            view.follow_viewport(ui, &mut p);
                             let before = view.profile(&p);
                             let mode = p.video.mode;
                             let initialized = view.initialized;
@@ -755,6 +757,7 @@ impl View {
     fn profile(&self, p: &Panel) -> preferences::Profile {
         preferences::Profile {
             mode: p.profile.mode,
+            fit_viewport: p.profile.fit_viewport,
             watch: self.view_only,
             stats: self.show_stats,
             sound: self.audio,
@@ -765,6 +768,32 @@ impl View {
             gain: self.game.gain,
         }
     }
+    fn follow_viewport(&mut self, ui: &egui::Ui, p: &mut Panel) {
+        if !p.profile.fit_viewport || p.video.started.is_none() {
+            self.viewport_candidate = None;
+            return;
+        }
+        let bounds = viewport_pixels(ui.ctx());
+        let wanted = p.video.mode.viewport(bounds);
+        if wanted == p.video.mode {
+            self.viewport_candidate = None;
+            return;
+        }
+        match self.viewport_candidate {
+            Some((candidate, first)) if candidate == bounds => {
+                if first.elapsed() >= Duration::from_millis(220) {
+                    p.video.mode = wanted;
+                    send(p, Action::Mode(wanted));
+                    self.viewport_candidate = None;
+                }
+            }
+            _ => {
+                self.viewport_candidate = Some((bounds, Instant::now()));
+                ui.ctx().request_repaint_after(Duration::from_millis(220));
+            }
+        }
+    }
+
     fn desktop_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         ui.set_min_width(196.);
         ui.menu_button("触控板捏合", |ui| {
@@ -850,17 +879,34 @@ impl View {
             }
         });
         let mut mode = p.video.mode;
-        ui.menu_button(format!("分辨率  {}", resolution(mode)), |ui| {
-            ui.set_min_width(186.);
-            for (i, &(w, h, label)) in video::SIZES.iter().enumerate() {
-                if ui
-                    .selectable_value(&mut mode.size, i as u8, format!("{label}   {w} × {h}"))
-                    .clicked()
-                {
+        ui.menu_button(
+            format!(
+                "分辨率  {}",
+                resolution_choice(mode, p.profile.fit_viewport)
+            ),
+            |ui| {
+                let fit = p.profile.fit_viewport;
+                if ui.selectable_label(fit, "适应本机分辨率").clicked() {
+                    p.profile.fit_viewport = true;
+                    mode = mode.viewport(viewport_pixels(ui.ctx()));
                     ui.close();
                 }
-            }
-        });
+                for &i in video::TARGET_SIZES {
+                    if ui
+                        .selectable_label(
+                            !fit && mode.size == i,
+                            resolution_choice(mode.preset(i), false),
+                        )
+                        .clicked()
+                    {
+                        p.profile.fit_viewport = false;
+                        mode = mode.preset(i);
+                        ui.close();
+                    }
+                }
+                ui.weak("改变发送的画面，不改变远端系统分辨率");
+            },
+        );
         ui.menu_button(format!("帧率  {} FPS", mode.fps), |ui| {
             ui.weak("静止时不补帧");
             egui::Grid::new("fps").num_columns(3).show(ui, |ui| {
@@ -1588,8 +1634,30 @@ impl View {
         }
     }
 }
-fn resolution(mode: video::Settings) -> &'static str {
-    video::SIZES[mode.size as usize].2
+fn viewport_pixels(ctx: &egui::Context) -> [u32; 2] {
+    let size = ctx.input(|i| i.content_rect().size()) * ctx.pixels_per_point();
+    if size.x < 32. || size.y < 32. {
+        [1920, 1080]
+    } else {
+        [size.x.round() as u32, size.y.round() as u32]
+    }
+}
+
+fn resolution_choice(mode: video::Settings, fit_viewport: bool) -> &'static str {
+    if fit_viewport {
+        "适应本机分辨率"
+    } else {
+        match mode.size {
+            8 => "2K（1440p）",
+            11 => "4K（2160p）",
+            i => video::SIZES[i as usize].2,
+        }
+    }
+}
+
+fn resolution(mode: video::Settings) -> String {
+    let (w, h, _, _) = video::profile(mode);
+    format!("{w}×{h}")
 }
 fn codec(mode: video::Settings) -> &'static str {
     if mode.hevc { "H.265" } else { "H.264" }
@@ -1612,7 +1680,7 @@ fn draw_status(ui: &egui::Ui, rect: egui::Rect, status: &video::Status) {
             .delay_ms
             .map(|x| format!("{x} ms frm"))
             .unwrap_or_else(|| "— ms frm".into()),
-        resolution(status.actual).to_owned(),
+        resolution(status.actual),
     ];
     // This is a paint-only layer. It never claims pointer events.
     let painter = ui.painter().with_clip_rect(rect);

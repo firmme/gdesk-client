@@ -124,7 +124,13 @@ pub async fn run(r: &net::Request, c: &Connection, state: &Shared) -> Result<()>
             r.kind
         });
         if r.caller && r.kind.is_desktop() {
-            panel.profile = state.lock().unwrap().preferences.profile(&r.peer);
+            let model = state.lock().unwrap();
+            panel.profile = model.preferences.profile(&r.peer);
+            if panel.profile.fit_viewport
+                && let (Some(mode), Some(bounds)) = (panel.profile.mode, model.connecting_viewport)
+            {
+                panel.profile.mode = Some(mode.viewport(bounds));
+            }
             panel.view_only = panel.profile.watch;
         }
     }

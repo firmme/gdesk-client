@@ -73,6 +73,7 @@ public final class Main extends Activity {
     private static final String[] QUALITY = {"流畅 · 540p / 24 FPS / 2 Mbps", "标准 · 720p / 30 FPS / 3 Mbps",
             "高清 · 1080p / 30 FPS / 6 Mbps", "高帧率 · 1080p / 60 FPS / 12 Mbps",
             "超清 · 2K / 30 FPS / 16 Mbps"};
+    private static final String[] RESOLUTIONS = {"跟随画质", "768p", "1080p", "2K（1440p）", "4K（2160p）", "适应本机分辨率"};
     private static final String[] ROUTES = {"自动选择", "仅直连", "UDP 中继", "WebSocket 中继"};
     private static final String[] PATHS = {"auto", "direct", "udp", "ws"};
     private static final String[] COLORS = {"真彩", "高彩", "256 色", "黑白"};
@@ -86,14 +87,50 @@ public final class Main extends Activity {
     private boolean viewOnly, mac, paused, blocked, hasFrame, waitingCopy;
     private volatile boolean listening;
     private Sound audio;
-    private int quality, color;
+    private int quality, color, resolution;
+    private String sentVideoMode = "";
     private String delay = "", issue = "";
     private float zoom = 1, offsetX, offsetY;
 
+    private int savedResolution(String key) {
+        return Math.max(0, Math.min(RESOLUTIONS.length-1, prefs.getInt("resolution"+key, 0)));
+    }
+
     private String settings() {
         int[] m = new int[][]{{1,24,2},{2,30,3},{5,30,6},{5,60,12},{8,30,16}}[quality];
-        return "{\"size\":"+m[0]+",\"fps\":"+m[1]+",\"rate\":"+m[2]+",\"hevc\":false}";
+        int index=m[0], w=0, h=0;
+        if(resolution > 0 && resolution < RESOLUTIONS.length-1) {
+            index = new int[]{0,3,5,8,11}[resolution];
+            w = new int[]{0,1360,1920,2560,3840}[resolution];
+            h = new int[]{0,768,1080,1440,2160}[resolution];
+        } else if(resolution==RESOLUTIONS.length-1 && stage!=null && stage.getWidth()>=4 && stage.getHeight()>=4) {
+            int vw=stage.getWidth(), vh=stage.getHeight();
+            double scale=Math.min(1.0, Math.min(4096.0/Math.max(vw,vh), Math.sqrt(8294400.0/((double)vw*vh))));
+            w=Math.max(4, (int)(vw*scale)/4*4);
+            h=Math.max(2, (int)(vh*scale)/2*2);
+            int longer=Math.max(w,h), shorter=Math.min(w,h);
+            int[][] sizes={{640,360},{960,540},{1280,720},{1360,768},{1600,900},{1920,1080},{2048,1152},
+                {2304,1296},{2560,1440},{2880,1620},{3200,1800},{3840,2160}};
+            index=0;
+            for(int i=0;i<sizes.length;i++) if(sizes[i][0]<=longer && sizes[i][1]<=shorter) index=i;
+        }
+        String fit=w==0 ? "" : ",\"fit\":{\"width\":"+w+",\"height\":"+h+
+            ",\"follow_source\":"+(resolution!=RESOLUTIONS.length-1)+"}";
+        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+m[2]+",\"hevc\":false"+fit+"}";
     }
+
+    private void applyVideoMode() {
+        if(peer==null || work.active() || !requested) return;
+        String settings=settings();
+        if(!settings.equals(sentVideoMode)) {
+            sentVideoMode=settings;
+            command(session,"{\"Mode\":"+settings+"}");
+        }
+    }
+
+    private final Runnable updateViewportMode = () -> {
+        if(resolution==RESOLUTIONS.length-1) applyVideoMode();
+    };
 
 
     static final int BG=0xff101416, CARD=0xff1c2225, SOFT=0xff273134, MUTED=0xffb8c8c9, INK=0xff073833;
@@ -502,6 +539,13 @@ public final class Main extends Activity {
                     });
                 }
             }
+            profileAction(options,Symbol.Kind.IMAGE,"目标分辨率",RESOLUTIONS[savedResolution(key)],()->{
+                choose("目标分辨率 · 不改变远端系统设置",RESOLUTIONS,n->{
+                    prefs.edit().putInt("resolution"+key,n).apply();
+                    showTab(0);
+                    toast("已选择"+RESOLUTIONS[n]);
+                });
+            });
             profileAction(options,Symbol.Kind.SETTINGS,"连接线路",ROUTES[prefs.getInt("route"+key,0)],()->{
                 guidePanel.removeAllViews();
                 detail("连接线路",guidePanel);
@@ -522,8 +566,8 @@ public final class Main extends Activity {
                 showTab(0);
             });
             profileAction(options,Symbol.Kind.CLIP,"复制公钥",key.substring(0,Math.min(key.length(),8))+"…",()->{copy(key);toast("已复制设备公钥");});
-            profileAction(options,Symbol.Kind.REFRESH,"恢复连接默认值","画质、色彩、触控与线路",()->{
-                prefs.edit().remove("quality"+key).remove("direct"+key).remove("color"+key).remove("route"+key).apply();
+            profileAction(options,Symbol.Kind.REFRESH,"恢复连接默认值","画质、分辨率、色彩、触控与线路",()->{
+                prefs.edit().remove("quality"+key).remove("resolution"+key).remove("direct"+key).remove("color"+key).remove("route"+key).apply();
                 showTab(0);
                 toast("已恢复默认值");
             });
@@ -748,7 +792,9 @@ public final class Main extends Activity {
         paused = blocked = hasFrame = mac = waitingCopy = false;
         tools.setVisibility(View.GONE);
         screens = new JSONArray();
-        quality = prefs.getInt("quality"+key,1);
+        quality = Math.max(0, Math.min(QUALITY.length-1,prefs.getInt("quality"+key,1)));
+        resolution = savedResolution(key);
+        sentVideoMode = "";
         color = prefs.getInt("color"+key,0);
         pad.pointer.direct = prefs.getBoolean("direct"+key,false);
         pad.pointer.x = pad.pointer.y = .5f;
@@ -772,8 +818,10 @@ public final class Main extends Activity {
     private boolean requested;
     private void requestDesktop() {
         if (requested || peer==null || work.active() || surface==null || !surface.isValid()) return;
+        if(resolution==RESOLUTIONS.length-1 && (stage.getWidth()<4 || stage.getHeight()<4)) return;
         requested=true;
         String options=settings();
+        sentVideoMode=options;
         if (assistCode==null) startRequest("Desktop",options);
         else {
             startRequest("Assist",options.substring(0,options.length()-1)+",\"code\":"+JSONObject.quote(assistCode)+"}");
@@ -923,7 +971,13 @@ public final class Main extends Activity {
         setting(bar,"画质",Symbol.Kind.IMAGE,()->choose(QUALITY[quality],QUALITY,n->{
             quality=n;
             prefs.edit().putInt("quality"+peer,n).apply();
-            command(session,"{\"Mode\":"+settings()+"}");
+            applyVideoMode();
+        }));
+        setting(bar,"目标分辨率",Symbol.Kind.DISPLAY,()->choose(
+                "目标分辨率 · 不改变远端系统设置", RESOLUTIONS,n->{
+            resolution=n;
+            prefs.edit().putInt("resolution"+peer,n).apply();
+            applyVideoMode();
         }));
         setting(bar,"屏幕",Symbol.Kind.DISPLAY,()->{
             String[] items=new String[screens.length()];
@@ -1080,7 +1134,14 @@ public final class Main extends Activity {
         sessionMenu();
         keyboard=new RemoteKeyboard(this);
         remote.addView(keyboard,new LinearLayout.LayoutParams(-1,-2));
-        stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> { if (r-l!=or-ol || b-t!=ob-ot) stage.post(this::fit); });
+        stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
+            if(r-l!=or-ol || b-t!=ob-ot) {
+                stage.post(this::fit);
+                stage.post(this::requestDesktop);
+                stage.removeCallbacks(updateViewportMode);
+                stage.postDelayed(updateViewportMode, 250);
+            }
+        });
         video.getHolder().addCallback(new SurfaceHolder.Callback() {
             public void surfaceCreated(SurfaceHolder h) {
                 surface = h.getSurface();
