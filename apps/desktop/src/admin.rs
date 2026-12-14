@@ -374,7 +374,7 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         };
         tokio::select! {
-            res=tools::run(&r,&host,&state)=>{res?;anyhow::bail!("early exit")},
+            res=tools::run(&r,&host,&state,false)=>{res?;anyhow::bail!("early exit")},
             res=timeout(Duration::from_secs(4),check)=>res?,
         }
     }

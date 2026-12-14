@@ -287,6 +287,49 @@ public final class Main extends Activity {
     private boolean accountReady,confirming;
     private long user;
     private JSONArray providers=new JSONArray();
+    private boolean auditSupported;
+    private JSONArray connectionAudit;
+
+    private String presence(JSONObject device){
+        long activity=device.optLong("last_seen",0);
+        String stamp=activity>0?java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(activity*1000)):"未知";
+        return "最后活动："+stamp+" · IP："+device.optString("last_ip","未知");
+    }
+    private boolean viewingConnectionAudit(){
+        return inDetail && detailTitle.getText().toString().equals("‹   连接日志");
+    }
+    private void openConnectionAudit(){
+        detail("连接日志",guidePanel);
+        connectionAudit=null;
+        renderConnectionAudit();
+        if(auditSupported && user!=0)command(session,"connection-audit");
+    }
+    private void renderConnectionAudit(){
+        if(!viewingConnectionAudit())return;
+        guidePanel.removeAllViews();
+        if(user==0){label(guidePanel,"登录后查看本账号最近 30 天连接。",15,SUB);return;}
+        if(!auditSupported){label(guidePanel,"服务器暂不支持连接日志。",15,SUB);return;}
+        lightButton(guidePanel,"刷新",()->{connectionAudit=null;renderConnectionAudit();command(session,"connection-audit");});
+        if(connectionAudit==null){label(guidePanel,"正在读取连接日志…",15,SUB);return;}
+        if(connectionAudit.length()==0)label(guidePanel,"暂无连接记录。",15,SUB);
+        for(int i=0;i<connectionAudit.length();i++){
+            JSONObject entry=connectionAudit.optJSONObject(i);
+            if(entry==null)continue;
+            LinearLayout panel=lightCard(guidePanel);
+            String kind="连接";
+            switch(entry.optString("kind")){
+                case "Desktop":kind="远程桌面";break;
+                case "Assist":kind="远程协助";break;
+                case "Files":kind="文件管理";break;
+                case "Terminal":kind="终端";break;
+                case "Tcp":kind="端口映射";break;
+            }
+            String status=!entry.isNull("opened")?(entry.isNull("ended")?"已打开":"已结束"):(entry.isNull("ended")?"连接中":"未确认打开");
+            label(panel,entry.optString("caller")+" → "+entry.optString("target"),16,TEXT);
+            String stamp=java.text.DateFormat.getDateTimeInstance().format(new java.util.Date(entry.optLong("started")*1000));
+            label(panel,kind+" · "+status+" · "+stamp,14,SUB);
+        }
+    }
 
     private void confirmAction(String title,Runnable action){
         new android.app.AlertDialog.Builder(this).setTitle(title)
@@ -383,6 +426,7 @@ public final class Main extends Activity {
         actions.setPadding(dp(6),dp(4),dp(6),dp(4));
         profileAction(actions,Symbol.Kind.USER,"账号与设备","登录、关联和管理设备",this::openAccount);
         profileAction(actions,Symbol.Kind.REFRESH,"软件更新","版本与自动检查",()->detail("软件更新",updatePanel));
+        profileAction(actions,Symbol.Kind.SETTINGS,"连接日志","本账号最近的连接与状态",this::openConnectionAudit);
         profileAction(actions,Symbol.Kind.HELP,"手势指南","指针、触屏与缩放",()->guide("手势指南",
             "滑动鼠标","单指滑动移动指针，轻点左击，按住后滑动拖拽。",
             "触屏","轻点定位，单指滑动拖拽，长按右击。",
@@ -499,6 +543,7 @@ public final class Main extends Activity {
                 detail(local?"本机 · 设备信息":"移动端 · 设备信息",guidePanel);
                 label(guidePanel,name+"  ·  "+(online?"在线":"离线"),17,TEXT);
                 label(guidePanel,"移动端仅可发起连接",14,SUB);
+                label(guidePanel,presence(d),14,SUB);
                 label(guidePanel,"设备公钥",14,SUB);
                 label(guidePanel,key,14,TEXT).setTextIsSelectable(true);
             });
@@ -509,6 +554,7 @@ public final class Main extends Activity {
             guidePanel.removeAllViews();
             detail(name,guidePanel);
             label(guidePanel,platform+"  ·  "+(service?"后台服务":"前台客户端")+"  ·  "+(online?"在线":"离线"),14,SUB);
+            label(guidePanel,presence(d),14,SUB);
             if(online) {
                 LinearLayout tools=menuCard();
                 profileAction(tools,Symbol.Kind.DESKTOP,"连接桌面","",()->connect(key,false));
@@ -1316,9 +1362,22 @@ public final class Main extends Activity {
     }
 
     private void update(long id, String s) throws JSONException {
+        if(s.equals("auditSupported") || s.equals("auditUnsupported")){
+            auditSupported=s.equals("auditSupported");
+            connectionAudit=null;
+            renderConnectionAudit();
+            return;
+        }
+        if(s.startsWith("connection-audit ")){
+            if(user!=0 && auditSupported){connectionAudit=new JSONArray(s.substring(17));renderConnectionAudit();}
+            return;
+        }
         if(s.startsWith("account ")){
             JSONObject account=new JSONObject(s.substring(8));
-            user=account.optLong("user",0);
+            long next=account.optLong("user",0);
+            if(next!=user){connectionAudit=null;}
+            user=next;
+            renderConnectionAudit();
             providers=account.getJSONArray("providers");
             accountReady=true;
             if(confirming){

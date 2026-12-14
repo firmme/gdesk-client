@@ -76,6 +76,16 @@ pub enum Kind {
     Benchmark,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ConnectionRecord {
+    pub caller: String,
+    pub target: String,
+    pub kind: Kind,
+    pub started: i64,
+    pub opened: Option<i64>,
+    pub ended: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Msg {
     Challenge(String),
     Hello {
@@ -130,6 +140,12 @@ pub enum Msg {
     },
     Ready(String),
     Start(String),
+    /// Sent by the authenticated host after feature initialization, not simply transport Ready.
+    ConnectionOpened(String),
+    GetConnectionAudit,
+    ConnectionAudit {
+        records: Vec<ConnectionRecord>,
+    },
     Stop(String),
     Closed(String),
     Error(String),

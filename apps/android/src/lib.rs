@@ -121,6 +121,7 @@ async fn coordinate(
     tick.reset();
     let mut last = Instant::now();
     let mut initial = true;
+    let mut audit_supported = false;
     let mut requested: Option<String> = None;
     let mut requested_kind = Kind::Desktop;
     let mut pending = None;
@@ -137,6 +138,9 @@ async fn coordinate(
                     Msg::Authorize{provider:provider.into(),delete:cmd.starts_with("delete ")}
                 } else if let Some(pin)=cmd.strip_prefix("pin ") {
                     Msg::ConfirmAccount(pin.into())
+                } else if cmd=="connection-audit" {
+                    if !audit_supported {continue;}
+                    Msg::GetConnectionAudit
                 } else if cmd=="logout" {Msg::Logout}
                 else if let Some(peer)=cmd.strip_prefix("remove ") {Msg::RemoveDevice(peer.into())}
                 else if let Some(options)=cmd.strip_prefix("open ") {
@@ -165,7 +169,15 @@ async fn coordinate(
                 let Some(Ok(Message::Text(t)))=frame else{bail!("协调连接已关闭")};
                 last=Instant::now();
                 match serde_json::from_str::<Msg>(&t)?{
-                    Msg::Challenge(nonce)=>Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true},
+                    Msg::Challenge(nonce)=>{
+                        audit_supported=supports_connection_audit(&nonce);
+                        event(if audit_supported {"auditSupported"} else {"auditUnsupported"},&[])?;
+                        Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true}
+                    },
+                    Msg::ConnectionAudit{records}=>{
+                        if audit_supported {event(&format!("connection-audit {}",serde_json::to_string(&records)?),&[])?;}
+                        continue
+                    },
                     Msg::Conflict{peer,affected} if requested_kind==Kind::Desktop && requested.as_ref()==Some(&peer) && session.is_none()=>{
                         event(&format!("conflict {}",serde_json::to_string(&affected)?),&[])?;
                         pending=Some(affected.into_iter().map(|(id,_)|id).collect());

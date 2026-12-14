@@ -203,7 +203,7 @@ async fn remote_close_while_waiting_for_desktop() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     timeout(Duration::from_secs(3), async {
-        let (result, closed) = tokio::join!(tools::run(&r, &c, &state), close);
+        let (result, closed) = tokio::join!(tools::run(&r, &c, &state, false), close);
         closed?;
         result
     })

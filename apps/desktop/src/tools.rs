@@ -85,6 +85,7 @@ pub struct Panel {
     pub motion: Option<tokio::sync::watch::Sender<Position>>,
     pub repaint: Option<(eframe::egui::Context, eframe::egui::ViewportId)>,
     pub tx: Option<mpsc::Sender<Action>>,
+    pub opened: Option<crate::audit::Opened>,
     pub kind: Option<Kind>,
     pub requested_kind: Option<Kind>,
     pub output: String,
@@ -111,13 +112,16 @@ pub async fn read<T: serde::de::DeserializeOwned>(s: &mut RecvStream) -> Result<
     s.read_exact(&mut b).await?;
     Ok(serde_json::from_slice(&b)?)
 }
-pub async fn run(r: &net::Request, c: &Connection, state: &Shared) -> Result<()> {
+pub async fn run(r: &net::Request, c: &Connection, state: &Shared, audit_supported: bool) -> Result<()> {
     let p = PanelRef::default();
     let (tx, mut rx) = mpsc::channel(512);
     {
         let mut panel = p.lock().unwrap();
         panel.tx = Some(tx);
         panel.requested_kind = Some(r.kind);
+        if audit_supported && !r.caller {
+            panel.opened = Some(crate::audit::Opened { sid: r.sid.clone(), tx: r.out.clone() });
+        }
         panel.kind = Some(if r.kind.is_desktop() {
             Kind::Desktop
         } else {
@@ -417,6 +421,8 @@ pub(crate) async fn files(
     rx: &mut mpsc::Receiver<Action>,
 ) -> Result<()> {
     if !caller {
+        // The file feature is ready after the enclosing session has authorized access.
+        crate::audit::opened(p).await;
         loop {
             let (s, b) = c.accept_bi().await?;
             let _ = serve_file(s, b).await;
@@ -521,6 +527,7 @@ pub(crate) async fn terminal(
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader()?;
     let mut writer = pair.master.take_writer()?;
+    crate::audit::opened(p).await;
     let (tx, mut stdout) = mpsc::channel(32);
     std::thread::spawn(move || {
         let mut buf = [0; 8192];
@@ -632,6 +639,7 @@ async fn tcp(
         let mut reply = c.open_uni().await?;
         reply.write_u16(allowed).await?;
         reply.finish()?;
+        crate::audit::opened(p).await;
         loop {
             let (tx, mut rx) = c.accept_bi().await?;
             while jobs.try_join_next().is_some() {}

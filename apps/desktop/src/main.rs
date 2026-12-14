@@ -12,6 +12,7 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 mod admin;
 mod assist;
+mod audit;
 mod audio;
 mod clipboard;
 #[cfg(windows)]
@@ -58,6 +59,7 @@ fn kind_name(kind: Kind) -> &'static str {
 struct Model {
     updates: updates::Updates,
     account_ready: bool,
+    audit: audit::Model,
     user: Option<i64>,
     providers: Vec<String>,
     auth_url: Option<String>,
@@ -201,6 +203,7 @@ fn main() -> Result<()> {
                 v.permit.cancel();
                 v.online = false;
                 v.account_ready = false;
+                v.audit = audit::Model::default();
                 v.peers.clear();
                 v.cancellations.clear();
                 v.sessions.clear();
@@ -409,6 +412,7 @@ async fn run(
     let mut last = Instant::now();
     let mut tasks = Tasks(tokio::task::JoinSet::new());
     let mut handles = HashMap::<String, (mpsc::Sender<Msg>, String)>::new();
+    let mut audit_supported = false;
     loop {
         let m = tokio::select! {
         _=tick.tick()=>{anyhow::ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping}
@@ -419,11 +423,21 @@ async fn run(
         let Some(Ok(Message::Text(t)))=frame else{anyhow::bail!("连接关闭")};
         last=Instant::now();
         match serde_json::from_str::<Msg>(&t)?{
-        Msg::Challenge(nonce)=>Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true},
+        Msg::Challenge(nonce)=>{
+            audit_supported = supports_connection_audit(&nonce);
+            state.lock().unwrap().audit.supported = audit_supported;
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true}
+        },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
             if v.account_ready || v.user!=user {v.awaiting_pin=false;v.auth_error.clear();}
+            if v.user != user {v.audit.records=None;}
             v.account_ready=true;v.user=user;v.providers=providers;continue
+        }
+        Msg::ConnectionAudit{records}=>{
+            let mut v=state.lock().unwrap();
+            if audit_supported && v.user.is_some(){v.audit.records=Some(records);}
+            continue
         }
         Msg::AuthUrl(url)=>{
             if url.starts_with("https://gdeskapi.gblg.fun/auth/start/"){
@@ -473,7 +487,7 @@ async fn run(
         tasks.0.spawn(async move{
         // Drop the session before acknowledging Stop. The coordinator remains responsive
         // while Windows releases capture, decoder and input resources.
-        let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code)=>result};
+        let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code,audit_supported)=>result};
         let removed=remove_session(&v,&id);
         if let Err(e)=res{
             if caller && removed.is_some(){
@@ -516,6 +530,9 @@ async fn run(
         }
         _=>continue
         }}};
+        if !audit_supported && matches!(m, Msg::GetConnectionAudit | Msg::ConnectionOpened(_)) {
+            continue;
+        }
         if let Msg::Stop(sid) = &m {
             remove_session(state, sid);
             handles.remove(sid);
@@ -535,6 +552,7 @@ async fn session(
     mut rx: mpsc::Receiver<Msg>,
     v: &Shared,
     code: Option<String>,
+    audit_supported: bool,
 ) -> Result<()> {
     let needs_consent =
         !service::is_host() && !r.caller && r.kind != Kind::Benchmark && r.kind != Kind::Tcp;
@@ -696,7 +714,7 @@ async fn session(
             }
             Ok(())
         }
-        _ => tools::run(&r, c, v).await,
+        _ => tools::run(&r, c, v, audit_supported).await,
     }
 }
 

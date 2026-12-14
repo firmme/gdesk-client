@@ -1658,6 +1658,7 @@ pub async fn run(
         } else {
             write(&mut tx, &names).await?;
         }
+        crate::audit::opened(p).await;
         let (worker, mut blocked_rx, mut cursor_rx) = InputWorker::spawn();
         let (delay, mut samples) = watch::channel(0u64);
         let mut tick = tokio::time::interval(Duration::from_millis(300));
