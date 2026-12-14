@@ -20,6 +20,7 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 mod client;
+mod clipboard;
 #[path = "../../desktop/src/mapping.rs"]
 mod mapping;
 #[path = "../../desktop/src/net.rs"]
@@ -92,6 +93,7 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_runClient(
     if let Err(e) = result {
         let _ = event(&format!("error {e:#}"), &[]);
     }
+    clipboard::clear(id);
     let mut active = ACTIVE.lock().unwrap();
     if active
         .as_ref()
@@ -374,10 +376,31 @@ async fn control(
     let screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
     event(&format!("screens {screens}"), &[])?;
     let (acks, mut decoded) = mpsc::channel::<String>(16);
+    let media_enabled = screens["clip_files"] == true;
+    let (jobs, media) = mpsc::channel(1);
+    let clipboard = async {
+        if clipboard::run(c, media, event).await.is_err() {
+            let _ = event("media 6", "剪贴板连接中断，请重新连接".as_bytes());
+        }
+        std::future::pending::<()>().await
+    };
     let selected = Cell::new(None);
     let controls = async {
         while let Some(s) = actions.recv().await {
-            if s.starts_with("ack ") {
+            if s.starts_with("clip-") {
+                if media_enabled {
+                    let job = if s == "clip-fetch" {
+                        Some((4, vec![32]))
+                    } else {
+                        s.strip_prefix("clip-send ")
+                            .and_then(|v| v.parse().ok())
+                            .and_then(clipboard::take)
+                    };
+                    if job.is_none_or(|j| jobs.try_send(j).is_err()) {
+                        event("media 6", "剪贴板不可用".as_bytes())?;
+                    }
+                }
+            } else if s.starts_with("ack ") {
                 acks.try_send(s)?;
             } else {
                 if s.starts_with("{\"Screen\":")
@@ -459,7 +482,7 @@ async fn control(
         }
         Ok(())
     };
-    tokio::select! {res=controls=>res,res=replies=>res,res=video=>res,res=audio=>res}
+    tokio::select! {res=controls=>res,res=replies=>res,res=video=>res,res=audio=>res,_=clipboard=>unreachable!()}
 }
 
 #[cfg(test)]

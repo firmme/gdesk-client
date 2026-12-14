@@ -6,6 +6,7 @@
     <application android:label="GDesk" android:icon="@drawable/gdesk" android:allowBackup="false" android:usesCleartextTraffic="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
         <provider android:name=".UpdateFile" android:authorities="fun.gblg.udphole.update" android:exported="false" android:grantUriPermissions="true"/>
+        <provider android:name=".ClipFiles" android:authorities="fun.gblg.udphole.clip" android:exported="false" android:grantUriPermissions="true"/>
         <activity android:name=".Main" android:windowSoftInputMode="adjustResize" android:exported="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|keyboard">
             <intent-filter>

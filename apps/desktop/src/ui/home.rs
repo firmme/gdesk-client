@@ -712,7 +712,9 @@ impl App {
                             .clicked()
                         {
                             p.fit_viewport = true;
-                            *mode = mode.viewport(viewport_pixels(ui.ctx()));
+                            if let Some(bounds) = monitor_pixels(ui.ctx()) {
+                                *mode = mode.monitor(bounds);
+                            }
                         }
                         for &i in video::TARGET_SIZES {
                             let preset = mode.preset(i);
@@ -983,7 +985,7 @@ impl App {
         }
         m.failure = None;
         if kind.is_desktop() {
-            m.connecting_viewport = Some(viewport_pixels(ctx));
+            m.connecting_viewport = monitor_pixels(ctx);
         }
         m.pending.insert(peer.to_owned(), Instant::now());
         m.pending_kind.insert(peer.to_owned(), kind);
@@ -1927,7 +1929,7 @@ impl App {
                 ui.ctx().copy_text(self.id.clone());
             }
             if !admin::elevated() {
-                ui.hyperlink_to("设备管理后台", "https://udphole.gblg.fun/admin");
+                ui.hyperlink_to("设备管理后台", "https://gdeskapi.gblg.fun/nimda");
             }
         });
         ui.collapsing("FFmpeg 与编码器", |ui| {

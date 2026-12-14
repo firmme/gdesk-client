@@ -184,3 +184,13 @@ async fn native_pasteboards_over_quic() -> Result<()> {
     host.release();
     result
 }
+
+pub(super) fn has_media() -> bool {
+    Pasteboard::General.with(|board| {
+        board.types().is_some_and(|types| {
+            types.containsObject(&NSString::from_str("public.file-url"))
+                || types.containsObject(unsafe { NSPasteboardTypePNG })
+                || types.containsObject(unsafe { NSPasteboardTypeTIFF })
+        })
+    })
+}

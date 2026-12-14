@@ -143,3 +143,40 @@ bool uh_accessibility(bool prompt) {
         (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES
     });
 }
+
+// Keep copied mode objects alive until CoreGraphics finishes configuring the display.
+bool gd_mode(uint32_t display, uint32_t width, uint32_t height, uint32_t scale,
+             int32_t *original, int32_t *applied) {
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+    if (!current) return false;
+    int32_t before = CGDisplayModeGetIODisplayModeID(current);
+    CGDisplayModeRelease(current);
+    bool restore = width == 0;
+    if (restore && before != *applied) return false;
+    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
+    if (!modes) return false;
+    bool changed = false;
+    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+        int32_t idMode = CGDisplayModeGetIODisplayModeID(mode);
+        if (restore) {
+            if (idMode != *original) continue;
+        } else if (CGDisplayModeGetPixelWidth(mode) != width ||
+                   CGDisplayModeGetPixelHeight(mode) != height ||
+                   CGDisplayModeGetWidth(mode) * scale != width * 100ULL ||
+                   CGDisplayModeGetHeight(mode) * scale != height * 100ULL) continue;
+        if (idMode == before) break;
+        CGDisplayConfigRef config;
+        if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) break;
+        if (CGConfigureDisplayWithDisplayMode(config, display, mode, NULL) != kCGErrorSuccess) {
+            CGCancelDisplayConfiguration(config);
+            break;
+        }
+        changed = CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
+        *original = before;
+        *applied = idMode;
+        break;
+    }
+    CFRelease(modes);
+    return changed;
+}

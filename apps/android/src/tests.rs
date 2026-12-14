@@ -198,3 +198,40 @@ async fn terminal_loopback() -> Result<()> {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn clipboard_fetch_and_send_share_a_low_priority_stream() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (tx, rx) = mpsc::channel(2);
+    tx.try_send((4, vec![32]))?;
+    tx.try_send((10, vec![1, 2]))?;
+    drop(tx);
+    let serve = async {
+        let (mut reply, mut request) = host.accept_bi().await?;
+        let mut hello = [0; 4];
+        request.read_exact(&mut hello).await?;
+        ensure!(&hello == b"CLP1");
+        reply.write_all(&hello).await?;
+        for (kind, expected, response) in [(4, vec![32], 40), (10, vec![1, 2], 6)] {
+            ensure!(request.read_u8().await? == kind);
+            ensure!(request.read_u32().await? as usize == expected.len());
+            let mut buffer = vec![0; expected.len()];
+            request.read_exact(&mut buffer).await?;
+            ensure!(buffer == expected);
+            reply.write_all(&[response, 0, 0, 0, 1, 7]).await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    let seen = RefCell::new(Vec::new());
+    let event = |s: &str, data: &[u8]| {
+        ensure!(data == [7]);
+        seen.borrow_mut().push(s.to_owned());
+        Ok(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(serve, clipboard::run(&viewer, rx, &event))
+    })
+    .await??;
+    assert_eq!(seen.into_inner(), ["media 40", "media 6"]);
+    Ok(())
+}

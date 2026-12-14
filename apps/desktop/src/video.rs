@@ -65,6 +65,8 @@ enum Screens {
     Enhanced {
         screens: Vec<(u32, String)>,
         mac: bool,
+        #[serde(default)]
+        clip_files: bool,
     },
 }
 
@@ -670,6 +672,12 @@ impl Drop for InputWorker {
     }
 }
 #[cfg(windows)]
+#[path = "display_mode.rs"]
+mod display_mode;
+#[cfg(target_os = "macos")]
+#[path = "macos/display_mode.rs"]
+mod display_mode;
+#[cfg(windows)]
 fn displays() -> Result<Vec<Display>> {
     use windows::Win32::Graphics::Dxgi::*;
     let mut out = vec![];
@@ -791,8 +799,12 @@ impl Fit {
 
     fn for_source(self, width: u32, height: u32) -> Self {
         let mut bound = [u32::from(self.width), u32::from(self.height)];
-        if self.follow_source && (height > width) != (self.height > self.width) {
-            bound.swap(0, 1);
+        // Use the tier's short edge, with a separate encoder limit on the long edge.
+        if self.follow_source {
+            bound = [Self::MAX_AXIS, bound[0].min(bound[1])];
+            if height > width {
+                bound.swap(0, 1);
+            }
         }
         let [width, height] = Self::fit([width, height], bound);
         Self {
@@ -805,6 +817,9 @@ impl Fit {
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
+    /// Physical width, height and system scale percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<[u32; 3]>,
     pub size: u8,
     pub fps: u32,
     pub rate: u32,
@@ -830,6 +845,7 @@ impl Default for Settings {
             hevc: false,
             fit: None,
             source_size: None,
+            monitor: None,
             target_cursor: false,
             cursor_updates: true,
             relative_input: true,
@@ -845,6 +861,7 @@ impl Settings {
             hevc: false,
             fit: None,
             source_size: None,
+            monitor: None,
             target_cursor: false,
             cursor_updates: true,
             relative_input: true,
@@ -854,6 +871,7 @@ impl Settings {
         let (width, height, _) = SIZES[size as usize];
         Self {
             size,
+            monitor: None,
             fit: Some(Fit {
                 width: width as u16,
                 height: height as u16,
@@ -863,6 +881,12 @@ impl Settings {
         }
     }
 
+    pub fn monitor(self, [w, h, scale]: [u32; 3]) -> Self {
+        Self {
+            monitor: Some([w, h, scale]),
+            ..self.viewport([w, h])
+        }
+    }
     pub fn viewport(self, physical: [u32; 2]) -> Self {
         let fit = Fit::viewport(physical);
         // Older hosts understand size only. Use the largest safe preset within
@@ -875,16 +899,28 @@ impl Settings {
         Self {
             size,
             fit: Some(fit),
+            monitor: None,
             ..self
         }
     }
 
     fn for_screen(self, screen: Display) -> Self {
+        let logical = [screen.w.max(1) as u32, screen.h.max(1) as u32];
+        #[cfg(windows)]
+        let capture_size = logical;
+        #[cfg(target_os = "macos")]
+        let capture_size = if self.monitor.is_some()
+            && let Some(m) = core_graphics::display::CGDisplay::new(screen.index).display_mode()
+        {
+            [m.pixel_width() as u32, m.pixel_height() as u32]
+        } else {
+            logical
+        };
         Self {
-            source_size: Some([screen.w.max(1) as u32, screen.h.max(1) as u32]),
+            source_size: Some(logical),
             fit: self
                 .fit
-                .map(|fit| fit.for_source(screen.w.max(1) as u32, screen.h.max(1) as u32)),
+                .map(|fit| fit.for_source(capture_size[0], capture_size[1])),
             ..self
         }
     }
@@ -1547,13 +1583,16 @@ pub async fn run(
     if caller {
         let (mut tx, mut b) = c.open_bi().await?;
         tx.set_priority(10)?;
-        let mode = p.lock().unwrap().profile.mode.unwrap_or_else(|| {
+        let mut mode = p.lock().unwrap().profile.mode.unwrap_or_else(|| {
             if c.remote_address().ip().is_loopback() {
                 Settings::relay()
             } else {
                 Settings::default()
             }
         });
+        if mode.fit.is_none() && mode.size <= 11 {
+            mode = mode.preset(mode.size);
+        }
         write(
             &mut tx,
             &VideoHello {
@@ -1571,7 +1610,12 @@ pub async fn run(
             let mut panel = p.lock().unwrap();
             panel.screens = match screens {
                 Screens::Legacy(names) => names,
-                Screens::Enhanced { screens, mac } => {
+                Screens::Enhanced {
+                    screens,
+                    mac,
+                    clip_files,
+                } => {
+                    panel.clip_files = clip_files;
                     panel.enhanced = true;
                     panel.mac_host = mac;
                     screens
@@ -1702,6 +1746,7 @@ pub async fn run(
                 &Screens::Enhanced {
                     screens: names,
                     mac: cfg!(target_os = "macos"),
+                    clip_files: true,
                 },
             )
             .await?;
@@ -1728,7 +1773,14 @@ pub async fn run(
             }));
         let mut clips = std::pin::pin!(crate::clipboard::run(c, p, false));
         let mut retry = tokio::time::Instant::now();
+        let mut display_match = display_mode::Session::default();
         loop {
+            display_match.update(screen.index, mode.monitor);
+            if let Ok(current) = displays()
+                && let Some(output) = current.into_iter().find(|d| d.index == screen.index)
+            {
+                screen = output;
+            }
             let mut issue = CaptureIssue::Video;
             let capture = async {
                 if retry > tokio::time::Instant::now() {
@@ -2037,7 +2089,7 @@ mod tests {
         };
         assert_eq!(profile(video.for_screen(ultrawide)), (1920, 1080, 60, 10));
         let (w, h, _, _) = profile(video.preset(5).for_screen(ultrawide));
-        assert_eq!((w, h), (1920, 802));
+        assert_eq!((w, h), (2580, 1080));
         assert_eq!(
             profile(video.preset(8).for_screen(portrait)),
             (1440, 2560, 60, 10)
@@ -2054,11 +2106,11 @@ mod tests {
         };
         assert_eq!(
             profile(video.preset(3).for_screen(uhd)),
-            (1360, 764, 60, 10)
+            (1364, 768, 60, 10)
         );
         assert_eq!(
             profile(video.preset(3).for_screen(uhd_portrait)),
-            (764, 1360, 60, 10)
+            (768, 1364, 60, 10)
         );
         assert_eq!(
             profile(video.preset(11).for_screen(uhd)),
@@ -2067,6 +2119,17 @@ mod tests {
         assert_eq!(
             profile(video.preset(11).for_screen(uhd_portrait)),
             (2160, 3840, 60, 10)
+        );
+        let local = video.monitor([2560, 1600, 150]);
+        assert_eq!(local.monitor, Some([2560, 1600, 150]));
+        assert_eq!(local.preset(8).monitor, None);
+        assert_eq!(
+            profile(video.preset(5).for_screen(Display {
+                w: 1280,
+                h: 800,
+                ..ultrawide
+            })),
+            (1280, 800, 60, 10)
         );
         let phone = video.viewport([1080, 2400]).for_screen(ultrawide);
         assert_eq!(profile(phone), (1080, 452, 60, 10));
@@ -2110,6 +2173,7 @@ mod tests {
                         hevc,
                         fit: None,
                         source_size: None,
+                        monitor: None,
                         target_cursor: hevc,
                         cursor_updates: true,
                         relative_input: true,

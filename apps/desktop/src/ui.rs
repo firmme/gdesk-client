@@ -325,7 +325,8 @@ struct View {
     audio: bool,
     initialized: bool,
     focus_after_restore: Option<RestoreFocus>,
-    viewport_candidate: Option<([u32; 2], Instant)>,
+    viewport_candidate: Option<([u32; 3], Instant)>,
+    fitted_frame: Option<(usize, usize)>,
     show_stats: bool,
     hidden: bool,
     toolbar_until: f64,
@@ -538,12 +539,17 @@ impl eframe::App for App {
                     attempts: 0,
                 });
             }
+            let desktop_window = panel.lock().unwrap().kind == Some(Kind::Desktop);
             ctx.show_viewport_deferred(
                 viewport,
                 egui::ViewportBuilder::default()
                     .with_title(title)
                     .with_has_shadow(true)
-                    .with_min_inner_size([650., 360.])
+                    .with_min_inner_size(if desktop_window {
+                        [240., 160.]
+                    } else {
+                        [650., 360.]
+                    })
                     .with_drag_and_drop(true)
                     .with_inner_size([1100., 720.]),
                 move |ctx, _| {
@@ -901,8 +907,11 @@ impl View {
             self.viewport_candidate = None;
             return;
         }
-        let bounds = viewport_pixels(ui.ctx());
-        let wanted = p.video.mode.viewport(bounds);
+        let Some(bounds) = monitor_pixels(ui.ctx()) else {
+            self.viewport_candidate = None;
+            return;
+        };
+        let wanted = p.video.mode.monitor(bounds);
         if wanted == p.video.mode {
             self.viewport_candidate = None;
             return;
@@ -948,6 +957,7 @@ impl View {
         {
             p.view_only = self.view_only;
             p.clipboard = 0;
+            p.clip_lazy = false;
             p.clip_request = None;
             if !p.clip_closed {
                 p.clip_status.clear();
@@ -1016,7 +1026,9 @@ impl View {
                 let fit = p.profile.fit_viewport;
                 if ui.selectable_label(fit, "适应本机分辨率").clicked() {
                     p.profile.fit_viewport = true;
-                    mode = mode.viewport(viewport_pixels(ui.ctx()));
+                    if let Some(bounds) = monitor_pixels(ui.ctx()) {
+                        mode = mode.monitor(bounds);
+                    }
                     ui.close();
                 }
                 for &i in video::TARGET_SIZES {
@@ -1032,7 +1044,7 @@ impl View {
                         ui.close();
                     }
                 }
-                ui.weak("改变发送的画面，不改变远端系统分辨率");
+                ui.weak("适应本机会尝试临时调整远端分辨率和缩放。其余档位按比例传输。");
             },
         );
         ui.menu_button(format!("帧率  {} FPS", mode.fps), |ui| {
@@ -1220,10 +1232,20 @@ impl View {
                     let mut enabled = p.clipboard & bit != 0;
                     if ui.checkbox(&mut enabled, label).changed() {
                         p.clipboard ^= bit;
+                        if bit == clipboard::IMAGE {
+                            p.clip_lazy = false;
+                        }
                         p.clip_baseline = Some(clipboard::sequence());
                     }
                 }
-                ui.weak("仅同步启用后复制的内容。双方需更新，最大 32 MiB / 2400 万像素。");
+                if p.clip_files {
+                    if ui.checkbox(&mut p.clip_lazy, "粘贴时发送本机图片和文件").changed() && p.clip_lazy {
+                        p.clipboard &= !clipboard::IMAGE;
+                        p.clip_baseline = Some(clipboard::sequence());
+                    }
+                    ui.weak("Ctrl/⌘+V 发送，反向用“获取剪贴板”。最多 128 个普通文件，临时文件保留至下次接收文件或断开。");
+                }
+                ui.weak("自动同步仅限启用后复制的内容。双方需更新，最大 32 MiB / 2400 万像素。");
                 if cfg!(target_os = "macos") || p.mac_host {
                     ui.weak("Mac 自动同步需要允许 GDesk 从其他应用粘贴。请在复制内容的 Mac 上检查系统设置。");
                 }
@@ -1407,6 +1429,15 @@ impl View {
             && !exited
             && !released
             && !toggle;
+        // Do not paste into another app or field after a slow transfer.
+        if !active
+            || !p.clip_lazy
+            || p.clip_closed
+            || ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape))
+        {
+            p.paste_wait = None;
+            p.paste_ready = None;
+        }
         if !active {
             self.release_input(ui, p);
         }
@@ -1460,7 +1491,33 @@ impl View {
             });
             return;
         };
+        let (w, h, _, _) = video::profile(p.video.actual);
+        let ctx = ui.ctx();
+        let (normal, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (
+                !full && v.maximized != Some(true) && v.minimized != Some(true),
+                v.monitor_size,
+            )
+        });
+        if normal
+            && self.fitted_frame != Some((w, h))
+            && let Some(monitor) = monitor
+        {
+            let size = window_size((w, h), ctx.pixels_per_point(), monitor);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            self.fitted_frame = Some((w, h));
+        }
         let rect = resp.rect;
+        if p.paste_wait.is_some() {
+            ui.painter().text(
+                rect.center_top() + egui::vec2(0., 54.),
+                egui::Align2::CENTER_TOP,
+                "正在发送剪贴板 · Esc 取消自动粘贴",
+                egui::FontId::proportional(15.),
+                Color32::WHITE,
+            );
+        }
         let (time, count) = self
             .sample
             .get_or_insert_with(|| (Instant::now(), self.surface.draws()));
@@ -1575,6 +1632,8 @@ impl View {
                 y: xy.y.round() as u16,
             }
         };
+        let ready = p.paste_ready.take();
+        let mut deferred = None;
         ui.input(|i| {
             for (idx, (vk, v)) in [
                 (16, i.modifiers.shift),
@@ -1613,6 +1672,16 @@ impl View {
                     send(p, Action::Key(17, true));
                 }
             };
+            if ready.is_some_and(|seq| seq == clipboard::sequence()) {
+                shortcut(86);
+            }
+            let mut paste = || {
+                if p.clip_lazy && !p.clip_closed && clipboard::has_media() {
+                    deferred = Some(clipboard::sequence());
+                } else {
+                    shortcut(86);
+                }
+            };
             let touch_frame = self.finger.is_some()
                 || i.events
                     .iter()
@@ -1634,7 +1703,7 @@ impl View {
                     Cut => shortcut(88),
                     Paste(_) => {
                         self.pasted = true;
-                        shortcut(86);
+                        paste();
                     }
                     // With an image-only local clipboard egui omits Paste.
                     Key {
@@ -1644,7 +1713,7 @@ impl View {
                         ..
                     } if !self.held.contains(&86) => {
                         if !self.pasted && modifiers.command {
-                            shortcut(86);
+                            paste();
                         }
                         self.pasted = false;
                     }
@@ -1757,19 +1826,51 @@ impl View {
                 tx.send_replace(pos);
             }
         });
+        if let Some(seq) = deferred
+            && p.clip_request.is_none()
+            && p.paste_wait != Some(seq)
+        {
+            p.paste_wait = Some(seq);
+            p.clip_request = Some(clipboard::Request::Paste(seq));
+            p.clip_status = "正在发送，写入成功后粘贴…".into();
+        }
         #[cfg(windows)]
         {
             self.hook_failed = !self.routing.enable(p, self.prefs, full, self.modifiers);
         }
     }
 }
-fn viewport_pixels(ctx: &egui::Context) -> [u32; 2] {
-    let size = ctx.input(|i| i.content_rect().size()) * ctx.pixels_per_point();
-    if size.x < 32. || size.y < 32. {
-        [1920, 1080]
-    } else {
-        [size.x.round() as u32, size.y.round() as u32]
+fn window_size((w, h): (usize, usize), pixels_per_point: f32, monitor: egui::Vec2) -> egui::Vec2 {
+    let content = egui::vec2(w as f32, h as f32) / pixels_per_point;
+    let scale = 1.0_f32
+        .min(monitor.x * 0.94 / content.x)
+        .min(monitor.y * 0.88 / content.y);
+    content * scale
+}
+#[test]
+fn window_fits_decoded_frame_on_scaled_and_portrait_displays() {
+    let monitor = egui::vec2(1920., 1080.);
+    assert_eq!(
+        window_size((1920, 1080), 2., monitor),
+        egui::vec2(960., 540.)
+    );
+    for (w, h) in [(2160, 3840), (3840, 2160), (3440, 1440)] {
+        let size = window_size((w, h), 1., monitor);
+        assert!(size.x <= monitor.x && size.y <= monitor.y);
+        assert!((size.x / size.y - w as f32 / h as f32).abs() < 0.001);
     }
+}
+
+fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {
+    ctx.input(|i| {
+        let size = i.viewport().monitor_size? * i.pixels_per_point();
+        let scale = i.viewport().native_pixels_per_point?;
+        (size.x >= 320. && size.y >= 240. && scale > 0.).then_some([
+            size.x.round() as u32,
+            size.y.round() as u32,
+            (scale * 100.).round() as u32,
+        ])
+    })
 }
 
 fn resolution_choice(mode: video::Settings, fit_viewport: bool) -> &'static str {

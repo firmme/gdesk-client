@@ -16,6 +16,10 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class Main extends Activity {
     static { System.loadLibrary("gdesk_android"); }
     private native void runClient(long session, byte[] seed);
+    private native boolean sendMedia(long id,int kind,byte[] data);
+    private static final ExecutorService CLIPS = Executors.newSingleThreadExecutor();
+    private boolean mediaEnabled;
+    private volatile boolean mediaBusy;
     private native void command(long session, String message);
     private static final ExecutorService NETWORK = Executors.newSingleThreadExecutor();
     private static final AtomicLong NEXT = new AtomicLong();
@@ -99,13 +103,18 @@ public final class Main extends Activity {
 
     private String settings() {
         int[] m = new int[][]{{1,24,2},{2,30,3},{5,30,6},{5,60,12},{8,30,16}}[quality];
-        int index=m[0], w=0, h=0;
+        int index=m[0], w=new int[]{640,960,1280,1360,1600,1920,2048,2304,2560}[index],
+            h=new int[]{360,540,720,768,900,1080,1152,1296,1440}[index];
+        String monitor="";
         if(resolution > 0 && resolution < RESOLUTIONS.length-1) {
             index = new int[]{0,3,5,8,11}[resolution];
             w = new int[]{0,1360,1920,2560,3840}[resolution];
             h = new int[]{0,768,1080,1440,2160}[resolution];
         } else if(resolution==RESOLUTIONS.length-1 && stage!=null && stage.getWidth()>=4 && stage.getHeight()>=4) {
-            int vw=stage.getWidth(), vh=stage.getHeight();
+            android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
+            getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+            int vw=metrics.widthPixels, vh=metrics.heightPixels;
+            monitor=",\"monitor\":["+vw+","+vh+","+Math.round(metrics.density*100)+"]";
             double scale=Math.min(1.0, Math.min(4096.0/Math.max(vw,vh), Math.sqrt(8294400.0/((double)vw*vh))));
             w=Math.max(4, (int)(vw*scale)/4*4);
             h=Math.max(2, (int)(vh*scale)/2*2);
@@ -117,7 +126,7 @@ public final class Main extends Activity {
         }
         String fit=w==0 ? "" : ",\"fit\":{\"width\":"+w+",\"height\":"+h+
             ",\"follow_source\":"+(resolution!=RESOLUTIONS.length-1)+"}";
-        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+m[2]+",\"hevc\":false"+fit+"}";
+        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+m[2]+",\"hevc\":false"+fit+monitor+"}";
     }
 
     private void applyVideoMode() {
@@ -668,7 +677,7 @@ public final class Main extends Activity {
                 }
             }
             profileAction(options,Symbol.Kind.IMAGE,"目标分辨率",RESOLUTIONS[savedResolution(key)],()->{
-                choose("目标分辨率 · 不改变远端系统设置",RESOLUTIONS,n->{
+                choose("适应本机会尝试调整远端分辨率和缩放",RESOLUTIONS,n->{
                     prefs.edit().putInt("resolution"+key,n).apply();
                     showTab(0);
                     toast("已选择"+RESOLUTIONS[n]);
@@ -917,7 +926,7 @@ public final class Main extends Activity {
         getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
         peer = key;
         route = delay = issue = "";
-        paused = blocked = hasFrame = mac = waitingCopy = false;
+        mediaEnabled = mediaBusy = paused = blocked = hasFrame = mac = waitingCopy = false;
         tools.setVisibility(View.GONE);
         screens = new JSONArray();
         quality = Math.max(0, Math.min(QUALITY.length-1,prefs.getInt("quality"+key,1)));
@@ -961,6 +970,7 @@ public final class Main extends Activity {
     private void setWatch(boolean only) {
         if (only) { pad.release(); keyboard.close(); }
         viewOnly = only;
+        if(only)mediaBusy=false;
         waitingCopy = false;
         updateControls();
         pad.invalidate();
@@ -1102,7 +1112,7 @@ public final class Main extends Activity {
             applyVideoMode();
         }));
         setting(bar,"目标分辨率",Symbol.Kind.DISPLAY,()->choose(
-                "目标分辨率 · 不改变远端系统设置", RESOLUTIONS,n->{
+                "适应本机会尝试调整远端分辨率和缩放", RESOLUTIONS,n->{
             resolution=n;
             prefs.edit().putInt("resolution"+peer,n).apply();
             applyVideoMode();
@@ -1150,14 +1160,30 @@ public final class Main extends Activity {
     }
     private void clipboard() {
         if (!canInput()) return;
-        choose("文本剪贴板",new String[]{"发送手机剪贴板到电脑","从电脑读取到手机","输入文字并粘贴"},i->{
+        choose("剪贴板",new String[]{mediaEnabled?"发送手机文本、图片或文件":"发送手机文本","从电脑读取到手机","输入文字并粘贴"},i->{
+            if(mediaBusy){toast("剪贴板传输中");return;}
             if (!canInput()) return;
             if (i==0) {
                 ClipData data=getSystemService(ClipboardManager.class).getPrimaryClip();
                 CharSequence text=data==null || data.getItemCount()==0 ? null : data.getItemAt(0).getText();
-                if (text==null) toast("手机剪贴板没有文本");
+                if(mediaEnabled && data!=null && data.getItemCount()>0 && data.getItemAt(0).getUri()!=null){
+                    if(data.getItemCount()!=1){toast("请一次发送一个文件");return;}
+                    android.net.Uri uri=data.getItemAt(0).getUri();
+                    if(!"content".equals(uri.getScheme())){toast("不支持此链接");return;}
+                    long id=session;
+                    mediaBusy=true;
+                    CLIPS.execute(()->{
+                        try{
+                            boolean image=ClipFiles.image(this,uri);
+                            byte[] payload=ClipFiles.read(this,uri,image);
+                            if(id==session && mediaBusy && sendMedia(id,image?2:32,payload))return;
+                        }catch(Exception ignored){}
+                        runOnUiThread(()->{if(id==session){mediaBusy=false;toast("发送失败，请检查访问权限和大小（8 MiB 以内）");}});
+                    });
+                } else if (text==null) toast("手机剪贴板没有文本");
                 else sendText(text.toString(),false);
             } else if (i==1) {
+                if(mediaEnabled){mediaBusy=true;command(session,"clip-fetch");return;}
                 waitingCopy=true;
                 command(session,"\"Copy\"");
                 long id=session;
@@ -1398,7 +1424,27 @@ public final class Main extends Activity {
     private void event(long id, String message, byte[] data) {
         if (session != id) { command(id, "stop"); return; }
         try {
-            if (message.equals("audio")) {
+            if(message.startsWith("media ")){
+                if(!mediaBusy)return;
+                int kind=Integer.parseInt(message.substring(6));
+                CLIPS.execute(()->{
+                    try{
+                        ClipData clip=kind==6?null:ClipFiles.receive(this,kind,data);
+                        runOnUiThread(()->{
+                            if(id!=session || !mediaBusy)return;
+                            mediaBusy=false;
+                            if(viewOnly || !foreground)return;
+                            if(clip==null)toast(new String(data,java.nio.charset.StandardCharsets.UTF_8));
+                            else try{
+                                getSystemService(ClipboardManager.class).setPrimaryClip(clip);
+                                toast("已写入手机剪贴板");
+                            }catch(Exception ex){toast("剪贴板写入失败");}
+                        });
+                    }catch(Exception ex){
+                        runOnUiThread(()->{if(id==session){mediaBusy=false;toast("剪贴板读取失败");}});
+                    }
+                });
+            } else if (message.equals("audio")) {
                 if (!listening) return;
                 try {
                     if (audio==null) audio=new Sound();
@@ -1563,6 +1609,7 @@ public final class Main extends Activity {
                 JSONObject obj = (JSONObject)info;
                 screens=obj.getJSONArray("screens");
                 mac=obj.optBoolean("mac");
+                mediaEnabled=obj.optBoolean("clip_files");
             } else screens=new JSONArray(s.substring(8));
             tools.setVisibility(View.VISIBLE);
             if (color!=0) sendColor();

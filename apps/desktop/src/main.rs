@@ -68,7 +68,7 @@ struct Model {
     codes: HashMap<String, String>,
     benchmarks: HashMap<String, String>,
     preferences: preferences::Store,
-    connecting_viewport: Option<[u32; 2]>,
+    connecting_viewport: Option<[u32; 3]>,
     controller: Option<(String, String)>,
     switch: Option<Switch>,
     failure: Option<String>,

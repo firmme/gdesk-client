@@ -75,6 +75,10 @@ pub struct Panel {
     pub clipboard: u8,
     pub clip_baseline: Option<u32>,
     pub clip_closed: bool,
+    pub clip_files: bool,
+    pub clip_lazy: bool,
+    pub paste_ready: Option<u32>,
+    pub paste_wait: Option<u32>,
     pub clip_request: Option<crate::clipboard::Request>,
     pub enhanced: bool,
     pub mac_host: bool,
@@ -139,10 +143,13 @@ pub async fn run(
         if r.caller && r.kind.is_desktop() {
             let model = state.lock().unwrap();
             panel.profile = model.preferences.profile(&r.peer);
-            if panel.profile.fit_viewport
-                && let (Some(mode), Some(bounds)) = (panel.profile.mode, model.connecting_viewport)
-            {
-                panel.profile.mode = Some(mode.viewport(bounds));
+            let match_monitor = panel.profile.fit_viewport;
+            if let Some(mode) = &mut panel.profile.mode {
+                // Never replay the physical monitor from saved preferences.
+                mode.monitor = None;
+                if match_monitor && let Some(bounds) = model.connecting_viewport {
+                    *mode = mode.monitor(bounds);
+                }
             }
             panel.view_only = panel.profile.watch;
         }

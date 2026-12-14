@@ -8,6 +8,29 @@ use std::{io::Cursor, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MAX: usize = 32 * 1024 * 1024;
 const PIXELS: u64 = 24_000_000;
+mod files;
+const FILES: u8 = 32;
+const PASTE: u8 = 64;
+const PASTED: u8 = 65;
+pub fn has_media() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable;
+        // CF_HDROP, CF_DIB, CF_DIBV5, CF_BITMAP and registered PNG.
+        use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
+        [
+            15,
+            8,
+            17,
+            2,
+            RegisterClipboardFormatW(windows_sys::w!("PNG")),
+        ]
+        .into_iter()
+        .any(|id| id != 0 && IsClipboardFormatAvailable(id) != 0)
+    }
+    #[cfg(target_os = "macos")]
+    mac::has_media()
+}
 pub const TEXT: u8 = 1;
 pub const IMAGE: u8 = 2;
 #[cfg(target_os = "macos")]
@@ -41,10 +64,16 @@ fn decode(bytes: &[u8]) -> Result<arboard::ImageData<'static>> {
     let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
     let (w, h) = decoder.dimensions();
     anyhow::ensure!(
-        w as u64 * h as u64 <= PIXELS && decoder.color_type() == image::ColorType::Rgba8
+        w as u64 * h as u64 <= PIXELS
+            && matches!(
+                decoder.color_type(),
+                image::ColorType::Rgb8 | image::ColorType::Rgba8
+            )
     );
-    let mut rgba = vec![0; decoder.total_bytes() as usize];
-    decoder.read_image(&mut rgba)?;
+    // Opaque mobile screenshots can be encoded as RGB.
+    let rgba = image::DynamicImage::from_decoder(decoder)?
+        .into_rgba8()
+        .into_raw();
     Ok(arboard::ImageData {
         width: w as _,
         height: h as _,
@@ -54,6 +83,7 @@ fn decode(bytes: &[u8]) -> Result<arboard::ImageData<'static>> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Request {
     Send,
+    Paste(u32),
     Fetch,
     Test,
 }
@@ -143,16 +173,28 @@ trait Board: Clone + Send + Sync + 'static {
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32>;
     fn test(&self) -> String;
 }
-#[derive(Clone)]
-struct SystemBoard;
+#[derive(Clone, Default)]
+struct SystemBoard(std::sync::Arc<std::sync::Mutex<Option<tempfile::TempDir>>>);
 impl Board for SystemBoard {
     fn count(&self) -> u32 {
         sequence()
     }
     fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)> {
+        if flags & FILES != 0
+            && let Ok(paths) = arboard::Clipboard::new()?.get().file_list()
+            && !paths.is_empty()
+        {
+            return Ok((FILES, files::pack(paths)?));
+        }
         snapshot(flags)
     }
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32> {
+        if kind == FILES {
+            let (dir, paths) = files::unpack(&data)?;
+            arboard::Clipboard::new()?.set().file_list(&paths)?;
+            *self.0.lock().unwrap() = Some(dir);
+            return Ok(sequence());
+        }
         apply(kind, data)
     }
     fn test(&self) -> String {
@@ -160,8 +202,12 @@ impl Board for SystemBoard {
     }
 }
 
-async fn manual(board: impl Board, tx: &mut quinn::SendStream) -> Result<Option<String>> {
-    match tokio::task::spawn_blocking(move || board.read(TEXT | IMAGE)).await? {
+async fn manual(
+    board: impl Board,
+    flags: u8,
+    tx: &mut quinn::SendStream,
+) -> Result<Option<String>> {
+    match tokio::task::spawn_blocking(move || board.read(flags)).await? {
         Ok((kind, data)) if data.len() <= MAX => {
             packet(tx, MANUAL | kind, &data).await?;
             Ok(None)
@@ -239,12 +285,21 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
         };
         if let Some(packet_in) = incoming_packet {
             let (kind, data) = packet_in?;
-            let manual_data = kind == (MANUAL | TEXT) || kind == (MANUAL | IMAGE);
+            let format = kind & !(MANUAL | PASTE);
+            let paste = kind == (PASTE | format) && !caller && matches!(format, IMAGE | FILES);
+            let manual_data =
+                (kind == (MANUAL | format) || paste) && matches!(format, TEXT | IMAGE | FILES);
             if !caller && kind == 0 && data.len() == 1 {
                 flags = data[0] & 3;
                 last = board.count();
             } else if enhanced && !caller && kind == FETCH {
-                if let Some(error) = manual(board.clone(), &mut tx).await? {
+                if let Some(error) = manual(
+                    board.clone(),
+                    TEXT | IMAGE | if data == [FILES] { FILES } else { 0 },
+                    &mut tx,
+                )
+                .await?
+                {
                     packet(&mut tx, STATUS, error.as_bytes()).await?;
                 }
             } else if enhanced && !caller && kind == TEST {
@@ -254,9 +309,21 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                 })
                 .await?;
                 packet(&mut tx, STATUS, report.as_bytes()).await?;
-            } else if enhanced && caller && matches!(kind, STATUS | NOTICE) {
+            } else if enhanced && caller && matches!(kind, STATUS | NOTICE | PASTED) {
                 let mut panel = p.lock().unwrap();
-                if kind == STATUS {
+                if kind == STATUS || kind == PASTED {
+                    if let Some((Request::Paste(seq), _)) = pending {
+                        if kind == PASTED
+                            && panel.paste_wait == Some(seq)
+                            && panel.clip_lazy
+                            && !panel.view_only
+                        {
+                            panel.paste_ready = Some(seq);
+                        }
+                        if panel.paste_wait == Some(seq) {
+                            panel.paste_wait = None;
+                        }
+                    }
                     pending = None;
                 }
                 if !panel.view_only {
@@ -284,14 +351,16 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                 if manual_data && caller {
                     pending = None;
                 }
+                let mut written = false;
                 let status = match tokio::task::spawn_blocking({
                     let board = board.clone();
-                    move || board.write(kind & 3, data)
+                    move || board.write(format, data)
                 })
                 .await?
                 {
                     Ok(n) => {
                         last = n;
+                        written = true;
                         "已写入剪贴板".to_owned()
                     }
                     Err(e) => format!("写入失败 {e}"),
@@ -299,7 +368,13 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                 if !caller && enhanced {
                     packet(
                         &mut tx,
-                        if manual_data { STATUS } else { NOTICE },
+                        if paste && written {
+                            PASTED
+                        } else if manual_data {
+                            STATUS
+                        } else {
+                            NOTICE
+                        },
                         status.as_bytes(),
                     )
                     .await?;
@@ -319,7 +394,7 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                     packet(&mut tx, 0, &[flags]).await?;
                 }
                 if let Some((_, start)) = pending
-                    && std::time::Instant::now().duration_since(start) > Duration::from_secs(12)
+                    && std::time::Instant::now().duration_since(start) > Duration::from_secs(60)
                 {
                     anyhow::bail!("{local}对端未响应，请重连后重试")
                 }
@@ -337,7 +412,45 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                 };
                 if let Some(request) = request {
                     local.clear();
+                    let files = p.lock().unwrap().clip_files;
                     match request {
+                        Request::Paste(seq) => {
+                            if p.lock().unwrap().paste_wait != Some(seq) {
+                                continue;
+                            }
+                            let copy = board.clone();
+                            let result =
+                                tokio::task::spawn_blocking(move || copy.read(FILES | IMAGE))
+                                    .await?;
+                            let enabled = {
+                                let panel = p.lock().unwrap();
+                                files
+                                    && panel.clip_lazy
+                                    && !panel.view_only
+                                    && panel.paste_wait == Some(seq)
+                            };
+                            if !enabled || board.count() != seq {
+                                let mut panel = p.lock().unwrap();
+                                if panel.paste_wait == Some(seq) {
+                                    panel.paste_wait = None;
+                                }
+                                panel.clip_status = "已取消粘贴".into();
+                                continue;
+                            }
+                            match result {
+                                Ok((kind, data)) if data.len() <= MAX => {
+                                    packet(&mut tx, PASTE | kind, &data).await?
+                                }
+                                other => {
+                                    let mut panel = p.lock().unwrap();
+                                    panel.paste_wait = None;
+                                    panel.clip_status = other
+                                        .err()
+                                        .map_or_else(|| "超过 32 MiB".into(), |e| e.to_string());
+                                    continue;
+                                }
+                            }
+                        }
                         Request::Test => {
                             local = format!(
                                 "本机 · {}\n",
@@ -349,9 +462,17 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                             );
                             packet(&mut tx, TEST, &[]).await?;
                         }
-                        Request::Fetch => packet(&mut tx, FETCH, &[]).await?,
+                        Request::Fetch => {
+                            packet(&mut tx, FETCH, if files { &[FILES] } else { &[] }).await?
+                        }
                         Request::Send => {
-                            if let Some(error) = manual(board.clone(), &mut tx).await? {
+                            if let Some(error) = manual(
+                                board.clone(),
+                                TEXT | IMAGE | if files { FILES } else { 0 },
+                                &mut tx,
+                            )
+                            .await?
+                            {
                                 p.lock().unwrap().clip_status = error;
                                 continue;
                             }
@@ -402,7 +523,7 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
     }
 }
 pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool) {
-    if let Err(e) = sync(SystemBoard, c, p, caller).await {
+    if let Err(e) = sync(SystemBoard::default(), c, p, caller).await {
         let mut panel = p.lock().unwrap();
         panel.clip_closed = true;
         panel.clipboard = 0;
@@ -415,7 +536,7 @@ async fn automatic_stream_requires_opt_in_and_can_be_disabled() -> Result<()> {
     let (_a, _b, c, d) = crate::tests::pair().await?;
     let panel = PanelRef::default();
     let copy = panel.clone();
-    let task = tokio::spawn(async move { sync(SystemBoard, &c, &copy, true).await });
+    let task = tokio::spawn(async move { sync(SystemBoard::default(), &c, &copy, true).await });
     // Simulated peer verifies the handshake and immediately disables sync.
     // Never send anything to the system clipboard during this test.
     assert!(
@@ -452,6 +573,11 @@ fn png_roundtrip() {
         decode(&encode(img.clone()).unwrap()).unwrap().bytes,
         img.bytes
     );
+    let mut rgb = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut rgb)
+        .write_image(&[1, 2, 3], 1, 1, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    assert_eq!(decode(&rgb).unwrap().bytes.as_ref(), &[1, 2, 3, 255]);
     assert!(decode(b"invalid").is_err());
 }
 
@@ -507,6 +633,52 @@ mod transfer_tests {
         })
         .await?;
         Ok(())
+    }
+    #[tokio::test]
+    async fn files_wait_for_paste_and_acknowledgement() -> Result<()> {
+        let (_a, _b, c, d) = crate::tests::pair().await?;
+        let viewer = Memory::default();
+        let host = Memory::default();
+        let p = PanelRef::default();
+        let h = PanelRef::default();
+        h.lock().unwrap().enhanced = true;
+        {
+            let mut panel = p.lock().unwrap();
+            panel.enhanced = true;
+            panel.clip_files = true;
+            panel.clip_lazy = true;
+        }
+        let paste = |seq| {
+            let mut panel = p.lock().unwrap();
+            panel.paste_wait = Some(seq);
+            panel.clip_request = Some(Request::Paste(seq));
+        };
+        let check = async {
+            let seq = viewer.write(FILES, vec![1, 2])?;
+            sleep(Duration::from_millis(300)).await;
+            assert_eq!(host.count(), 0);
+            paste(seq);
+            until(|| p.lock().unwrap().paste_ready == Some(seq)).await?;
+            assert_eq!(host.read(FILES)?.1, [1, 2]);
+            p.lock().unwrap().paste_ready = None;
+            host.0.lock().unwrap().fail = true;
+            paste(viewer.write(FILES, vec![3])?);
+            until(|| p.lock().unwrap().clip_status.contains("写入失败")).await?;
+            assert!(p.lock().unwrap().paste_ready.is_none());
+            host.0.lock().unwrap().fail = false;
+            paste(seq);
+            until(|| p.lock().unwrap().clip_status.contains("取消")).await?;
+            assert_eq!(host.count(), 1);
+            host.write(FILES, vec![4])?;
+            p.lock().unwrap().clip_request = Some(Request::Fetch);
+            until(|| viewer.read(FILES).unwrap().1 == [4]).await?;
+            Ok(())
+        };
+        tokio::select! {
+            res=sync(viewer.clone(),&c,&p,true)=>res,
+            res=sync(host.clone(),&d,&h,false)=>res,
+            res=check=>res,
+        }
     }
     #[tokio::test]
     async fn manual_and_automatic_both_directions() -> Result<()> {
