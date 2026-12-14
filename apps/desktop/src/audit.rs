@@ -130,12 +130,14 @@ impl FeishuSettings {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.add(
+            crate::ui::edit_menu(
+                ui,
                 egui::TextEdit::singleline(&mut self.input)
                     .desired_width(280.)
                     .char_limit(180)
                     .hint_text("飞书自定义机器人 Webhook")
                     .password(true),
+                true,
             );
             if ui
                 .add_enabled(

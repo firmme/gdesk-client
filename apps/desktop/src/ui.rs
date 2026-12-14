@@ -5,7 +5,11 @@ use tools::{Action, Panel};
 
 // Route through egui's native clipboard events so the selected range,
 // platform clipboard, undo history and text-field filters are preserved.
-fn edit_menu(ui: &mut egui::Ui, edit: egui::TextEdit<'_>, secret: bool) -> egui::Response {
+pub(crate) fn edit_menu(
+    ui: &mut egui::Ui,
+    edit: egui::TextEdit<'_>,
+    secret: bool,
+) -> egui::Response {
     let field = ui.add(edit);
     if field.enabled() {
         field.context_menu(|ui| {
