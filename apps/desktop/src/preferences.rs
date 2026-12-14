@@ -25,11 +25,36 @@ pub struct Profile {
     pub mouse: ui::MousePolicy,
     pub gain: Option<f32>,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RouteChoice {
+    #[default]
+    Auto,
+    Direct,
+    Relay,
+}
+impl RouteChoice {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Direct, Self::Relay];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动选择",
+            Self::Direct => "仅直连",
+            Self::Relay => "仅中继",
+        }
+    }
+    pub fn wire(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Relay => "relay",
+        }
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
     pub defaults: Profile,
     pub devices: HashMap<String, Profile>,
+    pub routes: HashMap<String, RouteChoice>,
 }
 impl Store {
     pub fn load() -> Self {
@@ -42,6 +67,9 @@ impl Store {
             p.gain = p.gain.filter(|g| (0.25..=4.).contains(g));
         }
         s
+    }
+    pub fn route(&self, id: &str) -> RouteChoice {
+        self.routes.get(id).copied().unwrap_or_default()
     }
     pub fn profile(&self, id: &str) -> Profile {
         self.devices.get(id).copied().unwrap_or(self.defaults)
@@ -59,6 +87,7 @@ impl Model {
 fn devices_override_defaults_until_reset() {
     let mut store = Store::default();
     store.defaults.watch = true;
+    store.routes.insert("a".into(), RouteChoice::Relay);
     let mut p = store.profile("a");
     p.mode = Some(video::Settings::relay());
     p.watch = false;
@@ -66,6 +95,8 @@ fn devices_override_defaults_until_reset() {
     let mut restored: Store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
     assert!(restored.profile("a") == p);
     assert!(restored.profile("b").watch);
+    assert_eq!(restored.route("a"), RouteChoice::Relay);
+    assert_eq!(restored.route("b"), RouteChoice::Auto);
     restored.devices.remove("a");
     assert!(restored.profile("a") == restored.defaults);
 }

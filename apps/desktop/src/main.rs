@@ -128,7 +128,9 @@ fn interactive_admin() -> bool {
     }
 }
 fn main() -> Result<()> {
-    if updates::helper_mode() { return Ok(()); }
+    if updates::helper_mode() {
+        return Ok(());
+    }
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--install-service") {
         return service::install_with_feedback();
@@ -157,7 +159,9 @@ fn main() -> Result<()> {
             .unwrap_or(false);
         state.lock().unwrap().updates.disabled = disabled;
         let failure = updates::take_failure();
-        if let Some(ref message) = failure { state.lock().unwrap().updates.status = message.clone(); }
+        if let Some(ref message) = failure {
+            state.lock().unwrap().updates.status = message.clone();
+        }
         if !disabled && failure.is_none() {
             updates::check(&state);
         }
@@ -359,6 +363,10 @@ fn session_hint(reason: &str) -> &'static str {
         "对端授权未通过或已超时，请重试并让对方在 GDesk 中确认。"
     } else if reason.contains("录屏") {
         "屏幕采集未授权，请在对端 Mac 的「诊断 → 连接前检查」开启录屏权限。"
+    } else if reason.contains("仅直连") {
+        "仅直连未能建立，没有改用中继。可在设备详情改为自动或仅中继后重试。"
+    } else if reason.contains("仅中继") {
+        "仅中继未能建立，没有改用直连。请检查网络，或更改连接线路后重试。"
     } else if reason.contains("超时") {
         "建立连接超时，请检查双方网络与设备在线状态。"
     } else if reason.contains("FFmpeg") || reason.contains("ffmpeg") {
@@ -443,7 +451,10 @@ async fn run(
         if reject{Msg::Closed(sid)}else{
         let code=if caller && kind==Kind::Assist {state.lock().unwrap().codes.remove(&peer)}else{None};
         let (tx,rx)=mpsc::channel(8);let v=state.clone();let id=sid.clone();let done=out.clone();
-        let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route:std::env::var("UH_ROUTE").unwrap_or("auto".into())};
+        let route=std::env::var("UH_ROUTE").unwrap_or_else(|_| {
+            if caller {state.lock().unwrap().preferences.route(&peer).wire().into()} else {"auto".into()}
+        });
+        let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route};
         let (cancel,stop)=tokio::sync::oneshot::channel();
         handles.insert(sid.clone(),(tx,r.peer.clone()));
         {
@@ -537,7 +548,18 @@ async fn session(
     };
     let link = timeout(Duration::from_secs(12), net::connect(&r, &mut rx, v))
         .await
-        .map_err(|_| anyhow::anyhow!("连接超时，请检查对端是否在线"))??;
+        .map_err(|_| {
+            anyhow::anyhow!(match r.route.as_str() {
+                "direct" | "public" => "仅直连超时",
+                "relay" | "udp" | "ws" => "仅中继超时",
+                _ => "连接超时，请检查对端是否在线",
+            })
+        })?
+        .map_err(|err| match r.route.as_str() {
+            "direct" | "public" => err.context("仅直连未建立"),
+            "relay" | "udp" | "ws" => err.context("仅中继未建立"),
+            _ => err,
+        })?;
     tokio::select! {
         _ = link.conn.closed() => anyhow::bail!("连接失败，对端已断开"),
         result = timeout(Duration::from_secs(8), async {
@@ -625,9 +647,16 @@ async fn session(
         model.sessions.insert(
             r.sid.clone(),
             format!(
-                "{peer_name} · {} · {}",
+                "{peer_name} · {} · {} · {}",
                 kind_name(r.kind),
-                if r.caller { "发起" } else { "接入" }
+                if r.caller { "发起" } else { "接入" },
+                match link.path.split(' ').next() {
+                    Some("udp") => "UDP 中继",
+                    Some("ws") => "WebSocket 中继",
+                    Some("IPv6") => "IPv6 直连",
+                    Some("LAN") => "局域网直连",
+                    _ => "直连",
+                }
             ),
         );
     }

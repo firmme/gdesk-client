@@ -92,6 +92,33 @@ pub async fn connect(r: &Request, rx: &mut mpsc::Receiver<Msg>, state: &Shared) 
     }
     anyhow::bail!("公网握手未完成")
 }
+fn relay_candidate(route: &str, protocol: &str, coordinated: bool, round: u8) -> bool {
+    route == protocol || route == "relay" || (route == "auto" && (!coordinated || round == 3))
+}
+
+fn accepts_path(route: &str, relay: bool) -> bool {
+    match route {
+        "direct" | "public" => !relay,
+        "relay" | "udp" | "ws" => relay,
+        _ => true,
+    }
+}
+
+#[test]
+fn route_choice_only_allows_its_selected_transport() {
+    assert!(!relay_candidate("direct", "udp", false, 3));
+    assert!(!relay_candidate("direct", "ws", false, 3));
+    assert!(relay_candidate("relay", "udp", false, 1));
+    assert!(relay_candidate("relay", "ws", false, 1));
+    assert!(!relay_candidate("auto", "udp", true, 2));
+    assert!(relay_candidate("auto", "udp", true, 3));
+    assert!(accepts_path("direct", false));
+    assert!(!accepts_path("direct", true));
+    assert!(accepts_path("relay", true));
+    assert!(!accepts_path("relay", false));
+    assert!(accepts_path("auto", true) && accepts_path("auto", false));
+}
+
 async fn connect_round(
     r: &Request,
     rx: &mut mpsc::Receiver<Msg>,
@@ -131,7 +158,7 @@ async fn connect_round(
         .await?
         .find(|a| a.is_ipv4())
         .ok_or_else(|| anyhow::anyhow!("无 IPv4 协调地址"))?;
-    if r.route != "ws" {
+    if !matches!(r.route.as_str(), "ws" | "relay") {
         addresses.extend(mapping::observe(&sock, host.ip(), r, None).await);
     }
     let own_changed = punch::varying(&addresses) || !addresses.iter().any(|a| punch::public(*a));
@@ -275,7 +302,7 @@ async fn connect_round(
     )?;
     ep.set_default_client_config(client);
     for (ws, name, delay) in [(false, "udp", 200), (true, "ws", 650)] {
-        if r.route == "auto" && (!coordinated || round == 3) || r.route == name {
+        if relay_candidate(&r.route, name, coordinated, round) {
             let local = UdpSocket::bind("127.0.0.1:0").await?;
             dests.push((
                 local.local_addr()?,
@@ -343,13 +370,19 @@ async fn connect_round(
             Some(incoming)=async{if let Some(e)=&v6{tokio::select!{a=ep.accept()=>a,b=e.accept()=>b}}else{ep.accept().await}},if tasks.len()<32=>{
                 let address=incoming.remote_address();
                 if r.caller && (!punch::public(address)||!public.iter().any(|p|p.ip()==address.ip())){incoming.ignore();continue}
-                if r.route=="public"&&!punch::public(address){incoming.ignore();continue}
+                if !accepts_path(&r.route, address.ip().is_loopback()) || r.route=="public"&&!punch::public(address){incoming.ignore();continue}
                 let(key,sid,peer)=(r.key.clone(),r.sid.clone(),r.peer.clone());
                 tasks.spawn(async move{authenticate(incoming.await?,false,key,sid,peer).await});
             }
             Some(Ok(Ok(conn)))=tasks.join_next()=>{
                 let addr=conn.remote_address();
-                let path=dests.iter().find(|x|x.0==addr).map(|v|v.1).unwrap_or("P2P IPv4");
+                if !accepts_path(&r.route, addr.ip().is_loopback()) {
+                    conn.close(0u32.into(), b"unexpected route");
+                    continue;
+                }
+                let path=dests.iter().find(|x|x.0==addr).map(|v|v.1).unwrap_or_else(|| {
+                    if addr.is_ipv6() {"IPv6"} else if matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()) {"LAN"} else {"P2P IPv4"}
+                });
                 return Ok(Some(Link{conn,path:format!("{path} {addr}"),_ep:ep,_v6:v6,_bridges:bridges}));
             }
         }

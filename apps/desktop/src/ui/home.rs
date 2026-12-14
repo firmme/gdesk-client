@@ -1581,6 +1581,31 @@ impl App {
                                 }
                             ),
                         );
+                        ui.add_space(8.);
+                        let mut route = self.state.lock().unwrap().preferences.route(&peer.id);
+                        let before_route = route;
+                        ui.add_enabled_ui(!pending.contains_key(&peer.id), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("连接线路");
+                                egui::ComboBox::from_id_salt(("endpoint-route", &peer.id))
+                                    .selected_text(route.label())
+                                    .show_ui(ui, |ui| {
+                                        for choice in preferences::RouteChoice::ALL {
+                                            ui.selectable_value(&mut route, choice, choice.label());
+                                        }
+                                    });
+                                ui.weak("仅对下次连接生效");
+                            });
+                        });
+                        if route != before_route {
+                            let mut m = self.state.lock().unwrap();
+                            if route == preferences::RouteChoice::Auto {
+                                m.preferences.routes.remove(&peer.id);
+                            } else {
+                                m.preferences.routes.insert(peer.id.clone(), route);
+                            }
+                            m.save_preferences();
+                        }
                         ui.add_space(12.);
                         ui.horizontal_wrapped(|ui| {
                             if action(
