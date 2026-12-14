@@ -294,7 +294,7 @@ impl Drop for Input {
 fn recovered_rate(rate: u32, max: u32, baseline: Duration) -> (u32, u32) {
     // Changing the target restarts capture and forces a keyframe. Recover in
     // fewer steps on low RTT paths after several seconds without congestion.
-    if baseline <= Duration::from_millis(10) {
+    if !cfg!(windows) && baseline <= Duration::from_millis(10) {
         (25, (rate + (rate / 2).max(2)).min(max))
     } else {
         (100, (rate + 1).min(max))
@@ -303,9 +303,15 @@ fn recovered_rate(rate: u32, max: u32, baseline: Duration) -> (u32, u32) {
 
 #[test]
 fn low_latency_rate_recovery_is_bounded() {
-    assert_eq!(recovered_rate(1, 30, Duration::ZERO), (25, 3));
-    assert_eq!(recovered_rate(20, 30, Duration::from_millis(4)), (25, 30));
-    assert_eq!(recovered_rate(29, 30, Duration::ZERO), (25, 30));
+    if cfg!(windows) {
+        assert_eq!(recovered_rate(1, 30, Duration::ZERO), (100, 2));
+        assert_eq!(recovered_rate(20, 30, Duration::from_millis(4)), (100, 21));
+        assert_eq!(recovered_rate(29, 30, Duration::ZERO), (100, 30));
+    } else {
+        assert_eq!(recovered_rate(1, 30, Duration::ZERO), (25, 3));
+        assert_eq!(recovered_rate(20, 30, Duration::from_millis(4)), (25, 30));
+        assert_eq!(recovered_rate(29, 30, Duration::ZERO), (25, 30));
+    }
     assert_eq!(recovered_rate(20, 30, Duration::from_millis(50)), (100, 21));
 }
 
@@ -980,6 +986,28 @@ async fn first_frame(
     Ok((child, pipe, bytes))
 }
 
+fn encoder_target_bitrate(encoder: &str, max_mbps: u32) -> String {
+    if encoder.ends_with("_nvenc") || encoder == "libx264" {
+        "0".into()
+    } else if cfg!(windows) && (encoder.ends_with("_qsv") || encoder.ends_with("_amf")) {
+        // A target equal to maxrate selects CBR on QSV. Keep a distinct,
+        // lower VBR target so small text/window motion does not chase the
+        // full ceiling. The cap is still available for complex frames.
+        format!("{}k", max_mbps * 600)
+    } else {
+        format!("{max_mbps}M")
+    }
+}
+
+#[test]
+fn windows_hardware_bitrate_target_is_below_the_ceiling() {
+    let expected = if cfg!(windows) { "6000k" } else { "10M" };
+    assert_eq!(encoder_target_bitrate("h264_qsv", 10), expected);
+    assert_eq!(encoder_target_bitrate("hevc_amf", 10), expected);
+    assert_eq!(encoder_target_bitrate("h264_nvenc", 10), "0");
+    assert_eq!(encoder_target_bitrate("libx264", 10), "0");
+}
+
 async fn encode(
     c: &Connection,
     mode: Settings,
@@ -1059,11 +1087,7 @@ async fn encode(
         }
         // A bitrate selection is a ceiling. Avoid spending the full target on a
         // tiny changed area. Reliable streams restart with an IDR on reconfiguration.
-        let average = if enc.ends_with("_nvenc") || enc == "libx264" {
-            "0".to_owned()
-        } else {
-            format!("{rate}M")
-        };
+        let average = encoder_target_bitrate(&enc, rate);
         cmd.args([
             "-colorspace",
             "bt709",
@@ -1156,7 +1180,7 @@ impl FrameWindow {
         }
     }
     fn limit(&self, rtt: Duration, interval: Duration) -> usize {
-        if rtt > interval || self.late >= 4 {
+        if rtt > interval || (!cfg!(windows) && self.late >= 4) {
             3
         } else {
             2
@@ -1172,7 +1196,10 @@ fn frame_window_uses_decode_acks_and_bounds_backlog() {
         assert_eq!(window.limit(Duration::ZERO, frame), 2);
         window.observe(frame * 2, frame);
     }
-    assert_eq!(window.limit(Duration::ZERO, frame), 3);
+    assert_eq!(
+        window.limit(Duration::ZERO, frame),
+        if cfg!(windows) { 2 } else { 3 }
+    );
     window.observe(frame * 4, frame);
     assert_eq!(window.limit(Duration::ZERO, frame), 2);
     assert_eq!(window.limit(frame * 2, frame), 3);
