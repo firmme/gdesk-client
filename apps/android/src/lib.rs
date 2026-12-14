@@ -27,8 +27,7 @@ mod net;
 mod nut;
 #[path = "../../desktop/src/punch.rs"]
 mod punch;
-const URL: &str = "wss://udphole.gblg.fun";
-const HOST: &str = "udphole.gblg.fun";
+use protocol::endpoints::{COORDINATOR as URL, HOST};
 type Shared = ();
 fn note(_: &Shared, _: impl Into<String>) {}
 

@@ -12,8 +12,8 @@ use tokio::{sync::mpsc, time::timeout};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 mod admin;
 mod assist;
-mod audit;
 mod audio;
+mod audit;
 mod clipboard;
 #[cfg(windows)]
 mod desktop;
@@ -38,8 +38,7 @@ mod ui;
 mod updates;
 mod video;
 const APP_NAME: &str = "GDesk";
-const URL: &str = "wss://udphole.gblg.fun";
-const HOST: &str = "udphole.gblg.fun";
+use protocol::endpoints::{COORDINATOR as URL, HOST};
 #[derive(Clone)]
 struct Switch {
     peer: String,
@@ -547,7 +546,12 @@ async fn run(
         }
         _=>continue
         }}};
-        if !audit_supported && matches!(m, Msg::GetConnectionAudit | Msg::ConnectionOpened(_) | Msg::SetFeishuWebhook{..}) {
+        if !audit_supported
+            && matches!(
+                m,
+                Msg::GetConnectionAudit | Msg::ConnectionOpened(_) | Msg::SetFeishuWebhook { .. }
+            )
+        {
             continue;
         }
         if let Msg::Stop(sid) = &m {

@@ -1,6 +1,8 @@
 use anyhow::Result;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
+
+pub mod endpoints;
 /// Marker in the otherwise opaque challenge understood by existing clients.
 pub const CONNECTION_AUDIT_MARKER: &str = "audit1:";
 pub fn supports_connection_audit(challenge: &str) -> bool {

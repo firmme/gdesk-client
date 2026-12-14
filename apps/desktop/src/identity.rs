@@ -2,7 +2,7 @@ use anyhow::Result;
 use ed25519_dalek::SigningKey;
 use std::{
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
@@ -26,8 +26,13 @@ pub fn machine_id(server: &str) -> Option<String> {
         return None;
     }
     let guid = String::from_utf16_lossy(&buf[..bytes as usize / 2 - 1]);
+    Some(machine_hint(server, &guid))
+}
+
+fn machine_hint(server: &str, guid: &str) -> String {
+    let server = protocol::endpoints::identity_namespace(server);
     let hash = blake3::hash(format!("udphole/{server}/{guid}").as_bytes()).to_hex();
-    Some(hash[..32].to_owned())
+    hash[..32].to_owned()
 }
 pub fn display_identity(name: &str, server: &str) -> String {
     let Some(machine) = machine_id(server) else {
@@ -89,8 +94,11 @@ fn protect(data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     }
 }
 pub fn load(url: &str) -> Result<SigningKey> {
-    let dir = home();
-    fs::create_dir_all(&dir)?;
+    load_from(&home(), url)
+}
+
+fn load_from(dir: &Path, url: &str) -> Result<SigningKey> {
+    fs::create_dir_all(dir)?;
     let path = dir.join("auth.json");
     if path.try_exists()? {
         let v: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
@@ -103,10 +111,46 @@ pub fn load(url: &str) -> Result<SigningKey> {
         return Ok(k);
     }
     let k = SigningKey::generate(&mut rand::rngs::OsRng);
-    let doc = serde_json::json!({"id":hex::encode(k.verifying_key()),"server":url,"protected":hex::encode(protect(k.as_bytes(),true)?)});
+    let server = protocol::endpoints::identity_namespace(url);
+    let doc = serde_json::json!({"id":hex::encode(k.verifying_key()),"server":server,"protected":hex::encode(protect(k.as_bytes(),true)?)});
     use std::io::Write;
     let mut f = fs::File::create_new(path)?;
     f.write_all(&serde_json::to_vec_pretty(&doc)?)?;
     f.sync_all()?;
     Ok(k)
+}
+
+#[test]
+fn stock_alias_preserves_existing_dpapi_key_and_machine_group_in_both_locations() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let old = "wss://udphole.gblg.fun";
+    let new = protocol::endpoints::COORDINATOR;
+    let ids = ["foreground", "service"].map(|profile| -> Result<String> {
+        let dir = tmp.path().join(profile);
+        let before = load_from(&dir, old)?;
+        let auth = dir.join("auth.json");
+        let original = fs::read(&auth)?;
+        let after = load_from(&dir, new)?;
+        assert_eq!(before.verifying_key(), after.verifying_key());
+        assert_eq!(fs::read(&auth)?, original);
+        assert_eq!(load_from(&dir, old)?.verifying_key(), after.verifying_key());
+        Ok(hex::encode(after.verifying_key()))
+    });
+    let [foreground, service] = ids;
+    assert_ne!(foreground?, service?);
+    let guid = "synthetic-machine-guid";
+    assert_eq!(machine_hint(old, guid), machine_hint(new, guid));
+    assert_eq!(
+        machine_hint(new, guid),
+        blake3::hash(format!("udphole/{old}/{guid}").as_bytes()).to_hex()[..32]
+    );
+    let fresh = tmp.path().join("fresh");
+    let new_key = load_from(&fresh, new)?;
+    let record: serde_json::Value = serde_json::from_slice(&fs::read(fresh.join("auth.json"))?)?;
+    assert_eq!(record["server"], old);
+    assert_eq!(
+        load_from(&fresh, old)?.verifying_key(),
+        new_key.verifying_key()
+    );
+    Ok(())
 }
