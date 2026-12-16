@@ -130,6 +130,8 @@ async fn coordinate(
     let mut feishu_subscribed = None;
     let mut requested: Option<String> = None;
     let mut requested_kind = Kind::Desktop;
+    let mut cross_supported = false;
+    let mut requested_confirm_only = false;
     let mut pending = None;
     let mut mode = Value::Null;
     let mut route_mode = String::new();
@@ -163,12 +165,17 @@ async fn coordinate(
                 else if let Some(peer)=cmd.strip_prefix("remove ") {Msg::RemoveDevice(peer.into())}
                 else if let Some(options)=cmd.strip_prefix("open ") {
                     let (peer,path,kind,settings): (String,String,Kind,Value)=serde_json::from_str(options)?;
-                    ensure!(requested.is_none() && peer.len()==64);
+                    ensure!(requested.is_none());
+                    requested_confirm_only = kind == Kind::Assist && peer.len() == 12
+                        && peer.bytes().all(|x| x.is_ascii_hexdigit());
+                    ensure!(peer.len() == 64 || requested_confirm_only);
+                    ensure!(!requested_confirm_only || cross_supported, "协调服务尚未支持跨账号协助");
                     requested_kind=kind;
                     requested=Some(peer.clone());
                     mode=settings;
                     route_mode=path;
-                    if kind==Kind::Desktop {Msg::Connect{peer,replace:vec![]}} else {Msg::Open{peer,kind}}
+                    if requested_confirm_only {Msg::OpenAssist{machine:peer}}
+                    else if kind==Kind::Desktop {Msg::Connect{peer,replace:vec![]}} else {Msg::Open{peer,kind}}
                 } else if cmd=="confirm" {
                     let Some(replace)=pending.take() else {continue};
                     Msg::Connect{peer:requested.clone().unwrap(),replace}
@@ -193,7 +200,9 @@ async fn coordinate(
                         event(if audit_supported {"auditSupported"} else {"auditUnsupported"},&[])?;
                         if feishu_toggle_supported {event("feishuToggleSupported",&[])?;}
                         if perms_supported {event("permsSupported",&[])?;}
-                        Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true}
+                        cross_supported=supports_cross_assist(&nonce);
+                        if cross_supported {event("crossAssistSupported",&[])?;}
+                        Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true,cross_assist:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
                         if audit_supported {event(&format!("connection-audit {}",json!({"records":records,"feishu":feishu_configured})),&[])?;}
@@ -239,10 +248,15 @@ async fn coordinate(
                         event(&format!("peers {devices}"),&[])?;
                         if initial {initial=false;Msg::AccountStatus}else{continue}
                     },
-                    Msg::Prepare{sid:id,peer,ticket,kind,caller:true} if kind==requested_kind && session.is_none() && requested.as_ref()==Some(&peer)=>{
+                    Msg::Prepare{sid:id,peer,ticket,kind,caller:true,confirm_only} if kind==requested_kind
+                        && session.is_none() && confirm_only==requested_confirm_only
+                        && requested.as_ref().is_some_and(|expected| {
+                            if confirm_only { expected.eq_ignore_ascii_case(&blake3::hash(peer.as_bytes()).to_hex()[..12]) }
+                            else { expected == &peer }
+                        }) => {
                         sid=id.clone();
                         let request=net::Request{sid:id,peer,ticket,kind,caller:true,key:key.clone(),out:out.clone(),route:route_mode.clone()};
-                        session=Some(Box::pin(outbound(request,routes.take().unwrap(),actions.take().unwrap(),mode.take(),event)));
+                        session=Some(Box::pin(outbound(request,routes.take().unwrap(),actions.take().unwrap(),mode.take(),event,confirm_only)));
                         continue
                     }
                     Msg::Prepare{sid,..}=>Msg::Closed(sid),
@@ -281,6 +295,7 @@ async fn outbound(
     actions: mpsc::Receiver<String>,
     mode: Value,
     event: &Event<'_>,
+    confirm_only: bool,
 ) -> Result<()> {
     ensure!(r.caller);
     let link = timeout(Duration::from_secs(12), net::connect(&r, &mut routes, &())).await??;
@@ -297,6 +312,7 @@ async fn outbound(
     let work = async {
         match r.kind {
             Kind::Desktop => control(c, actions, mode, event).await,
+            Kind::Assist if confirm_only => control(c, actions, mode, event).await,
             Kind::Assist => {
                 let mut options = mode;
                 let code = options["code"].take();

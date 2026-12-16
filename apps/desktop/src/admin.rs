@@ -256,10 +256,7 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
                 egui::UserAttentionType::Critical,
             ));
     }
-    let name = peers
-        .iter()
-        .find(|d| d.id == p.peer)
-        .map_or("未知设备", |d| d.name.as_str());
+    let name = peers.iter().find(|d| d.id == p.peer).map(|d| d.name.as_str());
     let modal =
         egui::Modal::new(egui::Id::new(("desktop-approval", p.deadline))).show(ui.ctx(), |ui| {
             ui.set_width(520.);
@@ -284,10 +281,18 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
             } else if let Some(port) = p.port {
                 ui.strong(format!("仅本次 · 127.0.0.1:{port}"));
             }
-            ui.label(format!("请求设备　{name}"));
-            ui.monospace(&p.peer);
+            if let Some(name) = name {
+                ui.label(format!("请求设备　{name}"));
+            } else if p.kind == Kind::Assist {
+                ui.strong("此设备不在你的账号设备列表中。");
+            }
+            if p.kind == Kind::Assist {
+                ui.monospace(format!("请求设备 ID　{}", assist::machine(&p.peer)));
+            } else {
+                ui.monospace(&p.peer);
+            }
             ui.separator();
-            ui.label(format!("允许后，对方将能{access}。请核对设备公钥。"));
+            ui.label(format!("允许后，对方将能{access}。请先核对请求设备。"));
             ui.weak(format!(
                 "{} 秒后自动拒绝",
                 p.deadline

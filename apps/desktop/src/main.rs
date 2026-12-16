@@ -65,6 +65,7 @@ struct Model {
     updates: updates::Updates,
     account_ready: bool,
     feature_permissions_supported: bool,
+    cross_assist_supported: bool,
     self_permissions: FeaturePermissions,
     audit: audit::Model,
     user: Option<i64>,
@@ -428,7 +429,7 @@ async fn run(
     tick.reset();
     let mut last = Instant::now();
     let mut tasks = Tasks(tokio::task::JoinSet::new());
-    let mut handles = HashMap::<String, (mpsc::Sender<Msg>, String)>::new();
+    let mut handles = HashMap::<String, (mpsc::Sender<Msg>, String, bool)>::new();
     let mut audit_supported = false;
     let mut feishu_toggle_supported = false;
     let mut perms_supported = false;
@@ -450,7 +451,8 @@ async fn run(
             v.audit.supported = audit_supported;
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
-            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true}
+            v.cross_assist_supported = supports_cross_assist(&nonce);
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true,cross_assist:!service::is_host() && !interactive_admin() && !diag}
         },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
@@ -515,7 +517,8 @@ async fn run(
         Msg::AuthError(error)=>{state.lock().unwrap().auth_error=error;continue}
         Msg::Revoked=>return Ok(Revoked),
         Msg::Peers(p)=>{note(state,format!("设备列表更新，同账号设备 {} 台，在线 {} 台",p.len(),p.iter().filter(|x|x.online).count()));
-        handles.retain(|sid,(_,peer)| {
+        handles.retain(|sid,(_,peer,confirm_only)| {
+            if *confirm_only {return true;}
             let online=p.iter().any(|d| d.id==*peer && d.online);
             if !online {peer_stopped(state,sid);}
             online
@@ -526,8 +529,14 @@ async fn run(
         #[cfg(target_os="macos")]
         {Msg::AccountStatus}
         },
-        Msg::Prepare{sid,peer,kind,caller,ticket}=>{
-        let reject = if kind==Kind::Assist && !caller && !state.lock().unwrap().assist.enabled() {true} else if interactive_admin(){
+        Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only}=>{
+        let cross_valid = !confirm_only || (kind == Kind::Assist
+            && !service::is_host() && !interactive_admin() && !diag
+            && {
+                let m = state.lock().unwrap();
+                m.user.is_some() && (!caller || m.pending.contains_key(&assist_pending_key(&assist::machine(&peer))))
+            });
+        let reject = if !cross_valid {true} else if kind==Kind::Assist && !caller && !state.lock().unwrap().assist.enabled() {true} else if interactive_admin(){
             !admin::eligible(kind,caller,diag)
         }else{!caller && diag && kind!=Kind::Benchmark};
         if reject{Msg::Closed(sid)}else{
@@ -538,13 +547,21 @@ async fn run(
         });
         let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route};
         let (cancel,stop)=tokio::sync::oneshot::channel();
-        handles.insert(sid.clone(),(tx,r.peer.clone()));
+        handles.insert(sid.clone(),(tx,r.peer.clone(),confirm_only));
         {
             let mut model=state.lock().unwrap();
             model.cancellations.insert(sid.clone(),cancel);
             model.session_peers.insert(sid.clone(),r.peer.clone());
             if caller {
-                let name=model.peers.iter().find(|d|d.id==r.peer).map(|d|d.name.as_str()).unwrap_or(&r.peer);
+                let name = if confirm_only {
+                    let machine = assist::machine(&r.peer);
+                    let key = assist_pending_key(&machine);
+                    model.pending.remove(&key);
+                    model.pending_kind.remove(&key);
+                    machine
+                } else {
+                    model.peers.iter().find(|d|d.id==r.peer).map(|d|d.name.clone()).unwrap_or_else(||r.peer.clone())
+                };
                 let label=format!("{name} · {} · 正在连接…",kind_name(kind));
                 model.pending.remove(&r.peer);
                 model.pending_kind.remove(&r.peer);
@@ -556,7 +573,7 @@ async fn run(
         tasks.0.spawn(async move{
         // Drop the session before acknowledging Stop. The coordinator remains responsive
         // while Windows releases capture, decoder and input resources.
-        let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code,audit_supported)=>result};
+        let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code,audit_supported,confirm_only)=>result};
         let removed=remove_session(&v,&id);
         if let Err(e)=res{
             if caller && removed.is_some(){
@@ -575,7 +592,7 @@ async fn run(
             continue
         }
         m@Msg::Route{..}|m@Msg::Start(_)=>{let sid=match &m{Msg::Start(s)|Msg::Route{sid:s,..}=>s,_=>unreachable!()};
-        if let Some((ch,_))=handles.get(sid){let _=ch.try_send(m);}continue}
+        if let Some((ch,_,_))=handles.get(sid){let _=ch.try_send(m);}continue}
         Msg::Conflict{peer,affected}=>{
             let mut v=state.lock().unwrap();
             v.pending.remove(&peer);
@@ -590,6 +607,7 @@ async fn run(
                 "客户端版本不兼容"=>"请先更新双方客户端再使用远程协助或端口映射。".into(),
                 "远程协助桌面忙"=>"该桌面正在使用或存在控制冲突，请结束原连接后再试。".into(),
                 "设备不可用"=>"设备验证失败，请确认双方登录了同一账号。".into(),
+                _ if e.starts_with("协助设备不可用") || e.starts_with("协助请求频繁") || e.starts_with("请先登录再发起") => e.clone(),
                 "会话过多"=>"连接数已达上限，请在设备详情断开空闲会话后重试。".into(),
                 "目标设备未开放文件管理权限"=>"目标设备未开放文件管理权限，请在设备权限设置中开启。".into(),
                 "目标设备未开放终端权限"=>"目标设备未开放终端权限，请在设备权限设置中开启。".into(),
@@ -639,12 +657,17 @@ async fn run(
         .await??;
     }
 }
+fn assist_pending_key(machine: &str) -> String {
+    format!("assist:{machine}")
+}
+
 async fn session(
     r: net::Request,
     mut rx: mpsc::Receiver<Msg>,
     v: &Shared,
     code: Option<String>,
     audit_supported: bool,
+    confirm_only: bool,
 ) -> Result<()> {
     let needs_consent =
         !service::is_host() && !r.caller && r.kind != Kind::Benchmark && r.kind != Kind::Tcp;
@@ -689,7 +712,7 @@ async fn session(
             .allows(r.kind, r.caller, authorized_group_peer)
     };
     let assisted = r.kind == Kind::Assist;
-    let verified = if assisted {
+    let verified = if assisted && !confirm_only {
         match assist::exchange(&link.conn, r.caller, code, v).await {
             Ok(ok) => ok,
             Err(e) => {
@@ -700,7 +723,7 @@ async fn session(
     } else {
         false
     };
-    let unattended = needs_consent && allow_unattended(&v.lock().unwrap());
+    let unattended = needs_consent && !confirm_only && allow_unattended(&v.lock().unwrap());
     #[cfg(target_os = "macos")]
     if (verified || unattended) && r.kind.is_desktop() {
         if !service::screen_access() {
@@ -735,7 +758,7 @@ async fn session(
         .iter()
         .find(|d| d.id == r.peer)
         .map(|d| d.name.clone())
-        .unwrap_or_default();
+        .unwrap_or_else(|| if assisted { assist::machine(&r.peer) } else { String::new() });
     let label = if verified {
         format!("{peer_name} · {label} · 验证码协助")
     } else if unattended {

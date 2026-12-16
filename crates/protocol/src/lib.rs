@@ -7,6 +7,12 @@ pub mod endpoints;
 pub const CONNECTION_AUDIT_MARKER: &str = "audit1:";
 pub const FEISHU_TOGGLE_MARKER: &str = "audit1:feishu2:";
 pub const FEATURE_PERMS_MARKER: &str = "audit1:feishu2:perms1:";
+pub const CROSS_ASSIST_MARKER: &str = "audit1:feishu2:perms1:assist2:";
+
+pub fn supports_cross_assist(challenge: &str) -> bool {
+    challenge.starts_with(CROSS_ASSIST_MARKER)
+}
+
 pub fn supports_feishu_toggle(challenge: &str) -> bool {
     challenge.starts_with(FEISHU_TOGGLE_MARKER)
 }
@@ -180,6 +186,8 @@ pub enum Msg {
         version: u16,
         #[serde(default)]
         assistance: bool,
+        #[serde(default)]
+        cross_assist: bool,
     },
     PairService(String),
     ClaimService(String),
@@ -202,6 +210,9 @@ pub enum Msg {
         peer: String,
         kind: Kind,
     },
+    OpenAssist {
+        machine: String,
+    },
     Connect {
         peer: String,
         replace: Vec<String>,
@@ -216,6 +227,8 @@ pub enum Msg {
         kind: Kind,
         caller: bool,
         ticket: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        confirm_only: bool,
     },
     Route {
         sid: String,
@@ -269,6 +282,10 @@ pub enum Msg {
     Ping,
     Pong,
 }
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 pub fn proof(sid: &str, cert: &str, addresses: &[std::net::SocketAddr]) -> String {
     format!("udphole/1/{sid}/{cert}/{addresses:?}")
 }

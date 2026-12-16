@@ -857,7 +857,7 @@ impl App {
         });
         let mut start = false;
         card(ui, Icon::Route, "远控伙伴设备", |ui| {
-            ui.weak("输入同账号电脑的设备 ID，使用验证码或请对方确认。");
+            ui.weak("输入对方的 12 位设备 ID。不同账号也能协助，由对方在电脑上确认。");
             ui.horizontal_wrapped(|ui| {
                 let input = edit_menu(
                     ui,
@@ -907,7 +907,29 @@ impl App {
                     }
                 }
             } else if !input.is_empty() {
-                ui.weak("请核对设备 ID，仅支持同账号的其他电脑前台客户端。");
+                let valid = input.len() == 12 && input.bytes().all(|b| b.is_ascii_hexdigit());
+                let mut m = self.state.lock().unwrap();
+                let key = assist_pending_key(&input);
+                if !valid {
+                    ui.weak("请输入 12 位设备 ID。");
+                } else if input == assist::machine(&self.id) {
+                    ui.weak("不能连接本机。");
+                } else if !m.cross_assist_supported {
+                    ui.weak("协调服务尚未支持跨账号协助。");
+                } else if m.user.is_none() {
+                    ui.weak("请先登录再发起远程协助。");
+                } else if m.pending.contains_key(&key) {
+                    ui.weak("正在发起协助，等待对方确认…");
+                } else if start && online {
+                    if self.tx.try_send(Msg::OpenAssist { machine: input }).is_ok() {
+                        m.connecting_viewport = monitor_pixels(ui.ctx());
+                        m.pending.insert(key.clone(), Instant::now());
+                        m.pending_kind.insert(key, Kind::Assist);
+                        m.failure = None;
+                    } else {
+                        m.failure = Some("发送协助请求失败，请检查网络后重试。".into());
+                    }
+                }
             }
         });
         if let Some(id) = self.home.partner.clone() {

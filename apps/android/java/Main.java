@@ -365,7 +365,7 @@ public final class Main extends Activity {
     private boolean auditSupported;
     private JSONArray connectionAudit;
     private Boolean feishuConfigured;
-    private boolean feishuToggleSupported;
+    private boolean feishuToggleSupported, crossAssistSupported;
     private JSONObject feishuPrefs;
 
     private static String localStamp(long unixSeconds) {
@@ -845,7 +845,16 @@ public final class Main extends Activity {
         });
         Button submit=button(assistance,"发起远程协助",()->{
             JSONObject target=findTarget();
-            if(target==null) {number.requestFocus();return;}
+            if(target==null) {
+                String machine=assistNumber();
+                if(!machine.matches("[A-F0-9]{12}") || !crossAssistSupported || user==0 || connState!=1) {
+                    number.requestFocus();
+                    return;
+                }
+                assistCode=null;
+                connect(machine,false,true);
+                return;
+            }
             String key=target.optString("id");
             EditText code=new EditText(this);
             code.setSingleLine();
@@ -874,14 +883,18 @@ public final class Main extends Activity {
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(52));
         lp.topMargin=dp(24);
         submit.setLayoutParams(lp);
-        label(assistance,"请在对方桌面端的「远程协助」中查看设备 ID 和验证码。仅支持同一账号的在线客户端。",13,SUB);
+        label(assistance,"请在对方桌面端的「远程协助」中查看设备 ID。不同账号也能协助，由对方确认。",13,SUB);
+    }
+
+    private String assistNumber() {
+        return number.getText().toString().trim().replace(" ","").toUpperCase(java.util.Locale.ROOT);
     }
 
     private JSONObject findTarget() {
-        String value=number.getText().toString().trim().replace(" ","").toUpperCase(java.util.Locale.ROOT);
+        String value=assistNumber();
         match.setTextColor(SUB);
         if(!value.matches("[A-F0-9]{12}")) {
-            match.setText(value.isEmpty()?"请输入同账号电脑的设备 ID":"设备 ID 应为 12 位数字或 A–F 字母");
+            match.setText(value.isEmpty()?"请输入对方电脑的设备 ID":"设备 ID 应为 12 位数字或 A–F 字母");
             return null;
         }
         JSONObject result=null;
@@ -891,13 +904,18 @@ public final class Main extends Activity {
             if(result!=null) {match.setText("设备 ID 不唯一，请核对");return null;}
             result=d;
         }
-        if(result==null) {match.setText("未找到同账号客户端，请核对设备 ID");return null;}
+        if(result==null) {
+            match.setText(!crossAssistSupported?"协调服务尚未支持跨账号协助":
+                    user==0?"请先登录再发起远程协助":"可发起跨账号协助，对方需要确认");
+            return null;
+        }
         boolean online=result.optBoolean("online");
         match.setTextColor(online?BLUE:SUB);
         match.setText(result.optString("name")+(online?" · 在线":" · 离线"));
         return online?result:null;
     }
     private String assistCode;
+    private boolean crossAssistRequest;
     private Workbench work;
     private LinearLayout menuCard() {
         LinearLayout box=lightCard(guidePanel);
@@ -1020,7 +1038,12 @@ public final class Main extends Activity {
     }
 
     private void connect(String key, boolean only) {
-        if(!available(key)) {assistCode=null;return;}
+        connect(key,only,false);
+    }
+
+    private void connect(String key, boolean only, boolean byAssistId) {
+        if(!byAssistId && !available(key)) {assistCode=null;return;}
+        crossAssistRequest=byAssistId;
         if(inDetail) showTab(0);
         getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
         peer = key;
@@ -1058,7 +1081,8 @@ public final class Main extends Activity {
         requested=true;
         String options=settings();
         sentVideoMode=options;
-        if (assistCode==null) startRequest("Desktop",options);
+        if (crossAssistRequest) startRequest("Assist",options);
+        else if (assistCode==null) startRequest("Desktop",options);
         else {
             startRequest("Assist",options.substring(0,options.length()-1)+",\"code\":"+JSONObject.quote(assistCode)+"}");
             assistCode=null;
@@ -1473,6 +1497,8 @@ public final class Main extends Activity {
         if (dialog!=null) {dialog.dismiss(); dialog=null;}
         listening=false;
         assistCode=null;
+        crossAssistRequest=false;
+        crossAssistSupported=false;
         work.close();
         accountReady=false;
         auditSupported=false;
@@ -1624,6 +1650,10 @@ public final class Main extends Activity {
         if(s.equals("feishuToggleSupported")){
             feishuToggleSupported=true;
             renderConnectionAudit();
+            return;
+        }
+        if(s.equals("crossAssistSupported")){
+            crossAssistSupported=true;
             return;
         }
         if(s.equals("permsSupported")){
