@@ -21,13 +21,16 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 mod client;
 mod clipboard;
+mod files;
 #[path = "../../desktop/src/mapping.rs"]
 mod mapping;
 #[path = "../../desktop/src/net.rs"]
 mod net;
 mod nut;
+mod port_forward;
 #[path = "../../desktop/src/punch.rs"]
 mod punch;
+mod terminal;
 use protocol::endpoints::{COORDINATOR as URL, HOST};
 type Shared = ();
 fn note(_: &Shared, _: impl Into<String>) {}
@@ -91,7 +94,7 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_runClient(
         .map_err(anyhow::Error::from)
         .and_then(|rt| rt.block_on(coordinate(key, rx, &event)));
     if let Err(e) = result {
-        let _ = event(&format!("error {e:#}"), &[]);
+        let _ = event(&format!("error {}", friendly_error(&e)), &[]);
     }
     clipboard::clear(id);
     let mut active = ACTIVE.lock().unwrap();
@@ -161,7 +164,6 @@ async fn coordinate(
                 else if let Some(options)=cmd.strip_prefix("open ") {
                     let (peer,path,kind,settings): (String,String,Kind,Value)=serde_json::from_str(options)?;
                     ensure!(requested.is_none() && peer.len()==64);
-                    ensure!(kind!=Kind::Tcp);
                     requested_kind=kind;
                     requested=Some(peer.clone());
                     mode=settings;
@@ -187,8 +189,10 @@ async fn coordinate(
                     Msg::Challenge(nonce)=>{
                         audit_supported=supports_connection_audit(&nonce);
                         feishu_toggle_supported=supports_feishu_toggle(&nonce);
+                        let perms_supported=supports_feature_permissions(&nonce);
                         event(if audit_supported {"auditSupported"} else {"auditUnsupported"},&[])?;
                         if feishu_toggle_supported {event("feishuToggleSupported",&[])?;}
+                        if perms_supported {event("permsSupported",&[])?;}
                         Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
@@ -303,15 +307,18 @@ async fn outbound(
                 stream.finish()?;
                 control(c, actions, options, event).await
             }
-            Kind::Files => client::files(c, actions, event).await,
-            Kind::Terminal => client::terminal(c, actions, event).await,
+            Kind::Files => files::run(c, actions, event).await,
+            Kind::Terminal => terminal::run(c, actions, event).await,
             Kind::Benchmark => {
                 timeout(Duration::from_secs(60), client::benchmark(c, event)).await?
             }
-            Kind::Tcp => bail!("不支持端口映射"),
+            Kind::Tcp => port_forward::run(c, actions, event).await,
         }
     };
-    let result = tokio::select! { res=work=>res, _=c.closed()=>Err(anyhow::anyhow!("对端已断开")) };
+    let result = match r.kind {
+        Kind::Files | Kind::Terminal | Kind::Tcp => work.await,
+        _ => tokio::select! { res=work=>res, _=c.closed()=>Err(anyhow::anyhow!("对端已断开")) },
+    };
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = c.close_reason() {
         match close.reason.as_ref() {
             b"consent" => bail!("对端未授权或协助验证码无效"),
@@ -339,6 +346,91 @@ fn video_source_size(header: &Value, screens: &Value, selected: Option<u32>) -> 
             };
             display_size_hint(screen.get(1)?.as_str()?)
         })
+}
+
+fn friendly_error(e: &anyhow::Error) -> String {
+    let raw = format!("{e:#}");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "连接已断开".into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("failed to lookup address")
+        || lower.contains("no address associated")
+        || lower.contains("name or service not known")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("dns")
+    {
+        return "无法解析服务器地址，请检查网络或 DNS".into();
+    }
+    if lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("software caused connection abort")
+        || lower.contains("os error 101")
+        || lower.contains("os error 113")
+    {
+        return "当前网络不可用，请检查 Wi-Fi 或移动数据".into();
+    }
+    if lower.contains("connection refused") || lower.contains("os error 111") {
+        return "无法连接到服务器，服务可能正在维护".into();
+    }
+    if lower.contains("deadline has elapsed")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+    {
+        return "连接服务器超时，请稍后重试".into();
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("invalid peer certificate")
+    {
+        return "安全连接校验失败，请检查手机时间或网络代理".into();
+    }
+    if lower.contains("http error: 5") || lower.contains("bad gateway") || lower.contains("service unavailable") {
+        return "服务器暂时不可用，请稍后重试".into();
+    }
+    if lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("without closing handshake")
+        || lower.contains("already closed")
+    {
+        return "与服务器的连接已中断".into();
+    }
+    if trimmed.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+        // Keep clean Chinese business errors, dropping trailing raw OS error details after ": " if huge.
+        let clean = trimmed.split('\n').next().unwrap_or(trimmed).trim();
+        let mut out = String::new();
+        for ch in clean.chars().take(64) {
+            out.push(ch);
+        }
+        if clean.chars().count() > 64 {
+            out.push('…');
+        }
+        return out;
+    }
+    "无法连接服务器，请检查网络后重试".into()
+}
+
+#[test]
+fn friendly_error_maps_raw_network_errors_and_keeps_chinese_messages() {
+    assert_eq!(
+        friendly_error(&anyhow::anyhow!("IO error: failed to lookup address information: No address associated with hostname (os error 7)")),
+        "无法解析服务器地址，请检查网络或 DNS"
+    );
+    assert_eq!(
+        friendly_error(&anyhow::anyhow!("deadline has elapsed")),
+        "连接服务器超时，请稍后重试"
+    );
+    assert_eq!(
+        friendly_error(&anyhow::anyhow!("WebSocket protocol error: Connection reset without closing handshake")),
+        "与服务器的连接已中断"
+    );
+    assert_eq!(
+        friendly_error(&anyhow::anyhow!("本机权限已撤销，请联系管理员")),
+        "本机权限已撤销，请联系管理员"
+    );
 }
 
 #[test]

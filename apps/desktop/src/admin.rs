@@ -125,6 +125,7 @@ pub fn unattended_menu(ui: &mut egui::Ui, state: &Shared, error: &mut Option<Str
 
 struct Prompt {
     port: Option<u16>,
+    target_label: Option<String>,
     kind: Kind,
     peer: String,
     deadline: Instant,
@@ -149,6 +150,7 @@ impl Permit {
         let (reply, rx) = oneshot::channel();
         self.0 = Some(Prompt {
             port: None,
+            target_label: None,
             peer: peer.to_owned(),
             kind,
             deadline: now + WAIT,
@@ -162,6 +164,11 @@ impl Permit {
         if let Some(p) = self.0.take() {
             let _ = p.reply.send(allow && now < p.deadline);
         }
+    }
+
+    #[cfg(test)]
+    pub fn approve_for_test(&mut self) {
+        self.decide(true, Instant::now());
     }
 }
 
@@ -180,10 +187,23 @@ pub async fn authorize_port(
     conn: &quinn::Connection,
     port: Option<u16>,
 ) -> Result<()> {
+    authorize_port_target(state, peer, kind, conn, port, None).await
+}
+
+pub async fn authorize_port_target(
+    state: &Shared,
+    peer: &str,
+    kind: Kind,
+    conn: &quinn::Connection,
+    port: Option<u16>,
+    target_label: Option<String>,
+) -> Result<()> {
     let rx = {
         let mut model = state.lock().unwrap();
         let rx = model.permit.request(peer, kind, Instant::now())?;
-        model.permit.0.as_mut().unwrap().port = port;
+        let prompt = model.permit.0.as_mut().unwrap();
+        prompt.port = port;
+        prompt.target_label = target_label;
         rx
     };
     tokio::select! {
@@ -259,7 +279,9 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
                 Kind::Benchmark => ("允许测速？", "进行网络测速"),
             };
             ui.heading(title);
-            if let Some(port) = p.port {
+            if let Some(label) = &p.target_label {
+                ui.strong(format!("仅本次 · {label}"));
+            } else if let Some(port) = p.port {
                 ui.strong(format!("仅本次 · 127.0.0.1:{port}"));
             }
             ui.label(format!("请求设备　{name}"));

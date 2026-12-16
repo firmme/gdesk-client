@@ -235,3 +235,430 @@ async fn clipboard_fetch_and_send_share_a_low_priority_stream() -> Result<()> {
     assert_eq!(seen.into_inner(), ["media 40", "media 6"]);
     Ok(())
 }
+
+#[tokio::test]
+async fn terminal_v2_handshake_resize_ctrl_c_chinese_ansi_and_close() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (tx, rx) = mpsc::channel(16);
+
+    let serve = async {
+        // 1. Control handshake stream
+        let (mut cs, mut cb) = host.accept_bi().await?;
+        ensure!(cb.read_u8().await? == b'V');
+        let hello = read(&mut cb).await?;
+        ensure!(hello["Hello"]["version"] == 2);
+        write(
+            &mut cs,
+            &json!({
+                "Welcome": {
+                    "version": 2,
+                    "platform": "macos",
+                    "default_shell": "zsh",
+                    "shells": [
+                        {"id": "zsh", "label": "Zsh (/bin/zsh)"},
+                        {"id": "bash", "label": "Bash (/bin/bash)"}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .await?;
+        cs.finish()?;
+
+        // 2. Tab 1 bi-stream
+        let (mut ts, mut tb) = host.accept_bi().await?;
+        ensure!(tb.read_u8().await? == b'T');
+        let open_req = read(&mut tb).await?;
+        ensure!(open_req["shell_id"] == "zsh");
+        write(&mut ts, &json!({"Started": {"shell_label": "Zsh (/bin/zsh)"}}).to_string()).await?;
+
+        // Emit ANSI green Chinese text
+        let msg = "\x1b[32m安卓终端OK\x1b[0m\r\n".as_bytes();
+        let mut hdr = [0u8; 5];
+        hdr[0] = 1; // FRAME_DATA
+        hdr[1..5].copy_from_slice(&(msg.len() as u32).to_be_bytes());
+        ts.write_all(&hdr).await?;
+        ts.write_all(msg).await?;
+
+        // Expect Resize(40, 100), then Ctrl+C (0x03), then Close
+        let mut got_resize = false;
+        let mut got_ctrl_c = false;
+        let mut got_close = false;
+        for _ in 0..8 {
+            let mut h = [0u8; 5];
+            tb.read_exact(&mut h).await?;
+            let len = u32::from_be_bytes([h[1], h[2], h[3], h[4]]) as usize;
+            let mut payload = vec![0u8; len];
+            if len > 0 {
+                tb.read_exact(&mut payload).await?;
+            }
+            match h[0] {
+                2 => {
+                    let r = u16::from_be_bytes([payload[0], payload[1]]);
+                    let c = u16::from_be_bytes([payload[2], payload[3]]);
+                    ensure!(r == 40 && c == 100);
+                    got_resize = true;
+                }
+                1 => {
+                    if payload == [0x03] {
+                        got_ctrl_c = true;
+                    }
+                }
+                3 => {
+                    got_close = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        ensure!(got_resize && got_ctrl_c && got_close);
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let tab_id_cell = Cell::new(0u64);
+    let saw_ready = Cell::new(false);
+    let saw_screen = Cell::new(false);
+    let sent_cmds = Cell::new(false);
+
+    let event = |s: &str, data: &[u8]| -> Result<()> {
+        if s.starts_with("termReady ") {
+            saw_ready.set(true);
+        } else if let Some(rest) = s.strip_prefix("termTab ") {
+            let v: Value = serde_json::from_str(rest)?;
+            if v["status"] == "running" {
+                tab_id_cell.set(v["id"].as_u64().unwrap_or(0));
+            }
+        } else if s.starts_with("termScreen ") && !data.is_empty() {
+            // Wide CJK cells are emitted as individual column-aligned spans.
+            let has_all = ["安", "卓", "终", "端", "OK"]
+                .iter()
+                .all(|needle| data.windows(needle.len()).any(|w| w == needle.as_bytes()));
+            if has_all {
+                saw_screen.set(true);
+                let tid = tab_id_cell.get();
+                if tid > 0 && !sent_cmds.get() {
+                    sent_cmds.set(true);
+                    tx.try_send(json!({"op":"resize","tab_id":tid,"rows":40,"cols":100}).to_string())?;
+                    tx.try_send(json!({"op":"input","tab_id":tid,"hex":"03"}).to_string())?;
+                    tx.try_send(json!({"op":"close","tab_id":tid}).to_string())?;
+                }
+            }
+        }
+        Ok(())
+    };
+
+    tokio::select! {
+        res = terminal::run(&viewer, rx, &event) => { res?; },
+        res = timeout(Duration::from_secs(6), serve) => res??,
+    }
+    ensure!(saw_ready.get() && saw_screen.get());
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminal_v2_incompatible_legacy_host_reports_error() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (_tx, rx) = mpsc::channel(2);
+    let legacy = async {
+        let (mut s, mut b) = host.accept_bi().await?;
+        let _ = b.read_u8().await?;
+        s.write_all(b"Microsoft Windows [Version 10]\r\n").await?;
+        s.finish()?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let saw_incompat = Cell::new(false);
+    let event = |s: &str, _: &[u8]| -> Result<()> {
+        if s.starts_with("termIncompatible ") {
+            saw_incompat.set(true);
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(legacy, terminal::run(&viewer, rx, &event))
+    })
+    .await??;
+    ensure!(saw_incompat.get());
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_v2_paging_streaming_upload_conflict_and_verified_resume() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let dir = std::env::temp_dir().join(format!("gdesk-android-f2-{}", protocol::token()));
+    std::fs::create_dir_all(&dir)?;
+    let local_file = dir.join("中文报告.bin");
+    let data = vec![0x33u8; 300_000];
+    std::fs::write(&local_file, &data)?;
+
+    let (tx, rx) = mpsc::channel(16);
+
+    let serve = async {
+        // 1. Handshake
+        let (mut s, mut b) = host.accept_bi().await?;
+        let req = read(&mut b).await?;
+        ensure!(req["FileV2"]["Handshake"]["version"] == 2);
+        write(
+            &mut s,
+            &json!({"Ok": {"version": 2, "platform": "macos", "home": "/Users/test", "roots": ["/"]}}).to_string(),
+        )
+        .await?;
+        s.finish()?;
+
+        // 2. Initial ListPage
+        let (mut s, mut b) = host.accept_bi().await?;
+        let req = read(&mut b).await?;
+        ensure!(req["FileV2"]["ListPage"]["dir"] == "/Users/test");
+        write(
+            &mut s,
+            &json!({"Ok": {
+                "dir": "/Users/test",
+                "total": 2,
+                "offset": 0,
+                "has_more": false,
+                "entries": [
+                    {"name": "目录1", "is_dir": true, "is_symlink": false, "size": null, "modified": 1700000000, "created": null},
+                    {"name": "文档2.pdf", "is_dir": false, "is_symlink": false, "size": 2048, "modified": 1760000000, "created": null}
+                ]
+            }})
+            .to_string(),
+        )
+        .await?;
+        s.finish()?;
+
+        // 3. First PutFile -> reply Conflict!
+        let (mut s, mut b) = host.accept_bi().await?;
+        let req = read(&mut b).await?;
+        ensure!(req["FileV2"]["PutFile"]["conflict"] == "Ask");
+        write(
+            &mut s,
+            &json!({"Conflict": {"existing_size": 100, "existing_modified": 1700000000, "suggested_name": "中文报告 (1).bin"}}).to_string(),
+        )
+        .await?;
+        s.finish()?;
+
+        // 4. Second PutFile after SaveAs resolution -> simulate verified resume from offset 100_000!
+        let (mut s, mut b) = host.accept_bi().await?;
+        let req = read(&mut b).await?;
+        ensure!(req["FileV2"]["PutFile"]["conflict"] == "SaveAs");
+        let prefix_hash = blake3::hash(&data[..100_000]).to_hex().to_string();
+        write(
+            &mut s,
+            &json!({"Ready": {
+                "final_path": "/Users/test/中文报告 (1).bin",
+                "resume_offset": 100_000,
+                "resume_hash": prefix_hash,
+                "restarted_note": null
+            }})
+            .to_string(),
+        )
+        .await?;
+        let dec = read(&mut b).await?;
+        ensure!(dec["Resume"]["offset"] == 100_000);
+        let mut tail = vec![0u8; 200_000];
+        b.read_exact(&mut tail).await?;
+        ensure!(tail == data[100_000..]);
+        let mut hash = [0u8; 32];
+        b.read_exact(&mut hash).await?;
+        ensure!(&hash == blake3::hash(&data).as_bytes());
+        write(&mut s, &json!({"Ok": "/Users/test/中文报告 (1).bin"}).to_string()).await?;
+        s.finish()?;
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let uploaded = Cell::new(false);
+    let resolved = Cell::new(false);
+    let completed = Cell::new(false);
+    let local_str = local_file.to_string_lossy().into_owned();
+
+    let event = |s: &str, _: &[u8]| -> Result<()> {
+        if s.starts_with("filePage ") && !uploaded.get() {
+            uploaded.set(true);
+            tx.try_send(
+                json!({
+                    "op": "upload",
+                    "mkdirs": [],
+                    "conflict": "Ask",
+                    "items": [{"local": local_str, "remote": "/Users/test/中文报告.bin", "name": "中文报告.bin"}]
+                })
+                .to_string(),
+            )?;
+        } else if let Some(rest) = s.strip_prefix("fileTransfers ") {
+            let list: Value = serde_json::from_str(rest)?;
+            if let Some(arr) = list.as_array() {
+                for item in arr {
+                    if item["status"] == "conflict" && !resolved.get() {
+                        resolved.set(true);
+                        let id = item["id"].as_u64().unwrap();
+                        tx.try_send(
+                            json!({"op":"conflict","job_id":id,"decision":"SaveAs","save_as":"中文报告 (1).bin","apply_all":false})
+                                .to_string(),
+                        )?;
+                    } else if item["status"] == "completed" {
+                        ensure!(item["note"].as_str().unwrap_or("").contains("续传"));
+                        completed.set(true);
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    tokio::select! {
+        res = files::run(&viewer, rx, &event) => { res?; },
+        res = timeout(Duration::from_secs(6), serve) => res??,
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_v2_incompatible_legacy_host_reports_error() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (_tx, rx) = mpsc::channel(2);
+    let legacy = async {
+        let (mut s, mut b) = host.accept_bi().await?;
+        let _ = read(&mut b).await;
+        let _ = s.reset(1u32.into());
+        Ok::<_, anyhow::Error>(())
+    };
+    let saw_incompat = Cell::new(false);
+    let event = |s: &str, _: &[u8]| -> Result<()> {
+        if s.starts_with("fileIncompatible ") {
+            saw_incompat.set(true);
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(legacy, files::run(&viewer, rx, &event))
+    })
+    .await??;
+    ensure!(saw_incompat.get());
+    Ok(())
+}
+
+#[tokio::test]
+async fn port_forward_v2_http_conflict_refused_and_disconnect_release() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (tx, rx) = mpsc::channel(16);
+
+    // Real HTTP test server on host side
+    let http_l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let http_port = http_l.local_addr()?.port();
+    let http_srv = tokio::spawn(async move {
+        if let Ok((mut s, _)) = http_l.accept().await {
+            let mut req = [0u8; 512];
+            let _ = s.read(&mut req).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\nAndroid TCP OK")
+                .await;
+            let _ = s.shutdown().await;
+        }
+    });
+
+    // Occupied local port to test LocalPortInUse
+    let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let occupied_port = occupied.local_addr()?.port();
+
+    let serve = async {
+        // Control bi-stream
+        let (mut cs, mut cb) = host.accept_bi().await?;
+        let mut magic = [0u8; 4];
+        cb.read_exact(&mut magic).await?;
+        ensure!(&magic == b"PFV2");
+        let hello = read(&mut cb).await?;
+        ensure!(hello["Hello"]["version"] == 2);
+        write(
+            &mut cs,
+            &json!({"Welcome": {"version": 2, "platform": "windows", "policy_summary": "仅允许回环"}}).to_string(),
+        )
+        .await?;
+
+        // Authorize HTTP rule
+        let auth = read(&mut cb).await?;
+        let rid = auth["AuthorizeRule"]["rule_id"].as_str().unwrap().to_owned();
+        write(&mut cs, &json!({"Authorized": {"rule_id": rid}}).to_string()).await?;
+
+        // Handle 1 forwarded HTTP connection
+        let (mut ds, mut db) = host.accept_bi().await?;
+        let mut dmagic = [0u8; 4];
+        db.read_exact(&mut dmagic).await?;
+        ensure!(&dmagic == b"PFD2");
+        let _dreq = read(&mut db).await?;
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", http_port)).await?;
+        write(&mut ds, &json!("Connected").to_string()).await?;
+        let (mut r_tcp, mut w_tcp) = stream.into_split();
+        let _ = tokio::try_join!(
+            async { tokio::io::copy(&mut db, &mut w_tcp).await?; w_tcp.shutdown().await?; Ok::<_, anyhow::Error>(()) },
+            async { tokio::io::copy(&mut r_tcp, &mut ds).await?; ds.finish()?; Ok(()) }
+        );
+
+        // Close connection after test completes
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        host.close(0u32.into(), b"stop");
+        Ok::<_, anyhow::Error>(())
+    };
+
+    let started = Cell::new(false);
+    let tested_http = Cell::new(false);
+    let saw_conflict = Cell::new(false);
+    let eff_port_cell = Cell::new(0u16);
+    let http_result: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let http_res_clone = http_result.clone();
+
+    let event = |s: &str, _: &[u8]| -> Result<()> {
+        if s.starts_with("portReady ") && !started.get() {
+            started.set(true);
+            // Trigger occupied-port conflict first, then valid HTTP rule
+            tx.try_send(
+                json!({"op":"start","rule_id":"c1","name":"冲突","local_port":occupied_port,"remote_host":"127.0.0.1","remote_port":http_port})
+                    .to_string(),
+            )?;
+            tx.try_send(
+                json!({"op":"start","rule_id":"h1","name":"HTTP","local_port":0,"remote_host":"127.0.0.1","remote_port":http_port})
+                    .to_string(),
+            )?;
+        } else if let Some(rest) = s.strip_prefix("portState ") {
+            let list: Value = serde_json::from_str(rest)?;
+            if let Some(arr) = list.as_array() {
+                for item in arr {
+                    if item["id"] == "c1" && item["error_kind"] == "local_port_in_use" {
+                        saw_conflict.set(true);
+                    }
+                    if item["id"] == "h1" && item["status"] == "running" && !tested_http.get() {
+                        tested_http.set(true);
+                        let p = item["effective_port"].as_u64().unwrap() as u16;
+                        eff_port_cell.set(p);
+                        let out = http_res_clone.clone();
+                        tokio::spawn(async move {
+                            if let Ok(mut sock) = tokio::net::TcpStream::connect(("127.0.0.1", p)).await {
+                                let _ = sock.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n").await;
+                                let mut buf = Vec::new();
+                                let _ = sock.read_to_end(&mut buf).await;
+                                *out.lock().unwrap() = Some(String::from_utf8_lossy(&buf).into_owned());
+                            }
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let _ = timeout(Duration::from_secs(6), async {
+        tokio::join!(serve, port_forward::run(&viewer, rx, &event))
+    })
+    .await?;
+
+    ensure!(saw_conflict.get(), "expected local_port_in_use");
+    let body = http_result.lock().unwrap().clone().unwrap_or_default();
+    ensure!(body.contains("Android TCP OK"), "unexpected body: {body}");
+    let ep = eff_port_cell.get();
+    ensure!(ep > 0);
+    // Local port MUST be released immediately after disconnect!
+    let rebind = tokio::net::TcpListener::bind(("127.0.0.1", ep)).await;
+    ensure!(rebind.is_ok(), "local port {ep} was not released!");
+    drop(rebind);
+    drop(occupied);
+    http_srv.abort();
+    Ok(())
+}

@@ -6,11 +6,44 @@ pub mod endpoints;
 /// Marker in the otherwise opaque challenge understood by existing clients.
 pub const CONNECTION_AUDIT_MARKER: &str = "audit1:";
 pub const FEISHU_TOGGLE_MARKER: &str = "audit1:feishu2:";
+pub const FEATURE_PERMS_MARKER: &str = "audit1:feishu2:perms1:";
 pub fn supports_feishu_toggle(challenge: &str) -> bool {
     challenge.starts_with(FEISHU_TOGGLE_MARKER)
 }
 pub fn supports_connection_audit(challenge: &str) -> bool {
     challenge.starts_with(CONNECTION_AUDIT_MARKER)
+}
+pub fn supports_feature_permissions(challenge: &str) -> bool {
+    challenge.starts_with(FEATURE_PERMS_MARKER)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FeaturePermissions {
+    pub files: bool,
+    pub terminal: bool,
+    pub tcp: bool,
+}
+
+impl Default for FeaturePermissions {
+    fn default() -> Self {
+        Self {
+            files: true,
+            terminal: true,
+            tcp: true,
+        }
+    }
+}
+
+impl FeaturePermissions {
+    pub fn allows(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Files => self.files,
+            Kind::Terminal => self.terminal,
+            Kind::Tcp => self.tcp,
+            Kind::Desktop | Kind::Assist | Kind::Benchmark => true,
+        }
+    }
 }
 
 /// Source dimensions included in legacy display labels, when disclosed.
@@ -61,6 +94,9 @@ pub struct Device {
     /// Server-observed public/peer address, never sourced from a client hint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ip: Option<String>,
+    /// Server-enforced feature permissions for inbound sessions to this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permissions: Option<FeaturePermissions>,
 }
 impl Device {
     pub fn controller_only(&self) -> bool {
@@ -80,6 +116,7 @@ fn mobile_is_not_a_host() {
         role: None,
         last_seen: None,
         last_ip: None,
+        permissions: None,
     };
     assert!(d.controller_only());
     d.role = Some("win".into());
@@ -219,6 +256,12 @@ pub enum Msg {
         user: i64,
         message: String,
     },
+    SubscribePermissions,
+    SelfPermissions(FeaturePermissions),
+    SetDevicePermissions {
+        device: String,
+        permissions: FeaturePermissions,
+    },
     Stop(String),
     Closed(String),
     Error(String),
@@ -333,4 +376,9 @@ fn feishu_capability_is_additive_and_opaque_to_legacy_clients() {
     let nonce = format!("{FEISHU_TOGGLE_MARKER}{}", token());
     assert!(supports_connection_audit(&nonce));
     assert!(supports_feishu_toggle(&nonce));
+    assert!(!supports_feature_permissions(&nonce));
+    let perms_nonce = format!("{FEATURE_PERMS_MARKER}{}", token());
+    assert!(supports_connection_audit(&perms_nonce));
+    assert!(supports_feishu_toggle(&perms_nonce));
+    assert!(supports_feature_permissions(&perms_nonce));
 }

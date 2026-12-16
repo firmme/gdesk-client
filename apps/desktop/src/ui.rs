@@ -215,6 +215,7 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
         online,
         last_seen: None,
         last_ip: None,
+        permissions: None,
     };
     let mut peers = [device("ui", true), device("svc", true), device("old", true)];
     peers[2].machine = None;
@@ -337,12 +338,9 @@ struct View {
     game: GameMouse,
     sample: Option<(Instant, u64)>,
     surface: crate::renderer::Surface,
-    line: String,
-    local: String,
-    remote: String,
-    path: String,
-    selected: String,
-    local_selected: String,
+    files_ui: crate::files_ui::FilesView,
+    terminal_ui: crate::terminal_ui::TerminalView,
+    port_ui: crate::port_forward_ui::PortForwardView,
     modifiers: [bool; 3],
     focused: bool,
     buttons: [bool; 5],
@@ -356,7 +354,6 @@ struct View {
     #[cfg(windows)]
     hook_failed: bool,
     seq: u64,
-    confirm: bool,
 }
 fn send(p: &Panel, a: Action) {
     if let Some(tx) = &p.controls {
@@ -608,45 +605,7 @@ impl eframe::App for App {
                         }
                         Kind::Terminal => view.terminal(ui, &p),
                         Kind::Files => view.files(ui, &p),
-                        Kind::Tcp => {
-                            ui.heading("端口映射");
-                            ui.weak("本机监听端口 → 目标设备端口 · 仅回环地址，关闭窗口停止映射");
-                            ui.horizontal(|ui| {
-                                edit_menu(
-                                    ui,
-                                    egui::TextEdit::singleline(&mut view.local)
-                                        .desired_width(120.)
-                                        .hint_text("本机端口"),
-                                    false,
-                                );
-                                ui.label("→");
-                                edit_menu(
-                                    ui,
-                                    egui::TextEdit::singleline(&mut view.remote)
-                                        .desired_width(120.)
-                                        .hint_text("目标端口"),
-                                    false,
-                                );
-                                if ui
-                                    .add_enabled(p.output.is_empty(), egui::Button::new("开启映射"))
-                                    .clicked()
-                                {
-                                    if let (Ok(a @ 1..), Ok(b @ 1..)) =
-                                        (view.local.parse::<u16>(), view.remote.parse::<u16>())
-                                    {
-                                        send(&p, Action::Map(a, b));
-                                        p.output = "正在申请映射…".into();
-                                    } else {
-                                        view.line = "请输入 1 到 65535 的端口号".into();
-                                    }
-                                }
-                            });
-                            ui.label(if p.output.is_empty() {
-                                &view.line
-                            } else {
-                                &p.output
-                            });
-                        }
+                        Kind::Tcp => view.ports(ui, &p),
                         _ => {}
                     });
                     paint_window_edge(ctx);
@@ -667,198 +626,32 @@ impl eframe::App for App {
 }
 impl View {
     fn terminal(&mut self, ui: &mut egui::Ui, p: &Panel) {
-        ui.horizontal(|ui| {
-            ui.heading("远程终端");
-            if ui.button("Ctrl+C").clicked() {
-                send(p, Action::Text("\x03".into()));
-            }
-        });
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .max_height(ui.available_height() - 66.)
-            .show(ui, |ui| {
-                ui.monospace(&p.output);
+        if let Some(session) = &p.terminal {
+            self.terminal_ui.show(ui, session);
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("正在初始化终端会话…");
             });
-        ui.separator();
-        let edit = edit_menu(
-            ui,
-            egui::TextEdit::singleline(&mut self.line)
-                .desired_width(f32::INFINITY)
-                .hint_text("输入命令后按回车"),
-            false,
-        );
-        if edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-            send(p, Action::Text(format!("{}\r", self.line)));
-            self.line.clear();
-            edit.request_focus();
         }
     }
     fn files(&mut self, ui: &mut egui::Ui, p: &Panel) {
-        if !self.initialized {
-            self.initialized = true;
-
-            self.toolbar_until = ui.input(|i| i.time) + 2.5;
-            self.local = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .unwrap_or_default();
-            send(p, Action::FileRoot);
-        }
-        if self.remote.is_empty() {
-            let Some(root) = &p.file_root else {
-                ui.label("正在读取远端目录，等待对方确认…");
-                return;
-            };
-            self.remote = root.clone();
-            send(p, Action::List(self.remote.clone()));
-        }
-        ui.heading("文件管理");
-        ui.label("将多个文件或文件夹拖入此窗口，上传至右侧当前目录。");
-        let paths: Vec<_> = ui.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if !paths.is_empty() {
-            send(p, Action::Upload(paths, self.remote.clone()));
-        }
-        ui.label(&p.output);
-        ui.columns(2, |cols| {
-            for (i, col) in cols.iter_mut().enumerate() {
-                let (dir, sel) = if i == 0 {
-                    (&mut self.local, &mut self.local_selected)
-                } else {
-                    (&mut self.remote, &mut self.selected)
-                };
-                col.label(if i == 0 { "本机" } else { "远端" });
-                col.horizontal(|ui| {
-                    if ui.button("↑").clicked()
-                        && let Some(parent) = (if i == 0 {
-                            std::path::Path::new(dir)
-                                .parent()
-                                .map(|p| p.to_string_lossy().into_owned())
-                        } else {
-                            tools::remote_parent(dir)
-                        })
-                    {
-                        *dir = parent;
-                        sel.clear();
-                        if i == 1 {
-                            send(p, Action::List(dir.clone()));
-                        }
-                    }
-                    edit_menu(ui, egui::TextEdit::singleline(dir), false);
-                    if ui.button("刷新").clicked() && i == 1 {
-                        send(p, Action::List(dir.clone()));
-                    }
-                });
-                let rows = if i == 0 {
-                    tools::entries(dir).unwrap_or_default()
-                } else {
-                    p.entries.clone()
-                };
-                egui::ScrollArea::vertical()
-                    .id_salt(i)
-                    .max_height(390.)
-                    .show(col, |ui| {
-                        for (name, folder, len) in rows {
-                            let path = if i == 1 {
-                                tools::remote_join(dir, &name)
-                            } else {
-                                std::path::Path::new(dir.as_str())
-                                    .join(&name)
-                                    .to_string_lossy()
-                                    .into_owned()
-                            };
-                            let resp = ui.selectable_label(
-                                *sel == name,
-                                if folder {
-                                    format!("▸ {name}")
-                                } else {
-                                    format!("{name}   {len} B")
-                                },
-                            );
-                            if resp.clicked() {
-                                *sel = name.clone();
-                            }
-                            if folder && resp.double_clicked() {
-                                *dir = path;
-                                sel.clear();
-                                if i == 1 {
-                                    send(p, Action::List(dir.clone()));
-                                }
-                            }
-                        }
-                    });
-            }
-        });
-        ui.separator();
-        let join = |d: &str, n: &str| {
-            std::path::Path::new(d)
-                .join(n)
-                .to_string_lossy()
-                .into_owned()
-        };
-        ui.horizontal(|ui| {
-            if ui.button("上传 →").clicked() && !self.local_selected.is_empty() {
-                send(
-                    p,
-                    Action::Upload(
-                        vec![join(&self.local, &self.local_selected).into()],
-                        self.remote.clone(),
-                    ),
-                )
-            }
-            if ui.button("← 下载").clicked()
-                && !self.selected.is_empty()
-                && std::path::Path::new(&self.selected).file_name()
-                    == Some(std::ffi::OsStr::new(&self.selected))
-                && !self.selected.contains(':')
-            {
-                send(
-                    p,
-                    Action::Get(
-                        tools::remote_join(&self.remote, &self.selected),
-                        join(&self.local, &self.selected),
-                    ),
-                )
-            }
-            ui.label("同名文件保留，未完成的传输可再次点击续传");
-        });
-        ui.horizontal_wrapped(|ui| {
-            edit_menu(ui, egui::TextEdit::singleline(&mut self.path), false);
-            if ui.button("远程新建目录").clicked() {
-                send(
-                    p,
-                    Action::Create(tools::remote_join(&self.remote, &self.path)),
-                )
-            }
-            if ui.button("远程重命名").clicked() && !self.selected.is_empty() {
-                send(
-                    p,
-                    Action::Rename(
-                        tools::remote_join(&self.remote, &self.selected),
-                        tools::remote_join(&self.remote, &self.path),
-                    ),
-                )
-            }
-            if ui.button("删除远端选中项").clicked() {
-                self.confirm = true
-            }
-        });
-        if self.confirm {
+        if let Some(session) = &p.files {
+            self.files_ui.show(ui, session);
+        } else {
             ui.horizontal(|ui| {
-                ui.label(format!("永久删除 {}？", self.selected));
-                if ui.button("确认").clicked() && !self.selected.is_empty() {
-                    send(
-                        p,
-                        Action::Delete(tools::remote_join(&self.remote, &self.selected)),
-                    );
-                    self.confirm = false;
-                }
-                if ui.button("取消").clicked() {
-                    self.confirm = false;
-                }
+                ui.spinner();
+                ui.label("正在初始化文件管理会话…");
+            });
+        }
+    }
+    fn ports(&mut self, ui: &mut egui::Ui, p: &Panel) {
+        if let Some(session) = &p.ports {
+            self.port_ui.show(ui, session);
+        } else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("正在初始化端口映射会话…");
             });
         }
     }

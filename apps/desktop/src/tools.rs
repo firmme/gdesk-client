@@ -60,6 +60,7 @@ pub enum Action {
     Copy,
     CtrlAltDel,
     Map(u16, u16),
+    FileV2(crate::files::Request),
 }
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default)]
 pub struct Position {
@@ -95,6 +96,9 @@ pub struct Panel {
     pub output: String,
     pub file_root: Option<String>,
     pub entries: Vec<(String, bool, u64)>,
+    pub files: Option<Arc<Mutex<crate::files::FileSessionState>>>,
+    pub terminal: Option<Arc<Mutex<crate::terminal::TermSessionState>>>,
+    pub ports: Option<Arc<Mutex<crate::port_forward::PortSessionState>>>,
     pub frame: Option<crate::renderer::Frame>,
     pub spare: Option<crate::renderer::Frame>,
     pub decoded: u64,
@@ -289,9 +293,12 @@ fn mac_file_request(a: Action) -> Action {
         other => other,
     }
 }
-async fn serve_file(mut s: SendStream, mut b: RecvStream) -> Result<()> {
+pub(crate) async fn serve_file_stream(mut s: SendStream, mut b: RecvStream) -> Result<()> {
     use Action::*;
     let a: Action = read(&mut b).await?;
+    if let FileV2(req) = a {
+        return crate::files::serve_v2(req, s, b).await;
+    }
     #[cfg(target_os = "macos")]
     let a = mac_file_request(a);
     match a {
@@ -430,6 +437,45 @@ pub fn remote_parent(dir: &str) -> Option<String> {
     }
 }
 
+pub(crate) async fn handle_legacy_file_action(
+    c: &Connection,
+    p: &PanelRef,
+    a: Action,
+) -> Result<()> {
+    if matches!(a, Action::FileRoot) {
+        p.lock().unwrap().file_root = Some(file_root(c).await.unwrap_or_else(|_| "C:\\".into()));
+        return Ok(());
+    }
+    if let Action::Upload(paths, dir) = a {
+        if let Err(e) = upload(c, p, paths, dir).await {
+            p.lock().unwrap().output = format!("上传中断 {e}");
+        }
+        return Ok(());
+    }
+    let result: Result<()> = async {
+        let (mut s, mut b) = c.open_bi().await?;
+        s.set_priority(-10)?;
+        write(&mut s, &a).await?;
+        match a {
+            Action::List(_) => {
+                let entries = read(&mut b).await?;
+                p.lock().unwrap().entries = entries;
+            }
+            Action::Put(path, _) => send_file(&path, &mut s, &mut b).await?,
+            Action::Get(_, path) => recv_file(&path, &mut s, &mut b).await?,
+            _ => anyhow::ensure!(read::<bool>(&mut b).await?),
+        }
+        s.finish()?;
+        Ok(())
+    }
+    .await;
+    p.lock().unwrap().output = match result {
+        Ok(()) => "操作完成".into(),
+        Err(e) => format!("操作失败 {e}"),
+    };
+    Ok(())
+}
+
 pub(crate) async fn files(
     caller: bool,
     c: &Connection,
@@ -437,54 +483,9 @@ pub(crate) async fn files(
     rx: &mut mpsc::Receiver<Action>,
 ) -> Result<()> {
     if !caller {
-        // The file feature is ready after the enclosing session has authorized access.
-        crate::audit::opened(p).await;
-        loop {
-            let (s, b) = c.accept_bi().await?;
-            let _ = serve_file(s, b).await;
-        }
+        return crate::files::run_host(c, p).await;
     }
-    while let Some(a) = rx.recv().await {
-        if matches!(a, Action::FileRoot) {
-            p.lock().unwrap().file_root =
-                Some(file_root(c).await.unwrap_or_else(|_| "C:\\".into()));
-            continue;
-        }
-        if let Action::Upload(paths, dir) = a {
-            if let Err(e) = upload(c, p, paths, dir).await {
-                p.lock().unwrap().output = format!("上传中断 {e}");
-            }
-            continue;
-        }
-        let result: Result<()> = async {
-            let (mut s, mut b) = c.open_bi().await?;
-            s.set_priority(-10)?;
-            write(&mut s, &a).await?;
-            match a {
-                Action::List(_) => {
-                    let entries = read(&mut b).await?;
-                    p.lock().unwrap().entries = entries;
-                }
-                Action::Put(path, _) => send_file(&path, &mut s, &mut b).await?,
-                Action::Get(_, path) => recv_file(&path, &mut s, &mut b).await?,
-                _ => anyhow::ensure!(read::<bool>(&mut b).await?),
-            }
-            s.finish()?;
-            Ok(())
-        }
-        .await;
-        p.lock().unwrap().output = match result {
-            Ok(()) => "操作完成".into(),
-            Err(e) => format!("操作失败 {e}"),
-        };
-    }
-    Ok(())
-}
-struct ChildGuard(Box<dyn portable_pty::Child + Send + Sync>);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-    }
+    crate::files::run_controller(c, p, rx).await
 }
 pub(crate) async fn terminal(
     caller: bool,
@@ -493,74 +494,10 @@ pub(crate) async fn terminal(
     rx: &mut mpsc::Receiver<Action>,
 ) -> Result<()> {
     if caller {
-        let (mut s, mut b) = c.open_bi().await?;
-        s.write_all(b"P").await?;
-        let mut screen = vt100::Parser::new(36, 120, 2048);
-        let mut buf = [0; 8192];
-        loop {
-            tokio::select! {
-            Some(Action::Text(t))=rx.recv()=>s.write_all(t.as_bytes()).await?,
-            n=b.read(&mut buf)=>{let Some(n)=n? else{break};if buf[..n].windows(4).any(|w|w==b"\x1b[6n"){s.write_all(b"\x1b[1;1R").await?;}screen.process(&buf[..n]);p.lock().unwrap().output=screen.screen().contents();}
-            }
-        }
-        return Ok(());
+        crate::terminal::run_controller(c, p, rx).await
+    } else {
+        crate::terminal::run_host(c, p).await
     }
-    use portable_pty::*;
-    use std::io::{Read, Write};
-    let (mut s, mut b) = c.accept_bi().await?;
-    let mode = b.read_u8().await?;
-    let pair = native_pty_system().openpty(PtySize {
-        rows: 36,
-        cols: 120,
-        pixel_width: 0,
-        pixel_height: 0,
-    })?;
-    #[cfg(windows)]
-    let command = {
-        let program = if mode == b'C' {
-            "cmd.exe"
-        } else {
-            "WindowsPowerShell/v1.0/powershell.exe"
-        };
-        let exe = PathBuf::from(std::env::var("SystemRoot")?)
-            .join("System32")
-            .join(program);
-        let mut command = CommandBuilder::new(exe);
-        if mode != b'C' {
-            command.args(["-NoLogo", "-NoProfile"]);
-        }
-        command
-    };
-    #[cfg(target_os = "macos")]
-    let command = {
-        let mut command = CommandBuilder::new(if mode == b'C' { "/bin/sh" } else { "/bin/zsh" });
-        command.arg("-l");
-        command.env("TERM", "xterm-256color");
-        command.cwd(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("缺少 HOME"))?);
-        command
-    };
-    let _guard = ChildGuard(pair.slave.spawn_command(command)?);
-    drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader()?;
-    let mut writer = pair.master.take_writer()?;
-    crate::audit::opened(p).await;
-    let (tx, mut stdout) = mpsc::channel(32);
-    std::thread::spawn(move || {
-        let mut buf = [0; 8192];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 || tx.blocking_send(buf[..n].to_vec()).is_err() {
-                break;
-            }
-        }
-    });
-    let mut buf = [0; 8192];
-    loop {
-        tokio::select! {
-        data=stdout.recv()=>if let Some(bytes)=data{s.write_all(&bytes).await?}else{break},
-        n=b.read(&mut buf)=>if let Some(n)=n?{writer.write_all(&buf[..n])?;writer.flush()?}else{break}
-        }
-    }
-    Ok(())
 }
 pub fn rules() -> HashMap<String, Vec<u16>> {
     std::fs::read(identity::home().join("mappings.json"))
@@ -595,79 +532,9 @@ async fn tcp(
     rx: &mut mpsc::Receiver<Action>,
     state: &Shared,
 ) -> Result<()> {
-    let mut jobs = tokio::task::JoinSet::new();
     if r.caller {
-        let Some(Action::Map(local, remote)) = rx.recv().await else {
-            return Ok(());
-        };
-        anyhow::ensure!(local > 0 && remote > 0);
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", local)).await?;
-        p.lock().unwrap().output = "等待目标设备确认端口…".into();
-        let mut request = c.open_uni().await?;
-        request.write_u16(remote).await?;
-        request.finish()?;
-        let allowed = timeout(Duration::from_secs(70), async {
-            c.accept_uni()
-                .await?
-                .read_u16()
-                .await
-                .map_err(anyhow::Error::from)
-        })
-        .await??;
-        anyhow::ensure!(allowed == remote, "对端授权未通过");
-        p.lock().unwrap().output = format!("127.0.0.1:{local} → 对端 {remote}");
-        loop {
-            let (stream, _) = listener.accept().await?;
-            while jobs.try_join_next().is_some() {}
-            if jobs.len() >= 128 {
-                continue;
-            }
-            let c = c.clone();
-            jobs.spawn(async move {
-                let (mut tx, rx) = c.open_bi().await?;
-                tx.write_u16(remote).await?;
-                forward(stream, tx, rx).await
-            });
-        }
+        crate::port_forward::run_controller(r, c, p, rx).await
     } else {
-        let allowed = timeout(Duration::from_secs(120), async {
-            c.accept_uni()
-                .await?
-                .read_u16()
-                .await
-                .map_err(anyhow::Error::from)
-        })
-        .await??;
-        anyhow::ensure!(allowed > 0);
-        if service::is_host() {
-            anyhow::ensure!(
-                rules()
-                    .get(&r.peer)
-                    .is_some_and(|ports| ports.contains(&allowed)),
-                "端口未获授权"
-            );
-        } else {
-            let _guard = admin::DESKTOP
-                .try_lock()
-                .map_err(|_| anyhow::anyhow!("正在使用本机"))?;
-            admin::authorize_port(state, &r.peer, Kind::Tcp, c, Some(allowed)).await?;
-        }
-        let mut reply = c.open_uni().await?;
-        reply.write_u16(allowed).await?;
-        reply.finish()?;
-        crate::audit::opened(p).await;
-        loop {
-            let (tx, mut rx) = c.accept_bi().await?;
-            while jobs.try_join_next().is_some() {}
-            if jobs.len() >= 128 {
-                continue;
-            }
-            jobs.spawn(async move {
-                let port = timeout(Duration::from_secs(5), rx.read_u16()).await??;
-                anyhow::ensure!(port == allowed);
-                let stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
-                forward(stream, tx, rx).await
-            });
-        }
+        crate::port_forward::run_host(r, c, p, state).await
     }
 }

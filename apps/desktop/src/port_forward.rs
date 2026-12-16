@@ -1,0 +1,1363 @@
+//! TCP forward port mapping v2 (loopback-only listener -> policy-checked remote target, presets, telemetry, and clean teardown).
+use crate::{
+    Shared, admin, identity, net, preferences, service,
+    tools::{self, Action, PanelRef},
+};
+use anyhow::{Result, anyhow, bail, ensure};
+use protocol::Kind;
+use quinn::{Connection, RecvStream, SendStream};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    net::IpAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::mpsc,
+    time::timeout,
+};
+
+pub const PF_PROTOCOL_VERSION: u16 = 2;
+const MAGIC_CONTROL: &[u8; 4] = b"PFV2";
+const MAGIC_DATA: &[u8; 4] = b"PFD2";
+const MAX_CONNS_PER_RULE: usize = 128;
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortPreset {
+    pub id: String,
+    pub name: String,
+    /// Local loopback listen port (`0` = auto-assign an available port).
+    pub local_port: u16,
+    /// Target host reachable from the controlled device (default `"127.0.0.1"`).
+    pub remote_host: String,
+    pub remote_port: u16,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetStore {
+    pub peers: HashMap<String, Vec<PortPreset>>,
+}
+
+impl PresetStore {
+    pub fn load() -> Self {
+        std::fs::read(identity::home().join("port_presets.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        preferences::save("port_presets.json", self)
+    }
+
+    pub fn for_peer(&self, peer: &str) -> Vec<PortPreset> {
+        self.peers.get(peer).cloned().unwrap_or_default()
+    }
+
+    pub fn set_for_peer(&mut self, peer: &str, presets: Vec<PortPreset>) {
+        self.peers.insert(peer.to_owned(), presets);
+    }
+}
+
+/// Host-side TCP forwarding access policy (loaded from `tcp_policy.json` if present).
+/// Default policy strictly allows loopback targets (`127.0.0.1`, `localhost`, `::1`) only.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TcpHostPolicy {
+    pub allow_lan: bool,
+    pub allowed_hosts: Vec<String>,
+    pub allowed_ports: Vec<u16>,
+    pub denied_ports: Vec<u16>,
+}
+
+impl TcpHostPolicy {
+    pub fn load() -> Self {
+        std::fs::read(identity::home().join("tcp_policy.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn summary(&self) -> String {
+        if self.allow_lan {
+            "被控端策略：允许本机回环与局域网目标".into()
+        } else if !self.allowed_hosts.is_empty() {
+            format!(
+                "被控端策略：允许本机回环及白名单主机（{} 项）",
+                self.allowed_hosts.len()
+            )
+        } else {
+            "被控端策略：仅允许访问被控端本机回环目标 (127.0.0.1 / localhost)".into()
+        }
+    }
+
+    pub fn check_target(&self, host: &str, port: u16) -> Result<()> {
+        ensure!(port > 0, "目标端口无效（须为 1–65535）");
+        let h = host.trim();
+        ensure!(
+            !h.is_empty() && h.len() <= 253 && !h.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "目标主机地址格式无效"
+        );
+        if self.denied_ports.contains(&port) {
+            bail!("目标端口 {port} 已被被控端策略禁止");
+        }
+        if !self.allowed_ports.is_empty() && !self.allowed_ports.contains(&port) {
+            bail!("目标端口 {port} 不在被控端允许的端口白名单内");
+        }
+        let is_loopback = h.eq_ignore_ascii_case("localhost")
+            || h.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
+        if is_loopback {
+            return Ok(());
+        }
+        if self
+            .allowed_hosts
+            .iter()
+            .any(|allowed| allowed.eq_ignore_ascii_case(h))
+        {
+            return Ok(());
+        }
+        if self.allow_lan
+            && let Ok(IpAddr::V4(v4)) = h.parse::<IpAddr>()
+            && (v4.is_private() || v4.is_link_local())
+        {
+            return Ok(());
+        }
+        bail!("被控端访问策略拒绝目标 {h}:{port}（默认仅允许访问被控端本机回环地址）")
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum ControlReq {
+    Hello {
+        version: u16,
+    },
+    AuthorizeRule {
+        rule_id: String,
+        name: String,
+        target_host: String,
+        target_port: u16,
+    },
+    RevokeRule {
+        rule_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+enum ControlResp {
+    Welcome {
+        version: u16,
+        platform: String,
+        policy_summary: String,
+    },
+    Authorized {
+        rule_id: String,
+    },
+    Denied {
+        rule_id: String,
+        reason: String,
+    },
+    Revoked {
+        rule_id: String,
+    },
+    Error(String),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct DataConnectReq {
+    rule_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+enum DataConnectResp {
+    Connected,
+    ConnectionRefused(String),
+    Timeout(String),
+    PolicyDenied(String),
+    OtherError(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ErrorKindTag {
+    LocalPortInUse,
+    RemoteRefused,
+    RemoteTimeout,
+    PolicyDenied,
+    Disconnected,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForwardError {
+    pub kind: ErrorKindTag,
+    pub message: String,
+}
+
+impl ForwardError {
+    pub fn label(&self) -> &'static str {
+        match self.kind {
+            ErrorKindTag::LocalPortInUse => "本地端口占用",
+            ErrorKindTag::RemoteRefused => "远端拒绝连接",
+            ErrorKindTag::RemoteTimeout => "连接超时",
+            ErrorKindTag::PolicyDenied => "策略或授权拒绝",
+            ErrorKindTag::Disconnected => "连接已断开",
+            ErrorKindTag::Other => "转发错误",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleStatus {
+    Stopped,
+    Authorizing,
+    Running { effective_port: u16 },
+    Error(ForwardError),
+    Disconnected(String),
+}
+
+pub struct RuleMetrics {
+    pub active_conns: AtomicU64,
+    pub total_conns: AtomicU64,
+    pub bytes_tx: AtomicU64,
+    pub bytes_rx: AtomicU64,
+}
+
+impl Default for RuleMetrics {
+    fn default() -> Self {
+        Self {
+            active_conns: AtomicU64::new(0),
+            total_conns: AtomicU64::new(0),
+            bytes_tx: AtomicU64::new(0),
+            bytes_rx: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct RuleRuntime {
+    pub preset: PortPreset,
+    pub status: RuleStatus,
+    pub last_conn_error: Option<ForwardError>,
+    pub metrics: Arc<RuleMetrics>,
+}
+
+impl RuleRuntime {
+    pub fn new(preset: PortPreset) -> Self {
+        Self {
+            preset,
+            status: RuleStatus::Stopped,
+            last_conn_error: None,
+            metrics: Arc::new(RuleMetrics::default()),
+        }
+    }
+}
+
+pub enum PortCmd {
+    StartRule { rule_id: String },
+    StopRule { rule_id: String },
+    UpsertPreset(PortPreset),
+    DeletePreset { rule_id: String },
+}
+
+#[derive(Default)]
+pub struct PortSessionState {
+    pub peer_id: String,
+    pub ready: bool,
+    pub incompatible: Option<String>,
+    pub disconnected: Option<String>,
+    pub remote_platform: String,
+    pub policy_summary: String,
+    pub rules: Vec<RuleRuntime>,
+    pub cmd_tx: Option<mpsc::UnboundedSender<PortCmd>>,
+}
+
+async fn forward_counted(
+    stream: TcpStream,
+    mut tx: SendStream,
+    mut rx: RecvStream,
+    metrics: Option<Arc<RuleMetrics>>,
+) -> Result<()> {
+    let (mut tcp_r, mut tcp_w) = stream.into_split();
+    let m1 = metrics.clone();
+    let m2 = metrics;
+    tokio::try_join!(
+        async move {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let n = tcp_r.read(&mut buf).await?;
+                if n == 0 {
+                    break;
+                }
+                tx.write_all(&buf[..n]).await?;
+                if let Some(m) = &m1 {
+                    m.bytes_tx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            tx.finish()?;
+            Ok::<_, anyhow::Error>(())
+        },
+        async move {
+            let mut buf = vec![0u8; 32 * 1024];
+            loop {
+                let Some(n) = rx.read(&mut buf).await? else {
+                    break;
+                };
+                if n == 0 {
+                    break;
+                }
+                tcp_w.write_all(&buf[..n]).await?;
+                if let Some(m) = &m2 {
+                    m.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
+                }
+            }
+            tcp_w.shutdown().await?;
+            Ok(())
+        }
+    )?;
+    Ok(())
+}
+
+// ---------- Host side (v2 + legacy fallback for old tests/clients) ----------
+
+pub async fn run_host(
+    r: &net::Request,
+    c: &Connection,
+    p: &PanelRef,
+    state: &Shared,
+) -> Result<()> {
+    run_host_with_policy(r, c, p, state, TcpHostPolicy::load(), REMOTE_CONNECT_TIMEOUT).await
+}
+
+pub(crate) async fn run_host_with_policy(
+    r: &net::Request,
+    c: &Connection,
+    p: &PanelRef,
+    state: &Shared,
+    policy: TcpHostPolicy,
+    connect_timeout: Duration,
+) -> Result<()> {
+    // Distinguish Port Forward v2 (opens bi-stream with "PFV2") from legacy (opens uni-stream with u16).
+    let first = tokio::select! {
+        biased;
+        reason = c.closed() => return Err(reason.into()),
+        bi = c.accept_bi() => FirstStream::Bi(bi?),
+        uni = c.accept_uni() => FirstStream::Uni(uni?),
+    };
+
+    match first {
+        FirstStream::Uni(uni) => serve_legacy_tcp_host(uni, r, c, p, state).await,
+        FirstStream::Bi((s, mut b)) => {
+            let mut magic = [0u8; 4];
+            b.read_exact(&mut magic).await?;
+            ensure!(&magic == MAGIC_CONTROL, "未知端口映射协议魔数");
+            serve_v2_host(s, b, r, c, p, state, policy, connect_timeout).await
+        }
+    }
+}
+
+enum FirstStream {
+    Bi((SendStream, RecvStream)),
+    Uni(RecvStream),
+}
+
+async fn serve_legacy_tcp_host(
+    mut first_uni: RecvStream,
+    r: &net::Request,
+    c: &Connection,
+    p: &PanelRef,
+    state: &Shared,
+) -> Result<()> {
+    let mut jobs = tokio::task::JoinSet::new();
+    let allowed = timeout(Duration::from_secs(120), first_uni.read_u16()).await??;
+    ensure!(allowed > 0);
+    if service::is_host() {
+        ensure!(
+            tools::rules()
+                .get(&r.peer)
+                .is_some_and(|ports| ports.contains(&allowed)),
+            "端口未获授权"
+        );
+    } else {
+        let _guard = admin::DESKTOP
+            .try_lock()
+            .map_err(|_| anyhow!("正在使用本机"))?;
+        admin::authorize_port(state, &r.peer, Kind::Tcp, c, Some(allowed)).await?;
+    }
+    let mut reply = c.open_uni().await?;
+    reply.write_u16(allowed).await?;
+    reply.finish()?;
+    crate::audit::opened(p).await;
+    loop {
+        let (tx, mut rx) = c.accept_bi().await?;
+        while jobs.try_join_next().is_some() {}
+        if jobs.len() >= MAX_CONNS_PER_RULE {
+            continue;
+        }
+        jobs.spawn(async move {
+            let port = timeout(Duration::from_secs(5), rx.read_u16()).await??;
+            ensure!(port == allowed);
+            let stream = TcpStream::connect(("127.0.0.1", port)).await?;
+            tools::forward(stream, tx, rx).await
+        });
+    }
+}
+
+async fn serve_v2_host(
+    mut ctrl_s: SendStream,
+    mut ctrl_b: RecvStream,
+    r: &net::Request,
+    c: &Connection,
+    p: &PanelRef,
+    state: &Shared,
+    policy: TcpHostPolicy,
+    connect_timeout: Duration,
+) -> Result<()> {
+    // First message must be Hello
+    let hello: ControlReq = tools::read(&mut ctrl_b).await?;
+    match hello {
+        ControlReq::Hello { version } if version == PF_PROTOCOL_VERSION => {
+            tools::write(
+                &mut ctrl_s,
+                &ControlResp::Welcome {
+                    version: PF_PROTOCOL_VERSION,
+                    platform: crate::files::local_platform().into(),
+                    policy_summary: policy.summary(),
+                },
+            )
+            .await?;
+        }
+        ControlReq::Hello { version } => {
+            tools::write(
+                &mut ctrl_s,
+                &ControlResp::Error(format!(
+                    "端口映射协议版本不兼容（本端 v{PF_PROTOCOL_VERSION}，对端 v{version}）"
+                )),
+            )
+            .await?;
+            ctrl_s.finish()?;
+            return Ok(());
+        }
+        _ => {
+            tools::write(&mut ctrl_s, &ControlResp::Error("无效的握手消息".into())).await?;
+            ctrl_s.finish()?;
+            return Ok(());
+        }
+    }
+
+    let authorized: Arc<Mutex<HashMap<String, (String, u16)>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut data_jobs = tokio::task::JoinSet::new();
+
+    let res: Result<()> = loop {
+        tokio::select! {
+            biased;
+            reason = c.closed() => break Err(reason.into()),
+            req = tools::read::<ControlReq>(&mut ctrl_b) => {
+                let req = match req {
+                    Ok(v) => v,
+                    Err(_) => break Ok(()),
+                };
+                match req {
+                    ControlReq::AuthorizeRule { rule_id, name, target_host, target_port } => {
+                        let policy_check = policy.check_target(&target_host, target_port);
+                        if let Err(e) = policy_check {
+                            let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
+                                rule_id,
+                                reason: e.to_string(),
+                            }).await;
+                            continue;
+                        }
+                        if service::is_host() {
+                            let allowed_by_rules = tools::rules()
+                                .get(&r.peer)
+                                .is_some_and(|ports| ports.contains(&target_port));
+                            if !allowed_by_rules {
+                                let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
+                                    rule_id,
+                                    reason: format!("后台服务策略未放行目标端口 {target_port}"),
+                                }).await;
+                                continue;
+                            }
+                        } else {
+                            let label = if name.trim().is_empty() {
+                                format!("{target_host}:{target_port}")
+                            } else {
+                                format!("{target_host}:{target_port}（{name}）")
+                            };
+                            let lock = admin::DESKTOP.try_lock();
+                            let auth_res = match lock {
+                                Ok(_guard) => {
+                                    admin::authorize_port_target(
+                                        state,
+                                        &r.peer,
+                                        Kind::Tcp,
+                                        c,
+                                        Some(target_port),
+                                        Some(label),
+                                    ).await
+                                }
+                                Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
+                            };
+                            if let Err(e) = auth_res {
+                                let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
+                                    rule_id,
+                                    reason: e.to_string(),
+                                }).await;
+                                continue;
+                            }
+                        }
+                        authorized.lock().unwrap().insert(rule_id.clone(), (target_host, target_port));
+                        crate::audit::opened(p).await;
+                        tools::write(&mut ctrl_s, &ControlResp::Authorized { rule_id }).await?;
+                    }
+                    ControlReq::RevokeRule { rule_id } => {
+                        authorized.lock().unwrap().remove(&rule_id);
+                        tools::write(&mut ctrl_s, &ControlResp::Revoked { rule_id }).await?;
+                    }
+                    ControlReq::Hello { .. } => {}
+                }
+            }
+            accepted = c.accept_bi() => {
+                let (mut tx, mut rx) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => break Err(e.into()),
+                };
+                while data_jobs.try_join_next().is_some() {}
+                if data_jobs.len() >= MAX_CONNS_PER_RULE * 4 {
+                    let _ = tx.reset(1u32.into());
+                    continue;
+                }
+                let auth_map = authorized.clone();
+                data_jobs.spawn(async move {
+                    let mut magic = [0u8; 4];
+                    if rx.read_exact(&mut magic).await.is_err() || &magic != MAGIC_DATA {
+                        return;
+                    }
+                    let Ok(req) = tools::read::<DataConnectReq>(&mut rx).await else {
+                        return;
+                    };
+                    let target = auth_map.lock().unwrap().get(&req.rule_id).cloned();
+                    let Some((host, port)) = target else {
+                        let _ = tools::write(
+                            &mut tx,
+                            &DataConnectResp::PolicyDenied("映射规则未授权或已停止".into()),
+                        )
+                        .await;
+                        let _ = tx.finish();
+                        return;
+                    };
+                    let dial = timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await;
+                    match dial {
+                        Ok(Ok(stream)) => {
+                            if tools::write(&mut tx, &DataConnectResp::Connected).await.is_err() {
+                                return;
+                            }
+                            let _ = forward_counted(stream, tx, rx, None).await;
+                        }
+                        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
+                            let _ = tools::write(
+                                &mut tx,
+                                &DataConnectResp::ConnectionRefused(format!(
+                                    "远端目标 {host}:{port} 拒绝连接（目标服务未启动或未监听）"
+                                )),
+                            )
+                            .await;
+                            let _ = tx.finish();
+                        }
+                        Ok(Err(e)) if e.kind() == ErrorKind::TimedOut => {
+                            let _ = tools::write(
+                                &mut tx,
+                                &DataConnectResp::Timeout(format!("连接远端目标 {host}:{port} 超时")),
+                            )
+                            .await;
+                            let _ = tx.finish();
+                        }
+                        Err(_) => {
+                            let _ = tools::write(
+                                &mut tx,
+                                &DataConnectResp::Timeout(format!(
+                                    "连接远端目标 {host}:{port} 超时（{} 秒）",
+                                    connect_timeout.as_secs()
+                                )),
+                            )
+                            .await;
+                            let _ = tx.finish();
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tools::write(
+                                &mut tx,
+                                &DataConnectResp::OtherError(format!(
+                                    "连接远端目标 {host}:{port} 失败：{e}"
+                                )),
+                            )
+                            .await;
+                            let _ = tx.finish();
+                        }
+                    }
+                });
+            }
+        }
+    };
+
+    data_jobs.abort_all();
+    while data_jobs.join_next().await.is_some() {}
+    res
+}
+
+// ---------- Controller side (loopback-only listener manager, presets, telemetry, clean port release) ----------
+
+pub async fn run_controller(
+    r: &net::Request,
+    c: &Connection,
+    p: &PanelRef,
+    legacy_rx: &mut mpsc::Receiver<Action>,
+) -> Result<()> {
+    let presets = PresetStore::load().for_peer(&r.peer);
+    run_controller_with_presets(r, c, p, legacy_rx, presets, true).await
+}
+
+pub(crate) async fn run_controller_with_presets(
+    r: &net::Request,
+    c: &Connection,
+    p: &PanelRef,
+    legacy_rx: &mut mpsc::Receiver<Action>,
+    initial_presets: Vec<PortPreset>,
+    persist_presets: bool,
+) -> Result<()> {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<PortCmd>();
+    let state = Arc::new(Mutex::new(PortSessionState {
+        peer_id: r.peer.clone(),
+        rules: initial_presets.into_iter().map(RuleRuntime::new).collect(),
+        cmd_tx: Some(cmd_tx.clone()),
+        ..Default::default()
+    }));
+    p.lock().unwrap().ports = Some(state.clone());
+
+    // Open persistent control bi-stream and perform v2 handshake.
+    let handshake: Result<(SendStream, RecvStream, String, String)> =
+        timeout(Duration::from_secs(5), async {
+            let (mut s, mut b) = c.open_bi().await?;
+            s.write_all(MAGIC_CONTROL).await?;
+            tools::write(
+                &mut s,
+                &ControlReq::Hello {
+                    version: PF_PROTOCOL_VERSION,
+                },
+            )
+            .await?;
+            match tools::read::<ControlResp>(&mut b).await? {
+                ControlResp::Welcome {
+                    version,
+                    platform,
+                    policy_summary,
+                } if version == PF_PROTOCOL_VERSION => Ok((s, b, platform, policy_summary)),
+                ControlResp::Error(msg) => bail!("{msg}"),
+                _ => bail!("协议响应无效"),
+            }
+        })
+        .await
+        .map_err(|_| anyhow!("对端未响应新版端口映射握手"))?;
+
+    let (mut ctrl_s, mut ctrl_b) = match handshake {
+        Ok((s, b, platform, policy_summary)) => {
+            let mut st = state.lock().unwrap();
+            st.ready = true;
+            st.remote_platform = platform;
+            st.policy_summary = policy_summary;
+            (s, b)
+        }
+        Err(e) => {
+            state.lock().unwrap().incompatible = Some(format!(
+                "对端客户端版本较旧或不兼容，不支持新版端口映射协议（v{PF_PROTOCOL_VERSION}）：{e}。请升级对端 GDesk。"
+            ));
+            // Do not silently degrade! Wait until session closes.
+            let _ = c.closed().await;
+            return Ok(());
+        }
+    };
+
+    let mut listeners: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
+
+    let res: Result<()> = loop {
+        tokio::select! {
+            biased;
+            reason = c.closed() => break Err(reason.into()),
+            legacy = legacy_rx.recv() => {
+                if legacy.is_none() {
+                    break Ok(());
+                }
+            }
+            cmd = cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break Ok(()) };
+                match cmd {
+                    PortCmd::UpsertPreset(preset) => {
+                        let mut st = state.lock().unwrap();
+                        if let Some(existing) = st.rules.iter_mut().find(|x| x.preset.id == preset.id) {
+                            if !matches!(existing.status, RuleStatus::Running { .. } | RuleStatus::Authorizing) {
+                                existing.preset = preset;
+                                existing.status = RuleStatus::Stopped;
+                                existing.last_conn_error = None;
+                            }
+                        } else {
+                            st.rules.push(RuleRuntime::new(preset));
+                        }
+                        if persist_presets {
+                            let all: Vec<_> = st.rules.iter().map(|x| x.preset.clone()).collect();
+                            let peer = st.peer_id.clone();
+                            drop(st);
+                            let mut store = PresetStore::load();
+                            store.set_for_peer(&peer, all);
+                            let _ = store.save();
+                        }
+                    }
+                    PortCmd::DeletePreset { rule_id } => {
+                        if let Some(handle) = listeners.remove(&rule_id) {
+                            handle.abort();
+                            let _ = tools::write(&mut ctrl_s, &ControlReq::RevokeRule { rule_id: rule_id.clone() }).await;
+                            let _ = timeout(Duration::from_secs(2), tools::read::<ControlResp>(&mut ctrl_b)).await;
+                        }
+                        let mut st = state.lock().unwrap();
+                        st.rules.retain(|x| x.preset.id != rule_id);
+                        if persist_presets {
+                            let all: Vec<_> = st.rules.iter().map(|x| x.preset.clone()).collect();
+                            let peer = st.peer_id.clone();
+                            drop(st);
+                            let mut store = PresetStore::load();
+                            store.set_for_peer(&peer, all);
+                            let _ = store.save();
+                        }
+                    }
+                    PortCmd::StopRule { rule_id } => {
+                        if let Some(handle) = listeners.remove(&rule_id) {
+                            handle.abort();
+                            let _ = handle.await;
+                        }
+                        let _ = tools::write(&mut ctrl_s, &ControlReq::RevokeRule { rule_id: rule_id.clone() }).await;
+                        let _ = timeout(Duration::from_secs(2), tools::read::<ControlResp>(&mut ctrl_b)).await;
+                        let mut st = state.lock().unwrap();
+                        if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                            rule.status = RuleStatus::Stopped;
+                            rule.metrics.active_conns.store(0, Ordering::Relaxed);
+                        }
+                    }
+                    PortCmd::StartRule { rule_id } => {
+                        if listeners.contains_key(&rule_id) {
+                            continue;
+                        }
+                        let preset_and_metrics = {
+                            let mut st = state.lock().unwrap();
+                            let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) else {
+                                continue;
+                            };
+                            rule.last_conn_error = None;
+                            rule.status = RuleStatus::Authorizing;
+                            (rule.preset.clone(), rule.metrics.clone())
+                        };
+                        let (preset, metrics) = preset_and_metrics;
+                        if preset.remote_port == 0 || preset.remote_host.trim().is_empty() {
+                            let mut st = state.lock().unwrap();
+                            if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                                rule.status = RuleStatus::Error(ForwardError {
+                                    kind: ErrorKindTag::Other,
+                                    message: "目标主机和目标端口（1–65535）不能为空".into(),
+                                });
+                            }
+                            continue;
+                        }
+
+                        // Step 1: Strictly bind loopback 127.0.0.1 BEFORE asking host consent so local port conflicts fail immediately!
+                        let listener = match TcpListener::bind(("127.0.0.1", preset.local_port)).await {
+                            Ok(l) => l,
+                            Err(e) => {
+                                let err = if e.kind() == ErrorKind::AddrInUse {
+                                    ForwardError {
+                                        kind: ErrorKindTag::LocalPortInUse,
+                                        message: format!(
+                                            "本地端口 {} 已被占用，请更换本地端口或停止占用该端口的程序",
+                                            preset.local_port
+                                        ),
+                                    }
+                                } else {
+                                    ForwardError {
+                                        kind: ErrorKindTag::Other,
+                                        message: format!("无法监听 127.0.0.1:{}：{e}", preset.local_port),
+                                    }
+                                };
+                                let mut st = state.lock().unwrap();
+                                if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                                    rule.status = RuleStatus::Error(err);
+                                }
+                                continue;
+                            }
+                        };
+                        let effective_port = listener.local_addr().map(|a| a.port()).unwrap_or(preset.local_port);
+
+                        // Step 2: Request host policy validation + authorization
+                        if let Err(e) = tools::write(
+                            &mut ctrl_s,
+                            &ControlReq::AuthorizeRule {
+                                rule_id: rule_id.clone(),
+                                name: preset.name.clone(),
+                                target_host: preset.remote_host.clone(),
+                                target_port: preset.remote_port,
+                            },
+                        ).await {
+                            drop(listener);
+                            let mut st = state.lock().unwrap();
+                            if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                                rule.status = RuleStatus::Error(ForwardError {
+                                    kind: ErrorKindTag::Disconnected,
+                                    message: format!("发送授权请求失败：{e}"),
+                                });
+                            }
+                            continue;
+                        }
+
+                        let auth_reply = timeout(
+                            Duration::from_secs(70),
+                            tools::read::<ControlResp>(&mut ctrl_b),
+                        ).await;
+
+                        match auth_reply {
+                            Ok(Ok(ControlResp::Authorized { .. })) => {
+                                {
+                                    let mut st = state.lock().unwrap();
+                                    if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                                        rule.status = RuleStatus::Running { effective_port };
+                                    }
+                                }
+                                let conn = c.clone();
+                                let st_arc = state.clone();
+                                let rid = rule_id.clone();
+                                let handle = tokio::spawn(async move {
+                                    run_listener_loop(listener, conn, st_arc, rid, metrics).await;
+                                });
+                                listeners.insert(rule_id, handle);
+                            }
+                            Ok(Ok(ControlResp::Denied { reason, .. })) => {
+                                drop(listener);
+                                let mut st = state.lock().unwrap();
+                                if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                                    rule.status = RuleStatus::Error(ForwardError {
+                                        kind: ErrorKindTag::PolicyDenied,
+                                        message: reason,
+                                    });
+                                }
+                            }
+                            Err(_) => {
+                                drop(listener);
+                                let mut st = state.lock().unwrap();
+                                if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                                    rule.status = RuleStatus::Error(ForwardError {
+                                        kind: ErrorKindTag::RemoteTimeout,
+                                        message: "等待被控端确认端口映射超时".into(),
+                                    });
+                                }
+                            }
+                            Ok(Err(_)) | Ok(Ok(_)) => {
+                                drop(listener);
+                                let mut st = state.lock().unwrap();
+                                if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
+                                    rule.status = RuleStatus::Error(ForwardError {
+                                        kind: ErrorKindTag::Disconnected,
+                                        message: "被控端断开或响应异常".into(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    // Disconnect or authorization revocation -> immediately abort EVERY listener and await drop so local ports are released NOW!
+    for (_, handle) in listeners.drain() {
+        handle.abort();
+        let _ = handle.await;
+    }
+    {
+        let mut st = state.lock().unwrap();
+        st.disconnected = Some("端口映射会话已断开，所有本地监听已关闭（不会静默恢复）".into());
+        for rule in &mut st.rules {
+            rule.metrics.active_conns.store(0, Ordering::Relaxed);
+            if matches!(
+                rule.status,
+                RuleStatus::Running { .. } | RuleStatus::Authorizing
+            ) {
+                rule.status = RuleStatus::Disconnected("已断开，本地监听已释放".into());
+            }
+        }
+    }
+    res
+}
+
+struct ActiveConnGuard(Arc<RuleMetrics>);
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+async fn run_listener_loop(
+    listener: TcpListener,
+    conn: Connection,
+    state: Arc<Mutex<PortSessionState>>,
+    rule_id: String,
+    metrics: Arc<RuleMetrics>,
+) {
+    let mut conns = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = conn.closed() => break,
+            accepted = listener.accept() => {
+                let Ok((stream, _)) = accepted else { break };
+                while conns.try_join_next().is_some() {}
+                if conns.len() >= MAX_CONNS_PER_RULE {
+                    drop(stream);
+                    continue;
+                }
+                let c = conn.clone();
+                let st = state.clone();
+                let rid = rule_id.clone();
+                let m = metrics.clone();
+                conns.spawn(async move {
+                    m.total_conns.fetch_add(1, Ordering::Relaxed);
+                    m.active_conns.fetch_add(1, Ordering::Relaxed);
+                    let _guard = ActiveConnGuard(m.clone());
+                    let open = async {
+                        let (mut tx, mut rx) = c.open_bi().await?;
+                        tx.write_all(MAGIC_DATA).await?;
+                        tools::write(&mut tx, &DataConnectReq { rule_id: rid.clone() }).await?;
+                        let resp: DataConnectResp =
+                            timeout(Duration::from_secs(12), tools::read(&mut rx)).await??;
+                        Ok::<_, anyhow::Error>((tx, rx, resp))
+                    }
+                    .await;
+                    match open {
+                        Ok((tx, rx, DataConnectResp::Connected)) => {
+                            {
+                                let mut s = st.lock().unwrap();
+                                if let Some(r) = s.rules.iter_mut().find(|x| x.preset.id == rid) {
+                                    r.last_conn_error = None;
+                                }
+                            }
+                            let _ = forward_counted(stream, tx, rx, Some(m)).await;
+                        }
+                        Ok((_, _, DataConnectResp::ConnectionRefused(msg))) => {
+                            let mut s = st.lock().unwrap();
+                            if let Some(r) = s.rules.iter_mut().find(|x| x.preset.id == rid) {
+                                r.last_conn_error = Some(ForwardError {
+                                    kind: ErrorKindTag::RemoteRefused,
+                                    message: msg,
+                                });
+                            }
+                        }
+                        Ok((_, _, DataConnectResp::Timeout(msg))) => {
+                            let mut s = st.lock().unwrap();
+                            if let Some(r) = s.rules.iter_mut().find(|x| x.preset.id == rid) {
+                                r.last_conn_error = Some(ForwardError {
+                                    kind: ErrorKindTag::RemoteTimeout,
+                                    message: msg,
+                                });
+                            }
+                        }
+                        Ok((_, _, DataConnectResp::PolicyDenied(msg))) => {
+                            let mut s = st.lock().unwrap();
+                            if let Some(r) = s.rules.iter_mut().find(|x| x.preset.id == rid) {
+                                r.last_conn_error = Some(ForwardError {
+                                    kind: ErrorKindTag::PolicyDenied,
+                                    message: msg,
+                                });
+                            }
+                        }
+                        Ok((_, _, DataConnectResp::OtherError(msg))) => {
+                            let mut s = st.lock().unwrap();
+                            if let Some(r) = s.rules.iter_mut().find(|x| x.preset.id == rid) {
+                                r.last_conn_error = Some(ForwardError {
+                                    kind: ErrorKindTag::Other,
+                                    message: msg,
+                                });
+                            }
+                        }
+                        Err(e) => {
+                            let mut s = st.lock().unwrap();
+                            if let Some(r) = s.rules.iter_mut().find(|x| x.preset.id == rid) {
+                                r.last_conn_error = Some(ForwardError {
+                                    kind: ErrorKindTag::Disconnected,
+                                    message: format!("转发通道异常：{e}"),
+                                });
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+    conns.abort_all();
+    drop(listener);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::SigningKey;
+
+    #[test]
+    fn host_policy_defaults_to_loopback_and_enforces_rules() {
+        let def = TcpHostPolicy::default();
+        assert!(def.check_target("127.0.0.1", 8080).is_ok());
+        assert!(def.check_target("localhost", 3000).is_ok());
+        assert!(def.check_target("::1", 8000).is_ok());
+        assert!(def.check_target("127.0.0.1", 0).is_err());
+        assert!(def.check_target("8.8.8.8", 80).is_err());
+        assert!(def.check_target("192.168.1.10", 80).is_err());
+
+        let custom = TcpHostPolicy {
+            allow_lan: true,
+            allowed_hosts: vec!["internal.example".into()],
+            allowed_ports: vec![80, 8080],
+            denied_ports: vec![22],
+        };
+        assert!(custom.check_target("192.168.1.10", 80).is_ok());
+        assert!(custom.check_target("internal.example", 8080).is_ok());
+        assert!(custom.check_target("192.168.1.10", 22).is_err());
+        assert!(custom.check_target("127.0.0.1", 9000).is_err());
+        assert!(custom.check_target("8.8.8.8", 80).is_err());
+    }
+
+    #[tokio::test]
+    async fn tcp_forward_http_service_port_conflict_refused_and_disconnect_release() -> Result<()> {
+        let (_a, _b, caller, host) = crate::tests::pair().await?;
+
+        // 1. Start a real test HTTP server on host loopback
+        let http_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let http_port = http_listener.local_addr()?.port();
+        let http_server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut req = [0u8; 1024];
+                    let _ = sock.read(&mut req).await;
+                    let body = "GDesk HTTP OK 2026";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        // Pick a closed unused port for ConnectionRefused test
+        let closed_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").await?;
+            tmp.local_addr()?.port()
+        };
+
+        // Pick an occupied local port for LocalPortInUse conflict test
+        let occupied_listener = TcpListener::bind("127.0.0.1:0").await?;
+        let occupied_port = occupied_listener.local_addr()?.port();
+
+        let host_state = Shared::default();
+        let hs = host_state.clone();
+        // Auto-approver task simulating user clicking "Allow" on host consent dialog
+        let approver = tokio::spawn(async move {
+            loop {
+                {
+                    let mut m = hs.lock().unwrap();
+                    m.permit.approve_for_test();
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        });
+
+        let make_req = |caller_flag: bool| net::Request {
+            sid: "pf-test".into(),
+            peer: "peer-1".into(),
+            ticket: String::new(),
+            caller: caller_flag,
+            kind: Kind::Tcp,
+            key: Arc::new(SigningKey::generate(&mut rand::rngs::OsRng)),
+            out: mpsc::channel(4).0,
+            route: String::new(),
+        };
+
+        let host_req = make_req(false);
+        let host_panel = PanelRef::default();
+        let hp = host_panel.clone();
+        let hs2 = host_state.clone();
+        let host_task = tokio::spawn(async move {
+            run_host_with_policy(
+                &host_req,
+                &host,
+                &hp,
+                &hs2,
+                TcpHostPolicy::default(),
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let ctrl_req = make_req(true);
+        let ctrl_panel = PanelRef::default();
+        let cp = ctrl_panel.clone();
+        let (_ltx, mut lrx) = mpsc::channel(4);
+        let caller_conn = caller.clone();
+        let ctrl_task = tokio::spawn(async move {
+            run_controller_with_presets(&ctrl_req, &caller_conn, &cp, &mut lrx, vec![], false).await
+        });
+
+        // Wait for v2 handshake
+        let state = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(st) = ctrl_panel.lock().unwrap().ports.clone()
+                    && st.lock().unwrap().ready
+                {
+                    return st;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let cmd_tx = state.lock().unwrap().cmd_tx.clone().unwrap();
+
+        // 2. Test HTTP service mapping (auto-assigned local loopback port)
+        cmd_tx.send(PortCmd::UpsertPreset(PortPreset {
+            id: "http".into(),
+            name: "测试 HTTP 服务".into(),
+            local_port: 0,
+            remote_host: "127.0.0.1".into(),
+            remote_port: http_port,
+        }))?;
+        cmd_tx.send(PortCmd::StartRule {
+            rule_id: "http".into(),
+        })?;
+
+        let effective_port = timeout(Duration::from_secs(5), async {
+            loop {
+                let status = state
+                    .lock()
+                    .unwrap()
+                    .rules
+                    .iter()
+                    .find(|r| r.preset.id == "http")
+                    .map(|r| r.status.clone());
+                if let Some(RuleStatus::Running { effective_port }) = status {
+                    return effective_port;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        assert!(effective_port > 0);
+
+        // Perform real HTTP request through mapped loopback address
+        let mut client = TcpStream::connect(("127.0.0.1", effective_port)).await?;
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut response = Vec::new();
+        timeout(Duration::from_secs(4), client.read_to_end(&mut response)).await??;
+        let resp_str = String::from_utf8_lossy(&response);
+        assert!(
+            resp_str.contains("GDesk HTTP OK 2026"),
+            "unexpected HTTP response: {resp_str}"
+        );
+        // Verify telemetry recorded traffic and connection count
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        {
+            let st = state.lock().unwrap();
+            let rule = st.rules.iter().find(|r| r.preset.id == "http").unwrap();
+            assert!(rule.metrics.total_conns.load(Ordering::Relaxed) >= 1);
+            assert!(rule.metrics.bytes_tx.load(Ordering::Relaxed) > 0);
+            assert!(rule.metrics.bytes_rx.load(Ordering::Relaxed) > 0);
+        }
+
+        // 3. Test local port conflict (AddrInUse)
+        cmd_tx.send(PortCmd::UpsertPreset(PortPreset {
+            id: "conflict".into(),
+            name: "端口冲突测试".into(),
+            local_port: occupied_port,
+            remote_host: "127.0.0.1".into(),
+            remote_port: http_port,
+        }))?;
+        cmd_tx.send(PortCmd::StartRule {
+            rule_id: "conflict".into(),
+        })?;
+        let conflict_err = timeout(Duration::from_secs(4), async {
+            loop {
+                let status = state
+                    .lock()
+                    .unwrap()
+                    .rules
+                    .iter()
+                    .find(|r| r.preset.id == "conflict")
+                    .map(|r| r.status.clone());
+                if let Some(RuleStatus::Error(err)) = status {
+                    return err;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(conflict_err.kind, ErrorKindTag::LocalPortInUse);
+        assert!(conflict_err.message.contains("已被占用"));
+
+        // 4. Test host policy denial (non-loopback target blocked by default policy)
+        cmd_tx.send(PortCmd::UpsertPreset(PortPreset {
+            id: "policy".into(),
+            name: "公网目标拒绝".into(),
+            local_port: 0,
+            remote_host: "8.8.8.8".into(),
+            remote_port: 80,
+        }))?;
+        cmd_tx.send(PortCmd::StartRule {
+            rule_id: "policy".into(),
+        })?;
+        let policy_err = timeout(Duration::from_secs(4), async {
+            loop {
+                let status = state
+                    .lock()
+                    .unwrap()
+                    .rules
+                    .iter()
+                    .find(|r| r.preset.id == "policy")
+                    .map(|r| r.status.clone());
+                if let Some(RuleStatus::Error(err)) = status {
+                    return err;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert_eq!(policy_err.kind, ErrorKindTag::PolicyDenied);
+
+        // 5. Test Remote ConnectionRefused classification
+        cmd_tx.send(PortCmd::UpsertPreset(PortPreset {
+            id: "refused".into(),
+            name: "拒绝连接测试".into(),
+            local_port: 0,
+            remote_host: "127.0.0.1".into(),
+            remote_port: closed_port,
+        }))?;
+        cmd_tx.send(PortCmd::StartRule {
+            rule_id: "refused".into(),
+        })?;
+        let refused_local = timeout(Duration::from_secs(5), async {
+            loop {
+                let status = state
+                    .lock()
+                    .unwrap()
+                    .rules
+                    .iter()
+                    .find(|r| r.preset.id == "refused")
+                    .map(|r| r.status.clone());
+                if let Some(RuleStatus::Running { effective_port }) = status {
+                    return effective_port;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        let _ = TcpStream::connect(("127.0.0.1", refused_local)).await;
+        let conn_err = timeout(Duration::from_secs(4), async {
+            loop {
+                let err = state
+                    .lock()
+                    .unwrap()
+                    .rules
+                    .iter()
+                    .find(|r| r.preset.id == "refused")
+                    .and_then(|r| r.last_conn_error.clone());
+                if let Some(err) = err {
+                    return err;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await?;
+        assert_eq!(conn_err.kind, ErrorKindTag::RemoteRefused);
+
+        // 6. Test disconnect / revocation IMMEDIATELY releases the local TCP listening port!
+        caller.close(0u32.into(), b"stop");
+        timeout(Duration::from_secs(4), async {
+            loop {
+                if state.lock().unwrap().disconnected.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        // Re-binding effective_port on 127.0.0.1 MUST succeed now!
+        let rebound = TcpListener::bind(("127.0.0.1", effective_port)).await;
+        assert!(
+            rebound.is_ok(),
+            "local port {effective_port} was NOT released after disconnect!"
+        );
+        drop(rebound);
+        drop(occupied_listener);
+
+        approver.abort();
+        http_server.abort();
+        ctrl_task.abort();
+        host_task.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incompatible_legacy_tcp_host_reports_clear_error() -> Result<()> {
+        let (_a, _b, caller, host) = crate::tests::pair().await?;
+        // Legacy host resets unknown bi-stream
+        let legacy = tokio::spawn(async move {
+            if let Ok((mut s, _)) = host.accept_bi().await {
+                let _ = s.reset(1u32.into());
+            }
+        });
+        let req = net::Request {
+            sid: "legacy".into(),
+            peer: "old-peer".into(),
+            ticket: String::new(),
+            caller: true,
+            kind: Kind::Tcp,
+            key: Arc::new(SigningKey::generate(&mut rand::rngs::OsRng)),
+            out: mpsc::channel(4).0,
+            route: String::new(),
+        };
+        let panel = PanelRef::default();
+        let cp = panel.clone();
+        let (_ltx, mut lrx) = mpsc::channel(4);
+        let ctrl_task = tokio::spawn(async move {
+            run_controller_with_presets(&req, &caller, &cp, &mut lrx, vec![], false).await
+        });
+
+        let msg = timeout(Duration::from_secs(4), async {
+            loop {
+                if let Some(st) = panel.lock().unwrap().ports.clone()
+                    && let Some(err) = st.lock().unwrap().incompatible.clone()
+                {
+                    return err;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await?;
+        assert!(msg.contains("不兼容") || msg.contains("版本较旧"), "got: {msg}");
+        ctrl_task.abort();
+        legacy.abort();
+        Ok(())
+    }
+}
+

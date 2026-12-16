@@ -19,6 +19,8 @@ mod clipboard;
 mod desktop;
 #[cfg(windows)]
 mod dxgi;
+mod files;
+mod files_ui;
 mod gestures;
 #[cfg_attr(target_os = "macos", path = "macos/identity.rs")]
 mod identity;
@@ -26,6 +28,8 @@ mod identity;
 mod instance;
 mod mapping;
 mod net;
+mod port_forward;
+mod port_forward_ui;
 mod power;
 mod preferences;
 mod punch;
@@ -33,6 +37,8 @@ mod renderer;
 #[cfg_attr(target_os = "macos", path = "macos/service.rs")]
 mod service;
 mod shortcuts;
+mod terminal;
+mod terminal_ui;
 mod tools;
 mod ui;
 mod updates;
@@ -58,6 +64,8 @@ fn kind_name(kind: Kind) -> &'static str {
 struct Model {
     updates: updates::Updates,
     account_ready: bool,
+    feature_permissions_supported: bool,
+    self_permissions: FeaturePermissions,
     audit: audit::Model,
     user: Option<i64>,
     providers: Vec<String>,
@@ -205,6 +213,8 @@ fn main() -> Result<()> {
                 v.permit.cancel();
                 v.online = false;
                 v.account_ready = false;
+                v.feature_permissions_supported = false;
+                v.self_permissions = FeaturePermissions::default();
                 v.audit = audit::Model::default();
                 v.peers.clear();
                 v.cancellations.clear();
@@ -421,6 +431,7 @@ async fn run(
     let mut handles = HashMap::<String, (mpsc::Sender<Msg>, String)>::new();
     let mut audit_supported = false;
     let mut feishu_toggle_supported = false;
+    let mut perms_supported = false;
     loop {
         let m = tokio::select! {
         _=tick.tick()=>{anyhow::ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping}
@@ -434,9 +445,11 @@ async fn run(
         Msg::Challenge(nonce)=>{
             audit_supported = supports_connection_audit(&nonce);
             feishu_toggle_supported = supports_feishu_toggle(&nonce);
+            perms_supported = supports_feature_permissions(&nonce);
             let mut v = state.lock().unwrap();
             v.audit.supported = audit_supported;
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
+            v.feature_permissions_supported = perms_supported;
             Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true}
         },
         Msg::Account{user,providers}=>{
@@ -449,9 +462,18 @@ async fn run(
                 v.audit.feishu_status.clear();
             }
             v.account_ready=true;v.user=user;v.providers=providers;
+            if perms_supported {
+                let _ = out.try_send(Msg::SubscribePermissions);
+            }
             if feishu_toggle_supported && let Some(user)=user && v.audit.feishu_prefs.is_none() {
                 Msg::SubscribeFeishu { user }
             } else {continue}
+        }
+        Msg::SelfPermissions(perms)=>{
+            if perms_supported {
+                state.lock().unwrap().self_permissions = perms;
+            }
+            continue
         }
         Msg::ConnectionAudit{records,feishu_configured}=>{
             let mut v=state.lock().unwrap();
@@ -569,6 +591,10 @@ async fn run(
                 "远程协助桌面忙"=>"该桌面正在使用或存在控制冲突，请结束原连接后再试。".into(),
                 "设备不可用"=>"设备验证失败，请确认双方登录了同一账号。".into(),
                 "会话过多"=>"连接数已达上限，请在设备详情断开空闲会话后重试。".into(),
+                "目标设备未开放文件管理权限"=>"目标设备未开放文件管理权限，请在设备权限设置中开启。".into(),
+                "目标设备未开放终端权限"=>"目标设备未开放终端权限，请在设备权限设置中开启。".into(),
+                "目标设备未开放端口映射权限"=>"目标设备未开放端口映射权限，请在设备权限设置中开启。".into(),
+                "无权修改此设备的功能权限"=>"无权修改此设备的功能权限。".into(),
                 _ if e.contains("离线")=>"对端已离线，请在目标设备启动服务或客户端后重试。".into(),
                 _ if e.contains("自己")=>"不能连接本机，请选择另一台设备。".into(),
                 _ if e.contains("切换")=>"桌面正在切换，请稍后重试。".into(),
@@ -588,6 +614,14 @@ async fn run(
         }
         if !feishu_toggle_supported
             && matches!(m, Msg::SubscribeFeishu { .. } | Msg::ChangeFeishu { .. })
+        {
+            continue;
+        }
+        if !perms_supported
+            && matches!(
+                m,
+                Msg::SubscribePermissions | Msg::SetDevicePermissions { .. }
+            )
         {
             continue;
         }

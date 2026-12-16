@@ -64,6 +64,7 @@ fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
             role: Some(role.into()),
             last_seen: None,
             last_ip: None,
+            permissions: None,
         });
     }
     model
@@ -451,6 +452,40 @@ fn valid_pin(input: &str) -> bool {
 }
 
 impl App {
+    fn permission_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        device_id: &str,
+        current: FeaturePermissions,
+    ) {
+        let (supported, signed_in) = {
+            let m = self.state.lock().unwrap();
+            (m.feature_permissions_supported, m.user.is_some())
+        };
+        ui.collapsing("功能权限（服务端校验）", |ui| {
+            if !signed_in {
+                ui.weak("登录后可管理此设备的文件、终端和端口映射权限。");
+                return;
+            }
+            if !supported {
+                ui.weak("当前协调服务版本较旧，不支持服务端独立校验文件、终端和端口映射权限。");
+                return;
+            }
+            let mut next = current;
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut next.files, "允许文件管理");
+                ui.checkbox(&mut next.terminal, "允许远程终端");
+                ui.checkbox(&mut next.tcp, "允许端口映射");
+            });
+            ui.weak("关闭某项权限后，服务端将立即拒绝新连接并断开该类型的现有会话。");
+            if next != current {
+                let _ = self.tx.try_send(Msg::SetDevicePermissions {
+                    device: device_id.to_owned(),
+                    permissions: next,
+                });
+            }
+        });
+    }
     fn access_settings(&mut self, ui: &mut egui::Ui) {
         let mut m = self.state.lock().unwrap();
         let mut enabled = m.assist.enabled();
@@ -1297,6 +1332,7 @@ impl App {
             role: Some(if cfg!(windows) { "win" } else { "mac" }.into()),
             last_seen: None,
             last_ip: None,
+            permissions: Some(self.state.lock().unwrap().self_permissions),
         };
         let mut groups = machine_groups(peers);
         if let Some(group) = groups.iter_mut().find(|g| key(g[0]) == key(&local)) {
@@ -1619,6 +1655,12 @@ impl App {
                                 }
                                 ui.monospace(&x.id);
                             }
+                            if d.id == self.id {
+                                ui.separator();
+                                let self_id = self.id.clone();
+                                let self_perms = self.state.lock().unwrap().self_permissions;
+                                self.permission_controls(ui, &self_id, self_perms);
+                            }
                             return;
                         }
                         let pinned = self.home.pins.contains(id);
@@ -1748,12 +1790,15 @@ impl App {
                                 } else {
                                     peer
                                 };
+                                let target_perms = target.permissions.unwrap_or_default();
+                                let feature_allowed = target_perms.allows(kind);
                                 if action(
                                     ui,
                                     symbol,
                                     title,
                                     online_local
                                         && target.online
+                                        && feature_allowed
                                         && !pending.contains_key(&target.id),
                                     false,
                                 ) {
@@ -1800,6 +1845,12 @@ impl App {
                                 });
                             }
                         }
+                        ui.separator();
+                        self.permission_controls(
+                            ui,
+                            &peer.id,
+                            peer.permissions.unwrap_or_default(),
+                        );
                         ui.separator();
                         ui.collapsing("设备标识与注册记录", |ui| {
                             if let Some(machine) = &d.machine {

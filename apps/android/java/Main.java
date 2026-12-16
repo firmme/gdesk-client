@@ -26,8 +26,11 @@ public final class Main extends Activity {
     private volatile long session;
     private volatile Surface surface;
     private Decoder decoder;
-    private LinearLayout home, remote, devices;
-    private TextView status, identity, path, waiting;
+    private LinearLayout home, remote, devices, statusBox;
+    private TextView statusTitle, statusDetail, identity, path, waiting;
+    private Button statusRetry;
+    private int connState; // 0 = connecting, 1 = connected, 2 = failed
+    private String connError = "";
     private Button mode;
     private FrameLayout stage;
     private SurfaceView video;
@@ -200,8 +203,23 @@ public final class Main extends Activity {
         filter.setOnClickListener(v->choose("显示设备",FILTERS,i->{
             scope=i; filter.setText(FILTERS[i]); renderPeers();
         }));
-        status=label(list,"正在连接…",14,SUB);
-        status.setOnClickListener(v->restart());
+        statusBox=column();
+        LinearLayout.LayoutParams sblp=new LinearLayout.LayoutParams(-1,-2);
+        sblp.topMargin=dp(8);
+        sblp.bottomMargin=dp(10);
+        list.addView(statusBox,sblp);
+        statusTitle=label(statusBox,"正在连接服务器…",15,TEXT);
+        statusTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        statusTitle.setPadding(0,0,0,dp(2));
+        statusDetail=label(statusBox,"",13,SUB);
+        statusDetail.setPadding(0,0,0,dp(8));
+        statusRetry=button(statusBox,"重新连接",this::restart);
+        style(statusRetry,BLUE,12);
+        statusRetry.setTextColor(Color.WHITE);
+        LinearLayout.LayoutParams srlp=new LinearLayout.LayoutParams(-2,dp(40));
+        srlp.topMargin=dp(4);
+        statusRetry.setLayoutParams(srlp);
+        statusBox.setOnClickListener(v->{if(connState==2) restart();});
         search=new EditText(this);
         search.setSingleLine();
         search.setHint("搜索设备名称或公钥");
@@ -270,15 +288,62 @@ public final class Main extends Activity {
         showTab(2);
         detail("账号与设备",accountPanel);
     }
+    private void updateConnBanner() {
+        if (statusBox == null) return;
+        if (inDetail || connState == 1) {
+            statusBox.setVisibility(View.GONE);
+            return;
+        }
+        if (connState == 0) {
+            if (tab != 0) {
+                statusBox.setVisibility(View.GONE);
+                return;
+            }
+            statusBox.setVisibility(View.VISIBLE);
+            statusBox.setBackground(shape(0xffeaf3ff, 14));
+            statusBox.setPadding(dp(14), dp(10), dp(14), dp(10));
+            statusTitle.setText("正在连接服务器…");
+            statusTitle.setTextSize(14);
+            statusTitle.setTextColor(0xff105cbb);
+            statusDetail.setVisibility(View.GONE);
+            statusRetry.setVisibility(View.GONE);
+            return;
+        }
+        String reason = (connError == null || connError.isEmpty()) ? "无法连接服务器，请检查网络" : connError;
+        statusBox.setVisibility(View.VISIBLE);
+        if (tab == 0) {
+            statusBox.setBackground(shape(Color.WHITE, 18));
+            statusBox.setPadding(dp(18), dp(16), dp(18), dp(16));
+            statusTitle.setText("暂未连接到服务器");
+            statusTitle.setTextSize(16);
+            statusTitle.setTextColor(0xffc93b2b);
+            statusDetail.setText(reason);
+            statusDetail.setMaxLines(2);
+            statusDetail.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            statusDetail.setVisibility(View.VISIBLE);
+            statusRetry.setVisibility(View.VISIBLE);
+        } else {
+            statusBox.setBackground(shape(0xfffdf0ee, 12));
+            statusBox.setPadding(dp(14), dp(9), dp(14), dp(9));
+            statusTitle.setText("未连接服务器 · 点此重试");
+            statusTitle.setTextSize(13);
+            statusTitle.setTextColor(0xffc93b2b);
+            statusDetail.setVisibility(View.GONE);
+            statusRetry.setVisibility(View.GONE);
+        }
+    }
+
     private void detail(String title,LinearLayout content) {
         search.setVisibility(View.GONE);
         getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
         inDetail=true;
         scroll.scrollTo(0,0);
         info.setVisibility(View.GONE);
+        assistance.setVisibility(View.GONE);
         devices.setVisibility(View.GONE);
         nav.setVisibility(View.GONE);
         header.setVisibility(View.GONE);
+        updateConnBanner();
         detailPage.setVisibility(View.VISIBLE);
         for(LinearLayout page:new LinearLayout[]{accountPanel,updatePanel,guidePanel})
             page.setVisibility(page==content?View.VISIBLE:View.GONE);
@@ -330,6 +395,12 @@ public final class Main extends Activity {
     private void renderConnectionAudit(){
         if(!viewingConnectionAudit())return;
         guidePanel.removeAllViews();
+        if(connState==2){
+            label(guidePanel,"暂未连接到服务器",16,0xffc93b2b).setTypeface(Typeface.DEFAULT_BOLD);
+            label(guidePanel,connError.isEmpty()?"请检查网络后重新连接。":connError,14,SUB);
+            lightButton(guidePanel,"重新连接",this::restart);
+            return;
+        }
         if(user==0){label(guidePanel,"登录后查看本账号最近 30 天连接。",15,SUB);return;}
         if(!auditSupported){label(guidePanel,"服务器暂不支持连接日志。",15,SUB);return;}
         lightButton(guidePanel,"刷新",()->{connectionAudit=null;renderConnectionAudit();command(session,"connection-audit");});
@@ -428,7 +499,16 @@ public final class Main extends Activity {
     }
     private void refreshAccount(){
         accountPanel.removeAllViews();
-        if(!accountReady){label(accountPanel,"正在连接账号服务…",15,SUB);return;}
+        if(!accountReady){
+            if(connState==2){
+                label(accountPanel,"暂未连接到服务器",16,0xffc93b2b).setTypeface(Typeface.DEFAULT_BOLD);
+                label(accountPanel,connError.isEmpty()?"请检查网络后重新连接。":connError,14,SUB);
+                lightButton(accountPanel,"重新连接",this::restart);
+            } else {
+                label(accountPanel,"正在连接账号服务…",15,SUB);
+            }
+            return;
+        }
         label(accountPanel,user==0?"登录 GDesk":"账号 #"+user,18,TEXT);
         if(user==0) label(accountPanel,"使用同一账号登录电脑和手机。",14,SUB);
         for(String p:new String[]{"github","microsoft"}){
@@ -579,6 +659,7 @@ public final class Main extends Activity {
             nav.addView(item,new LinearLayout.LayoutParams(0,dp(62),1));
         }
         renderPeers();
+        updateConnBanner();
     }
 
     private void deviceCard(String machine,java.util.List<JSONObject> members,JSONObject d,boolean pinned,int index) {
@@ -650,8 +731,22 @@ public final class Main extends Activity {
                 LinearLayout tools=menuCard();
                 profileAction(tools,Symbol.Kind.DESKTOP,"连接桌面","",()->connect(key,false));
                 profileAction(tools,Symbol.Kind.EYE,"仅观看","",()->connect(key,true));
-                profileAction(tools,Symbol.Kind.FOLDER,"文件管理","",()->openTool(key,"Files",name));
-                profileAction(tools,Symbol.Kind.TERMINAL,"终端","",()->openTool(key,"Terminal",name));
+                JSONObject perms=d.optJSONObject("permissions");
+                boolean allowFiles=perms==null || perms.optBoolean("files",true);
+                boolean allowTerm=perms==null || perms.optBoolean("terminal",true);
+                boolean allowTcp=perms==null || perms.optBoolean("tcp",true);
+                profileAction(tools,Symbol.Kind.FOLDER,"文件管理",allowFiles?"":"未开放权限",()->{
+                    if(!allowFiles){toast("目标设备未开放文件管理权限");return;}
+                    openTool(key,"Files",name);
+                });
+                profileAction(tools,Symbol.Kind.TERMINAL,"终端",allowTerm?"":"未开放权限",()->{
+                    if(!allowTerm){toast("目标设备未开放终端权限");return;}
+                    openTool(key,"Terminal",name);
+                });
+                profileAction(tools,Symbol.Kind.ROUTE,"端口映射",allowTcp?"":"未开放权限",()->{
+                    if(!allowTcp){toast("目标设备未开放端口映射权限");return;}
+                    openTool(key,"Tcp",name);
+                });
                 profileAction(tools,Symbol.Kind.SPEED,"上传测速",lastSpeed(key),()->openTool(key,"Benchmark",name));
                 for(JSONObject item:members) {
                     if(item.optBoolean("online") && item.has("number")) {
@@ -837,10 +932,14 @@ public final class Main extends Activity {
     }
     private void openTool(String key,String kind,String name) {
         if(!available(key)) return;
+        if("Tcp".equals(kind) && android.os.Build.VERSION.SDK_INT>=33
+                && checkSelfPermission("android.permission.POST_NOTIFICATIONS")!=android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"},31);
+        }
         toolName=name;
         showTab(0);
         peer=key;
-        work.open(kind,name);
+        work.open(kind,name,key);
         showHome(false);
         startRequest(kind,"{}");
     }
@@ -909,7 +1008,7 @@ public final class Main extends Activity {
                 }
             }
         }
-        if (total==0 && status.getVisibility()==View.GONE) {
+        if (total==0 && connState==1) {
             label(devices,groups.isEmpty()?"还没有可控电脑":"没有匹配的设备",17,TEXT);
             label(devices,groups.isEmpty()?"请在电脑登录同一账号。移动端仅可发起连接。":"请检查设备状态、筛选条件或搜索内容。",14,SUB);
         }
@@ -1339,7 +1438,7 @@ public final class Main extends Activity {
     }
     @Override protected void onStop() {
         foreground = false;
-        if (!work.picking || isFinishing()) restart();
+        if (!work.keepAliveInBackground() || isFinishing()) restart();
         super.onStop();
     }
     @Override public void onWindowFocusChanged(boolean focus) {
@@ -1398,8 +1497,11 @@ public final class Main extends Activity {
     void restart() {
         reset();
         if (!foreground) return;
-        status.setVisibility(View.VISIBLE);
-        status.setText("正在连接…");
+        connState = 0;
+        connError = "";
+        updateConnBanner();
+        refreshAccount();
+        renderConnectionAudit();
         final long id = session = NEXT.incrementAndGet();
         NETWORK.execute(() -> {
             if (id != session) return;
@@ -1414,9 +1516,13 @@ public final class Main extends Activity {
     private void fail(long id, String reason) {
         runOnUiThread(() -> {
             if (session != id) return;
+            if (work != null && work.active() && work.retainedNotice) return;
             reset();
-            status.setVisibility(View.VISIBLE);
-            status.setText(reason+" · 点此重新连接");
+            connState = 2;
+            connError = reason == null ? "连接已断开" : reason.trim();
+            updateConnBanner();
+            refreshAccount();
+            renderConnectionAudit();
         });
     }
 
@@ -1488,7 +1594,13 @@ public final class Main extends Activity {
                     }
                 }, ex -> fail(id, "解码失败 " + ex));
             } else if (message.equals("frame")) decoder.push(data);
-            else runOnUiThread(() -> {
+            else if (message.startsWith("termScreen ")) {
+                byte[] copy = data == null ? new byte[0] : data;
+                String tabStr = message.substring(11);
+                runOnUiThread(() -> {
+                    if (session == id && work != null) work.onTermScreen(tabStr, copy);
+                });
+            } else runOnUiThread(() -> {
                 if (id != session) return;
                 try { update(id, message); }
                 catch (JSONException ex) { fail(id, "设备信息无效"); }
@@ -1512,6 +1624,9 @@ public final class Main extends Activity {
         if(s.equals("feishuToggleSupported")){
             feishuToggleSupported=true;
             renderConnectionAudit();
+            return;
+        }
+        if(s.equals("permsSupported")){
             return;
         }
         if(s.startsWith("account-feishu ")){
@@ -1640,7 +1755,9 @@ public final class Main extends Activity {
         }
         if (s.startsWith("peers ")) {
             peers = new JSONArray(s.substring(6));
-            status.setVisibility(View.GONE);
+            connState = 1;
+            connError = "";
+            updateConnBanner();
             if(accountReady && prefs.getLong("authorizationUntil",0)<=System.currentTimeMillis()) refreshAccount();
             renderPeers();
         }
