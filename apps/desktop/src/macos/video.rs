@@ -181,7 +181,12 @@ pub(super) async fn capture(
         _=errors.changed()=>anyhow::bail!("屏幕采集中断"),
         result=async{
             timeout(Duration::from_secs(6),rx.changed()).await??;
-            encode(c,mode,rate,encoder.into(),rx,delay).await
+            let encoders = if encoder == "libx264" {
+                vec!["libx264".into()]
+            } else {
+                vec![encoder.into(), "libx264".into()]
+            };
+            encode(c,mode,rate,&encoders,rx,delay).await
         }=>result
     }
 }

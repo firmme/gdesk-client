@@ -958,39 +958,28 @@ async fn capture(
     let (w, h, fps, max) = profile(mode);
     // Keep DXGI duplication (or the fallback grabber) alive across bitrate
     // changes. The new encoder seeds its IDR from the latest complete frame.
-    let stream = |vendor: String, rx: watch::Receiver<Captured>| async move {
+    let stream = |encoders: Vec<String>, rx: watch::Receiver<Captured>| async move {
         let mut rate = max;
         loop {
             tokio::select! {
-                res=encode(c,mode,rate,vendor.clone(),rx.clone(),delay)=>return res,
+                res=encode(c,mode,rate,&encoders,rx.clone(),delay)=>return res,
                 next=adapt(c,rate,max)=>rate=next,
             }
         }
     };
-    let vendor = std::env::var("UH_ENCODER").unwrap_or_else(|_| {
-        use windows::Win32::Graphics::Dxgi::*;
-        let vendor = unsafe {
-            CreateDXGIFactory1::<IDXGIFactory1>()
-                .and_then(|f| f.EnumAdapters1(0))
-                .and_then(|a| {
-                    let mut d = DXGI_ADAPTER_DESC1::default();
-                    a.GetDesc1(&mut d)?;
-                    Ok(d)
-                })
-                .map(|d| d.VendorId)
-                .unwrap_or(0)
+    let encoders = if let Ok(explicit) = std::env::var("UH_ENCODER") {
+        let primary = if mode.hevc {
+            explicit.replace("h264_", "hevc_")
+        } else {
+            explicit
         };
-        match vendor {
-            0x10de => "h264_nvenc",
-            0x1002 => "h264_amf",
-            _ => "h264_qsv",
+        let mut list = vec![primary.clone()];
+        if primary != "libx264" {
+            list.push("libx264".into());
         }
-        .into()
-    });
-    let vendor = if mode.hevc {
-        vendor.replace("h264_", "hevc_")
+        list
     } else {
-        vendor
+        windows_encoders(&hardware_adapter_vendors(), mode.hevc)
     };
     let index = screen.index;
     // The native DXGI shader only samples the desktop texture, without the hardware cursor.
@@ -1011,7 +1000,7 @@ async fn capture(
         {
             tokio::select! {
                 _=worker=>{},
-                result=stream(vendor.clone(),rx)=>return result,
+                result=stream(encoders.clone(),rx)=>return result,
             }
         }
     }
@@ -1078,7 +1067,7 @@ async fn capture(
     };
     tokio::select! {
         res = grab_frames => res,
-        res = stream(vendor,rx) => res,
+        res = stream(encoders,rx) => res,
     }
 }
 
@@ -1161,18 +1150,65 @@ fn windows_hardware_bitrate_target_is_below_the_ceiling() {
     assert_eq!(encoder_target_bitrate("libx264", 10), "0");
 }
 
+// On hybrid-GPU Windows systems (e.g. Intel iGPU as adapter 0 + NVIDIA/AMD dGPU),
+// prefer dedicated hardware encoders (NVENC > AMF > QSV) and fall back through
+// remaining hardware encoders to libx264.
+fn windows_encoders(vendors: &[u32], hevc: bool) -> Vec<String> {
+    let prefix = if hevc { "hevc" } else { "h264" };
+    let mut out = Vec::new();
+    for &(vendor_id, suffix) in &[(0x10de, "nvenc"), (0x1002, "amf"), (0x8086, "qsv")] {
+        if vendors.contains(&vendor_id) {
+            out.push(format!("{prefix}_{suffix}"));
+        }
+    }
+    out.push("libx264".into());
+    out
+}
+
+#[cfg(windows)]
+fn hardware_adapter_vendors() -> Vec<u32> {
+    use windows::Win32::Graphics::Dxgi::*;
+    let mut vendors = Vec::new();
+    let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+        return vendors;
+    };
+    for index in 0..16 {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+            break;
+        };
+        let mut desc = DXGI_ADAPTER_DESC1::default();
+        if unsafe { adapter.GetDesc1(&mut desc) }.is_err() {
+            continue;
+        }
+        if (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0 || desc.VendorId == 0x1414 {
+            continue;
+        }
+        if !vendors.contains(&desc.VendorId) {
+            vendors.push(desc.VendorId);
+        }
+    }
+    vendors
+}
+
+struct ResetOnDrop(quinn::SendStream);
+impl Drop for ResetOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.reset(0u32.into());
+    }
+}
+
 async fn encode(
     c: &Connection,
     mode: Settings,
     rate: u32,
-    vendor: String,
+    encoders: &[String],
     mut rx: watch::Receiver<Captured>,
 
     delay: &watch::Sender<u64>,
 ) -> Result<()> {
     let (w, h, fps, _) = profile(mode);
-    let fallback = (vendor != "libx264").then(|| "libx264".to_owned());
-    for enc in std::iter::once(vendor).chain(fallback) {
+    for enc in encoders {
+        let enc = enc.as_str();
         let hevc = enc.starts_with("hevc_") || enc == "libx265";
         let mut cmd = ffmpeg()?;
         let (input, mut writer) = frame_pipe()?;
@@ -1272,9 +1308,10 @@ async fn encode(
         let mut child = cmd.spawn()?;
         drop(cmd);
         let mut output = child.stdout.take().unwrap();
-        let (mut stream, mut ack) = c.open_bi().await?;
-        stream.set_priority(-2)?;
-        write(&mut stream, &Settings { hevc, rate, ..mode }).await?;
+        let (stream, mut ack) = c.open_bi().await?;
+        let mut stream = ResetOnDrop(stream);
+        stream.0.set_priority(-2)?;
+        write(&mut stream.0, &Settings { hevc, rate, ..mode }).await?;
         // Bound the entire pipeline, including QUIC retransmits and decoder buffering.
         // Never discard arbitrary compressed bytes from a reference chain.
         let rx = &mut rx;
@@ -1317,7 +1354,7 @@ async fn encode(
         };
         tokio::select! {
             res = feed => { if c.close_reason().is_some() {return res;} },
-            res = tokio::io::copy(&mut output, &mut stream) => {res?;}
+            res = tokio::io::copy(&mut output, &mut stream.0) => {res?;}
         }
     }
     anyhow::bail!("采集或编码失败")
@@ -2428,8 +2465,9 @@ mod tests {
             );
             Ok::<_, anyhow::Error>(())
         };
+        let encoders = [test_encoder(), "libx264".into()];
         tokio::select! {
-            res=encode(&host,mode,rate,test_encoder(),rx,&delay)=>res?,
+            res=encode(&host,mode,rate,&encoders,rx,&delay)=>res?,
             res=render(&client,&p)=>res?,
             res=timeout(Duration::from_secs(20),check)=>res??,
         }
@@ -2468,8 +2506,9 @@ mod tests {
             );
             Ok::<_, anyhow::Error>(())
         };
+        let encoders = [test_encoder(), "libx264".into()];
         tokio::select! {
-            res=encode(&host,mode,rate,test_encoder(),rx,&delay)=>res?,
+            res=encode(&host,mode,rate,&encoders,rx,&delay)=>res?,
             res=render(&client,&p)=>res?,
             res=timeout(Duration::from_secs(45),check)=>res??,
         }
@@ -2526,11 +2565,37 @@ mod tests {
             assert_eq!(frame.source_size, Some([2560, 1600]));
             assert!(frame.data[w * h / 2] > 220);
         };
+        let encoders = if encoder == "libx264" {
+            vec!["libx264".into()]
+        } else {
+            vec![encoder, "libx264".into()]
+        };
         tokio::select! {
-            res=encode(&host,mode,rate,encoder,rx,&delay)=>res?,
+            res=encode(&host,mode,rate,&encoders,rx,&delay)=>res?,
             res=render(&client,&p)=>res?,
             res=timeout(Duration::from_secs(15),check)=>res?,
         }
         Ok(())
+    }
+
+    #[test]
+    fn windows_encoder_priority_prefers_discrete_gpu_over_igpu() {
+        assert_eq!(
+            windows_encoders(&[0x8086, 0x10de], false),
+            vec!["h264_nvenc", "h264_qsv", "libx264"]
+        );
+        assert_eq!(
+            windows_encoders(&[0x8086, 0x10de], true),
+            vec!["hevc_nvenc", "hevc_qsv", "libx264"]
+        );
+        assert_eq!(
+            windows_encoders(&[0x8086, 0x1002], false),
+            vec!["h264_amf", "h264_qsv", "libx264"]
+        );
+        assert_eq!(
+            windows_encoders(&[0x8086], false),
+            vec!["h264_qsv", "libx264"]
+        );
+        assert_eq!(windows_encoders(&[], false), vec!["libx264"]);
     }
 }
