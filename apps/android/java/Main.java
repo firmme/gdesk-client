@@ -27,7 +27,8 @@ public final class Main extends Activity {
     private volatile Surface surface;
     private Decoder decoder;
     private LinearLayout home, remote, devices, statusBox;
-    private TextView statusTitle, statusDetail, identity, path, waiting;
+    private TextView statusTitle, statusDetail, path, waiting, localIdentityValue;
+    private String localKey="";
     private Button statusRetry;
     private int connState; // 0 = connecting, 1 = connected, 2 = failed
     private String connError = "";
@@ -585,18 +586,11 @@ public final class Main extends Activity {
         label(details,android.os.Build.MODEL,20,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
         label(details,"Android "+android.os.Build.VERSION.RELEASE+" · 仅发起连接",13,SUB)
                 .setPadding(0,0,0,dp(6));
-        label(hero,"本机公钥",13,SUB).setPadding(0,dp(16),0,dp(6));
-        identity=label(hero,"",13,TEXT);
-        identity.setTypeface(Typeface.MONOSPACE);
-        identity.setTextIsSelectable(true);
-        identity.setHint("正在获取本机身份…");
-        identity.setHintTextColor(SUB);
-        identity.setPadding(0,0,0,dp(12));
-        lightButton(hero,"复制公钥",()->{
-            if(identity.length()==0){toast("正在获取本机身份");return;}
-            copy(identity.getText().toString());
-            toast("已复制本机公钥");
-        });
+        TextView deviceDetails=label(top,"设备详情",14,BLUE);
+        deviceDetails.setGravity(Gravity.CENTER);
+        deviceDetails.setMinHeight(dp(48));
+        deviceDetails.setPadding(dp(10),0,dp(4),0);
+        deviceDetails.setOnClickListener(v->openLocalDeviceDetails());
         LinearLayout accountActions=profileSection("账号与连接");
         profileAction(accountActions,Symbol.Kind.USER,"账号与设备","登录、关联和管理设备",this::openAccount);
         profileAction(accountActions,Symbol.Kind.SETTINGS,"连接日志","查看连接记录与通知设置",this::openConnectionAudit);
@@ -612,6 +606,25 @@ public final class Main extends Activity {
             "快捷键","轻点快捷键即可发送完整组合键。",
             "电脑键盘","先选 Ctrl、Shift 等修饰键，再点目标键。发送后自动取消选中。"));
         profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","查看版本和更新设置",()->detail("软件更新",updatePanel));
+    }
+
+    private void openLocalDeviceDetails() {
+        guidePanel.removeAllViews();
+        LinearLayout card=lightCard(guidePanel);
+        label(card,android.os.Build.MODEL,17,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+        label(card,"Android "+android.os.Build.VERSION.RELEASE+" · 仅发起连接",13,SUB);
+        label(card,"本机公钥",13,SUB).setPadding(0,dp(16),0,dp(6));
+        localIdentityValue=label(card,localKey,13,TEXT);
+        localIdentityValue.setTypeface(Typeface.MONOSPACE);
+        localIdentityValue.setTextIsSelectable(true);
+        localIdentityValue.setHint("正在获取本机身份…");
+        localIdentityValue.setHintTextColor(SUB);
+        profileAction(card,Symbol.Kind.CLIP,"复制公钥","",()->{
+            if(localKey.isEmpty()){toast("正在获取本机身份");return;}
+            copy(localKey);
+            toast("已复制本机公钥");
+        });
+        detail("本机 · 设备详情",guidePanel);
     }
 
     private LinearLayout profileSection(String title) {
@@ -689,7 +702,7 @@ public final class Main extends Activity {
         box.addView(cover,dp(121),-1);
         cover.addView(new Artwork(this,machine,index));
         TextView badge=new TextView(this);
-        boolean local=key.equals(identity.getText().toString());
+        boolean local=key.equals(localKey);
         boolean mobile=d.optBoolean("controllerOnly");
         badge.setText(local?"本机":online?"在线":"离线");
         badge.setTextSize(10);
@@ -755,11 +768,53 @@ public final class Main extends Activity {
             view.setPadding(dp(18),dp(8),dp(18),dp(16)+insets.getSystemWindowInsetBottom());
             return insets;
         });
-        View handle=new View(this);
-        handle.setBackground(shape(0xffd5dde6,4));
-        LinearLayout.LayoutParams handleLayout=new LinearLayout.LayoutParams(dp(36),dp(4));
-        handleLayout.gravity=Gravity.CENTER_HORIZONTAL;
-        shell.addView(handle,handleLayout);
+        FrameLayout grip=new FrameLayout(this);
+        View bar=new View(this);
+        bar.setBackground(shape(0xffd5dde6,4));
+        grip.addView(bar,new FrameLayout.LayoutParams(dp(36),dp(4),Gravity.TOP|Gravity.CENTER_HORIZONTAL));
+        grip.setContentDescription("关闭设备菜单，也可向下拖动");
+        grip.setOnClickListener(v->sheet.dismiss());
+        shell.addView(grip,-1,dp(32));
+        grip.setOnTouchListener(new View.OnTouchListener() {
+            private final int slop=ViewConfiguration.get(Main.this).getScaledTouchSlop();
+            private float startY;
+            private boolean dragging,tracking;
+
+            @Override public boolean onTouch(View view,MotionEvent event) {
+                float dy=event.getRawY()-startY;
+                switch(event.getActionMasked()){
+                    case MotionEvent.ACTION_DOWN:
+                        shell.animate().cancel();
+                        startY=event.getRawY()-shell.getTranslationY();
+                        dragging=shell.getTranslationY()>0;
+                        tracking=true;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        if(tracking && (dragging || dy>slop)){
+                            dragging=true;
+                            shell.setTranslationY(Math.max(0,dy));
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if(tracking && dragging && dy>=dp(64)){
+                            sheet.dismiss();
+                        }else if(tracking && !dragging && Math.abs(dy)<=slop){
+                            view.performClick();
+                        }else{
+                            shell.animate().translationY(0).setDuration(160).start();
+                        }
+                        tracking=false;
+                        return true;
+                    case MotionEvent.ACTION_POINTER_DOWN:
+                    case MotionEvent.ACTION_CANCEL:
+                        tracking=false;
+                        shell.animate().translationY(0).setDuration(160).start();
+                        return true;
+                    default:
+                        return true;
+                }
+            }
+        });
         ScrollView scrollArea=new ScrollView(this){
             @Override protected void onMeasure(int width,int height){
                 int limit=dp((int)(getResources().getConfiguration().screenHeightDp*0.80));
@@ -1045,7 +1100,7 @@ public final class Main extends Activity {
     private boolean available(String key) {
         for(int i=0;i<peers.length();i++){
             JSONObject d=peers.optJSONObject(i);
-            if(d!=null && !key.equals(identity.getText().toString()) && key.equals(d.optString("id")) && d.optBoolean("online") && !d.optBoolean("controllerOnly")) return true;
+            if(d!=null && !key.equals(localKey) && key.equals(d.optString("id")) && d.optBoolean("online") && !d.optBoolean("controllerOnly")) return true;
         }
         toast(accountReady?"设备已离线或不可用":"正在更新设备列表，请稍后重试");
         return false;
@@ -1099,12 +1154,12 @@ public final class Main extends Activity {
         java.util.Map<String,java.util.List<JSONObject>> groups=new java.util.LinkedHashMap<>();
         for(int i=0;i<peers.length();i++) {
             JSONObject d=peers.optJSONObject(i);
-            if(d==null || d.optString("id").equals(identity.getText().toString())) continue;
+            if(d==null || d.optString("id").equals(localKey)) continue;
             String machine=d.isNull("machine")?"":d.optString("machine");
             if(machine.isEmpty()) machine=d.optString("id");
             groups.computeIfAbsent(machine,k->new java.util.ArrayList<>()).add(d);
         }
-        String localId=identity.getText().toString();
+        String localId=localKey;
         if(!localId.isEmpty()) {
             java.util.Map<String,Object> info=new java.util.HashMap<>();
             info.put("id",localId);
@@ -1895,7 +1950,11 @@ public final class Main extends Activity {
             catch(ActivityNotFoundException e){toast("请安装浏览器");}
             return;
         }
-        if (s.startsWith("id ")) {identity.setText(s.substring(3));renderPeers();}
+        if (s.startsWith("id ")) {
+            localKey=s.substring(3);
+            if(localIdentityValue!=null) localIdentityValue.setText(localKey);
+            renderPeers();
+        }
         if (s.startsWith("error ")) fail(id, s.substring(6));
         if (s.equals("revoked")) fail(id, "本机权限已撤销，请联系管理员");
         if (s.startsWith("speed ") && work.active()) {
