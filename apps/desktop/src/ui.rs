@@ -359,7 +359,15 @@ struct View {
     hook_failed: bool,
     seq: u64,
 }
-const TOOLBAR_HEIGHT: f32 = 42.;
+const TOOLBAR_LINGER: f64 = 1.6;
+
+fn toolbar_deadline(until: f64, now: f64, keep_open: bool) -> f64 {
+    if keep_open { now + TOOLBAR_LINGER } else { until }
+}
+
+fn toolbar_visible(now: f64, until: f64, hidden: bool, grabbed: bool) -> bool {
+    !hidden && !grabbed && now < until
+}
 
 fn compact_toolbar(width: f32) -> bool {
     width < 500.
@@ -369,6 +377,7 @@ enum ToolbarIcon {
     Sound(bool),
     Clipboard,
     Fullscreen(bool),
+    More,
 }
 
 fn toolbar_icon(
@@ -402,6 +411,11 @@ fn toolbar_icon(
             line(pt(-2.5,2.),pt(2.5,2.));
             if active { draw.circle_filled(pt(8.,-6.), 2., stroke.color); }
         }
+        ToolbarIcon::More => {
+            for x in [-6., 0., 6.] {
+                draw.circle_filled(pt(x, 0.), 1.5, stroke.color);
+            }
+        }
         ToolbarIcon::Fullscreen(full) => {
             for x in [-1.,1.] {
                 for y in [-1.,1.] {
@@ -423,8 +437,22 @@ fn desktop_toolbar_compacts_before_crowding() {
 }
 
 #[test]
-fn desktop_toolbar_keeps_disconnect_visible_and_picture_position_stable() {
-    for width in [360., 516., 900.] {
+fn desktop_toolbar_auto_hides_unless_revealed_or_in_use() {
+    assert!(toolbar_visible(0., 2.5, false, false));
+    assert!(!toolbar_visible(2.5, 2.5, false, false));
+    let revealed = toolbar_deadline(2.5, 5., true);
+    assert!(toolbar_visible(5., revealed, false, false));
+    let hovered = toolbar_deadline(revealed, 6., true);
+    assert!(toolbar_visible(7., hovered, false, false));
+    let idle = toolbar_deadline(hovered, 7.7, false);
+    assert!(!toolbar_visible(7.7, idle, false, false));
+    assert!(!toolbar_visible(6., hovered, true, false));
+    assert!(!toolbar_visible(6., hovered, false, true));
+}
+
+#[test]
+fn desktop_toolbar_floats_without_moving_picture_or_wrapping_disconnect() {
+    for (width, full) in [(360., false), (516., false), (900., true)] {
         let ctx = egui::Context::default();
         #[cfg(windows)]
         let font = r"C:\Windows\Fonts\msyh.ttc";
@@ -440,26 +468,26 @@ fn desktop_toolbar_keeps_disconnect_visible_and_picture_position_stable() {
         }
         let mut view = View::default();
         let mut panel = Panel { owner_desktop: true, privacy_screen_active: true, ..Default::default() };
-        let mut video_top = [0.; 2];
-        for (i, shown) in [false, true].into_iter().enumerate() {
+        for pass in 0..3 {
             let _ = ctx.run(egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 300.))),
                 ..Default::default()
             }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let right = ui.max_rect().right();
-                    let top = ui.cursor().top();
-                    let stop = view.toolbar_strip(ui, &mut panel, "特别长的一台远程电脑名", true, shown);
-                    assert_eq!(stop.is_some(), shown);
-                    if let Some(rect) = stop {
-                        assert!(rect.right() <= right, "disconnect clipped at viewport width {width}: {rect:?}");
-                        assert!(rect.bottom() <= top + TOOLBAR_HEIGHT, "disconnect wrapped to another row: {rect:?}");
+                    let before = ui.cursor();
+                    if pass != 0 {
+                        let overlay = view.floating_toolbar(ui, &mut panel, "特别长的一台远程电脑名", full);
+                        let stop = overlay.inner;
+                        if pass == 2 {
+                            assert!(stop.right() <= width, "disconnect clipped at {width}: {stop:?}");
+                            assert!(stop.bottom() <= overlay.response.rect.top() + 55.,
+                                "disconnect wrapped at {width}: {stop:?}");
+                        }
                     }
-                    video_top[i] = ui.cursor().top();
+                    assert_eq!(ui.cursor(), before, "floating toolbar reserved picture space");
                 });
             });
         }
-        assert_eq!(video_top[0], video_top[1], "video moved at width {width}");
     }
 }
 
@@ -1328,8 +1356,8 @@ impl View {
         if toolbar_icon(ui, ToolbarIcon::Fullscreen(full), tip, full).clicked() {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
         }
-        ui.menu_button(egui::RichText::new("⋯").size(17.), |ui| self.desktop_menu(ui, p, compact))
-            .response.on_hover_text("更多");
+        let more = toolbar_icon(ui, ToolbarIcon::More, "更多", false);
+        egui::Popup::menu(&more).show(|ui| self.desktop_menu(ui, p, compact));
         let stop = ui.add(
             egui::Button::new(egui::RichText::new("    断开").color(Color32::WHITE))
                 .fill(Color32::from_rgb(186, 49, 57)),
@@ -1347,23 +1375,30 @@ impl View {
         }
         stop.rect
     }
-    fn toolbar_strip(
-        &mut self, ui: &mut egui::Ui, p: &mut Panel, name: &str, full: bool, shown: bool,
-    ) -> Option<egui::Rect> {
-        let width = ui.available_width();
-        let size = egui::vec2(width, TOOLBAR_HEIGHT);
-        ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
-            ui.set_min_size(size);
-            shown.then(|| {
+    fn floating_toolbar(
+        &mut self, ui: &egui::Ui, p: &mut Panel, name: &str, full: bool,
+    ) -> egui::InnerResponse<egui::Rect> {
+        let width = (ui.max_rect().width() - 32.).clamp(0., 560.);
+        egui::Area::new(ui.id().with("toolbar"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0., 8.))
+            .movable(false)
+            .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_rgb(247, 248, 250))
-                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .fill(if cfg!(windows) {
+                        Color32::from_rgb(247, 248, 250)
+                    } else {
+                        Color32::from_white_alpha(244)
+                    })
+                    .stroke(egui::Stroke::new(1_f32, Color32::from_gray(212)))
+                    .corner_radius(if cfg!(windows) { 6 } else { 16 })
+                    .inner_margin(8.)
                     .show(ui, |ui| {
-                        ui.set_width((width - 16.).max(0.));
+                        ui.set_width(width);
                         ui.horizontal(|ui| self.toolbar(ui, p, name, full)).inner
-                    }).inner
+                    })
+                    .inner
             })
-        }).inner
     }
     fn video(
         &mut self,
@@ -1452,19 +1487,19 @@ impl View {
         }
         let bounds = ui.max_rect();
         let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
-        let toolbar_rect = egui::Rect::from_min_max(
-            bounds.min, egui::pos2(bounds.right(), bounds.top() + TOOLBAR_HEIGHT),
+        let at_top = pointer.is_some_and(|p| p.y < bounds.top() + 12.);
+        self.toolbar_until = toolbar_deadline(
+            self.toolbar_until, now,
+            released || exited || hide || was_open || at_top || self.advanced_open,
         );
-        let over_button = pointer.is_some_and(|p| toolbar_rect.contains(p));
-        if released || exited || hide || was_open || over_button || self.advanced_open {
-            self.toolbar_until = now + 1.6;
-        }
-        // Reserve the same strip even while the full-screen toolbar is hidden;
-        // showing controls must not move the remote picture or its input mapping.
-        let shown = !self.game.grabbed && !self.hidden && (!full || now < self.toolbar_until);
-        self.toolbar_strip(ui, p, name, full, shown);
-        if full && now < self.toolbar_until && !over_button && !was_open {
-            ui.ctx().request_repaint_after(Duration::from_secs_f64(self.toolbar_until - now));
+        let mut over_button = false;
+        if toolbar_visible(now, self.toolbar_until, self.hidden, self.game.grabbed) {
+            let bar = self.floating_toolbar(ui, p, name, full);
+            over_button = pointer.is_some_and(|p| bar.response.rect.contains(p));
+            self.toolbar_until = toolbar_deadline(self.toolbar_until, now, over_button);
+            if !over_button && !was_open && !self.advanced_open {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(self.toolbar_until - now));
+            }
         }
         let advanced_was_open = self.advanced_open;
         if self.advanced_open {
