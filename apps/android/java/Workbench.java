@@ -18,12 +18,6 @@ import java.util.*;
 import java.util.concurrent.*;
 import org.json.*;
 
-/**
- * Outbound tool workbench for Android:
- * 1) Interactive multi-tab Terminal v2 (Canvas ANSI/CJK + IME + shortcut bar + Resize)
- * 2) Remote Files v2 (full-dir sort/paging, 12 vector icons, SAF multi-file/folder streaming queue, conflicts, verified resume)
- * 3) TCP Forward Port Mapping v2 (loopback-only presets, telemetry, categorized errors, Foreground Service keepalive)
- */
 final class Workbench {
     private final Main app;
     private final LinearLayout page;
@@ -42,7 +36,6 @@ final class Workbench {
     boolean retainedNotice;
     private int generation;
 
-    // ---------- Terminal v2 state ----------
     private static final class TermTabInfo {
         long id;
         String title;
@@ -61,7 +54,6 @@ final class Workbench {
     private String defaultTermShell = "";
     private boolean termDisconnected = false;
 
-    // ---------- Files v2 state ----------
     private String filePlatform = "unix";
     private String fileHome = "/";
     private final List<String> fileRoots = new ArrayList<>();
@@ -92,7 +84,6 @@ final class Workbench {
     private JSONObject singleDownloadToSave = null;
     private Uri savedDownloadTreeUri = null;
 
-    // ---------- Port Mapping v2 state ----------
     private boolean portReady = false;
     private boolean portDisconnected = false;
     private TextView portPolicyView;
@@ -104,7 +95,8 @@ final class Workbench {
         app = a;
         toolPrefs = a.getSharedPreferences("gdesk_tools", Context.MODE_PRIVATE);
         page = a.column();
-        page.setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(6));
+        page.setPadding(a.dp(16), a.dp(8), a.dp(16), a.dp(12));
+        page.setBackgroundColor(Main.PAPER);
         page.setVisibility(View.GONE);
         root.addView(page);
     }
@@ -132,7 +124,6 @@ final class Workbench {
         retainedNotice = false;
         kind = peerId = null;
 
-        // Clear terminal state
         termTabs.clear();
         termShells.clear();
         activeTermTab = 0;
@@ -141,7 +132,6 @@ final class Workbench {
         termTabStrip = null;
         ctrlToggleBtn = null;
 
-        // Clear files state
         fileEntries.clear();
         fileSelected.clear();
         fileTransfers.clear();
@@ -156,7 +146,6 @@ final class Workbench {
         fileAdapter = null;
         fileQueueBox = null;
 
-        // Clear port mapping state
         portReady = false;
         portDisconnected = false;
         portPresets.clear();
@@ -204,21 +193,52 @@ final class Workbench {
         page.setKeepScreenOn(true);
 
         LinearLayout top = app.row(page);
-        app.button(top, "断开", app::restart);
         String title = tool.equals("Files") ? "文件管理"
                 : tool.equals("Terminal") ? "交互终端"
                 : tool.equals("Tcp") ? "端口映射"
                 : "上传测速";
-        app.grow(app.label(top, "  " + title + " · " + name, 17, Color.WHITE));
-        status = app.label(page, "正在建立连接…", 13, Main.MUTED);
+        TextView heading = app.label(top, title, 22, Main.TEXT);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        app.grow(heading);
+        toolButton(top, "断开", app::restart).setContentDescription("断开与 " + name + " 的连接");
+        TextView peerName = app.label(page, name, 14, Main.TEXT);
+        peerName.setSingleLine();
+        peerName.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        status = app.label(page, "正在建立连接…", 13, Main.SUB);
 
         if (tool.equals("Terminal")) buildTerminalUi();
         else if (tool.equals("Files")) buildFilesUi();
         else if (tool.equals("Tcp")) buildPortForwardUi();
         else {
             page.addView(new ProgressBar(app));
-            app.label(page, "上传测试  ·  4 MiB", 16, Main.MUTED);
+            app.label(page, "上传测试 · 4 MiB", 16, Main.SUB);
         }
+    }
+
+    private static final int ACTION_BG = 0xffeaf3ff;
+    private static final int ACTION_TEXT = 0xff105cbb;
+    private static final int DANGER = 0xffb42318;
+
+    private Button toolButton(LinearLayout parent, String text, Runnable action) {
+        Button b = app.button(parent, text, action);
+        app.style(b, ACTION_BG, 13);
+        b.setTextColor(ACTION_TEXT);
+        b.setTextSize(14);
+        b.setPadding(app.dp(10), 0, app.dp(10), 0);
+        return b;
+    }
+
+    private Button primaryButton(LinearLayout parent, String text, Runnable action) {
+        Button b = toolButton(parent, text, action);
+        app.style(b, Main.BLUE, 13);
+        b.setTextColor(Color.WHITE);
+        return b;
+    }
+
+    private void styleCtrl(boolean selected) {
+        app.style(ctrlToggleBtn, selected ? Main.BLUE : ACTION_BG, 13);
+        ctrlToggleBtn.setTextColor(selected ? Color.WHITE : ACTION_TEXT);
+        ctrlToggleBtn.setSelected(selected);
     }
 
     private LinearLayout hstrip(ViewGroup parent) {
@@ -243,10 +263,6 @@ final class Workbench {
         return new String(out);
     }
 
-    // =========================================================================
-    // 1. INTERACTIVE MULTI-TAB TERMINAL v2
-    // =========================================================================
-
     private void buildTerminalUi() {
         termTabStrip = hstrip(page);
         refreshTermTabStrip();
@@ -257,7 +273,7 @@ final class Workbench {
                 if (termDisconnected || activeTermTab == 0 || bytes == null || bytes.length == 0) return;
                 sendTermInput(bytes);
                 if (ctrlToggleBtn != null && !termView.isCtrlLatched()) {
-                    ctrlToggleBtn.setBackground(app.shape(0xFF28313D, 8));
+                    styleCtrl(false);
                 }
             }
 
@@ -302,26 +318,25 @@ final class Workbench {
         });
         page.addView(termView, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        // Mobile shortcut key bar above soft keyboard
         LinearLayout keys = hstrip(page);
-        ctrlToggleBtn = app.button(keys, "Ctrl", () -> {
+        ctrlToggleBtn = toolButton(keys, "Ctrl", () -> {
             if (termView == null) return;
             boolean next = !termView.isCtrlLatched();
             termView.setCtrlLatched(next);
-            ctrlToggleBtn.setBackground(app.shape(next ? 0xFF0E64C9 : 0xFF28313D, 8));
+            styleCtrl(next);
         });
-        app.button(keys, "Ctrl+C", () -> sendTermInput(new byte[]{0x03}));
-        app.button(keys, "Esc", () -> sendTermInput(new byte[]{0x1B}));
-        app.button(keys, "Tab", () -> sendTermInput(new byte[]{'\t'}));
-        app.button(keys, "↑", () -> sendArrow('A'));
-        app.button(keys, "↓", () -> sendArrow('B'));
-        app.button(keys, "←", () -> sendArrow('D'));
-        app.button(keys, "→", () -> sendArrow('C'));
-        app.button(keys, "Home", () -> sendTermInput("\033[H".getBytes(StandardCharsets.US_ASCII)));
-        app.button(keys, "End", () -> sendTermInput("\033[F".getBytes(StandardCharsets.US_ASCII)));
-        app.button(keys, "粘贴", this::pasteClipboardToTerminal);
-        app.button(keys, "A-", () -> { if (termView != null) termView.adjustFontSp(-1f); });
-        app.button(keys, "A+", () -> { if (termView != null) termView.adjustFontSp(1f); });
+        toolButton(keys, "Ctrl+C", () -> sendTermInput(new byte[]{0x03}));
+        toolButton(keys, "Esc", () -> sendTermInput(new byte[]{0x1B}));
+        toolButton(keys, "Tab", () -> sendTermInput(new byte[]{'\t'}));
+        toolButton(keys, "↑", () -> sendArrow('A'));
+        toolButton(keys, "↓", () -> sendArrow('B'));
+        toolButton(keys, "←", () -> sendArrow('D'));
+        toolButton(keys, "→", () -> sendArrow('C'));
+        toolButton(keys, "Home", () -> sendTermInput("\033[H".getBytes(StandardCharsets.US_ASCII)));
+        toolButton(keys, "End", () -> sendTermInput("\033[F".getBytes(StandardCharsets.US_ASCII)));
+        toolButton(keys, "粘贴", this::pasteClipboardToTerminal);
+        toolButton(keys, "A-", () -> { if (termView != null) termView.adjustFontSp(-1f); });
+        toolButton(keys, "A+", () -> { if (termView != null) termView.adjustFontSp(1f); });
     }
 
     private void sendArrow(char code) {
@@ -382,28 +397,38 @@ final class Workbench {
             LinearLayout chip = new LinearLayout(app);
             chip.setOrientation(LinearLayout.HORIZONTAL);
             chip.setGravity(Gravity.CENTER_VERTICAL);
-            chip.setBackground(app.shape(sel ? 0xFF19529B : 0xFF252D38, 8));
-            chip.setPadding(app.dp(8), app.dp(4), app.dp(4), app.dp(4));
+            chip.setBackground(app.shape(sel ? ACTION_BG : Color.WHITE, 13));
+            chip.setPadding(app.dp(10), 0, app.dp(4), 0);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
             lp.rightMargin = app.dp(6);
             termTabStrip.addView(chip, lp);
 
             TextView tv = new TextView(app);
             tv.setText(dot + (i + 1) + ": " + t.title);
-            tv.setTextColor(Color.WHITE);
-            tv.setTextSize(13);
+            tv.setTextColor(sel ? ACTION_TEXT : Main.TEXT);
+            tv.setTextSize(14);
+            tv.setSelected(sel);
+            tv.setGravity(Gravity.CENTER_VERTICAL);
+            tv.setMinHeight(app.dp(48));
+            tv.setSingleLine();
+            tv.setMaxWidth(app.dp(176));
+            tv.setEllipsize(android.text.TextUtils.TruncateAt.END);
             tv.setOnClickListener(v -> switchTermTab(t.id));
             chip.addView(tv);
 
             TextView closeBtn = new TextView(app);
-            closeBtn.setText("  × ");
-            closeBtn.setTextColor(0xFFCCCCCC);
+            closeBtn.setText("×");
+            closeBtn.setContentDescription("关闭终端标签：" + t.title);
+            closeBtn.setGravity(Gravity.CENTER);
+            closeBtn.setMinWidth(app.dp(48));
+            closeBtn.setMinHeight(app.dp(48));
+            closeBtn.setTextColor(Main.SUB);
             closeBtn.setTextSize(15);
             closeBtn.setOnClickListener(v -> closeTermTab(t.id));
             chip.addView(closeBtn);
         }
         if (!termDisconnected) {
-            app.button(termTabStrip, "+ 新建", this::promptNewTermTab);
+            toolButton(termTabStrip, "+ 新建", this::promptNewTermTab);
         }
     }
 
@@ -483,10 +508,6 @@ final class Workbench {
         }
     }
 
-    // =========================================================================
-    // 2. REMOTE FILES v2 (Full-dir sort/paging, 12 vector icons, SAF multi-file & folder, queue)
-    // =========================================================================
-
     private void buildFilesUi() {
         fileSortCol = toolPrefs.getString("file_sort_col", "Name");
         fileSortAsc = toolPrefs.getBoolean("file_sort_asc", true);
@@ -494,29 +515,28 @@ final class Workbench {
         fileShowCreated = toolPrefs.getBoolean("file_show_created", false);
 
         LinearLayout nav = hstrip(page);
-        app.button(nav, "←", this::fileGoBack);
-        app.button(nav, "→", this::fileGoForward);
-        app.button(nav, "↑", this::up);
-        app.button(nav, "⟳", () -> requestFilePage(fileDir, 0, false));
-        app.button(nav, "位置", this::showFileRootsDialog);
-        app.button(nav, "前往", this::promptGoToDir);
-        app.button(nav, "排序", this::showSortDialog);
-        app.button(nav, "字段", this::showFieldToggleDialog);
+        toolButton(nav, "←", this::fileGoBack).setContentDescription("返回上一个目录");
+        toolButton(nav, "→", this::fileGoForward).setContentDescription("前往下一个目录");
+        toolButton(nav, "↑", this::up).setContentDescription("返回上级目录");
+        toolButton(nav, "⟳", () -> requestFilePage(fileDir, 0, false)).setContentDescription("刷新目录");
+        toolButton(nav, "更多", () -> showFileMenu(
+                new String[]{"常用位置", "前往目录", "排序", "显示字段"},
+                new Runnable[]{this::showFileRootsDialog, this::promptGoToDir,
+                        this::showSortDialog, this::showFieldToggleDialog}));
 
         LinearLayout ops = hstrip(page);
-        app.primary(app.button(ops, "上传文件", () -> {
+        primaryButton(ops, "上传文件", () -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
             i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startPicker(i, REQ_UPLOAD_FILES);
-        }));
-        app.button(ops, "上传目录", () -> {
-            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
-            startPicker(i, REQ_UPLOAD_TREE);
         });
-        app.button(ops, "新建文件夹", this::promptMkdir);
-        app.button(ops, "多选", () -> {
+        toolButton(ops, "更多操作", () -> showFileMenu(
+                new String[]{"上传文件夹", "新建文件夹"},
+                new Runnable[]{() -> startPicker(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_UPLOAD_TREE),
+                        this::promptMkdir}));
+        toolButton(ops, "多选", () -> {
             fileMultiSelect = !fileMultiSelect;
             if (!fileMultiSelect) fileSelected.clear();
             updateFileMultiBar();
@@ -526,11 +546,18 @@ final class Workbench {
         fileMultiBar = hstrip(page);
         fileMultiBar.setVisibility(View.GONE);
 
-        filePathView = app.label(page, "等待远端目录…", 13, Color.WHITE);
+        LinearLayout pathCard = app.lightCard(page);
+        pathCard.setPadding(app.dp(12), app.dp(2), app.dp(12), app.dp(2));
+        filePathView = app.label(pathCard, "正在读取远端目录…", 13, Main.TEXT);
         filePathView.setTextIsSelectable(true);
+        filePathView.setMaxLines(2);
+        filePathView.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
         fileListView = new ListView(app);
-        fileListView.setDividerHeight(1);
+        fileListView.setBackground(app.shape(Color.WHITE, 16));
+        fileListView.setClipToOutline(true);
+        fileListView.setDivider(new android.graphics.drawable.ColorDrawable(Main.PAPER));
+        fileListView.setDividerHeight(app.dp(1));
         fileAdapter = new FileAdapter();
         fileListView.setAdapter(fileAdapter);
         fileListView.setOnItemClickListener((p, v, pos, id) -> onFileRowClick(pos));
@@ -540,20 +567,26 @@ final class Workbench {
         });
         page.addView(fileListView, new LinearLayout.LayoutParams(-1, 0, 1));
 
-        fileLoadMoreBtn = app.button(page, "加载更多", () -> requestFilePage(fileDir, fileEntries.size(), true));
+        fileLoadMoreBtn = toolButton(page, "加载更多", () -> requestFilePage(fileDir, fileEntries.size(), true));
         fileLoadMoreBtn.setVisibility(View.GONE);
 
-        // Compact transfer queue section at bottom
         LinearLayout qHdrRow = app.row(page);
-        fileQueueHeader = app.label(qHdrRow, "传输队列 (0)", 13, Color.WHITE);
+        fileQueueHeader = app.label(qHdrRow, "传输队列 · 暂无任务", 14, Main.TEXT);
+        fileQueueHeader.setTypeface(Typeface.DEFAULT_BOLD);
         app.grow(fileQueueHeader);
-        app.button(qHdrRow, "清除已完成", () -> sendFileCmd(new JSONObject(), "clear_finished"));
+        toolButton(qHdrRow, "清除已完成", () -> sendFileCmd(new JSONObject(), "clear_finished"));
 
         ScrollView qScroll = new ScrollView(app);
         fileQueueBox = app.column();
         qScroll.addView(fileQueueBox);
-        qScroll.setBackground(app.shape(0xFF151B22, 8));
+        qScroll.setBackground(app.shape(Color.WHITE, 16));
+        qScroll.setClipToOutline(true);
         page.addView(qScroll, new LinearLayout.LayoutParams(-1, app.dp(116)));
+        qScroll.setVisibility(View.GONE);
+    }
+
+    private void showFileMenu(String[] labels, Runnable[] actions) {
+        app.dialog = new AlertDialog.Builder(app).setItems(labels, (d, i) -> actions[i].run()).show();
     }
 
     private void sendFileCmd(JSONObject obj, String op) {
@@ -737,21 +770,21 @@ final class Workbench {
         }
         fileMultiBar.setVisibility(View.VISIBLE);
         int n = fileSelected.size();
-        app.label(fileMultiBar, "已选 " + n + " 项  ", 13, Color.WHITE);
-        app.button(fileMultiBar, "全选", () -> {
+        app.label(fileMultiBar, "已选 " + n + " 项", 13, Main.TEXT);
+        toolButton(fileMultiBar, "全选", () -> {
             for (JSONObject e : fileEntries) fileSelected.add(e.optString("name"));
             updateFileMultiBar();
             if (fileAdapter != null) fileAdapter.notifyDataSetChanged();
         });
-        app.button(fileMultiBar, "下载选中", () -> {
+        toolButton(fileMultiBar, "下载选中", () -> {
             if (fileSelected.isEmpty()) return;
             enqueueSelectedDownloads();
         });
-        app.button(fileMultiBar, "删除选中", () -> {
+        toolButton(fileMultiBar, "删除选中", () -> {
             if (fileSelected.isEmpty()) return;
             confirmDeleteFiles(new ArrayList<>(fileSelected));
         });
-        app.button(fileMultiBar, "复制路径", () -> {
+        toolButton(fileMultiBar, "复制路径", () -> {
             StringBuilder sb = new StringBuilder();
             for (String name : fileSelected) {
                 if (sb.length() > 0) sb.append('\n');
@@ -903,14 +936,16 @@ final class Workbench {
     private void renderFileQueue() {
         if (fileQueueBox == null || fileQueueHeader == null) return;
         fileQueueBox.removeAllViews();
+        ((View) fileQueueBox.getParent()).setVisibility(fileTransfers.isEmpty() ? View.GONE : View.VISIBLE);
         int running = 0, failed = 0, done = 0;
         for (JSONObject j : fileTransfers) {
             String st = j.optString("status");
-            if ("running".equals(st) || "conflict".equals(st)) running++;
-            else if ("failed".equals(st) || "cancelled".equals(st)) failed++;
+            if ("queued".equals(st) || "running".equals(st) || "conflict".equals(st)) running++;
+            else if ("failed".equals(st)) failed++;
             else if ("completed".equals(st) || "skipped".equals(st)) done++;
         }
-        fileQueueHeader.setText("传输队列 · 进行中 " + running + " · 完成 " + done + " · 失败 " + failed);
+        fileQueueHeader.setText(fileTransfers.isEmpty() ? "传输队列 · 暂无任务"
+                : "传输队列 · 进行中 " + running + " · 完成 " + done + " · 失败 " + failed);
 
         JSONObject conflictJob = null;
         for (int i = fileTransfers.size() - 1; i >= 0; i--) {
@@ -944,14 +979,14 @@ final class Workbench {
             }
             if (!note.isEmpty()) info.append(" (").append(note).append(")");
 
-            TextView tv = app.label(row, info.toString(), 12, "failed".equals(st) ? 0xFFFF7B72 : Color.WHITE);
+            TextView tv = app.label(row, info.toString(), 12, "failed".equals(st) ? DANGER : Main.TEXT);
             app.grow(tv);
             if ("queued".equals(st) || "running".equals(st) || "conflict".equals(st)) {
-                app.button(row, "取消", () -> {
+                toolButton(row, "取消", () -> {
                     try { sendFileCmd(new JSONObject().put("job_id", jobId), "cancel"); } catch (JSONException ignored) {}
                 });
             } else if ("failed".equals(st) || "cancelled".equals(st)) {
-                app.button(row, "重试", () -> {
+                toolButton(row, "重试", () -> {
                     try { sendFileCmd(new JSONObject().put("job_id", jobId), "retry"); } catch (JSONException ignored) {}
                 });
             }
@@ -1037,21 +1072,22 @@ final class Workbench {
             boolean isDir = e.optBoolean("is_dir");
             boolean isLink = e.optBoolean("is_symlink");
             boolean sel = fileSelected.contains(name);
-            row.setBackgroundColor(sel ? 0xFF1F3B5E : (pos % 2 == 1 ? 0xFF171D24 : 0xFF11161C));
+            row.setBackgroundColor(sel ? ACTION_BG : Color.WHITE);
 
             FileIcon.Category cat = FileIcon.classify(isDir, name);
             ImageView icon = new ImageView(app);
             icon.setImageDrawable(new FileIcon(cat, isLink, app.dp(24)));
             LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(app.dp(26), app.dp(26));
-            ilp.rightMargin = app.dp(10);
+            ilp.setMarginEnd(app.dp(10));
             row.addView(icon, ilp);
 
             LinearLayout col = app.column();
             TextView title = new TextView(app);
             title.setText(name);
-            title.setTextColor(Color.WHITE);
+            title.setTextColor(Main.TEXT);
             title.setTextSize(14.5f);
             title.setSingleLine();
+            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
             col.addView(title);
 
             String sizeStr = e.isNull("size") ? "—" : formatBytes(e.optLong("size"));
@@ -1068,9 +1104,10 @@ final class Workbench {
             }
             TextView meta = new TextView(app);
             meta.setText(sub.toString());
-            meta.setTextColor(0xFF9AA8B8);
+            meta.setTextColor(Main.SUB);
             meta.setTextSize(11.5f);
-            meta.setSingleLine();
+            meta.setMaxLines(2);
+            meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
             col.addView(meta);
             row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
             return row;
@@ -1341,22 +1378,19 @@ final class Workbench {
                 && name.indexOf('/') < 0 && name.indexOf('\\') < 0 && name.indexOf(0) < 0;
     }
 
-    // =========================================================================
-    // 3. TCP FORWARD PORT MAPPING v2 + FOREGROUND SERVICE
-    // =========================================================================
-
     private void buildPortForwardUi() {
         loadPortPresets();
         TunnelService.onStopRequested = () -> app.runOnUiThread(() -> {
             if ("Tcp".equals(kind)) app.restart();
         });
 
-        app.label(page, "主控端本地监听 (127.0.0.1) → 被控端可访问目标", 14, Color.WHITE);
-        portPolicyView = app.label(page, "仅监听本机回环地址，不支持公网监听、反向映射、UDP 或 SOCKS。断线立即关闭监听，不静默恢复。", 12, Main.MUTED);
+        LinearLayout description = app.lightCard(page);
+        app.label(description, "本机端口 → 远端可访问的服务", 15, Main.TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+        portPolicyView = app.label(description, "仅限本机访问，断开连接后自动停止。", 13, Main.SUB);
 
-        LinearLayout bar = app.row(page);
-        app.primary(app.button(bar, "+ 新建预设", () -> showPortPresetDialog(null)));
-        app.button(bar, "停止全部", this::stopAllPortRules);
+        LinearLayout bar = hstrip(page);
+        primaryButton(bar, "新建预设", () -> showPortPresetDialog(null));
+        toolButton(bar, "停止全部", this::stopAllPortRules);
 
         ScrollView scroll = new ScrollView(app);
         portListBox = app.column();
@@ -1539,7 +1573,7 @@ final class Workbench {
         if (portListBox == null) return;
         portListBox.removeAllViews();
         if (portPresets.isEmpty()) {
-            app.label(portListBox, "暂无预设。点击「+ 新建预设」配置本地端口与被控端目标。", 13, Main.MUTED);
+            app.label(portListBox, "暂无预设。点击「+ 新建预设」配置本地端口与被控端目标。", 13, Main.SUB);
             return;
         }
         for (final JSONObject preset : portPresets) {
@@ -1550,12 +1584,7 @@ final class Workbench {
             boolean auth = "authorizing".equals(stateStr);
             int effPort = st == null ? 0 : st.optInt("effective_port", 0);
 
-            LinearLayout card = app.column();
-            card.setBackground(app.shape(running ? 0xFF142B22 : 0xFF1B222C, 10));
-            card.setPadding(app.dp(12), app.dp(10), app.dp(12), app.dp(10));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
-            lp.bottomMargin = app.dp(8);
-            portListBox.addView(card, lp);
+            LinearLayout card = app.lightCard(portListBox);
 
             LinearLayout hdr = app.row(card);
             String badge = running ? "● 运行中"
@@ -1563,15 +1592,18 @@ final class Workbench {
                     : "error".equals(stateStr) ? "● " + portErrorLabel(st.optString("error_kind"))
                     : "disconnected".equals(stateStr) ? "○ 已断线释放"
                     : "○ 已停止";
-            int badgeColor = running ? 0xFF56D364 : ("error".equals(stateStr) ? 0xFFFF7B72 : 0xFF9AA8B8);
-            app.grow(app.label(hdr, preset.optString("name"), 15, Color.WHITE));
-            app.label(hdr, badge, 13, badgeColor);
+            int badgeColor = running ? 0xff067647 : ("error".equals(stateStr) ? DANGER : Main.SUB);
+            TextView name = app.label(hdr, preset.optString("name"), 15, Main.TEXT);
+            name.setTypeface(Typeface.DEFAULT_BOLD);
+            app.grow(name);
+            TextView badgeView = app.label(hdr, badge, 13, badgeColor);
+            badgeView.setMaxWidth(app.dp(136));
 
             String localDisp = running && effPort > 0
                     ? "127.0.0.1:" + effPort
                     : (preset.optInt("local_port", 0) == 0 ? "127.0.0.1:自动" : "127.0.0.1:" + preset.optInt("local_port"));
             String targetDisp = preset.optString("remote_host") + ":" + preset.optInt("remote_port");
-            app.label(card, localDisp + "  →  " + targetDisp, 14, 0xFF88C0FF);
+            app.label(card, localDisp + "  →  " + targetDisp, 14, ACTION_TEXT);
 
             if (st != null) {
                 long act = st.optLong("active_conns", 0);
@@ -1580,23 +1612,23 @@ final class Workbench {
                 long rx = st.optLong("bytes_rx", 0);
                 app.label(card, "生效端口:" + (effPort > 0 ? effPort : "—")
                         + " · 连接 " + act + "/" + tot
-                        + " · ↑" + formatBytes(tx) + " ↓" + formatBytes(rx), 12, Main.MUTED);
+                        + " · ↑" + formatBytes(tx) + " ↓" + formatBytes(rx), 12, Main.SUB);
 
                 if ("error".equals(stateStr) && !st.isNull("error_msg")) {
-                    app.label(card, "[" + portErrorLabel(st.optString("error_kind")) + "] " + st.optString("error_msg"), 12, 0xFFFF7B72);
+                    app.label(card, "[" + portErrorLabel(st.optString("error_kind")) + "] " + st.optString("error_msg"), 12, DANGER);
                 }
                 if (!st.isNull("conn_error_msg")) {
-                    app.label(card, "最近连接错误 [" + portErrorLabel(st.optString("conn_error_kind")) + "]：" + st.optString("conn_error_msg"), 12, 0xFFFF7B72);
+                    app.label(card, "最近连接错误 [" + portErrorLabel(st.optString("conn_error_kind")) + "]：" + st.optString("conn_error_msg"), 12, DANGER);
                 }
             }
 
             LinearLayout btns = hstrip(card);
             if (running || auth) {
-                app.button(btns, "停止", () -> stopPortRule(id));
+                toolButton(btns, "停止", () -> stopPortRule(id));
                 if (running && effPort > 0) {
                     final String addr = "127.0.0.1:" + effPort;
-                    app.button(btns, "复制地址", () -> copyTextToClipboard(addr, "已复制 " + addr));
-                    app.button(btns, "浏览器打开", () -> {
+                    toolButton(btns, "复制地址", () -> copyTextToClipboard(addr, "已复制 " + addr));
+                    toolButton(btns, "浏览器打开", () -> {
                         try {
                             app.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + addr)));
                         } catch (Exception e) {
@@ -1605,9 +1637,9 @@ final class Workbench {
                     });
                 }
             } else {
-                app.primary(app.button(btns, "启动", () -> startPortRule(preset)));
-                app.button(btns, "编辑", () -> showPortPresetDialog(preset));
-                app.button(btns, "删除", () -> {
+                primaryButton(btns, "启动", () -> startPortRule(preset));
+                toolButton(btns, "编辑", () -> showPortPresetDialog(preset));
+                toolButton(btns, "删除", () -> {
                     portPresets.remove(preset);
                     portStates.remove(id);
                     savePortPresets();
@@ -1617,16 +1649,11 @@ final class Workbench {
         }
     }
 
-    // =========================================================================
-    // EVENT DISPATCH FROM RUST
-    // =========================================================================
-
     boolean update(String s) throws JSONException {
         if (s.startsWith("path ")) {
             status.setText(s.substring(5) + ("Benchmark".equals(kind) ? " · 正在测速" : " · 已连接，等待电脑响应"));
             return true;
         }
-        // --- Terminal v2 events ---
         if (s.startsWith("termReady ") && "Terminal".equals(kind)) {
             JSONObject w = new JSONObject(s.substring(10));
             defaultTermShell = w.optString("default_shell", "");
@@ -1643,7 +1670,7 @@ final class Workbench {
             termDisconnected = true;
             retainedNotice = true;
             if (termView != null) termView.setInteractive(false);
-            status.setTextColor(0xFFFF7B72);
+            status.setTextColor(DANGER);
             status.setText(s.substring(17));
             return true;
         }
@@ -1651,7 +1678,7 @@ final class Workbench {
             termDisconnected = true;
             retainedNotice = true;
             if (termView != null) termView.setInteractive(false);
-            status.setTextColor(0xFFFFB86C);
+            status.setTextColor(DANGER);
             status.setText(s.substring(17));
             refreshTermTabStrip();
             return true;
@@ -1693,7 +1720,6 @@ final class Workbench {
             return true;
         }
 
-        // --- Files v2 events ---
         if (s.startsWith("fileReady ") && "Files".equals(kind)) {
             JSONObject info = new JSONObject(s.substring(10));
             filePlatform = info.optString("platform", "unix");
@@ -1708,13 +1734,13 @@ final class Workbench {
         }
         if (s.startsWith("fileIncompatible ") && "Files".equals(kind)) {
             retainedNotice = true;
-            status.setTextColor(0xFFFF7B72);
+            status.setTextColor(DANGER);
             status.setText(s.substring(17));
             return true;
         }
         if (s.startsWith("fileDisconnected ") && "Files".equals(kind)) {
             retainedNotice = true;
-            status.setTextColor(0xFFFFB86C);
+            status.setTextColor(DANGER);
             status.setText(s.substring(17));
             return true;
         }
@@ -1760,13 +1786,12 @@ final class Workbench {
             return true;
         }
 
-        // --- Port Mapping v2 events ---
         if (s.startsWith("portReady ") && "Tcp".equals(kind)) {
             JSONObject w = new JSONObject(s.substring(10));
             portReady = true;
             status.setText("已连接 · " + w.optString("platform", ""));
             if (portPolicyView != null && w.has("policy_summary")) {
-                portPolicyView.setText(w.optString("policy_summary") + " · 切后台由前台服务保活，断线立即释放本地端口。");
+                portPolicyView.setText(w.optString("policy_summary"));
             }
             renderPortRules();
             return true;
@@ -1774,7 +1799,7 @@ final class Workbench {
         if (s.startsWith("portIncompatible ") && "Tcp".equals(kind)) {
             portDisconnected = true;
             retainedNotice = true;
-            status.setTextColor(0xFFFF7B72);
+            status.setTextColor(DANGER);
             status.setText(s.substring(17));
             return true;
         }
@@ -1782,7 +1807,7 @@ final class Workbench {
             portDisconnected = true;
             retainedNotice = true;
             TunnelService.stop(app);
-            status.setTextColor(0xFFFFB86C);
+            status.setTextColor(DANGER);
             status.setText(s.substring(17));
             renderPortRules();
             return true;

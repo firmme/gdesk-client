@@ -7,8 +7,7 @@ const GREEN: Color32 = Color32::from_rgb(13, 126, 87);
 const INK: Color32 = Color32::from_rgb(29, 43, 62);
 const RADIUS: u8 = if cfg!(windows) { 5 } else { 11 };
 
-// Exact endpoints always win. Only desktop windows can reuse the sibling
-// foreground/service endpoint from the same known machine group.
+// Only desktop sessions may reuse a verified sibling endpoint.
 fn same_connect_target(model: &Model, requested: &str, existing: &str, kind: Kind) -> bool {
     if requested == existing {
         return true;
@@ -378,6 +377,160 @@ fn action(ui: &mut egui::Ui, symbol: Icon, title: &str, enabled: bool, primary: 
         },
     );
     response.clicked()
+}
+
+fn segmented_choice<T: PartialEq>(
+    ui: &mut egui::Ui,
+    title: &str,
+    current: &T,
+    choices: &[(T, String)],
+) -> egui::InnerResponse<Option<usize>> {
+    const INSET: f32 = 4.;
+    const GAP: f32 = 3.;
+    let (track, accent, hover, ink) = if ui.visuals().dark_mode {
+        (
+            Color32::from_rgb(32, 43, 57),
+            Color32::from_rgb(41, 75, 119),
+            Color32::from_rgb(47, 60, 77),
+            Color32::from_rgb(230, 240, 252),
+        )
+    } else {
+        (
+            Color32::from_rgb(241, 245, 250),
+            Color32::from_rgb(217, 234, 255),
+            Color32::from_rgb(230, 237, 246),
+            INK,
+        )
+    };
+    ui.label(RichText::new(title).strong());
+    Frame::new()
+        .fill(track)
+        .corner_radius(RADIUS)
+        .inner_margin(INSET)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(GAP, GAP);
+            ui.spacing_mut().button_padding = vec2(9., 5.);
+            {
+                let visuals = ui.visuals_mut();
+                visuals.selection.bg_fill = accent;
+                visuals.selection.stroke = Stroke::new(1_f32, ink);
+                visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                visuals.widgets.inactive.bg_stroke = Stroke::NONE;
+                visuals.widgets.hovered.weak_bg_fill = hover;
+                visuals.widgets.hovered.expansion = 0.;
+                visuals.widgets.active.expansion = 0.;
+            }
+
+            let width = ui.available_width().max(0.);
+            let cell = ((width - GAP * choices.len().saturating_sub(1) as f32)
+                / choices.len().max(1) as f32)
+                .floor();
+            let font = egui::TextStyle::Button.resolve(ui.style());
+            let fits = choices.iter().all(|(_, label)| {
+                let text_width = ui
+                    .painter()
+                    .layout_no_wrap(label.clone(), font.clone(), ink)
+                    .size()
+                    .x;
+                text_width + 2. * ui.spacing().button_padding.x <= cell
+            });
+            let mut selected = None;
+            let mut draw = |ui: &mut egui::Ui, width: f32| {
+                for (index, (value, label)) in choices.iter().enumerate() {
+                    let is_selected = current == value;
+                    let response = ui.add_sized(
+                        vec2(width, 32.),
+                        egui::Button::new(label.as_str())
+                            .wrap()
+                            .selected(is_selected)
+                            .corner_radius(RADIUS.saturating_sub(2)),
+                    );
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::RadioButton,
+                            ui.is_enabled(),
+                            is_selected,
+                            label,
+                        )
+                    });
+                    if response.clicked() && !is_selected {
+                        selected = Some(index);
+                    }
+                }
+            };
+            if fits {
+                ui.horizontal(|ui| draw(ui, cell));
+            } else {
+                ui.vertical(|ui| draw(ui, width));
+            }
+            selected
+        })
+}
+
+#[test]
+fn segmented_choice_wraps_and_selects_without_reclicking_active_option() {
+    fn render(
+        ctx: &egui::Context,
+        width: f32,
+        current: u8,
+        events: Vec<egui::Event>,
+    ) -> (Option<usize>, egui::Rect) {
+        let mut result = None;
+        let mut bounds = egui::Rect::NOTHING;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 200.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let selection = segmented_choice(
+                        ui,
+                        "Route",
+                        &current,
+                        &[
+                            (0, "Automatic selection".into()),
+                            (1, "Direct only".into()),
+                            (2, "Relay only".into()),
+                        ],
+                    );
+                    result = selection.inner;
+                    bounds = selection.response.rect;
+                });
+            },
+        );
+        (result, bounds)
+    }
+
+    let narrow = egui::Context::default();
+    let (_, stacked) = render(&narrow, 120., 0, vec![]);
+    let wide = egui::Context::default();
+    let (_, horizontal) = render(&wide, 560., 0, vec![]);
+    assert!(
+        stacked.height() > horizontal.height() + 40.,
+        "{stacked:?} / {horizontal:?}"
+    );
+
+    let pos = egui::pos2(horizontal.right() - 40., horizontal.bottom() - 16.);
+    let event = |pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    render(
+        &wide,
+        560.,
+        0,
+        vec![egui::Event::PointerMoved(pos), event(true)],
+    );
+    assert_eq!(render(&wide, 560., 0, vec![event(false)]).0, Some(2));
+    render(&wide, 560., 2, vec![event(true)]);
+    assert_eq!(render(&wide, 560., 2, vec![event(false)]).0, None);
 }
 
 fn card(ui: &mut egui::Ui, symbol: Icon, title: &str, draw: impl FnOnce(&mut egui::Ui)) {
@@ -1711,62 +1864,51 @@ impl App {
                         cover(ui, d);
                         let mut peer = d;
                         if group.len() > 1 {
-                            if !d.online && group.iter().any(|x| x.online) {
-                                ui.label("后台服务离线，可使用前台客户端连接。");
-                            }
                             let choice = self.home.endpoint.entry(id.into()).or_insert_with(|| {
                                 group.iter().find(|x| x.online).unwrap_or(&d).id.clone()
                             });
                             if !group.iter().any(|x| x.id == *choice) {
                                 *choice = d.id.clone();
                             }
-                            let picker = |ui: &mut egui::Ui| {
-                                for x in group {
-                                    ui.selectable_value(
-                                        choice,
-                                        x.id.clone(),
-                                        format!("{} · {}", role(x), online(x)),
-                                    );
-                                }
-                            };
-                            if d.online {
-                                ui.collapsing("切换连接方式", picker);
-                            } else {
-                                ui.horizontal_wrapped(picker);
+                            let choices: Vec<_> = group
+                                .iter()
+                                .map(|x| {
+                                    let label = if x.online {
+                                        role(x).to_owned()
+                                    } else {
+                                        format!("{}（离线）", role(x))
+                                    };
+                                    (x.id.as_str(), label)
+                                })
+                                .collect();
+                            if let Some(index) =
+                                segmented_choice(ui, "连接方式", &choice.as_str(), &choices).inner
+                            {
+                                *choice = group[index].id.clone();
                             }
                             peer = group.iter().copied().find(|x| x.id == *choice).unwrap_or(d);
-                        }
-                        ui.colored_label(
-                            if peer.online { GREEN } else { Color32::GRAY },
-                            format!(
-                                "●  {}{}",
+                        } else {
+                            ui.colored_label(
+                                if peer.online { GREEN } else { Color32::GRAY },
                                 online(peer),
-                                if group.len() > 1 {
-                                    format!(" · {}", role(peer))
-                                } else {
-                                    String::new()
-                                }
-                            ),
-                        );
+                            );
+                        }
                         if let Some(presence) = crate::audit::presence(peer) {
                             ui.weak(presence);
                         }
                         ui.add_space(8.);
                         let mut route = self.state.lock().unwrap().preferences.route(&peer.id);
                         let before_route = route;
+                        let routes = preferences::RouteChoice::ALL
+                            .map(|choice| (choice, choice.label().into()));
                         ui.add_enabled_ui(!pending.contains_key(&peer.id), |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("连接线路");
-                                egui::ComboBox::from_id_salt(("endpoint-route", &peer.id))
-                                    .selected_text(route.label())
-                                    .show_ui(ui, |ui| {
-                                        for choice in preferences::RouteChoice::ALL {
-                                            ui.selectable_value(&mut route, choice, choice.label());
-                                        }
-                                    });
-                                ui.weak("仅对下次连接生效");
-                            });
+                            if let Some(index) =
+                                segmented_choice(ui, "连接线路", &route, &routes).inner
+                            {
+                                route = routes[index].0;
+                            }
                         });
+                        ui.weak("更改将在下次连接时生效");
                         if route != before_route {
                             let mut m = self.state.lock().unwrap();
                             if route == preferences::RouteChoice::Auto {

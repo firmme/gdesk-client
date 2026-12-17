@@ -268,7 +268,7 @@ public final class Main extends Activity {
 
     private LinearLayout accountPanel,updatePanel,guidePanel,detailPage;
     private boolean inDetail;
-    private LinearLayout lightCard(LinearLayout parent) {
+    LinearLayout lightCard(LinearLayout parent) {
         LinearLayout panel=card(parent);
         panel.setBackground(shape(Color.WHITE,20));
         return panel;
@@ -403,8 +403,14 @@ public final class Main extends Activity {
         }
         if(user==0){label(guidePanel,"登录后查看本账号最近 30 天连接。",15,SUB);return;}
         if(!auditSupported){label(guidePanel,"服务器暂不支持连接日志。",15,SUB);return;}
-        lightButton(guidePanel,"刷新",()->{connectionAudit=null;renderConnectionAudit();command(session,"connection-audit");});
         renderFeishuSettings();
+        LinearLayout auditHeading=row(guidePanel);
+        TextView auditLabel=label(auditHeading,"连接记录",16,TEXT);
+        auditLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        grow(auditLabel);
+        Button refresh=button(auditHeading,"刷新",()->{connectionAudit=null;renderConnectionAudit();command(session,"connection-audit");});
+        style(refresh,0xffeaf3ff,13);
+        refresh.setTextColor(0xff105cbb);
         if(connectionAudit==null){label(guidePanel,"正在读取连接日志…",15,SUB);return;}
         if(connectionAudit.length()==0)label(guidePanel,"暂无连接记录。",15,SUB);
         for(int i=0;i<connectionAudit.length();i++){
@@ -427,33 +433,37 @@ public final class Main extends Activity {
     }
 
     private void renderFeishuSettings(){
-        label(guidePanel,"每次成功打开远程、文件、终端或端口映射时发送一次。",13,SUB);
+        LinearLayout panel=lightCard(guidePanel);
+        label(panel,"飞书通知",16,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+        label(panel,"每次成功打开远程、文件、终端或端口映射时发送一次。",13,SUB);
         final long account=user;
         if(feishuToggleSupported){
-            label(guidePanel,"同一账号所有设备共享飞书开关。关闭会保留 Webhook。",13,SUB);
+            label(panel,"同一账号的设备共享此设置。关闭后保留 Webhook。",13,SUB);
             if(feishuPrefs==null){
-                label(guidePanel,"正在读取账号设置…",15,SUB);
+                label(panel,"正在读取账号设置…",15,SUB);
             }else{
                 boolean has=feishuPrefs.optBoolean("has_webhook");
                 android.widget.Switch toggle=new android.widget.Switch(this);
-                toggle.setText("飞书通知");
+                toggle.setText("启用通知");
+                toggle.setTextColor(TEXT);
+                toggle.setMinHeight(dp(48));
                 toggle.setChecked(feishuPrefs.optBoolean("enabled"));
                 toggle.setEnabled(has);
-                guidePanel.addView(toggle);
+                panel.addView(toggle);
                 toggle.setOnCheckedChangeListener((b,enabled)->{
                     toggle.setEnabled(false);
                     feishuChange(account,"Enable",enabled);
                 });
-                if(!has)label(guidePanel,"先添加 Webhook，再开启。",13,SUB);
-                if(has)lightButton(guidePanel,"移除 Webhook…",()->confirmAction("移除此账号保存的 Webhook？",()->sendFeishuChange(account,"Remove")));
-                lightButton(guidePanel,has?"更换 Webhook":"添加 Webhook",this::editFeishu);
+                if(!has)label(panel,"先添加 Webhook，再开启。",13,SUB);
+                lightButton(panel,has?"更换 Webhook":"添加 Webhook",this::editFeishu);
+                if(has)lightButton(panel,"移除 Webhook…",()->confirmAction("移除此账号保存的 Webhook？",()->sendFeishuChange(account,"Remove")));
             }
-            lightButton(guidePanel,"刷新通知状态",()->command(session,"feishu-subscribe "+account));
+            lightButton(panel,"刷新通知状态",()->command(session,"feishu-subscribe "+account));
         }else{
-            label(guidePanel,"飞书通知："+(feishuConfigured==null?"未读取":feishuConfigured?"已开启":"未设置"),15,SUB);
-            label(guidePanel,"服务器版本较旧，不支持保留 Webhook 的开关。",13,SUB);
-            lightButton(guidePanel,Boolean.TRUE.equals(feishuConfigured)?"更换 Webhook":"添加 Webhook",this::editFeishu);
-            if(Boolean.TRUE.equals(feishuConfigured))lightButton(guidePanel,"关闭并移除 Webhook…",()->confirmAction("关闭通知并删除此账号的 Webhook？",()->{
+            label(panel,"飞书通知："+(feishuConfigured==null?"未读取":feishuConfigured?"已开启":"未设置"),15,SUB);
+            label(panel,"服务器版本较旧，不支持保留 Webhook 的开关。",13,SUB);
+            lightButton(panel,Boolean.TRUE.equals(feishuConfigured)?"更换 Webhook":"添加 Webhook",this::editFeishu);
+            if(Boolean.TRUE.equals(feishuConfigured))lightButton(panel,"关闭并移除 Webhook…",()->confirmAction("关闭通知并删除此账号的 Webhook？",()->{
                 if(user==account)saveFeishu(null);
             }));
         }
@@ -1484,11 +1494,12 @@ public final class Main extends Activity {
         if(show && android.os.Build.VERSION.SDK_INT>=30 && getWindow().getInsetsController()!=null)
             getWindow().getInsetsController().show(WindowInsets.Type.systemBars());
         home.setVisibility(show?View.VISIBLE:View.GONE);
-        ((View)home.getParent()).setBackgroundColor(show?PAPER:work.active()?BG:Color.BLACK);
-        getWindow().getDecorView().setSystemUiVisibility(show?
+        boolean light=show || work.active();
+        ((View)home.getParent()).setBackgroundColor(light?PAPER:Color.BLACK);
+        getWindow().getDecorView().setSystemUiVisibility(light?
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0);
-        getWindow().setStatusBarColor(show?PAPER:BG);
-        getWindow().setNavigationBarColor(show?PAPER:BG);
+        getWindow().setStatusBarColor(light?PAPER:BG);
+        getWindow().setNavigationBarColor(light?PAPER:BG);
     }
 
     private void reset() {
