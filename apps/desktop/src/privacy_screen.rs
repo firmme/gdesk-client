@@ -1060,8 +1060,8 @@ mod mac {
             on_disconnect,
             disconnected: AtomicBool::new(false),
         });
-        let cb_ptr = Box::into_raw(cb);
         let res = tokio::task::spawn_blocking(move || {
+            let cb_ptr = Box::into_raw(cb);
             let mut err_buf = [0 as c_char; 256];
             let ok = unsafe {
                 uh_privacy_enable(
