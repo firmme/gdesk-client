@@ -30,6 +30,14 @@ pub struct Status {
     pub software: bool,
     pub cursor: CursorShape,
 }
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PrivacyScreenReply {
+    pub allowed: bool,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Reply {
     Clipboard(String),
@@ -38,6 +46,7 @@ enum Reply {
     Paused(bool),
     CaptureIssue(CaptureIssue),
     Cursor(CursorShape),
+    PrivacyScreen(PrivacyScreenReply),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -56,6 +65,8 @@ struct VideoHello {
     capture_issues: bool,
     #[serde(default)]
     enhanced: bool,
+    #[serde(default)]
+    privacy_screen: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -67,6 +78,10 @@ enum Screens {
         mac: bool,
         #[serde(default)]
         clip_files: bool,
+        #[serde(default)]
+        privacy_screen_supported: bool,
+        #[serde(default)]
+        privacy_screen_allowed: bool,
     },
 }
 
@@ -217,6 +232,7 @@ fn mouse_input(x: i32, y: i32, flags: u32, data: u32) -> bool {
                 dy: y,
                 dwFlags: flags,
                 mouseData: data,
+                dwExtraInfo: crate::privacy_screen::REMOTE_INPUT_TAG,
                 ..Default::default()
             },
         },
@@ -989,6 +1005,7 @@ async fn capture(
     color: ColorMode,
     delay: &watch::Sender<u64>,
     follows_desktop: &std::sync::atomic::AtomicBool,
+    frame_tap: &watch::Sender<(usize, usize, Arc<Vec<u8>>)>,
 ) -> Result<bool> {
     let (w, h, fps, max) = profile(mode);
     // Keep DXGI duplication (or the fallback grabber) alive across bitrate
@@ -1034,7 +1051,16 @@ async fn capture(
         if let Ok(Ok(())) = timeout(Duration::from_secs(2), rx.changed()).await
             && rx.borrow().1.len() == w * h * 3 / 2
         {
+            let mut tap_rx = rx.clone();
+            frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+            let tap = async {
+                while tap_rx.changed().await.is_ok() {
+                    frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+                }
+                std::future::pending::<()>().await;
+            };
             tokio::select! {
+                _ = tap => unreachable!(),
                 done = worker => {
                     if matches!(done, Ok(Ok(true))) {
                         return Ok(true);
@@ -1674,6 +1700,8 @@ pub async fn run(
     c: &Connection,
     p: &PanelRef,
     rx: &mut mpsc::UnboundedReceiver<Action>,
+    state: &Shared,
+    sid: &str,
 ) -> Result<()> {
     let mut sound = None;
     if caller {
@@ -1700,6 +1728,7 @@ pub async fn run(
                 mode,
                 capture_issues: true,
                 enhanced: true,
+                privacy_screen: true,
             },
         )
         .await?;
@@ -1715,10 +1744,14 @@ pub async fn run(
                     screens,
                     mac,
                     clip_files,
+                    privacy_screen_supported,
+                    privacy_screen_allowed,
                 } => {
                     panel.clip_files = clip_files;
                     panel.enhanced = true;
                     panel.mac_host = mac;
+                    panel.privacy_screen_supported = privacy_screen_supported;
+                    panel.privacy_screen_allowed = privacy_screen_allowed;
                     screens
                 }
             };
@@ -1808,6 +1841,20 @@ pub async fn run(
                             p.lock().unwrap().clip_status = crate::clipboard::legacy_write(text);
                         }
                     }
+                    Reply::PrivacyScreen(reply) => {
+                        let repaint = {
+                            let mut panel = p.lock().unwrap();
+                            panel.privacy_screen_supported = true;
+                            panel.privacy_screen_allowed = reply.allowed;
+                            panel.privacy_screen_active = reply.active;
+                            panel.privacy_screen_pending = false;
+                            panel.privacy_screen_error = reply.error;
+                            panel.repaint.clone()
+                        };
+                        if let Some((ctx, id)) = repaint {
+                            ctx.request_repaint_of(id);
+                        }
+                    }
                 }
             }
         };
@@ -1842,6 +1889,8 @@ pub async fn run(
             .enumerate()
             .map(|(i, d)| (d.index, format!("屏幕 {} · {}×{}", i + 1, d.w, d.h)))
             .collect();
+        let mut privacy_allowed_rx = state.lock().unwrap().privacy_screen.subscribe();
+        let initial_privacy_allowed = *privacy_allowed_rx.borrow();
         if hello.enhanced {
             write(
                 &mut tx,
@@ -1849,6 +1898,8 @@ pub async fn run(
                     screens: names,
                     mac: cfg!(target_os = "macos"),
                     clip_files: true,
+                    privacy_screen_supported: true,
+                    privacy_screen_allowed: initial_privacy_allowed,
                 },
             )
             .await?;
@@ -1876,6 +1927,30 @@ pub async fn run(
         let mut clips = std::pin::pin!(crate::clipboard::run(c, p, false));
         let mut retry = tokio::time::Instant::now();
         let mut display_match = display_mode::Session::default();
+        let (frame_tap_tx, frame_tap_rx) = watch::channel((0usize, 0usize, Arc::new(Vec::new())));
+        struct DisconnectLockGuard {
+            state: Shared,
+            requested: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for DisconnectLockGuard {
+            fn drop(&mut self) {
+                let should_lock = self.requested.load(std::sync::atomic::Ordering::Relaxed)
+                    || self.state.lock().unwrap().privacy_screen.lock_on_disconnect();
+                if should_lock
+                    && let Err(e) = crate::privacy_screen::lock_screen()
+                {
+                    crate::note(&self.state, format!("断开后自动锁屏失败：{e}"));
+                }
+            }
+        }
+        let lock_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Declared before `privacy_guard` so overlays are torn down before locking.
+        let _disconnect_lock_guard = DisconnectLockGuard {
+            state: state.clone(),
+            requested: lock_requested.clone(),
+        };
+        let mut privacy_guard: Option<crate::privacy_screen::Guard> = None;
+        let mut privacy_loss_rx: Option<watch::Receiver<Option<String>>> = None;
         loop {
             let expected = display_match.update(screen.index, mode.monitor);
             if let Some(output) = settle_display(screen.index, screen, expected).await {
@@ -1924,7 +1999,7 @@ pub async fn run(
                 };
                 tokio::pin!(changed);
                 #[cfg(windows)]
-                let video = capture(c, mode, screen, color, &delay, &follows_desktop);
+                let video = capture(c, mode, screen, color, &delay, &follows_desktop, &frame_tap_tx);
                 #[cfg(target_os = "macos")]
                 let video = async {
                     let max = profile(mode).3;
@@ -1970,6 +2045,52 @@ pub async fn run(
                                 write(&mut tx,&Reply::Blocked(is_blocked)).await?;
                                 continue;
                             }
+                            Ok(())=privacy_allowed_rx.changed()=>{
+                                let allowed=*privacy_allowed_rx.borrow_and_update();
+                                if !allowed && privacy_guard.is_some() {
+                                    privacy_guard = None;
+                                    privacy_loss_rx = None;
+                                }
+                                if hello.privacy_screen {
+                                    write(
+                                        &mut tx,
+                                        &Reply::PrivacyScreen(PrivacyScreenReply {
+                                            allowed,
+                                            active: privacy_guard.is_some(),
+                                            error: None,
+                                        }),
+                                    )
+                                    .await?;
+                                }
+                                continue;
+                            }
+                            Ok(())=async {
+                                match privacy_loss_rx.as_mut() {
+                                    Some(rx) => rx.changed().await,
+                                    None => std::future::pending().await,
+                                }
+                            }=>{
+                                let reason = privacy_loss_rx
+                                    .as_mut()
+                                    .and_then(|rx| rx.borrow_and_update().clone());
+                                if let Some(msg) = reason {
+                                    privacy_guard = None;
+                                    privacy_loss_rx = None;
+                                    if hello.privacy_screen {
+                                        let allowed = *privacy_allowed_rx.borrow();
+                                        write(
+                                            &mut tx,
+                                            &Reply::PrivacyScreen(PrivacyScreenReply {
+                                                allowed,
+                                                active: false,
+                                                error: Some(msg),
+                                            }),
+                                        )
+                                        .await?;
+                                    }
+                                }
+                                continue;
+                            }
                             // Resume only after the viewer acknowledges a freshly decoded frame.
                             ready=samples.changed(),if paused=>{
                                 ready?;
@@ -1999,6 +2120,8 @@ pub async fn run(
                                 | Action::Mode(_)
                                 | Action::Color(_)
                                 | Action::Sound(_)
+                                | Action::PrivacyScreen(_)
+                                | Action::LockOnDisconnect(_)
                                 | Action::Screen(_)
                                 | Action::CtrlAltDel
                                 | Action::Refresh
@@ -2057,6 +2180,64 @@ pub async fn run(
                             } else {
                                 None
                             });
+                        }
+                        Action::LockOnDisconnect(enable) => {
+                            lock_requested.store(enable, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Action::PrivacyScreen(enable) => {
+                            let allowed = *privacy_allowed_rx.borrow();
+                            let reply = if !enable {
+                                privacy_guard = None;
+                                privacy_loss_rx = None;
+                                PrivacyScreenReply {
+                                    allowed,
+                                    active: false,
+                                    error: None,
+                                }
+                            } else if !allowed {
+                                PrivacyScreenReply {
+                                    allowed: false,
+                                    active: false,
+                                    error: Some("被控端未允许隐私屏".into()),
+                                }
+                            } else if privacy_guard.is_some() {
+                                PrivacyScreenReply {
+                                    allowed: true,
+                                    active: true,
+                                    error: None,
+                                }
+                            } else {
+                                let disconnect_state = state.clone();
+                                let disconnect_sid = sid.to_owned();
+                                let on_disconnect: Arc<dyn Fn() + Send + Sync> =
+                                    Arc::new(move || {
+                                        crate::remove_session(&disconnect_state, &disconnect_sid);
+                                    });
+                                match crate::privacy_screen::enable(
+                                    on_disconnect,
+                                    Some(frame_tap_rx.clone()),
+                                )
+                                .await
+                                {
+                                    Ok(guard) => {
+                                        privacy_loss_rx = Some(guard.loss_receiver());
+                                        privacy_guard = Some(guard);
+                                        PrivacyScreenReply {
+                                            allowed: true,
+                                            active: true,
+                                            error: None,
+                                        }
+                                    }
+                                    Err(e) => PrivacyScreenReply {
+                                        allowed: true,
+                                        active: false,
+                                        error: Some(e.to_string()),
+                                    },
+                                }
+                            };
+                            if hello.privacy_screen {
+                                write(&mut tx, &Reply::PrivacyScreen(reply)).await?;
+                            }
                         }
                         Action::Refresh => return Ok((mode, screen, color)),
                         Action::Mode(m) => {

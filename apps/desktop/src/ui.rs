@@ -327,6 +327,7 @@ struct View {
     pasted: bool,
     audio: bool,
     initialized: bool,
+    privacy_initialized: bool,
     focus_after_restore: Option<RestoreFocus>,
     viewport_candidate: Option<([u32; 3], Instant)>,
     fitted_frame: Option<(usize, usize)>,
@@ -694,6 +695,8 @@ impl View {
             sound: self.audio,
             zoom: self.remote_zoom,
             arrow: self.local_arrow,
+            privacy_screen: p.profile.privacy_screen,
+            lock_on_disconnect: p.profile.lock_on_disconnect,
             color: p.video.color,
             mouse: self.game.policy,
             gain: self.game.gain,
@@ -952,6 +955,24 @@ impl View {
             send(p, Action::CtrlAltDel);
             ui.close();
         }
+        if !self.view_only {
+            let tip = if p.privacy_screen_supported {
+                "断开当前远程桌面会话时，自动锁定被控电脑屏幕"
+            } else {
+                "对端版本较旧，不支持连接结束自动锁屏"
+            };
+            let resp = ui
+                .add_enabled(
+                    p.privacy_screen_supported,
+                    egui::Checkbox::new(&mut p.lock_on_disconnect, "连接结束自动锁屏"),
+                )
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tip);
+            if resp.changed() {
+                p.profile.lock_on_disconnect = p.lock_on_disconnect;
+                send(p, Action::LockOnDisconnect(p.lock_on_disconnect));
+            }
+        }
         ui.separator();
         ui.checkbox(&mut self.show_stats, "帧率、延迟与码率");
         if self.prefs.bindings[2] != 0
@@ -1004,6 +1025,41 @@ impl View {
         ui.separator();
         if ui.checkbox(&mut self.audio, "声音").changed() {
             send(p, Action::Sound(self.audio))
+        }
+        {
+            let can_toggle = !self.view_only
+                && p.privacy_screen_supported
+                && p.privacy_screen_allowed
+                && !p.privacy_screen_pending;
+            let mut active = p.privacy_screen_active;
+            let label = if p.privacy_screen_pending {
+                "隐私屏…"
+            } else {
+                "隐私屏"
+            };
+            let tip = if self.view_only {
+                "仅观看模式下无法切换隐私屏"
+            } else if !p.privacy_screen_supported {
+                "对端版本较旧，不支持隐私屏"
+            } else if !p.privacy_screen_allowed {
+                "被控端未允许隐私屏，请先在被控端「本机」设置中开启"
+            } else if p.privacy_screen_pending {
+                "正在切换隐私屏…"
+            } else if p.privacy_screen_active {
+                "隐私屏已开启：被控端各显示器仅显示「正在远程控制」，点击可关闭"
+            } else {
+                "开启后，被控端各实体显示器仅显示「正在远程控制」，主控端照常操作"
+            };
+            let resp = ui
+                .add_enabled(can_toggle, egui::Checkbox::new(&mut active, label))
+                .on_hover_text(tip)
+                .on_disabled_hover_text(tip);
+            if resp.changed() {
+                p.profile.privacy_screen = active;
+                p.privacy_screen_pending = true;
+                p.privacy_screen_error = None;
+                send(p, Action::PrivacyScreen(active));
+            }
         }
         ui.add_enabled_ui(!self.view_only, |ui| {
             ui.menu_button("剪贴板", |ui| {
@@ -1132,6 +1188,20 @@ impl View {
             if profile.sound || std::env::args().any(|arg| arg == "--preview-audio") {
                 self.audio = true;
                 send(p, Action::Sound(true));
+            }
+        }
+        if !self.privacy_initialized && p.video.started.is_some() {
+            self.privacy_initialized = true;
+            if !self.view_only && p.privacy_screen_supported {
+                if p.profile.privacy_screen && p.privacy_screen_allowed && !p.privacy_screen_active {
+                    p.privacy_screen_pending = true;
+                    p.privacy_screen_error = None;
+                    send(p, Action::PrivacyScreen(true));
+                }
+                if p.profile.lock_on_disconnect {
+                    p.lock_on_disconnect = true;
+                    send(p, Action::LockOnDisconnect(true));
+                }
             }
         }
         let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
@@ -1307,6 +1377,25 @@ impl View {
             self.fitted_frame = Some((w, h));
         }
         let rect = resp.rect;
+        if let Some(err) = p.privacy_screen_error.as_deref() {
+            let text = format!("隐私屏：{err}");
+            let galley = ui.painter().layout_no_wrap(
+                text,
+                egui::FontId::proportional(14.),
+                Color32::WHITE,
+            );
+            let banner = egui::Rect::from_center_size(
+                rect.center_top() + egui::vec2(0., 68.),
+                galley.size() + egui::vec2(24., 12.),
+            );
+            ui.painter()
+                .rect_filled(banner, 6., Color32::from_rgba_unmultiplied(162, 42, 48, 220));
+            ui.painter().galley(
+                banner.min + egui::vec2(12., 6.),
+                galley,
+                Color32::WHITE,
+            );
+        }
         if p.paste_wait.is_some() {
             ui.painter().text(
                 rect.center_top() + egui::vec2(0., 54.),

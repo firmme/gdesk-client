@@ -156,7 +156,10 @@ async fn desktop_local_only() -> Result<()> {
     let p = panel.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let (_other, mut dummy) = mpsc::unbounded_channel();
-    let serve = tokio::spawn(async move { video::run(false, &d, &p, &mut dummy).await });
+    let host_state = Shared::default();
+    let serve = tokio::spawn(async move {
+        video::run(false, &d, &p, &mut dummy, &host_state, "test").await
+    });
     let wait = async {
         for (w, mode, target_cursor) in [(1280, 5, true), (1920, 8, false), (2560, 2, false)] {
             let start = Instant::now();
@@ -177,7 +180,8 @@ async fn desktop_local_only() -> Result<()> {
             .unwrap();
         }
     };
-    tokio::select! {res=video::run(true,&c,&panel,&mut rx)=>{res?;anyhow::bail!("early exit")},res=timeout(Duration::from_secs(24),wait)=>res?}
+    let viewer_state = Shared::default();
+    tokio::select! {res=video::run(true,&c,&panel,&mut rx,&viewer_state,"test")=>{res?;anyhow::bail!("early exit")},res=timeout(Duration::from_secs(24),wait)=>res?}
     serve.abort();
     Ok(())
 }

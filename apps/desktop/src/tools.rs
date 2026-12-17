@@ -56,6 +56,8 @@ pub enum Action {
     Refresh,
     Color(ColorMode),
     Sound(bool),
+    PrivacyScreen(bool),
+    LockOnDisconnect(bool),
     Clipboard(String),
     Copy,
     CtrlAltDel,
@@ -106,6 +108,12 @@ pub struct Panel {
     pub info: String,
     pub screens: Vec<(u32, String)>,
     pub selected_screen: Option<u32>,
+    pub privacy_screen_supported: bool,
+    pub privacy_screen_allowed: bool,
+    pub privacy_screen_active: bool,
+    pub privacy_screen_pending: bool,
+    pub privacy_screen_error: Option<String>,
+    pub lock_on_disconnect: bool,
 }
 impl Panel {
     fn remembered_clipboard(&self) -> (u8, bool) {
@@ -210,7 +218,7 @@ pub async fn run(
             Kind::Desktop | Kind::Assist => {
                 let (controls, mut input) = mpsc::unbounded_channel();
                 p.lock().unwrap().controls = Some(controls);
-                crate::video::run(r.caller, c, &p, &mut input).await
+                crate::video::run(r.caller, c, &p, &mut input, state, &r.sid).await
             }
             _ => unreachable!(),
         }

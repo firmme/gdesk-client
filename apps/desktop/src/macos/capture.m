@@ -1,5 +1,6 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
+#include <dlfcn.h>
 #include <stdbool.h>
 
 uint32_t uh_awake(bool display) {
@@ -30,10 +31,48 @@ extern void uh_release(void *);
 
 @interface UHOutput : NSObject <SCStreamOutput, SCStreamDelegate>
 @property(nonatomic) void *context;
+@property(nonatomic) uint32_t displayID;
 @property(nonatomic) size_t width, height;
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic) BOOL stopped;
 @end
+
+static NSObject *uh_privacy_lock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
+static NSMutableArray<UHOutput *> *uh_active_outputs(void) {
+    static NSMutableArray<UHOutput *> *outputs = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ outputs = [NSMutableArray new]; });
+    return outputs;
+}
+
+static NSMutableSet<NSNumber *> *uh_privacy_window_ids(void) {
+    static NSMutableSet<NSNumber *> *ids = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ ids = [NSMutableSet new]; });
+    return ids;
+}
+
+static NSMutableArray<NSWindow *> *g_privacy_windows = nil;
+static void (*g_privacy_disconnect_cb)(void *) = NULL;
+static void *g_privacy_disconnect_ctx = NULL;
+static int64_t g_privacy_remote_tag = 0;
+
+static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSSet<NSNumber *> *ids) {
+    if (ids.count == 0) return @[];
+    NSMutableArray<SCWindow *> *excluded = [NSMutableArray arrayWithCapacity:ids.count];
+    for (SCWindow *w in content.windows) {
+        if ([ids containsObject:@(w.windowID)]) {
+            [excluded addObject:w];
+        }
+    }
+    return excluded;
+}
 
 @implementation UHOutput
 - (void)dealloc { uh_release(_context); }
@@ -81,9 +120,13 @@ void *uh_start(void *context, uint32_t display, size_t width, size_t height,
     @autoreleasepool {
         UHOutput *output = [UHOutput new];
         output.context = context;
+        output.displayID = display;
         output.width = width;
         output.height = height;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
+        @synchronized(uh_privacy_lock()) {
+            [uh_active_outputs() addObject:output];
+        }
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
           completionHandler:^(SCShareableContent *content, NSError *error) {
             @synchronized(output) {
                 if (output.stopped) return;
@@ -92,7 +135,12 @@ void *uh_start(void *context, uint32_t display, size_t width, size_t height,
                     if (d.displayID == display) target = d;
                 }
                 if (error || !target) { uh_failure(context); return; }
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+                NSSet<NSNumber *> *excludedIds = nil;
+                @synchronized(uh_privacy_lock()) {
+                    excludedIds = [uh_privacy_window_ids() copy];
+                }
+                NSArray<SCWindow *> *excluded = uh_excluded_windows(content, excludedIds);
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
                 SCStreamConfiguration *cfg = [SCStreamConfiguration new];
                 cfg.width = width;
                 cfg.height = height;
@@ -126,6 +174,9 @@ void *uh_start(void *context, uint32_t display, size_t width, size_t height,
 void uh_stop(void *handle) {
     @autoreleasepool {
         UHOutput *output = (__bridge_transfer UHOutput *)handle;
+        @synchronized(uh_privacy_lock()) {
+            [uh_active_outputs() removeObjectIdenticalTo:output];
+        }
         @synchronized(output) {
             output.stopped = YES;
             [output.stream stopCaptureWithCompletionHandler:nil];
@@ -211,4 +262,334 @@ bool gd_mode(uint32_t display, uint32_t width, uint32_t height, uint32_t scale,
     }
     CFRelease(modes);
     return changed;
+}
+
+@interface UHPrivacyActionTarget : NSObject
+- (void)endRemote:(id)sender;
+@end
+
+@implementation UHPrivacyActionTarget
+- (void)endRemote:(id)sender {
+    (void)sender;
+    NSEvent *ev = [NSApp currentEvent];
+    if (ev && ev.CGEvent) {
+        int64_t tag = CGEventGetIntegerValueField(ev.CGEvent, kCGEventSourceUserData);
+        if (tag == g_privacy_remote_tag && g_privacy_remote_tag != 0) {
+            return;
+        }
+    }
+    void (*cb)(void *) = NULL;
+    void *ctx = NULL;
+    @synchronized(uh_privacy_lock()) {
+        cb = g_privacy_disconnect_cb;
+        ctx = g_privacy_disconnect_ctx;
+    }
+    if (cb) cb(ctx);
+}
+@end
+
+static UHPrivacyActionTarget *uh_privacy_target(void) {
+    static UHPrivacyActionTarget *target = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ target = [UHPrivacyActionTarget new]; });
+    return target;
+}
+
+static void uh_copy_err(char *buf, size_t len, const char *msg) {
+    if (!buf || len == 0) return;
+    snprintf(buf, len, "%s", msg ? msg : "");
+}
+
+static bool uh_refresh_stream_filters(NSSet<NSNumber *> *excludedIds, bool requireAllFound, char *err_buf, size_t err_len) {
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block bool ok = true;
+    __block NSString *errMsg = nil;
+    NSArray<UHOutput *> *outputs = nil;
+    @synchronized(uh_privacy_lock()) {
+        outputs = [uh_active_outputs() copy];
+    }
+
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+      completionHandler:^(SCShareableContent *content, NSError *error) {
+        if (error || !content) {
+            ok = false;
+            errMsg = @"无法获取 ScreenCaptureKit 窗口列表";
+            dispatch_semaphore_signal(sem);
+            return;
+        }
+        NSArray<SCWindow *> *excluded = uh_excluded_windows(content, excludedIds);
+        if (requireAllFound && excluded.count < excludedIds.count) {
+            ok = false;
+            errMsg = @"ScreenCaptureKit 未找到全部隐私屏窗口，已取消";
+            dispatch_semaphore_signal(sem);
+            return;
+        }
+        dispatch_group_t group = dispatch_group_create();
+        for (UHOutput *out in outputs) {
+            SCStream *stream = nil;
+            uint32_t displayID = 0;
+            @synchronized(out) {
+                if (out.stopped || !out.stream) continue;
+                stream = out.stream;
+                displayID = out.displayID;
+            }
+            SCDisplay *target = nil;
+            for (SCDisplay *d in content.displays) {
+                if (d.displayID == displayID) { target = d; break; }
+            }
+            if (!target) continue;
+            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+            dispatch_group_enter(group);
+            [stream updateContentFilter:filter completionHandler:^(NSError *updateErr) {
+                if (updateErr) {
+                    ok = false;
+                    errMsg = @"更新 ScreenCaptureKit 排除过滤器失败";
+                }
+                dispatch_group_leave(group);
+            }];
+        }
+        dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            dispatch_semaphore_signal(sem);
+        });
+    }];
+
+    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+        uh_copy_err(err_buf, err_len, "更新 ScreenCaptureKit 过滤器超时");
+        return false;
+    }
+    if (!ok) {
+        uh_copy_err(err_buf, err_len, errMsg ? errMsg.UTF8String : "更新采集过滤器失败");
+        return false;
+    }
+    return true;
+}
+
+static void uh_close_privacy_windows_on_main(void) {
+    void (^cleanup)(void) = ^{
+        if (g_privacy_windows) {
+            for (NSWindow *win in g_privacy_windows) {
+                [win orderOut:nil];
+                [win close];
+            }
+            [g_privacy_windows removeAllObjects];
+        }
+    };
+    if ([NSThread isMainThread]) {
+        cleanup();
+    } else {
+        dispatch_sync(dispatch_get_main_queue(), cleanup);
+    }
+}
+
+bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_tag,
+                       char *err_buf, size_t err_len) {
+    @autoreleasepool {
+        __block NSMutableArray<NSWindow *> *created = [NSMutableArray new];
+        __block NSMutableSet<NSNumber *> *ids = [NSMutableSet new];
+        __block BOOL screens_ok = NO;
+
+        void (^createBlock)(void) = ^{
+            if (g_privacy_windows) {
+                for (NSWindow *win in g_privacy_windows) {
+                    [win orderOut:nil];
+                    [win close];
+                }
+                [g_privacy_windows removeAllObjects];
+            } else {
+                g_privacy_windows = [NSMutableArray new];
+            }
+
+            NSArray<NSScreen *> *screens = [NSScreen screens];
+            if (screens.count == 0) {
+                screens_ok = NO;
+                return;
+            }
+            NSColor *bgColor = [NSColor colorWithSRGBRed:15.0/255.0 green:23.0/255.0 blue:42.0/255.0 alpha:1.0];
+            NSColor *cardColor = [NSColor colorWithSRGBRed:30.0/255.0 green:41.0/255.0 blue:59.0/255.0 alpha:1.0];
+            NSColor *subColor = [NSColor colorWithSRGBRed:148.0/255.0 green:163.0/255.0 blue:184.0/255.0 alpha:1.0];
+
+            for (NSScreen *screen in screens) {
+                NSRect frame = screen.frame;
+                NSWindow *win = [[NSWindow alloc]
+                    initWithContentRect:frame
+                              styleMask:NSWindowStyleMaskBorderless
+                                backing:NSBackingStoreBuffered
+                                  defer:NO];
+                [win setFrame:frame display:NO];
+                win.level = NSScreenSaverWindowLevel;
+                win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+                    | NSWindowCollectionBehaviorFullScreenAuxiliary
+                    | NSWindowCollectionBehaviorStationary
+                    | NSWindowCollectionBehaviorIgnoresCycle;
+                win.opaque = YES;
+                win.hasShadow = NO;
+                win.ignoresMouseEvents = YES;
+                win.backgroundColor = bgColor;
+                win.releasedWhenClosed = NO;
+
+                NSView *root = win.contentView;
+                root.wantsLayer = YES;
+                root.layer.backgroundColor = bgColor.CGColor;
+
+                CGFloat cardW = MIN(520.0, MAX(260.0, frame.size.width - 48.0));
+                CGFloat cardH = 220.0;
+                NSView *card = [[NSView alloc] initWithFrame:NSMakeRect(
+                    (frame.size.width - cardW) / 2.0,
+                    (frame.size.height - cardH) / 2.0 - 10.0,
+                    cardW,
+                    cardH)];
+                card.wantsLayer = YES;
+                card.layer.backgroundColor = cardColor.CGColor;
+                card.layer.cornerRadius = 16.0;
+                [root addSubview:card];
+
+                NSTextField *title = [NSTextField labelWithString:@"正在远程控制"];
+                title.font = [NSFont boldSystemFontOfSize:30.0];
+                title.textColor = [NSColor whiteColor];
+                title.alignment = NSTextAlignmentCenter;
+                title.frame = NSMakeRect(20.0, cardH - 86.0, cardW - 40.0, 44.0);
+                [card addSubview:title];
+
+                NSTextField *sub = [NSTextField labelWithString:@"隐私屏已开启 · 断开远程后本地桌面将立即恢复"];
+                sub.font = [NSFont systemFontOfSize:15.0];
+                sub.textColor = subColor;
+                sub.alignment = NSTextAlignmentCenter;
+                sub.frame = NSMakeRect(20.0, cardH - 126.0, cardW - 40.0, 32.0);
+                [card addSubview:sub];
+
+                // Start invisible so ScreenCaptureKit can exclude the window before it becomes visible.
+                win.alphaValue = 0.0;
+                [win orderFrontRegardless];
+                [created addObject:win];
+                [ids addObject:@(win.windowNumber)];
+            }
+
+            // Floating non-activating "结束远程" button on the primary screen.
+            NSScreen *primary = screens.firstObject;
+            CGFloat btnW = 176.0, btnH = 44.0;
+            NSRect pFrame = primary.frame;
+            NSRect btnFrame = NSMakeRect(
+                pFrame.origin.x + (pFrame.size.width - btnW) / 2.0,
+                pFrame.origin.y + (pFrame.size.height - 220.0) / 2.0 + 14.0,
+                btnW,
+                btnH);
+            NSPanel *btnWin = [[NSPanel alloc]
+                initWithContentRect:btnFrame
+                          styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                            backing:NSBackingStoreBuffered
+                              defer:NO];
+            btnWin.level = NSScreenSaverWindowLevel + 1;
+            btnWin.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+                | NSWindowCollectionBehaviorFullScreenAuxiliary
+                | NSWindowCollectionBehaviorStationary
+                | NSWindowCollectionBehaviorIgnoresCycle;
+            btnWin.opaque = NO;
+            btnWin.backgroundColor = [NSColor clearColor];
+            btnWin.ignoresMouseEvents = NO;
+            btnWin.releasedWhenClosed = NO;
+
+            NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, btnW, btnH)];
+            btn.title = @"结束远程";
+            btn.bordered = NO;
+            btn.wantsLayer = YES;
+            btn.layer.backgroundColor = [NSColor colorWithSRGBRed:186.0/255.0 green:49.0/255.0 blue:57.0/255.0 alpha:1.0].CGColor;
+            btn.layer.cornerRadius = 10.0;
+            NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+            ps.alignment = NSTextAlignmentCenter;
+            btn.attributedTitle = [[NSAttributedString alloc]
+                initWithString:@"结束远程"
+                    attributes:@{
+                        NSForegroundColorAttributeName: [NSColor whiteColor],
+                        NSFontAttributeName: [NSFont boldSystemFontOfSize:16.0],
+                        NSParagraphStyleAttributeName: ps
+                    }];
+            btn.target = uh_privacy_target();
+            btn.action = @selector(endRemote:);
+            [btnWin.contentView addSubview:btn];
+
+            btnWin.alphaValue = 0.0;
+            [btnWin orderFrontRegardless];
+            [created addObject:btnWin];
+            [ids addObject:@(btnWin.windowNumber)];
+
+            [g_privacy_windows addObjectsFromArray:created];
+            screens_ok = YES;
+        };
+
+        if ([NSThread isMainThread]) {
+            createBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), createBlock);
+        }
+
+        if (!screens_ok || created.count == 0) {
+            uh_copy_err(err_buf, err_len, "未检测到可用显示器");
+            return false;
+        }
+
+        @synchronized(uh_privacy_lock()) {
+            g_privacy_disconnect_cb = on_disconnect;
+            g_privacy_disconnect_ctx = ctx;
+            g_privacy_remote_tag = remote_tag;
+            [uh_privacy_window_ids() setSet:ids];
+        }
+
+        if (!uh_refresh_stream_filters(ids, true, err_buf, err_len)) {
+            @synchronized(uh_privacy_lock()) {
+                [uh_privacy_window_ids() removeAllObjects];
+                g_privacy_disconnect_cb = NULL;
+                g_privacy_disconnect_ctx = NULL;
+            }
+            uh_close_privacy_windows_on_main();
+            return false;
+        }
+
+        void (^revealBlock)(void) = ^{
+            for (NSWindow *win in created) {
+                win.alphaValue = 1.0;
+            }
+        };
+        if ([NSThread isMainThread]) {
+            revealBlock();
+        } else {
+            dispatch_sync(dispatch_get_main_queue(), revealBlock);
+        }
+        return true;
+    }
+}
+
+void uh_privacy_disable(void) {
+    @autoreleasepool {
+        @synchronized(uh_privacy_lock()) {
+            [uh_privacy_window_ids() removeAllObjects];
+            g_privacy_disconnect_cb = NULL;
+            g_privacy_disconnect_ctx = NULL;
+        }
+        uh_close_privacy_windows_on_main();
+        uh_refresh_stream_filters([NSSet set], false, NULL, 0);
+    }
+}
+
+bool uh_lock_screen(void) {
+    @autoreleasepool {
+        void *handle = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY);
+        if (handle) {
+            typedef void (*SACLockScreenImmediateFn)(void);
+            SACLockScreenImmediateFn fn = (SACLockScreenImmediateFn)dlsym(handle, "SACLockScreenImmediate");
+            if (fn) {
+                fn();
+                dlclose(handle);
+                return true;
+            }
+            dlclose(handle);
+        }
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/System/Library/CoreServices/Menu Extras/User.menu/Contents/Resources/CGSession"];
+        task.arguments = @[@"-suspend"];
+        NSError *err = nil;
+        if ([task launchAndReturnError:&err]) {
+            return true;
+        }
+        return false;
+    }
 }

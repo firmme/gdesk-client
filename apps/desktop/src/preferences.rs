@@ -25,6 +25,8 @@ pub struct Profile {
     pub sound: bool,
     pub zoom: bool,
     pub arrow: bool,
+    pub privacy_screen: bool,
+    pub lock_on_disconnect: bool,
     pub color: tools::ColorMode,
     pub mouse: ui::MousePolicy,
     pub gain: Option<f32>,
@@ -99,7 +101,11 @@ impl Model {
 #[test]
 fn devices_override_defaults_until_reset() {
     let mut store = Store::default();
+    assert!(!store.defaults.privacy_screen);
+    assert!(!store.defaults.lock_on_disconnect);
     store.defaults.watch = true;
+    store.defaults.privacy_screen = true;
+    store.defaults.lock_on_disconnect = true;
     store.routes.insert("a".into(), RouteChoice::Relay);
     let mut p = store.profile("a");
     p.mode = Some(video::Settings::relay());

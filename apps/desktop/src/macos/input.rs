@@ -80,6 +80,10 @@ impl Input {
             }
         }
         e.set_flags(flags);
+        e.set_integer_value_field(
+            EventField::EVENT_SOURCE_USER_DATA,
+            crate::privacy_screen::REMOTE_INPUT_TAG as i64,
+        );
         e.post(CGEventTapLocation::HID);
     }
     fn key(&mut self, vk: u16, down: bool) -> Result<(), ()> {

@@ -46,6 +46,25 @@ fn connect_pending(model: &Model, peer: &str, kind: Kind) -> bool {
     })
 }
 
+/// Returns true while a connection request of `kind` to `peer` is still in
+/// flight — either waiting on the coordinator (`pending`) or establishing the
+/// peer transport / handshake before the session window opens.
+fn is_connecting(model: &Model, peer: &str, kind: Kind) -> bool {
+    if connect_pending(model, peer, kind) {
+        return true;
+    }
+    model.outbound_sessions.iter().any(|(sid, (id, action))| {
+        *action == kind
+            && same_connect_target(model, peer, id, kind)
+            && (kind == Kind::Benchmark
+                || !model.panels.contains_key(sid)
+                || model
+                    .sessions
+                    .get(sid)
+                    .is_some_and(|label| label.contains("正在连接")))
+    })
+}
+
 #[test]
 fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
     let mut model = Model::default();
@@ -89,6 +108,22 @@ fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
     model.pending_kind.insert("svc".into(), Kind::Desktop);
     assert!(connect_pending(&model, "win", Kind::Desktop));
     assert!(!connect_pending(&model, "win", Kind::Terminal));
+    assert!(is_connecting(&model, "win", Kind::Desktop));
+    model.pending.clear();
+    model.pending_kind.clear();
+    model.outbound_sessions.clear();
+    model
+        .outbound_sessions
+        .insert("sid2".into(), ("win".into(), Kind::Desktop));
+    model
+        .sessions
+        .insert("sid2".into(), "Win · 远程桌面 · 正在连接…".into());
+    assert!(is_connecting(&model, "win", Kind::Desktop));
+    model
+        .panels
+        .insert("sid2".into(), tools::PanelRef::default());
+    model.sessions.insert("sid2".into(), "Win · 远程桌面".into());
+    assert!(!is_connecting(&model, "win", Kind::Desktop));
     model.user = None;
     assert!(existing_session(&model, "win", Kind::Tcp).is_none());
 }
@@ -352,7 +387,14 @@ fn icon(ui: &egui::Ui, center: egui::Pos2, kind: Icon, color: Color32) {
     }
 }
 
-fn action(ui: &mut egui::Ui, symbol: Icon, title: &str, enabled: bool, primary: bool) -> bool {
+fn action(
+    ui: &mut egui::Ui,
+    symbol: Icon,
+    title: &str,
+    enabled: bool,
+    primary: bool,
+    loading: bool,
+) -> bool {
     let width = title.chars().count() as f32 * 16. + 48.;
     let mut button = egui::Button::new(RichText::new(format!("      {title}")).color(if primary {
         Color32::WHITE
@@ -363,19 +405,28 @@ fn action(ui: &mut egui::Ui, symbol: Icon, title: &str, enabled: bool, primary: 
     if primary {
         button = button.fill(BLUE);
     }
-    let response = ui.add_enabled(enabled, button);
-    icon(
-        ui,
-        response.rect.left_center() + vec2(17., 0.),
-        symbol,
-        if !enabled {
-            Color32::GRAY
-        } else if primary {
-            Color32::WHITE
-        } else {
-            BLUE
-        },
-    );
+    let response = ui.add_enabled(enabled && !loading, button);
+    let icon_center = response.rect.left_center() + vec2(17., 0.);
+    if loading {
+        let spinner_color = if primary { Color32::WHITE } else { BLUE };
+        ui.put(
+            egui::Rect::from_center_size(icon_center, vec2(16., 16.)),
+            egui::Spinner::new().size(15.).color(spinner_color),
+        );
+    } else {
+        icon(
+            ui,
+            icon_center,
+            symbol,
+            if !enabled {
+                Color32::GRAY
+            } else if primary {
+                Color32::WHITE
+            } else {
+                BLUE
+            },
+        );
+    }
     response.clicked()
 }
 
@@ -681,6 +732,27 @@ impl App {
                 });
             });
         }
+        ui.add_space(6.);
+        ui.separator();
+        ui.add_space(4.);
+        let mut privacy_allowed = m.privacy_screen.allowed();
+        if toggle(ui, &mut privacy_allowed, "允许主控端开启隐私屏") {
+            self.home.feedback = match m.privacy_screen.set(privacy_allowed) {
+                Ok(()) => String::new(),
+                Err(e) => format!("保存隐私屏设置失败：{e}"),
+            };
+        }
+        ui.weak(
+            "默认关闭。开启后，主控端可从会话工具栏开启隐私屏，本机每块实体显示器仅显示「正在远程控制」并保留「结束远程」入口；断开会话后立即恢复。",
+        );
+        let mut host_lock = m.privacy_screen.lock_on_disconnect();
+        if toggle(ui, &mut host_lock, "被控结束时自动锁屏") {
+            self.home.feedback = match m.privacy_screen.set_lock_on_disconnect(host_lock) {
+                Ok(()) => String::new(),
+                Err(e) => format!("保存自动锁屏设置失败：{e}"),
+            };
+        }
+        ui.weak("默认关闭。开启后，任意远程桌面会话断开时自动锁定本机屏幕。");
         if !self.home.feedback.is_empty() {
             ui.label(&self.home.feedback);
         }
@@ -735,7 +807,7 @@ impl App {
                         .desired_width(112.),
                     true,
                 );
-                if self::action(ui, Icon::Paste, "粘贴验证码", true, false) {
+                if self::action(ui, Icon::Paste, "粘贴验证码", true, false, false) {
                     match clipboard::legacy_read() {
                         Ok(text) if valid_pin(text.trim()) => {
                             self.home.pin = text.trim().to_owned();
@@ -846,11 +918,25 @@ impl App {
         }
         let idle = !m.updates.checking && !m.updates.installing && !m.updates.restart;
         let check = ui
-            .add_enabled(idle, egui::Button::new("检查更新"))
+            .add_enabled(
+                idle,
+                egui::Button::new(if m.updates.checking {
+                    "检查中…"
+                } else {
+                    "检查更新"
+                }),
+            )
             .clicked();
         let install = m.updates.available.is_some()
             && ui
-                .add_enabled(idle, egui::Button::new("更新并重启"))
+                .add_enabled(
+                    idle,
+                    egui::Button::new(if m.updates.installing {
+                        "更新中…"
+                    } else {
+                        "更新并重启"
+                    }),
+                )
                 .clicked();
         if m.updates.checking || m.updates.installing {
             ui.spinner();
@@ -876,6 +962,9 @@ impl App {
         toggle(ui, &mut p.zoom, "触控板捏合缩放");
         toggle(ui, &mut p.match_remote_display, "让远端显示器匹配本机");
         ui.weak("默认不更改远端系统分辨率。此开关与传输画质独立。");
+        toggle(ui, &mut p.privacy_screen, "连接时默认开启隐私屏");
+        toggle(ui, &mut p.lock_on_disconnect, "连接结束自动锁屏");
+        ui.weak("默认开启隐私屏需被控端已允许；自动锁屏会在断开远程桌面时锁定被控电脑。");
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("default-route")
                 .selected_text(format!("连接线路：{}", route.label()))
@@ -1015,6 +1104,29 @@ impl App {
         let mut start = false;
         card(ui, Icon::Route, "远控伙伴设备", |ui| {
             ui.weak("输入对方的 12 位设备 ID。不同账号也能协助，由对方在电脑上确认。");
+            let input_norm = self
+                .home
+                .machine_input
+                .trim()
+                .replace(' ', "")
+                .to_ascii_uppercase();
+            let assist_loading = {
+                let m = self.state.lock().unwrap();
+                let key = assist_pending_key(&input_norm);
+                (!input_norm.is_empty() && m.pending.contains_key(&key))
+                    || peers.iter().any(|d| {
+                        assist::machine(&d.id) == input_norm
+                            && is_connecting(&m, &d.id, Kind::Assist)
+                    })
+                    || m.outbound_sessions.iter().any(|(sid, (id, action))| {
+                        *action == Kind::Assist
+                            && assist::machine(id) == input_norm
+                            && (!m.panels.contains_key(sid)
+                                || m.sessions
+                                    .get(sid)
+                                    .is_some_and(|label| label.contains("正在连接")))
+                    })
+            };
             ui.horizontal_wrapped(|ui| {
                 let input = edit_menu(
                     ui,
@@ -1024,13 +1136,28 @@ impl App {
                         .desired_width(206.),
                     false,
                 );
-                start = ui
-                    .add_enabled(
-                        online && !self.home.machine_input.trim().is_empty(),
-                        primary("连接").min_size(vec2(98., 36.)),
-                    )
-                    .clicked()
-                    || input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let btn = ui.add_enabled(
+                    online && !self.home.machine_input.trim().is_empty() && !assist_loading,
+                    primary(if assist_loading {
+                        "    连接中…"
+                    } else {
+                        "连接"
+                    })
+                    .min_size(vec2(98., 36.)),
+                );
+                if assist_loading {
+                    ui.put(
+                        egui::Rect::from_center_size(
+                            btn.rect.left_center() + vec2(15., 0.),
+                            vec2(14., 14.),
+                        ),
+                        egui::Spinner::new().size(13.).color(Color32::WHITE),
+                    );
+                }
+                start = btn.clicked()
+                    || (!assist_loading
+                        && input.lost_focus()
+                        && ui.input(|i| i.key_pressed(Key::Enter)));
             });
             let input = self
                 .home
@@ -1599,13 +1726,17 @@ impl App {
                                     } else {
                                         group.iter().any(|d| d.online)
                                     };
-                                    let connecting =
-                                        group.iter().any(|d| pending.contains_key(&d.id));
-                                    let active_desktop = {
+                                    let (connecting, active_desktop) = {
                                         let m = self.state.lock().unwrap();
-                                        group.iter().any(|d| {
-                                            existing_session(&m, &d.id, Kind::Desktop).is_some()
-                                        })
+                                        let busy = group.iter().any(|d| {
+                                            pending.contains_key(&d.id)
+                                                || is_connecting(&m, &d.id, Kind::Desktop)
+                                        });
+                                        let active = !busy
+                                            && group.iter().any(|d| {
+                                                existing_session(&m, &d.id, Kind::Desktop).is_some()
+                                            });
+                                        (busy, active)
                                     };
                                     let (r, _) = ui.allocate_exact_size(
                                         vec2(ui.available_width(), 64.),
@@ -1675,11 +1806,23 @@ impl App {
                                     );
                                     let clicked = if readonly {
                                         action.link(if local { "本机" } else { "详情" }).clicked()
+                                    } else if connecting && !active_desktop {
+                                        let btn_resp = action.add_enabled(
+                                            false,
+                                            primary("   连接中").min_size(vec2(60., 30.)),
+                                        );
+                                        action.put(
+                                            egui::Rect::from_center_size(
+                                                btn_resp.rect.left_center() + vec2(11., 0.),
+                                                vec2(12., 12.),
+                                            ),
+                                            egui::Spinner::new().size(11.).color(Color32::WHITE),
+                                        );
+                                        false
                                     } else {
                                         action
                                             .add_enabled(
-                                                active_desktop
-                                                    || (online_local && available && !connecting),
+                                                active_desktop || (online_local && available),
                                                 primary(if active_desktop {
                                                     "打开"
                                                 } else {
@@ -1936,15 +2079,21 @@ impl App {
                             m.save_preferences();
                         }
                         ui.add_space(12.);
-                        let active_desktop =
-                            existing_session(&self.state.lock().unwrap(), &peer.id, Kind::Desktop)
-                                .is_some();
+                        let (desktop_loading, active_desktop) = {
+                            let m = self.state.lock().unwrap();
+                            let loading = is_connecting(&m, &peer.id, Kind::Desktop);
+                            let active = !loading
+                                && existing_session(&m, &peer.id, Kind::Desktop).is_some();
+                            (loading, active)
+                        };
                         ui.horizontal_wrapped(|ui| {
                             if action(
                                 ui,
                                 Icon::Monitor,
                                 if active_desktop {
                                     "打开桌面窗口"
+                                } else if desktop_loading {
+                                    "连接中…"
                                 } else {
                                     "连接桌面"
                                 },
@@ -1953,14 +2102,15 @@ impl App {
                                         && peer.online
                                         && !pending.contains_key(&peer.id)),
                                 true,
+                                desktop_loading,
                             ) {
                                 self.connect(ui.ctx(), &peer.id, Kind::Desktop, vec![]);
                             }
-                            for (title, kind, symbol) in [
-                                ("终端", Kind::Terminal, Icon::Terminal),
-                                ("文件", Kind::Files, Icon::Folder),
-                                ("端口映射", Kind::Tcp, Icon::Route),
-                                ("测速", Kind::Benchmark, Icon::Speed),
+                            for (title, busy_title, kind, symbol) in [
+                                ("终端", "连接中…", Kind::Terminal, Icon::Terminal),
+                                ("文件", "连接中…", Kind::Files, Icon::Folder),
+                                ("端口映射", "连接中…", Kind::Tcp, Icon::Route),
+                                ("测速", "测速中…", Kind::Benchmark, Icon::Speed),
                             ] {
                                 let target = if kind == Kind::Tcp {
                                     group
@@ -1973,15 +2123,18 @@ impl App {
                                 };
                                 let target_perms = target.permissions.unwrap_or_default();
                                 let feature_allowed = target_perms.allows(kind);
+                                let kind_loading =
+                                    is_connecting(&self.state.lock().unwrap(), &target.id, kind);
                                 if action(
                                     ui,
                                     symbol,
-                                    title,
+                                    if kind_loading { busy_title } else { title },
                                     online_local
                                         && target.online
                                         && feature_allowed
                                         && !pending.contains_key(&target.id),
                                     false,
+                                    kind_loading,
                                 ) {
                                     self.connect(ui.ctx(), &target.id, kind, vec![]);
                                 }
