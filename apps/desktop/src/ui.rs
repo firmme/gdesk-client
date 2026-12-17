@@ -116,6 +116,8 @@ pub fn show(
         Box::new(move |cc| {
             #[cfg(windows)]
             enable_borderless_shadow(cc);
+            #[cfg(target_os = "macos")]
+            service::install_reopen_handler();
             let mut fonts = egui::FontDefinitions::default();
             #[cfg(windows)]
             let font = r"C:\Windows\Fonts\msyh.ttc";
@@ -1420,7 +1422,8 @@ impl View {
                     y,
                 };
             }
-            let xy = self.surface.crop.map((pos - rect.min) / rect.size()) * 65535.;
+            let size = rect.size().max(egui::Vec2::splat(1.));
+            let xy = self.surface.crop.map((pos - rect.min) / size) * 65535.;
             tools::Position {
                 seq: self.seq,
                 relative: false,
@@ -1659,8 +1662,8 @@ fn window_fits_decoded_frame_on_scaled_and_portrait_displays() {
 
 fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {
     ctx.input(|i| {
-        let size = i.viewport().monitor_size? * i.pixels_per_point();
         let scale = i.viewport().native_pixels_per_point?;
+        let size = i.viewport().monitor_size? * scale;
         (size.x >= 320. && size.y >= 240. && scale > 0.).then_some([
             size.x.round() as u32,
             size.y.round() as u32,

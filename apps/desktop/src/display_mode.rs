@@ -155,20 +155,32 @@ pub(super) struct Session {
     restore: Option<Restore>,
 }
 impl Session {
-    pub(super) fn update(&mut self, index: u32, target: Option<[u32; 3]>) {
+    /// Returns the expected `[width, height]` when a display resolution change
+    /// or restore was issued, so the caller can wait for DXGI/OS topology to settle.
+    pub(super) fn update(&mut self, index: u32, target: Option<[u32; 3]>) -> Option<[u32; 2]> {
         let requested = target.map(|t| (index, t));
         if requested == self.requested {
-            return;
+            return None;
         }
-        self.restore = None;
+        let mut expected = None;
+        if let Some(old) = self.restore.take() {
+            if old.changed.is_some() && current(&old.device) == old.changed {
+                expected = Some(old.original);
+            }
+            drop(old);
+        }
         self.requested = requested;
-        let Some([w, h, pct]) = target else { return };
+        let Some([w, h, pct]) = target else {
+            return expected;
+        };
         if !(320..=16384).contains(&w) || !(240..=16384).contains(&h) {
-            return;
+            return expected;
         }
-        let Some(device) = name(index) else { return };
+        let Some(device) = name(index) else {
+            return expected;
+        };
         let Some(original) = current(&device) else {
-            return;
+            return expected;
         };
         let guard = self.restore.insert(Restore {
             device,
@@ -179,6 +191,7 @@ impl Session {
         if original != [w, h] {
             if resize(&device, [w, h]) {
                 guard.changed = Some([w, h]);
+                expected = Some([w, h]);
             } else {
                 eprintln!("显示器不支持 {w}×{h}，保留原分辨率");
             }
@@ -190,5 +203,6 @@ impl Session {
         {
             guard.dpi = Some((old, pct));
         }
+        expected
     }
 }

@@ -351,12 +351,16 @@ impl DuplicationWait {
     }
 }
 
+/// Returns `Ok(true)` when the output's desktop rectangle changed (resolution
+/// or monitor layout change) so the caller can refresh `Display` coordinates
+/// and restart the stream with the updated `source_size`.
 pub fn run(
     index: u32,
+    expected_rect: (i32, i32, i32, i32),
     mode: video::Settings,
     color: tools::ColorMode,
     tx: watch::Sender<crate::video::Captured>,
-) -> Result<()> {
+) -> Result<bool> {
     // The device, context and duplication interface stay on this worker.
     unsafe {
         let mut desk_name = String::new();
@@ -371,7 +375,7 @@ pub fn run(
 
         let adapter = CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0)?;
         let mut pipeline = GpuPipeline::new(&adapter, w, h, color)?;
-        let mut last_rect = (0, 0, 0, 0);
+        let mut last_rect = expected_rect;
         let mut dxgi_failures = 0u32;
         let mut attach_failures = 0;
         let mut seeded_desktop: Option<String> = None;
@@ -398,6 +402,9 @@ pub fn run(
 
             match open_duplication(index, &pipeline.device) {
                 Ok((desktop, desc, rect)) => {
+                    if expected_rect.2 > 0 && expected_rect.3 > 0 && rect != expected_rect {
+                        return Ok(true);
+                    }
                     dxgi_failures = 0;
                     last_rect = rect;
                     if pipeline
@@ -528,7 +535,7 @@ pub fn run(
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
@@ -576,7 +583,8 @@ fn gpu_color_capture() -> Result<()> {
     use tools::ColorMode::*;
     for color in [True, Gray, High, Indexed] {
         let (tx, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
-        let worker = std::thread::spawn(move || run(0, video::Settings::relay(), color, tx));
+        let worker =
+            std::thread::spawn(move || run(0, (0, 0, 0, 0), video::Settings::relay(), color, tx));
         let start = Instant::now();
         while !worker.is_finished()
             && !rx.has_changed().unwrap_or(false)

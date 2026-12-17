@@ -65,6 +65,11 @@ pub fn screen_settings(ui: &mut eframe::egui::Ui) {
 
 unsafe extern "C" {
     fn uh_accessibility(prompt: bool) -> bool;
+    fn uh_install_reopen_handler();
+}
+
+pub fn install_reopen_handler() {
+    unsafe { uh_install_reopen_handler() };
 }
 #[derive(Default)]
 pub struct Checks {

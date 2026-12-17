@@ -361,7 +361,7 @@ fn ffmpeg() -> Result<Command> {
         .args(["-nostdin", "-v", "error", "-filter_threads", "1"]);
     Ok(cmd)
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Display {
     index: u32,
     x: i32,
@@ -722,6 +722,36 @@ async fn waking_displays(
     Ok(outputs)
 }
 
+fn display_settled(previous: Display, current: Display, expected: Option<[u32; 2]>) -> bool {
+    match expected {
+        Some([0, 0]) => current.w != previous.w || current.h != previous.h,
+        Some([w, h]) => current.w == w as i32 && current.h == h as i32,
+        None => true,
+    }
+}
+
+async fn settle_display(
+    index: u32,
+    previous: Display,
+    expected: Option<[u32; 2]>,
+) -> Option<Display> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let found = displays()
+            .ok()
+            .and_then(|list| list.into_iter().find(|d| d.index == index));
+        if let Some(output) = found
+            && (display_settled(previous, output, expected) || Instant::now() >= deadline)
+        {
+            return Some(output);
+        }
+        if Instant::now() >= deadline {
+            return found;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 fn needs_restart(same_desktop: bool, follows_desktop: bool, failed_checks: u8) -> bool {
     if failed_checks > 0 {
         // Tolerate a transient OpenInputDesktop failure during a switch.
@@ -959,7 +989,7 @@ async fn capture(
     color: ColorMode,
     delay: &watch::Sender<u64>,
     follows_desktop: &std::sync::atomic::AtomicBool,
-) -> Result<()> {
+) -> Result<bool> {
     let (w, h, fps, max) = profile(mode);
     // Keep DXGI duplication (or the fallback grabber) alive across bitrate
     // changes. The new encoder seeds its IDR from the latest complete frame.
@@ -987,6 +1017,7 @@ async fn capture(
         windows_encoders(&hardware_adapter_vendors(), mode.hevc)
     };
     let index = screen.index;
+    let screen_rect = (screen.x, screen.y, screen.w, screen.h);
     // The native DXGI shader only samples the desktop texture, without the hardware cursor.
     let draw_mouse = if mode.target_cursor { "1" } else { "0" };
     if !mode.target_cursor {
@@ -998,14 +1029,18 @@ async fn capture(
         std::thread::Builder::new()
             .name("gdesk-capture".into())
             .spawn(move || {
-                let _ = done.send(crate::dxgi::run(index, mode, color, tx));
+                let _ = done.send(crate::dxgi::run(index, screen_rect, mode, color, tx));
             })?;
         if let Ok(Ok(())) = timeout(Duration::from_secs(2), rx.changed()).await
             && rx.borrow().1.len() == w * h * 3 / 2
         {
             tokio::select! {
-                _=worker=>{},
-                result=stream(encoders.clone(),rx)=>return result,
+                done = worker => {
+                    if matches!(done, Ok(Ok(true))) {
+                        return Ok(true);
+                    }
+                },
+                result = stream(encoders.clone(), rx) => return result.map(|()| false),
             }
         }
     }
@@ -1045,6 +1080,18 @@ async fn capture(
                 draw_mouse,
                 "-framerate",
                 &fps.min(60).to_string(),
+            ]);
+            if screen.w > 0 && screen.h > 0 {
+                gdi.args([
+                    "-offset_x",
+                    &screen.x.to_string(),
+                    "-offset_y",
+                    &screen.y.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", screen.w, screen.h),
+                ]);
+            }
+            gdi.args([
                 "-i",
                 "desktop",
                 "-vf",
@@ -1071,8 +1118,8 @@ async fn capture(
         }
     };
     tokio::select! {
-        res = grab_frames => res,
-        res = stream(encoders,rx) => res,
+        res = grab_frames => res.map(|()| false),
+        res = stream(encoders, rx) => res.map(|()| false),
     }
 }
 
@@ -1780,10 +1827,10 @@ pub async fn run(
             unsafe {
                 vec![Display {
                     index: 0,
-                    x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-                    y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-                    w: GetSystemMetrics(SM_CXVIRTUALSCREEN),
-                    h: GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                    x: 0,
+                    y: 0,
+                    w: GetSystemMetrics(SM_CXSCREEN),
+                    h: GetSystemMetrics(SM_CYSCREEN),
                 }]
             }
         });
@@ -1830,10 +1877,8 @@ pub async fn run(
         let mut retry = tokio::time::Instant::now();
         let mut display_match = display_mode::Session::default();
         loop {
-            display_match.update(screen.index, mode.monitor);
-            if let Ok(current) = displays()
-                && let Some(output) = current.into_iter().find(|d| d.index == screen.index)
-            {
+            let expected = display_match.update(screen.index, mode.monitor);
+            if let Some(output) = settle_display(screen.index, screen, expected).await {
                 screen = output;
             }
             let mut issue = CaptureIssue::Video;
@@ -1850,6 +1895,7 @@ pub async fn run(
                 let mode = mode.for_screen(screen);
                 let changed = async {
                     let mut failures = 0;
+                    let mut geometry_tick = 0u8;
                     loop {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         let current = input_name();
@@ -1859,11 +1905,20 @@ pub async fn run(
                             follows_desktop.load(std::sync::atomic::Ordering::Relaxed),
                             failures,
                         ) {
-                            break if failures > 0 {
+                            break Some(if failures > 0 {
                                 CaptureIssue::DesktopAccess
                             } else {
                                 CaptureIssue::DesktopChanged
-                            };
+                            });
+                        }
+                        geometry_tick = (geometry_tick + 1) % 5;
+                        if geometry_tick == 0
+                            && let Ok(current) = displays()
+                            && let Some(output) =
+                                current.into_iter().find(|d| d.index == screen.index)
+                            && output != screen
+                        {
+                            break None;
                         }
                     }
                 };
@@ -1877,15 +1932,21 @@ pub async fn run(
                     loop {
                         let sender = audio.borrow_and_update().clone();
                         tokio::select! {
-                            result=capture(c,mode,screen,color,rate,&delay,sender)=>return result,
+                            result=capture(c,mode,screen,color,rate,&delay,sender)=>return result.map(|()| false),
                             res=audio.changed()=>res?,
                             next=adapt(c,rate,max)=>rate=next,
                         }
                     }
                 };
                 tokio::select! {
-                    reason=&mut changed=>{issue=reason;anyhow::bail!("桌面切换或采集权限不足")},
-                    res=video=>res,
+                    reason = &mut changed => match reason {
+                        Some(reason) => {
+                            issue = reason;
+                            anyhow::bail!("桌面切换或采集权限不足")
+                        }
+                        None => Ok(true),
+                    },
+                    res = video => res,
                 }
             };
             let commands = async {
@@ -2003,8 +2064,12 @@ pub async fn run(
                         }
                         Action::Color(new) => return Ok((mode, screen, new)),
                         Action::Screen(i) => {
-                            if let Some(s) = outputs.iter().find(|d| d.index == i) {
-                                return Ok((mode, *s, color));
+                            let target = displays()
+                                .ok()
+                                .and_then(|list| list.into_iter().find(|d| d.index == i))
+                                .or_else(|| outputs.iter().copied().find(|d| d.index == i));
+                            if let Some(s) = target {
+                                return Ok((mode, s, color));
                             }
                         }
                         Action::Clipboard(text) => {
@@ -2026,7 +2091,10 @@ pub async fn run(
             tokio::select! {
                 _=&mut clips=>unreachable!(),
                 res=capture=>{
-                    if c.close_reason().is_some(){return res;}
+                    if c.close_reason().is_some(){return res.map(|_| ());}
+                    if matches!(res, Ok(true)) {
+                        continue;
+                    }
                     // Capture loss is local to video. Keep the control stream and QUIC alive.
                     worker.send(InputCmd::Action(Action::Release));
                     retry=tokio::time::Instant::now()+if issue == CaptureIssue::DesktopChanged { Duration::ZERO } else { Duration::from_millis(300) };
@@ -2050,6 +2118,29 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_settle_waits_for_expected_resolution_change() {
+        let old = Display {
+            index: 0,
+            x: 0,
+            y: 0,
+            w: 2560,
+            h: 1440,
+        };
+        let resized = Display {
+            w: 1920,
+            h: 1080,
+            ..old
+        };
+        assert!(display_settled(old, old, None));
+        assert!(!display_settled(old, old, Some([1920, 1080])));
+        assert!(display_settled(old, resized, Some([1920, 1080])));
+        assert!(!display_settled(old, old, Some([0, 0])));
+        assert!(display_settled(old, resized, Some([0, 0])));
+        assert_ne!(old, resized);
+        assert_ne!(old, Display { x: -1920, ..old });
+    }
 
     #[test]
     fn desktop_transition_keeps_native_stream_but_reports_access_loss() {

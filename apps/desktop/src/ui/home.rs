@@ -1450,58 +1450,71 @@ impl App {
             self.home.notice = None;
         }
         if let Some((sid, name)) = controller {
-            if self.home.notice.as_ref().is_none_or(|x| x.0 != sid) {
-                self.home.notice = Some((sid.clone(), Instant::now()));
-            }
-            let compact = self.home.notice.as_ref().unwrap().1.elapsed().as_secs() >= 10;
-            let state = self.state.clone();
-            ctx.show_viewport_deferred(
-                egui::ViewportId::from_hash_of("controlled"),
-                egui::ViewportBuilder::default()
-                    .with_title("远程访问")
-                    .with_has_shadow(true)
-                    .with_always_on_top()
-                    .with_active(false)
-                    .with_decorations(false)
-                    .with_inner_size([if compact { 142. } else { 258. }, 36.])
-                    .with_position([24., 60.])
-                    .with_resizable(false),
-                move |ctx, _| {
-                    paint_window_edge(ctx);
-                    egui::CentralPanel::default()
-                        .frame(
-                            Frame::new()
-                                .fill(Color32::from_rgb(255, 242, 229))
-                                .inner_margin(4.),
-                        )
-                        .show(ctx, |ui| {
-                            ui.horizontal(|ui| {
-                                let label = if compact {
-                                    "● 被控中".into()
-                                } else {
-                                    format!("● {:.9} 正在控制本机", name)
-                                };
-                                if ui
-                                    .add_sized(
-                                        [if compact { 66. } else { 182. }, 28.],
+            let started = match &self.home.notice {
+                Some((id, when)) if id == &sid => *when,
+                _ => {
+                    let now = Instant::now();
+                    self.home.notice = Some((sid.clone(), now));
+                    now
+                }
+            };
+            if started.elapsed() < Duration::from_secs(10) {
+                let state = self.state.clone();
+                ctx.show_viewport_deferred(
+                    egui::ViewportId::from_hash_of("controlled"),
+                    egui::ViewportBuilder::default()
+                        .with_title("远程访问")
+                        .with_has_shadow(true)
+                        .with_always_on_top()
+                        .with_active(false)
+                        .with_decorations(false)
+                        .with_inner_size([258., 36.])
+                        .with_position([24., 60.])
+                        .with_resizable(false),
+                    move |ctx, _| {
+                        paint_window_edge(ctx);
+                        egui::CentralPanel::default()
+                            .frame(
+                                Frame::new()
+                                    .fill(Color32::from_rgb(255, 242, 229))
+                                    .inner_margin(4.),
+                            )
+                            .show(ctx, |ui| {
+                                ui.horizontal(|ui| {
+                                    let label = format!("● {:.9} 正在控制本机", name);
+                                    let response = ui.add_sized(
+                                        [182., 28.],
                                         egui::Label::new(RichText::new(label).strong())
                                             .truncate()
-                                            .sense(egui::Sense::drag()),
-                                    )
-                                    .drag_started()
-                                {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                                }
-                                if ui.button("断开").clicked()
-                                    || ctx.input(|i| i.viewport().close_requested())
-                                {
-                                    remove_session(&state, &sid);
-                                    ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                }
+                                            .sense(egui::Sense::click_and_drag()),
+                                    );
+                                    if response.drag_started() {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                                    } else if response.clicked() {
+                                        ctx.send_viewport_cmd_to(
+                                            egui::ViewportId::ROOT,
+                                            egui::ViewportCommand::Visible(true),
+                                        );
+                                        ctx.send_viewport_cmd_to(
+                                            egui::ViewportId::ROOT,
+                                            egui::ViewportCommand::Minimized(false),
+                                        );
+                                        ctx.send_viewport_cmd_to(
+                                            egui::ViewportId::ROOT,
+                                            egui::ViewportCommand::Focus,
+                                        );
+                                    }
+                                    if ui.button("断开").clicked()
+                                        || ctx.input(|i| i.viewport().close_requested())
+                                    {
+                                        remove_session(&state, &sid);
+                                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                    }
+                                });
                             });
-                        });
-                },
-            );
+                    },
+                );
+            }
         }
         let local = Device {
             id: self.id.clone(),

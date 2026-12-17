@@ -137,6 +137,38 @@ void uh_stop(void *handle) {
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 
+// When a borderless always-on-top notice window is visible, macOS treats the app
+// as already having visible windows and skips auto-deminiaturizing the main window
+// when the user clicks the Dock icon or switches back to GDesk.
+void uh_install_reopen_handler(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidBecomeActiveNotification
+                        object:NSApp
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            BOOL has_visible_regular = NO;
+            NSWindow *minimized = nil;
+            for (NSWindow *win in [NSApp windows]) {
+                if ((win.styleMask & NSWindowStyleMaskTitled) == 0) continue;
+                if (win.isVisible && !win.isMiniaturized) {
+                    has_visible_regular = YES;
+                    break;
+                }
+                if (win.isMiniaturized && !minimized) {
+                    minimized = win;
+                }
+            }
+            if (!has_visible_regular && minimized) {
+                [minimized deminiaturize:nil];
+                [minimized makeKeyAndOrderFront:nil];
+            }
+        }];
+    });
+}
+
 bool uh_accessibility(bool prompt) {
     if (!prompt) return AXIsProcessTrusted();
     return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{

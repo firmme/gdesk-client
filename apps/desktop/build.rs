@@ -36,6 +36,22 @@ fn windows_resources() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let assets = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest")).join("assets");
     let rc = out.join("gdesk.rc");
+    let manifest = out.join("gdesk.manifest");
+    fs::write(
+        &manifest,
+        r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+</assembly>
+"#,
+    )
+    .expect("write Windows manifest");
+    let manifest_rc = manifest.to_string_lossy().replace('\\', "\\\\");
     let version = env::var("CARGO_PKG_VERSION").expect("package version");
     let v = format!(
         "{},{},{},0",
@@ -48,6 +64,7 @@ fn windows_resources() {
         format!(
             r#"
 1 ICON "gdesk.ico"
+1 24 "{manifest_rc}"
 1 VERSIONINFO
 FILEVERSION {v}
 PRODUCTVERSION {v}

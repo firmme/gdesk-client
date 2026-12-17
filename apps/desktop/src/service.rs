@@ -761,30 +761,29 @@ pub(crate) fn control_notice(state: crate::Shared) {
         let mut window: HWND = null_mut();
         let mut current = None;
         let mut started = std::time::Instant::now();
-        let mut compact = false;
+        let mut shown = false;
         loop {
             let active = state.lock().unwrap().controller.clone();
             if current != active {
                 started = std::time::Instant::now();
-            }
-            let shrink = active.is_some() && started.elapsed().as_secs() >= 10;
-            if current != active || compact != shrink {
-                compact = shrink;
                 if !window.is_null() {
                     DestroyWindow(window);
                     window = null_mut();
                 }
                 current = active;
+                shown = false;
+            }
+            let want_visible =
+                current.is_some() && started.elapsed() < Duration::from_secs(10);
+            if want_visible && !shown {
+                shown = true;
                 if let Some((sid, name)) = &current {
-                    let name: String = name.chars().filter(|c| !c.is_control()).take(9).collect();
-                    let title = if compact {
-                        wide("被控中 · 断开")
-                    } else {
-                        wide(&format!(
-                            "{} 正在控制本机  ·  断开",
-                            name.replace('&', "&&")
-                        ))
-                    };
+                    let name: String =
+                        name.chars().filter(|c| !c.is_control()).take(9).collect();
+                    let title = wide(&format!(
+                        "{} 正在控制本机  ·  断开",
+                        name.replace('&', "&&")
+                    ));
                     window = CreateWindowExW(
                         WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                         wide("BUTTON").as_ptr(),
@@ -792,7 +791,7 @@ pub(crate) fn control_notice(state: crate::Shared) {
                         WS_POPUP | WS_VISIBLE,
                         20,
                         50,
-                        if compact { 146 } else { 312 },
+                        312,
                         34,
                         null_mut(),
                         null_mut(),
@@ -804,6 +803,9 @@ pub(crate) fn control_notice(state: crate::Shared) {
                         crate::remove_session(&state, sid);
                     }
                 }
+            } else if !want_visible && !window.is_null() {
+                DestroyWindow(window);
+                window = null_mut();
             }
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
