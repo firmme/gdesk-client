@@ -73,6 +73,7 @@ pub struct Position {
 #[derive(Default)]
 pub struct Panel {
     pub profile: preferences::Profile,
+    pub monitor_target: Option<[u32; 3]>,
     pub clipboard: u8,
     pub clip_baseline: Option<u32>,
     pub clip_closed: bool,
@@ -105,6 +106,49 @@ pub struct Panel {
     pub info: String,
     pub screens: Vec<(u32, String)>,
     pub selected_screen: Option<u32>,
+}
+impl Panel {
+    fn remembered_clipboard(&self) -> (u8, bool) {
+        if self.view_only || self.clip_closed || !self.enhanced
+            || self.requested_kind != Some(Kind::Desktop)
+        {
+            return (0, false);
+        }
+        (
+            self.profile.clipboard_flags,
+            self.clip_files && self.profile.clipboard_files_on_paste,
+        )
+    }
+
+    pub fn apply_clipboard_preference(&mut self) {
+        (self.clipboard, self.clip_lazy) = self.remembered_clipboard();
+        self.clip_request = None;
+        self.clip_baseline = (self.clipboard != 0 || self.clip_lazy)
+            .then(crate::clipboard::sequence);
+    }
+}
+
+#[test]
+fn remembered_clipboard_excludes_assistance_and_view_only() {
+    let mut p = Panel {
+        enhanced: true,
+        clip_files: true,
+        requested_kind: Some(Kind::Desktop),
+        profile: preferences::Profile {
+            clipboard_flags: crate::clipboard::TEXT,
+            clipboard_files_on_paste: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert_eq!(p.remembered_clipboard(), (crate::clipboard::TEXT, true));
+    p.clip_files = false;
+    assert_eq!(p.remembered_clipboard(), (crate::clipboard::TEXT, false));
+    p.view_only = true;
+    assert_eq!(p.remembered_clipboard(), (0, false));
+    p.view_only = false;
+    p.requested_kind = Some(Kind::Assist);
+    assert_eq!(p.remembered_clipboard(), (0, false));
 }
 pub type PanelRef = Arc<Mutex<Panel>>;
 pub async fn write<T: Serialize>(s: &mut SendStream, v: &T) -> Result<()> {
@@ -147,14 +191,7 @@ pub async fn run(
         if r.caller && r.kind.is_desktop() {
             let model = state.lock().unwrap();
             panel.profile = model.preferences.profile(&r.peer);
-            let match_monitor = panel.profile.fit_viewport;
-            if let Some(mode) = &mut panel.profile.mode {
-                // Never replay the physical monitor from saved preferences.
-                mode.monitor = None;
-                if match_monitor && let Some(bounds) = model.connecting_viewport {
-                    *mode = mode.monitor(bounds);
-                }
-            }
+            panel.monitor_target = model.connecting_viewport.filter(|_| panel.profile.match_remote_display);
             panel.view_only = panel.profile.watch;
         }
     }

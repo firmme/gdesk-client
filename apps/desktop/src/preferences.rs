@@ -16,7 +16,10 @@ pub fn save(name: &str, value: &impl Serialize) -> Result<()> {
 #[serde(default)]
 pub struct Profile {
     pub mode: Option<video::Settings>,
-    pub fit_viewport: bool,
+    #[serde(alias = "fit_viewport")]
+    pub match_remote_display: bool,
+    pub clipboard_flags: u8,
+    pub clipboard_files_on_paste: bool,
     pub watch: bool,
     pub stats: bool,
     pub sound: bool,
@@ -56,6 +59,7 @@ pub struct Store {
     pub defaults: Profile,
     pub devices: HashMap<String, Profile>,
     pub routes: HashMap<String, RouteChoice>,
+    pub default_route: RouteChoice,
 }
 impl Store {
     pub fn load() -> Self {
@@ -64,16 +68,24 @@ impl Store {
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
         for p in s.devices.values_mut().chain([&mut s.defaults]) {
-            p.mode = p.mode.filter(|m| m.checked().is_ok());
+            p.mode = p.mode.map(|m| m.with_monitor(None)).filter(|m| m.checked().is_ok());
+            p.clipboard_flags &= clipboard::TEXT | clipboard::IMAGE;
+            if p.clipboard_files_on_paste {
+                p.clipboard_flags &= !clipboard::IMAGE;
+            }
             p.gain = p.gain.filter(|g| (0.25..=4.).contains(g));
         }
         s
     }
     pub fn route(&self, id: &str) -> RouteChoice {
-        self.routes.get(id).copied().unwrap_or_default()
+        self.routes.get(id).copied().unwrap_or(self.default_route)
     }
     pub fn profile(&self, id: &str) -> Profile {
-        self.devices.get(id).copied().unwrap_or(self.defaults)
+        self.devices.get(id).copied().unwrap_or(Profile {
+            clipboard_flags: 0,
+            clipboard_files_on_paste: false,
+            ..self.defaults
+        })
     }
 }
 impl Model {
@@ -92,11 +104,18 @@ fn devices_override_defaults_until_reset() {
     let mut p = store.profile("a");
     p.mode = Some(video::Settings::relay());
     p.watch = false;
+    p.clipboard_flags = clipboard::TEXT;
     store.devices.insert("a".into(), p);
     let mut restored: Store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
     assert!(restored.profile("a") == p);
     assert!(restored.profile("b").watch);
+    assert_eq!(restored.profile("a").clipboard_flags, clipboard::TEXT);
+    assert_eq!(restored.profile("b").clipboard_flags, 0);
     assert_eq!(restored.route("a"), RouteChoice::Relay);
+    assert_eq!(restored.route("b"), RouteChoice::Auto);
+    restored.default_route = RouteChoice::Direct;
+    assert_eq!(restored.route("b"), RouteChoice::Direct);
+    restored.routes.insert("b".into(), RouteChoice::Auto);
     assert_eq!(restored.route("b"), RouteChoice::Auto);
     restored.devices.remove("a");
     assert!(restored.profile("a") == restored.defaults);

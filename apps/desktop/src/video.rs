@@ -881,6 +881,11 @@ impl Settings {
         }
     }
 
+    pub fn with_monitor(self, monitor: Option<[u32; 3]>) -> Self {
+        Self { monitor, ..self }
+    }
+
+    #[cfg(test)]
     pub fn monitor(self, [w, h, scale]: [u32; 3]) -> Self {
         Self {
             monitor: Some([w, h, scale]),
@@ -1627,16 +1632,21 @@ pub async fn run(
     if caller {
         let (mut tx, mut b) = c.open_bi().await?;
         tx.set_priority(10)?;
-        let mut mode = p.lock().unwrap().profile.mode.unwrap_or_else(|| {
-            if c.remote_address().ip().is_loopback() {
-                Settings::relay()
-            } else {
-                Settings::default()
-            }
-        });
+        let (mut mode, monitor) = {
+            let panel = p.lock().unwrap();
+            let mode = panel.profile.mode.unwrap_or_else(|| {
+                if c.remote_address().ip().is_loopback() {
+                    Settings::relay()
+                } else {
+                    Settings::default()
+                }
+            });
+            (mode, panel.monitor_target)
+        };
         if mode.fit.is_none() && mode.size <= 11 {
             mode = mode.preset(mode.size);
         }
+        mode = mode.with_monitor(monitor);
         write(
             &mut tx,
             &VideoHello {
@@ -1665,6 +1675,7 @@ pub async fn run(
                     screens
                 }
             };
+            panel.apply_clipboard_preference();
             panel.video.started = Some(Instant::now());
             panel.video.relay = c.remote_address().ip().is_loopback();
             panel.video.mode = mode;
@@ -2164,6 +2175,10 @@ mod tests {
             profile(video.preset(11).for_screen(uhd_portrait)),
             (2160, 3840, 60, 10)
         );
+        let transmission = video.preset(5);
+        let physical = transmission.with_monitor(Some([2560, 1600, 150]));
+        assert_eq!(physical.with_monitor(None), transmission);
+        assert_eq!(profile(physical), profile(transmission));
         let local = video.monitor([2560, 1600, 150]);
         assert_eq!(local.monitor, Some([2560, 1600, 150]));
         assert_eq!(local.preset(8).monitor, None);

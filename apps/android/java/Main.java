@@ -81,7 +81,8 @@ public final class Main extends Activity {
     private static final String[] QUALITY = {"流畅 · 540p / 24 FPS / 2 Mbps", "标准 · 720p / 30 FPS / 3 Mbps",
             "高清 · 1080p / 30 FPS / 6 Mbps", "高帧率 · 1080p / 60 FPS / 12 Mbps",
             "超清 · 2K / 30 FPS / 16 Mbps"};
-    private static final String[] RESOLUTIONS = {"跟随画质", "768p", "1080p", "2K（1440p）", "4K（2160p）", "适应本机分辨率"};
+    private static final String[] RESOLUTIONS = {"跟随画质", "768p", "1080p", "2K（1440p）", "4K（2160p）"};
+    private static final String[] DISPLAY_MATCH = {"不改变远端显示器", "让远端显示器匹配本机"};
     private static final String[] ROUTES = {"自动选择", "仅直连", "UDP 中继", "WebSocket 中继"};
     private static final String[] PATHS = {"auto", "direct", "udp", "ws"};
     private static final String[] COLORS = {"真彩", "高彩", "256 色", "黑白"};
@@ -96,12 +97,23 @@ public final class Main extends Activity {
     private volatile boolean listening;
     private Sound audio;
     private int quality, color, resolution;
+    private boolean matchRemoteDisplay;
     private String sentVideoMode = "";
     private String delay = "", issue = "";
     private float zoom = 1, offsetX, offsetY;
 
     private int savedResolution(String key) {
-        return Math.max(0, Math.min(RESOLUTIONS.length-1, prefs.getInt("resolution"+key, 0)));
+        int value=prefs.getInt("resolution"+key,0);
+        return value>=0 && value<RESOLUTIONS.length ? value : 0;
+    }
+
+    private boolean savedDisplayMatch(String key) {
+        return prefs.getBoolean("matchRemoteDisplay"+key,prefs.getInt("resolution"+key,0)==5);
+    }
+
+    private void saveResolution(String key,int value) {
+        prefs.edit().putBoolean("matchRemoteDisplay"+key,savedDisplayMatch(key))
+            .putInt("resolution"+key,value).apply();
     }
 
     private String settings() {
@@ -109,26 +121,18 @@ public final class Main extends Activity {
         int index=m[0], w=new int[]{640,960,1280,1360,1600,1920,2048,2304,2560}[index],
             h=new int[]{360,540,720,768,900,1080,1152,1296,1440}[index];
         String monitor="";
-        if(resolution > 0 && resolution < RESOLUTIONS.length-1) {
-            index = new int[]{0,3,5,8,11}[resolution];
-            w = new int[]{0,1360,1920,2560,3840}[resolution];
-            h = new int[]{0,768,1080,1440,2160}[resolution];
-        } else if(resolution==RESOLUTIONS.length-1 && stage!=null && stage.getWidth()>=4 && stage.getHeight()>=4) {
+        if(resolution>0) {
+            index=new int[]{0,3,5,8,11}[resolution];
+            w=new int[]{0,1360,1920,2560,3840}[resolution];
+            h=new int[]{0,768,1080,1440,2160}[resolution];
+        }
+        if(matchRemoteDisplay) {
             android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
             getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
-            int vw=metrics.widthPixels, vh=metrics.heightPixels;
-            monitor=",\"monitor\":["+vw+","+vh+","+Math.round(metrics.density*100)+"]";
-            double scale=Math.min(1.0, Math.min(4096.0/Math.max(vw,vh), Math.sqrt(8294400.0/((double)vw*vh))));
-            w=Math.max(4, (int)(vw*scale)/4*4);
-            h=Math.max(2, (int)(vh*scale)/2*2);
-            int longer=Math.max(w,h), shorter=Math.min(w,h);
-            int[][] sizes={{640,360},{960,540},{1280,720},{1360,768},{1600,900},{1920,1080},{2048,1152},
-                {2304,1296},{2560,1440},{2880,1620},{3200,1800},{3840,2160}};
-            index=0;
-            for(int i=0;i<sizes.length;i++) if(sizes[i][0]<=longer && sizes[i][1]<=shorter) index=i;
+            monitor=",\"monitor\":["+metrics.widthPixels+","+metrics.heightPixels+","+
+                Math.round(metrics.density*100)+"]";
         }
-        String fit=w==0 ? "" : ",\"fit\":{\"width\":"+w+",\"height\":"+h+
-            ",\"follow_source\":"+(resolution!=RESOLUTIONS.length-1)+"}";
+        String fit=",\"fit\":{\"width\":"+w+",\"height\":"+h+",\"follow_source\":true}";
         return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+m[2]+",\"hevc\":false"+fit+monitor+"}";
     }
 
@@ -142,7 +146,7 @@ public final class Main extends Activity {
     }
 
     private final Runnable updateViewportMode = () -> {
-        if(resolution==RESOLUTIONS.length-1) applyVideoMode();
+        if(matchRemoteDisplay) applyVideoMode();
     };
 
 
@@ -781,11 +785,16 @@ public final class Main extends Activity {
                     });
                 }
             }
-            profileAction(options,Symbol.Kind.IMAGE,"目标分辨率",RESOLUTIONS[savedResolution(key)],()->{
-                choose("适应本机会尝试调整远端分辨率和缩放",RESOLUTIONS,n->{
-                    prefs.edit().putInt("resolution"+key,n).apply();
+            profileAction(options,Symbol.Kind.IMAGE,"传输分辨率",RESOLUTIONS[savedResolution(key)],()->{
+                choose("传输画质，不改变远端显示器",RESOLUTIONS,n->{
+                    saveResolution(key,n);
                     showTab(0);
-                    toast("已选择"+RESOLUTIONS[n]);
+                });
+            });
+            profileAction(options,Symbol.Kind.DISPLAY,"远端显示器",DISPLAY_MATCH[savedDisplayMatch(key)?1:0],()->{
+                choose("临时更改远端系统分辨率和缩放",DISPLAY_MATCH,n->{
+                    prefs.edit().putBoolean("matchRemoteDisplay"+key,n==1).apply();
+                    showTab(0);
                 });
             });
             profileAction(options,Symbol.Kind.SETTINGS,"连接线路",ROUTES[prefs.getInt("route"+key,0)],()->{
@@ -809,7 +818,7 @@ public final class Main extends Activity {
             });
             profileAction(options,Symbol.Kind.CLIP,"复制公钥",key.substring(0,Math.min(key.length(),8))+"…",()->{copy(key);toast("已复制设备公钥");});
             profileAction(options,Symbol.Kind.REFRESH,"恢复连接默认值","画质、分辨率、色彩、触控与线路",()->{
-                prefs.edit().remove("quality"+key).remove("resolution"+key).remove("direct"+key).remove("color"+key).remove("route"+key).apply();
+                prefs.edit().remove("quality"+key).remove("resolution"+key).remove("matchRemoteDisplay"+key).remove("direct"+key).remove("color"+key).remove("route"+key).apply();
                 showTab(0);
                 toast("已恢复默认值");
             });
@@ -1063,6 +1072,7 @@ public final class Main extends Activity {
         screens = new JSONArray();
         quality = Math.max(0, Math.min(QUALITY.length-1,prefs.getInt("quality"+key,1)));
         resolution = savedResolution(key);
+        matchRemoteDisplay = savedDisplayMatch(key);
         sentVideoMode = "";
         color = prefs.getInt("color"+key,0);
         pad.pointer.direct = prefs.getBoolean("direct"+key,false);
@@ -1087,7 +1097,6 @@ public final class Main extends Activity {
     private boolean requested;
     private void requestDesktop() {
         if (requested || peer==null || work.active() || surface==null || !surface.isValid()) return;
-        if(resolution==RESOLUTIONS.length-1 && (stage.getWidth()<4 || stage.getHeight()<4)) return;
         requested=true;
         String options=settings();
         sentVideoMode=options;
@@ -1244,10 +1253,16 @@ public final class Main extends Activity {
             prefs.edit().putInt("quality"+peer,n).apply();
             applyVideoMode();
         }));
-        setting(bar,"目标分辨率",Symbol.Kind.DISPLAY,()->choose(
-                "适应本机会尝试调整远端分辨率和缩放", RESOLUTIONS,n->{
+        setting(bar,"传输分辨率",Symbol.Kind.DISPLAY,()->choose(
+                "传输画质，不改变远端显示器",RESOLUTIONS,n->{
             resolution=n;
-            prefs.edit().putInt("resolution"+peer,n).apply();
+            saveResolution(peer,n);
+            applyVideoMode();
+        }));
+        setting(bar,"远端显示器",Symbol.Kind.DISPLAY,()->choose(
+                "临时更改远端系统分辨率和缩放",DISPLAY_MATCH,n->{
+            matchRemoteDisplay=n==1;
+            prefs.edit().putBoolean("matchRemoteDisplay"+peer,matchRemoteDisplay).apply();
             applyVideoMode();
         }));
         setting(bar,"屏幕",Symbol.Kind.DISPLAY,()->{

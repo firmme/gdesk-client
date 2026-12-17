@@ -385,8 +385,8 @@ fn segmented_choice<T: PartialEq>(
     current: &T,
     choices: &[(T, String)],
 ) -> egui::InnerResponse<Option<usize>> {
-    const INSET: f32 = 4.;
-    const GAP: f32 = 3.;
+    const INSET: f32 = 3.;
+    const GAP: f32 = 2.;
     let (track, accent, hover, ink) = if ui.visuals().dark_mode {
         (
             Color32::from_rgb(32, 43, 57),
@@ -409,7 +409,7 @@ fn segmented_choice<T: PartialEq>(
         .inner_margin(INSET)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
-            ui.spacing_mut().button_padding = vec2(9., 5.);
+            ui.spacing_mut().button_padding = vec2(7., 3.);
             {
                 let visuals = ui.visuals_mut();
                 visuals.selection.bg_fill = accent;
@@ -421,25 +421,20 @@ fn segmented_choice<T: PartialEq>(
                 visuals.widgets.active.expansion = 0.;
             }
 
-            let width = ui.available_width().max(0.);
-            let cell = ((width - GAP * choices.len().saturating_sub(1) as f32)
-                / choices.len().max(1) as f32)
-                .floor();
+            let width = ui.available_width().max(1.);
             let font = egui::TextStyle::Button.resolve(ui.style());
-            let fits = choices.iter().all(|(_, label)| {
-                let text_width = ui
-                    .painter()
-                    .layout_no_wrap(label.clone(), font.clone(), ink)
-                    .size()
-                    .x;
-                text_width + 2. * ui.spacing().button_padding.x <= cell
-            });
             let mut selected = None;
-            let mut draw = |ui: &mut egui::Ui, width: f32| {
+            ui.horizontal_wrapped(|ui| {
                 for (index, (value, label)) in choices.iter().enumerate() {
                     let is_selected = current == value;
+                    let natural_width = ui
+                        .painter()
+                        .layout_no_wrap(label.clone(), font.clone(), ink)
+                        .size()
+                        .x
+                        + 2. * ui.spacing().button_padding.x;
                     let response = ui.add_sized(
-                        vec2(width, 32.),
+                        vec2(natural_width.ceil().max(30.).min(width), 24.),
                         egui::Button::new(label.as_str())
                             .wrap()
                             .selected(is_selected)
@@ -457,12 +452,7 @@ fn segmented_choice<T: PartialEq>(
                         selected = Some(index);
                     }
                 }
-            };
-            if fits {
-                ui.horizontal(|ui| draw(ui, cell));
-            } else {
-                ui.vertical(|ui| draw(ui, width));
-            }
+            });
             selected
         })
 }
@@ -511,11 +501,12 @@ fn segmented_choice_wraps_and_selects_without_reclicking_active_option() {
     let wide = egui::Context::default();
     let (_, horizontal) = render(&wide, 560., 0, vec![]);
     assert!(
-        stacked.height() > horizontal.height() + 40.,
+        stacked.height() > horizontal.height() + 20. && stacked.width() <= 120.,
         "{stacked:?} / {horizontal:?}"
     );
 
-    let pos = egui::pos2(horizontal.right() - 40., horizontal.bottom() - 16.);
+    assert!(horizontal.width() < 300. && horizontal.height() <= 32., "{horizontal:?}");
+    let pos = egui::pos2(horizontal.right() - 25., horizontal.center().y);
     let event = |pressed| egui::Event::PointerButton {
         pos,
         button: egui::PointerButton::Primary,
@@ -878,44 +869,56 @@ impl App {
     fn connection_settings(&mut self, ui: &mut egui::Ui) {
         let mut m = self.state.lock().unwrap();
         let mut p = m.preferences.defaults;
+        let mut route = m.preferences.default_route;
         toggle(ui, &mut p.watch, "仅观看");
         toggle(ui, &mut p.sound, "接收远程声音");
         toggle(ui, &mut p.stats, "显示帧率、延迟与码率");
         toggle(ui, &mut p.zoom, "触控板捏合缩放");
+        toggle(ui, &mut p.match_remote_display, "让远端显示器匹配本机");
+        ui.weak("默认不更改远端系统分辨率。此开关与传输画质独立。");
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("default-route")
+                .selected_text(format!("连接线路：{}", route.label()))
+                .show_ui(ui, |ui| {
+                    for value in preferences::RouteChoice::ALL {
+                        ui.selectable_value(&mut route, value, value.label());
+                    }
+                });
+            egui::ComboBox::from_id_salt("default-color")
+                .selected_text(format!("色彩：{}", p.color.label()))
+                .show_ui(ui, |ui| {
+                    use tools::ColorMode::*;
+                    for value in [True, High, Indexed, Gray] {
+                        ui.selectable_value(&mut p.color, value, value.label());
+                    }
+                });
+            egui::ComboBox::from_id_salt("default-mouse")
+                .selected_text(match p.mouse {
+                    MousePolicy::Auto => "鼠标：自动",
+                    MousePolicy::Desktop => "鼠标：桌面定位",
+                    MousePolicy::Game => "鼠标：相对移动",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut p.mouse, MousePolicy::Auto, "自动");
+                    ui.selectable_value(&mut p.mouse, MousePolicy::Desktop, "桌面定位");
+                    ui.selectable_value(&mut p.mouse, MousePolicy::Game, "相对移动");
+                });
+        });
+        toggle(ui, &mut p.arrow, "默认显示本机鼠标箭头");
+        ui.weak("剪贴板选择按设备记忆；新设备及远程协助不会自动开启。");
         ui.separator();
         let mut auto = p.mode.is_none();
         if toggle(ui, &mut auto, "自动选择画质") {
             p.mode = (!auto).then(video::Settings::default);
-            if auto {
-                p.fit_viewport = false;
-            }
         }
         if let Some(mode) = &mut p.mode {
             ui.horizontal_wrapped(|ui| {
                 egui::ComboBox::from_id_salt("res")
-                    .selected_text(resolution_choice(*mode, p.fit_viewport))
+                    .selected_text(format!("传输分辨率：{}", resolution_choice(*mode)))
                     .show_ui(ui, |ui| {
-                        if ui
-                            .selectable_label(p.fit_viewport, "适应本机分辨率")
-                            .clicked()
-                        {
-                            p.fit_viewport = true;
-                            if let Some(bounds) = monitor_pixels(ui.ctx()) {
-                                *mode = mode.monitor(bounds);
-                            }
-                        }
                         for &i in video::TARGET_SIZES {
                             let preset = mode.preset(i);
-                            if ui
-                                .selectable_label(
-                                    !p.fit_viewport && mode.size == i,
-                                    resolution_choice(preset, false),
-                                )
-                                .clicked()
-                            {
-                                p.fit_viewport = false;
-                                *mode = preset;
-                            }
+                            ui.selectable_value(mode, preset, resolution_choice(preset));
                         }
                     });
                 egui::ComboBox::from_id_salt("fps")
@@ -933,8 +936,9 @@ impl App {
                 ui.checkbox(&mut mode.hevc, "H.265");
             });
         }
-        if p != m.preferences.defaults {
+        if p != m.preferences.defaults || route != m.preferences.default_route {
             m.preferences.defaults = p;
+            m.preferences.default_route = route;
             m.save_preferences();
         }
         if !m.preferences.devices.is_empty() {
@@ -1911,7 +1915,7 @@ impl App {
                         ui.weak("更改将在下次连接时生效");
                         if route != before_route {
                             let mut m = self.state.lock().unwrap();
-                            if route == preferences::RouteChoice::Auto {
+                            if route == m.preferences.default_route {
                                 m.preferences.routes.remove(&peer.id);
                             } else {
                                 m.preferences.routes.insert(peer.id.clone(), route);
@@ -1986,10 +1990,13 @@ impl App {
                                 model.preferences.devices.insert(peer.id.clone(), pref);
                                 model.save_preferences();
                             }
-                            if model.preferences.devices.contains_key(&peer.id) {
+                            if model.preferences.devices.contains_key(&peer.id)
+                                || model.preferences.routes.contains_key(&peer.id)
+                            {
                                 ui.weak("已记住此设备的连接设置");
                                 if ui.small_button("恢复默认").clicked() {
                                     model.preferences.devices.remove(&peer.id);
+                                    model.preferences.routes.remove(&peer.id);
                                     model.save_preferences();
                                 }
                             }

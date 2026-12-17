@@ -594,8 +594,8 @@ impl eframe::App for App {
                             let initialized = view.initialized;
                             view.video(ui, &gpu, &mut p, &name);
                             if initialized && (before != view.profile(&p) || mode != p.video.mode) {
-                                if mode != p.video.mode {
-                                    p.profile.mode = Some(p.video.mode);
+                                if mode.with_monitor(None) != p.video.mode.with_monitor(None) {
+                                    p.profile.mode = Some(p.video.mode.with_monitor(None));
                                 }
                                 p.profile = view.profile(&p);
                                 let mut m = state.lock().unwrap();
@@ -684,7 +684,9 @@ impl View {
     fn profile(&self, p: &Panel) -> preferences::Profile {
         preferences::Profile {
             mode: p.profile.mode,
-            fit_viewport: p.profile.fit_viewport,
+            match_remote_display: p.profile.match_remote_display,
+            clipboard_flags: p.profile.clipboard_flags,
+            clipboard_files_on_paste: p.profile.clipboard_files_on_paste,
             watch: self.view_only,
             stats: self.show_stats,
             sound: self.audio,
@@ -696,7 +698,7 @@ impl View {
         }
     }
     fn follow_viewport(&mut self, ui: &egui::Ui, p: &mut Panel) {
-        if !p.profile.fit_viewport || p.video.started.is_none() {
+        if !p.profile.match_remote_display || p.video.started.is_none() {
             self.viewport_candidate = None;
             return;
         }
@@ -704,7 +706,7 @@ impl View {
             self.viewport_candidate = None;
             return;
         };
-        let wanted = p.video.mode.monitor(bounds);
+        let wanted = p.video.mode.with_monitor(Some(bounds));
         if wanted == p.video.mode {
             self.viewport_candidate = None;
             return;
@@ -749,9 +751,7 @@ impl View {
             .changed()
         {
             p.view_only = self.view_only;
-            p.clipboard = 0;
-            p.clip_lazy = false;
-            p.clip_request = None;
+            p.apply_clipboard_preference();
             if !p.clip_closed {
                 p.clip_status.clear();
             }
@@ -811,35 +811,26 @@ impl View {
         });
         let mut mode = p.video.mode;
         ui.menu_button(
-            format!(
-                "分辨率  {}",
-                resolution_choice(mode, p.profile.fit_viewport)
-            ),
+            format!("传输分辨率  {}", resolution_choice(mode)),
             |ui| {
-                let fit = p.profile.fit_viewport;
-                if ui.selectable_label(fit, "适应本机分辨率").clicked() {
-                    p.profile.fit_viewport = true;
-                    if let Some(bounds) = monitor_pixels(ui.ctx()) {
-                        mode = mode.monitor(bounds);
-                    }
-                    ui.close();
-                }
                 for &i in video::TARGET_SIZES {
-                    if ui
-                        .selectable_label(
-                            !fit && mode.size == i,
-                            resolution_choice(mode.preset(i), false),
-                        )
-                        .clicked()
-                    {
-                        p.profile.fit_viewport = false;
-                        mode = mode.preset(i);
+                    let preset = mode.preset(i).with_monitor(mode.monitor);
+                    if ui.selectable_label(mode.size == i, resolution_choice(preset)).clicked() {
+                        mode = preset;
                         ui.close();
                     }
                 }
-                ui.weak("适应本机会尝试临时调整远端分辨率和缩放。其余档位按比例传输。");
+                ui.weak("只改变传输画质，不改被控设备的系统分辨率。");
             },
         );
+        if ui.checkbox(&mut p.profile.match_remote_display, "让远端显示器匹配本机")
+            .on_hover_text("临时改变被控设备的系统分辨率和缩放，断开后尝试还原。")
+            .changed()
+        {
+            mode = mode.with_monitor(
+                monitor_pixels(ui.ctx()).filter(|_| p.profile.match_remote_display),
+            );
+        }
         ui.menu_button(format!("帧率  {} FPS", mode.fps), |ui| {
             ui.weak("静止时不补帧");
             egui::Grid::new("fps").num_columns(3).show(ui, |ui| {
@@ -1029,12 +1020,24 @@ impl View {
                             p.clip_lazy = false;
                         }
                         p.clip_baseline = Some(clipboard::sequence());
+                        if p.requested_kind == Some(Kind::Desktop) {
+                            p.profile.clipboard_flags = p.clipboard;
+                            if bit == clipboard::IMAGE {
+                                p.profile.clipboard_files_on_paste = false;
+                            }
+                        }
                     }
                 }
                 if p.clip_files {
-                    if ui.checkbox(&mut p.clip_lazy, "粘贴时发送本机图片和文件").changed() && p.clip_lazy {
-                        p.clipboard &= !clipboard::IMAGE;
-                        p.clip_baseline = Some(clipboard::sequence());
+                    if ui.checkbox(&mut p.clip_lazy, "粘贴时发送本机图片和文件").changed() {
+                        if p.clip_lazy {
+                            p.clipboard &= !clipboard::IMAGE;
+                            p.clip_baseline = Some(clipboard::sequence());
+                        }
+                        if p.requested_kind == Some(Kind::Desktop) {
+                            p.profile.clipboard_files_on_paste = p.clip_lazy;
+                            p.profile.clipboard_flags = p.clipboard;
+                        }
                     }
                     ui.weak("Ctrl/⌘+V 发送，反向用“获取剪贴板”。最多 128 个普通文件，临时文件保留至下次接收文件或断开。");
                 }
@@ -1666,15 +1669,11 @@ fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {
     })
 }
 
-fn resolution_choice(mode: video::Settings, fit_viewport: bool) -> &'static str {
-    if fit_viewport {
-        "适应本机分辨率"
-    } else {
-        match mode.size {
-            8 => "2K（1440p）",
-            11 => "4K（2160p）",
-            i => video::SIZES[i as usize].2,
-        }
+fn resolution_choice(mode: video::Settings) -> &'static str {
+    match mode.size {
+        8 => "2K（1440p）",
+        11 => "4K（2160p）",
+        i => video::SIZES[i as usize].2,
     }
 }
 

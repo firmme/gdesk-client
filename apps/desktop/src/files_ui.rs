@@ -108,12 +108,12 @@ pub struct FilesView {
 impl Default for FilesView {
     fn default() -> Self {
         let prefs = FileUiPrefs::load();
-        let home = files::local_home();
         let roots = files::local_roots();
+        let initial_dir = files::initial_browse_directory(files::local_platform(), &roots);
         Self {
             prefs,
-            local_dir: home.clone(),
-            local_input: home,
+            local_dir: initial_dir.clone(),
+            local_input: initial_dir,
             local_entries: Vec::new(),
             local_total: 0,
             local_has_more: false,

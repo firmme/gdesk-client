@@ -391,6 +391,27 @@ pub fn local_home() -> String {
         .unwrap_or_else(|| if cfg!(windows) { "C:\\" } else { "/" }.into())
 }
 
+pub fn initial_browse_directory(platform: &str, roots: &[String]) -> String {
+    let default_root = if platform == "windows" { "C:\\" } else { "/" };
+    roots
+        .iter()
+        .find(|root| root.eq_ignore_ascii_case(default_root))
+        .or_else(|| roots.first())
+        .cloned()
+        .unwrap_or_else(|| default_root.into())
+}
+
+#[test]
+fn initial_browse_directory_uses_a_drive_or_filesystem_root() {
+    let windows_roots = ["D:\\", "C:\\"].map(String::from);
+    assert_eq!(initial_browse_directory("windows", &windows_roots), "C:\\");
+    assert_eq!(initial_browse_directory("windows", &windows_roots[..1]), "D:\\");
+    let mac_roots = ["/Volumes", "/"].map(String::from);
+    assert_eq!(initial_browse_directory("macos", &mac_roots), "/");
+    assert_eq!(initial_browse_directory("windows", &[]), "C:\\");
+    assert_eq!(initial_browse_directory("macos", &[]), "/");
+}
+
 pub fn local_roots() -> Vec<String> {
     #[cfg(windows)]
     {
@@ -1403,18 +1424,19 @@ pub async fn run_controller(
     let remote_platform = match handshake {
         Ok(Ok(info)) => {
             let initial_sort = state.lock().unwrap().remote_sort;
+            let initial_dir = initial_browse_directory(&info.platform, &info.roots);
             {
                 let mut st = state.lock().unwrap();
                 st.ready = true;
                 st.remote_platform = info.platform.clone();
                 st.remote_home = info.home.clone();
                 st.remote_roots = info.roots;
-                st.remote_dir = info.home.clone();
+                st.remote_dir = initial_dir.clone();
                 st.status = "已连接".into();
             }
-            p.lock().unwrap().file_root = Some(info.home.clone());
+            p.lock().unwrap().file_root = Some(initial_dir.clone());
             let _ = cmd_tx.send(FileCmd::ListPage {
-                dir: info.home,
+                dir: initial_dir,
                 sort: initial_sort,
                 offset: 0,
                 limit: DEFAULT_PAGE_SIZE,
