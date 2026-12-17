@@ -264,35 +264,61 @@ bool gd_mode(uint32_t display, uint32_t width, uint32_t height, uint32_t scale,
     return changed;
 }
 
-@interface UHPrivacyActionTarget : NSObject
-- (void)endRemote:(id)sender;
-@end
+static CFMachPortRef g_privacy_key_tap = NULL;
+static CFRunLoopSourceRef g_privacy_key_source = NULL;
 
-@implementation UHPrivacyActionTarget
-- (void)endRemote:(id)sender {
-    (void)sender;
-    NSEvent *ev = [NSApp currentEvent];
-    if (ev && ev.CGEvent) {
-        int64_t tag = CGEventGetIntegerValueField(ev.CGEvent, kCGEventSourceUserData);
-        if (tag == g_privacy_remote_tag && g_privacy_remote_tag != 0) {
-            return;
+static CGEventRef uh_privacy_local_stop(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *unused) {
+    (void)proxy;
+    (void)unused;
+    if (type == kCGEventTapDisabledByTimeout) {
+        if (g_privacy_key_tap) CGEventTapEnable(g_privacy_key_tap, true);
+        return event;
+    }
+    if (type != kCGEventKeyDown || !event) return event;
+    const CGEventFlags relevant = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
+                                  kCGEventFlagMaskShift | kCGEventFlagMaskCommand;
+    const CGEventFlags required = kCGEventFlagMaskControl | kCGEventFlagMaskAlternate |
+                                  kCGEventFlagMaskShift;
+    if ((CGEventGetFlags(event) & relevant) != required) return event;
+    int64_t key = CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    // Physical F12 or F11; a listen-only tap does not claim either global shortcut.
+    if ((key != 111 && key != 103) || CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)) return event;
+    int64_t tag = CGEventGetIntegerValueField(event, kCGEventSourceUserData);
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID) != 0) return event;
+    @synchronized(uh_privacy_lock()) {
+        if (g_privacy_disconnect_cb && (g_privacy_remote_tag == 0 || tag != g_privacy_remote_tag)) {
+            g_privacy_disconnect_cb(g_privacy_disconnect_ctx);
         }
     }
-    void (*cb)(void *) = NULL;
-    void *ctx = NULL;
-    @synchronized(uh_privacy_lock()) {
-        cb = g_privacy_disconnect_cb;
-        ctx = g_privacy_disconnect_ctx;
-    }
-    if (cb) cb(ctx);
+    return event;
 }
-@end
 
-static UHPrivacyActionTarget *uh_privacy_target(void) {
-    static UHPrivacyActionTarget *target = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ target = [UHPrivacyActionTarget new]; });
-    return target;
+static void uh_privacy_remove_stop_observer(void) {
+    if (g_privacy_key_source) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), g_privacy_key_source, kCFRunLoopCommonModes);
+        CFRelease(g_privacy_key_source);
+        g_privacy_key_source = NULL;
+    }
+    if (g_privacy_key_tap) {
+        CFMachPortInvalidate(g_privacy_key_tap);
+        CFRelease(g_privacy_key_tap);
+        g_privacy_key_tap = NULL;
+    }
+}
+
+static bool uh_privacy_install_stop_observer(void) {
+    uh_privacy_remove_stop_observer();
+    g_privacy_key_tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
+        kCGEventTapOptionListenOnly, CGEventMaskBit(kCGEventKeyDown), uh_privacy_local_stop, NULL);
+    if (!g_privacy_key_tap) return false;
+    g_privacy_key_source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, g_privacy_key_tap, 0);
+    if (!g_privacy_key_source) {
+        uh_privacy_remove_stop_observer();
+        return false;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), g_privacy_key_source, kCFRunLoopCommonModes);
+    CGEventTapEnable(g_privacy_key_tap, true);
+    return CGEventTapIsEnabled(g_privacy_key_tap);
 }
 
 static void uh_copy_err(char *buf, size_t len, const char *msg) {
@@ -366,6 +392,7 @@ static bool uh_refresh_stream_filters(NSSet<NSNumber *> *excludedIds, bool requi
 
 static void uh_close_privacy_windows_on_main(void) {
     void (^cleanup)(void) = ^{
+        uh_privacy_remove_stop_observer();
         if (g_privacy_windows) {
             for (NSWindow *win in g_privacy_windows) {
                 [win orderOut:nil];
@@ -387,6 +414,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
         __block NSMutableArray<NSWindow *> *created = [NSMutableArray new];
         __block NSMutableSet<NSNumber *> *ids = [NSMutableSet new];
         __block BOOL screens_ok = NO;
+        __block BOOL stop_ok = NO;
 
         void (^createBlock)(void) = ^{
             if (g_privacy_windows) {
@@ -404,6 +432,8 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
                 screens_ok = NO;
                 return;
             }
+            stop_ok = uh_privacy_install_stop_observer();
+            if (!stop_ok) { uh_privacy_remove_stop_observer(); return; }
             NSColor *bgColor = [NSColor colorWithSRGBRed:15.0/255.0 green:23.0/255.0 blue:42.0/255.0 alpha:1.0];
             NSColor *cardColor = [NSColor colorWithSRGBRed:30.0/255.0 green:41.0/255.0 blue:59.0/255.0 alpha:1.0];
             NSColor *subColor = [NSColor colorWithSRGBRed:148.0/255.0 green:163.0/255.0 blue:184.0/255.0 alpha:1.0];
@@ -457,6 +487,14 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
                 sub.frame = NSMakeRect(20.0, cardH - 126.0, cardW - 40.0, 32.0);
                 [card addSubview:sub];
 
+                NSTextField *stop = [NSTextField labelWithString:@"本机结束远程并锁屏：⌃⌥⇧F12（备用 ⌃⌥⇧F11）"];
+                stop.toolTip = @"如果键盘默认使用媒体键，请同时按 Fn。";
+                stop.font = [NSFont boldSystemFontOfSize:15.0];
+                stop.textColor = [NSColor whiteColor];
+                stop.alignment = NSTextAlignmentCenter;
+                stop.frame = NSMakeRect(12.0, 31.0, cardW - 24.0, 32.0);
+                [card addSubview:stop];
+
                 // Start invisible so ScreenCaptureKit can exclude the window before it becomes visible.
                 win.alphaValue = 0.0;
                 [win orderFrontRegardless];
@@ -464,53 +502,6 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
                 [ids addObject:@(win.windowNumber)];
             }
 
-            // Floating non-activating "结束远程" button on the primary screen.
-            NSScreen *primary = screens.firstObject;
-            CGFloat btnW = 176.0, btnH = 44.0;
-            NSRect pFrame = primary.frame;
-            NSRect btnFrame = NSMakeRect(
-                pFrame.origin.x + (pFrame.size.width - btnW) / 2.0,
-                pFrame.origin.y + (pFrame.size.height - 220.0) / 2.0 + 14.0,
-                btnW,
-                btnH);
-            NSPanel *btnWin = [[NSPanel alloc]
-                initWithContentRect:btnFrame
-                          styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
-                            backing:NSBackingStoreBuffered
-                              defer:NO];
-            btnWin.level = NSScreenSaverWindowLevel + 1;
-            btnWin.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
-                | NSWindowCollectionBehaviorFullScreenAuxiliary
-                | NSWindowCollectionBehaviorStationary
-                | NSWindowCollectionBehaviorIgnoresCycle;
-            btnWin.opaque = NO;
-            btnWin.backgroundColor = [NSColor clearColor];
-            btnWin.ignoresMouseEvents = NO;
-            btnWin.releasedWhenClosed = NO;
-
-            NSButton *btn = [[NSButton alloc] initWithFrame:NSMakeRect(0, 0, btnW, btnH)];
-            btn.title = @"结束远程";
-            btn.bordered = NO;
-            btn.wantsLayer = YES;
-            btn.layer.backgroundColor = [NSColor colorWithSRGBRed:186.0/255.0 green:49.0/255.0 blue:57.0/255.0 alpha:1.0].CGColor;
-            btn.layer.cornerRadius = 10.0;
-            NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
-            ps.alignment = NSTextAlignmentCenter;
-            btn.attributedTitle = [[NSAttributedString alloc]
-                initWithString:@"结束远程"
-                    attributes:@{
-                        NSForegroundColorAttributeName: [NSColor whiteColor],
-                        NSFontAttributeName: [NSFont boldSystemFontOfSize:16.0],
-                        NSParagraphStyleAttributeName: ps
-                    }];
-            btn.target = uh_privacy_target();
-            btn.action = @selector(endRemote:);
-            [btnWin.contentView addSubview:btn];
-
-            btnWin.alphaValue = 0.0;
-            [btnWin orderFrontRegardless];
-            [created addObject:btnWin];
-            [ids addObject:@(btnWin.windowNumber)];
 
             [g_privacy_windows addObjectsFromArray:created];
             screens_ok = YES;
@@ -522,6 +513,10 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
             dispatch_sync(dispatch_get_main_queue(), createBlock);
         }
 
+        if (!stop_ok) {
+            uh_copy_err(err_buf, err_len, "无法启用本机退出快捷键：请检查 GDesk 的输入监控权限和显示器状态");
+            return false;
+        }
         if (!screens_ok || created.count == 0) {
             uh_copy_err(err_buf, err_len, "未检测到可用显示器");
             return false;

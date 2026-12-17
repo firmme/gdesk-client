@@ -1704,6 +1704,7 @@ pub async fn run(
     sid: &str,
 ) -> Result<()> {
     let mut sound = None;
+    let owner_desktop = p.lock().unwrap().owner_desktop;
     if caller {
         let (mut tx, mut b) = c.open_bi().await?;
         tx.set_priority(10)?;
@@ -1728,7 +1729,7 @@ pub async fn run(
                 mode,
                 capture_issues: true,
                 enhanced: true,
-                privacy_screen: true,
+                privacy_screen: owner_desktop,
             },
         )
         .await?;
@@ -1750,8 +1751,8 @@ pub async fn run(
                     panel.clip_files = clip_files;
                     panel.enhanced = true;
                     panel.mac_host = mac;
-                    panel.privacy_screen_supported = privacy_screen_supported;
-                    panel.privacy_screen_allowed = privacy_screen_allowed;
+                    panel.privacy_screen_supported = owner_desktop && privacy_screen_supported;
+                    panel.privacy_screen_allowed = owner_desktop && privacy_screen_allowed;
                     screens
                 }
             };
@@ -1793,6 +1794,11 @@ pub async fn run(
                 };
                 if matches!(a, Action::Release | Action::PointerMode { .. }) {
                     tail = None;
+                }
+                if !owner_desktop
+                    && matches!(a, Action::PrivacyScreen(_) | Action::LockOnDisconnect(_))
+                {
+                    continue;
                 }
                 if let Action::Sound(enable) = a {
                     sound = enable.then(|| crate::audio::Audio::start(c.clone(), true));
@@ -1841,7 +1847,7 @@ pub async fn run(
                             p.lock().unwrap().clip_status = crate::clipboard::legacy_write(text);
                         }
                     }
-                    Reply::PrivacyScreen(reply) => {
+                    Reply::PrivacyScreen(reply) if owner_desktop => {
                         let repaint = {
                             let mut panel = p.lock().unwrap();
                             panel.privacy_screen_supported = true;
@@ -1855,6 +1861,7 @@ pub async fn run(
                             ctx.request_repaint_of(id);
                         }
                     }
+                    Reply::PrivacyScreen(_) => {}
                 }
             }
         };
@@ -1896,8 +1903,8 @@ pub async fn run(
                     screens: names,
                     mac: cfg!(target_os = "macos"),
                     clip_files: true,
-                    privacy_screen_supported: true,
-                    privacy_screen_allowed: true,
+                    privacy_screen_supported: owner_desktop,
+                    privacy_screen_allowed: owner_desktop,
                 },
             )
             .await?;
@@ -1948,6 +1955,7 @@ pub async fn run(
         };
         let mut privacy_guard: Option<crate::privacy_screen::Guard> = None;
         let mut privacy_loss_rx: Option<watch::Receiver<Option<String>>> = None;
+        let (privacy_exit, mut local_exit) = mpsc::channel::<()>(1);
         loop {
             let expected = display_match.update(screen.index, mode.monitor);
             if let Some(output) = settle_display(screen.index, screen, expected).await {
@@ -2159,10 +2167,18 @@ pub async fn run(
                             });
                         }
                         Action::LockOnDisconnect(enable) => {
-                            lock_requested.store(enable, std::sync::atomic::Ordering::Relaxed);
+                            if owner_desktop {
+                                lock_requested.store(enable, std::sync::atomic::Ordering::Relaxed);
+                            }
                         }
                         Action::PrivacyScreen(enable) => {
-                            let reply = if !enable {
+                            let reply = if !owner_desktop {
+                                PrivacyScreenReply {
+                                    allowed: false,
+                                    active: false,
+                                    error: Some("隐私屏仅适用于同账号设备的远程桌面".into()),
+                                }
+                            } else if !enable {
                                 privacy_guard = None;
                                 privacy_loss_rx = None;
                                 PrivacyScreenReply {
@@ -2177,12 +2193,10 @@ pub async fn run(
                                     error: None,
                                 }
                             } else {
-                                let disconnect_state = state.clone();
-                                let disconnect_sid = sid.to_owned();
-                                let on_disconnect: Arc<dyn Fn() + Send + Sync> =
-                                    Arc::new(move || {
-                                        crate::remove_session(&disconnect_state, &disconnect_sid);
-                                    });
+                                let exit = privacy_exit.clone();
+                                let on_disconnect: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                                    let _ = exit.try_send(());
+                                });
                                 match crate::privacy_screen::enable(
                                     on_disconnect,
                                     Some(frame_tap_rx.clone()),
@@ -2240,6 +2254,27 @@ pub async fn run(
                 }
             };
             tokio::select! {
+                Some(())=local_exit.recv()=>{
+                    worker.send(InputCmd::Action(Action::Release));
+                    // Do not remove the visible privacy notice or process remote
+                    // input while the local screen-lock request is in flight.
+                    match crate::privacy_screen::lock_for_local_exit().await {
+                        Ok(()) => {
+                            lock_requested.store(false, std::sync::atomic::Ordering::Relaxed);
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            crate::note(state, format!("本机结束远程时无法确认锁屏：{e}"));
+                            if hello.privacy_screen {
+                                write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
+                                    allowed: true,
+                                    active: privacy_guard.is_some(),
+                                    error: Some("本机未能确认锁屏，隐私屏保持开启".into()),
+                                })).await?;
+                            }
+                        }
+                    }
+                },
                 _=&mut clips=>unreachable!(),
                 res=capture=>{
                     if c.close_reason().is_some(){return res.map(|_| ());}

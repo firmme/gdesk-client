@@ -108,6 +108,7 @@ pub struct Panel {
     pub info: String,
     pub screens: Vec<(u32, String)>,
     pub selected_screen: Option<u32>,
+    pub owner_desktop: bool,
     pub privacy_screen_supported: bool,
     pub privacy_screen_allowed: bool,
     pub privacy_screen_active: bool,
@@ -159,6 +160,45 @@ fn remembered_clipboard_excludes_assistance_and_view_only() {
     assert_eq!(p.remembered_clipboard(), (0, false));
 }
 pub type PanelRef = Arc<Mutex<Panel>>;
+
+fn owner_desktop(model: &crate::Model, kind: Kind, peer: &str) -> bool {
+    kind == Kind::Desktop
+        && model.online
+        && !model.revoked
+        && model.account_ready
+        && model.user.is_some()
+        && model.peers.iter().any(|device| device.id == peer && device.online)
+}
+
+#[test]
+fn privacy_features_require_signed_in_own_desktop_and_not_assistance() {
+    let mut model = crate::Model {
+        online: true,
+        account_ready: true,
+        user: Some(1),
+        peers: vec![Device {
+            id: "own-device".into(),
+            name: "PC".into(),
+            online: true,
+            machine: None,
+            role: None,
+            last_seen: None,
+            last_ip: None,
+            permissions: None,
+        }],
+        ..Default::default()
+    };
+    assert!(owner_desktop(&model, Kind::Desktop, "own-device"));
+    assert!(!owner_desktop(&model, Kind::Assist, "own-device"));
+    assert!(!owner_desktop(&model, Kind::Assist, "other-device"));
+    assert!(!owner_desktop(&model, Kind::Desktop, "other-device"));
+    assert!(!owner_desktop(&model, Kind::Files, "own-device"));
+    model.peers[0].online = false;
+    assert!(!owner_desktop(&model, Kind::Desktop, "own-device"));
+    model.peers[0].online = true;
+    model.user = None;
+    assert!(!owner_desktop(&model, Kind::Desktop, "own-device"));
+}
 pub async fn write<T: Serialize>(s: &mut SendStream, v: &T) -> Result<()> {
     let b = serde_json::to_vec(v)?;
     anyhow::ensure!(b.len() <= 4_194_304);
@@ -185,6 +225,8 @@ pub async fn run(
         let mut panel = p.lock().unwrap();
         panel.tx = Some(tx);
         panel.requested_kind = Some(r.kind);
+        // This uses the hub's same-account roster, not peer-advertised video flags.
+        panel.owner_desktop = owner_desktop(&state.lock().unwrap(), r.kind, &r.peer);
         if audit_supported && !r.caller {
             panel.opened = Some(crate::audit::Opened {
                 sid: r.sid.clone(),

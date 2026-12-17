@@ -2,13 +2,13 @@
 //! host with a fullscreen topmost notice ("正在远程控制") while excluding the
 //! overlay from screen capture (Windows `WDA_EXCLUDEFROMCAPTURE`, macOS
 //! ScreenCaptureKit `excludingWindows`). Remote input passes through to the
-//! underlying desktop; a local "结束远程" button disconnects the session.
+//! underlying desktop; a physical local shortcut locks and ends the session.
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::watch;
 
-/// Tag placed on remotely injected mouse events so the local "结束远程" button
-/// ignores clicks coming from the remote controller.
+/// Tag placed on remotely injected events so the local exit handler
+/// ignores input coming from the remote controller.
 pub const REMOTE_INPUT_TAG: usize = 0x4744_534B;
 
 /// Lock the local workstation / screen after a remote session ends.
@@ -35,6 +35,44 @@ pub fn lock_screen() -> Result<()> {
             anyhow::bail!("无法锁定 macOS 屏幕")
         }
     }
+}
+
+/// The local emergency exit must lock even if the viewer's lock preference is off.
+pub async fn lock_for_local_exit() -> Result<()> {
+    lock_screen()?;
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::RemoteDesktop::*;
+        fn locked() -> bool {
+            unsafe {
+                let mut bytes = 0;
+                let mut buffer = std::ptr::null_mut();
+                if WTSQuerySessionInformationW(
+                    std::ptr::null_mut(),
+                    WTS_CURRENT_SESSION,
+                    WTSSessionInfoEx,
+                    &mut buffer,
+                    &mut bytes,
+                ) == 0 || buffer.is_null()
+                {
+                    return false;
+                }
+                let result = bytes as usize >= std::mem::size_of::<WTSINFOEXW>() && {
+                    let info = &*buffer.cast::<WTSINFOEXW>();
+                    info.Level == 1
+                        && info.Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_LOCK as i32
+                };
+                WTSFreeMemory(buffer.cast());
+                result
+            }
+        }
+        let until = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !locked() {
+            anyhow::ensure!(tokio::time::Instant::now() < until, "Windows 未确认已锁屏");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,17 +260,122 @@ mod win {
         UI::WindowsAndMessaging::*,
     };
 
+    use std::cell::Cell;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, RegisterHotKey, UnregisterHotKey,
+    };
+
+    const WM_LOCAL_STOP: u32 = WM_APP + 2;
+    const HOTKEYS: [(u32, &str); 3] = [(0x79, "F10"), (0x7A, "F11"), (0x7B, "F12")];
+    const HOLD: Duration = Duration::from_secs(3);
+
+    #[derive(Clone, Copy, Default)]
+    struct Keys {
+        key: u32,
+        held: u8,
+        escape: Option<Instant>,
+    }
+
+    impl Keys {
+        fn event(&mut self, key: u32, down: bool, flags: u32, extra: usize, now: Instant) -> bool {
+            if flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0 || extra == REMOTE_INPUT_TAG {
+                return false;
+            }
+            let bit = match key {
+                0xA2 => 1, 0xA3 => 2, 0xA4 => 4, 0xA5 => 8, _ => 0,
+            };
+            if down { self.held |= bit; } else { self.held &= !bit; }
+            if key == 0x1B {
+                if down { self.escape.get_or_insert(now); } else { self.escape = None; }
+            }
+            down && self.key != 0 && key == self.key && self.held & 3 != 0 && self.held & 12 != 0
+        }
+    }
+
+    thread_local! {
+        static KEYS: Cell<Keys> = Cell::new(Keys::default());
+        static SHORTCUT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    unsafe extern "system" fn key_hook(code: i32, msg: WPARAM, data: LPARAM) -> LRESULT {
+        if code == HC_ACTION as i32 {
+            let key = unsafe { &*(data as *const KBDLLHOOKSTRUCT) };
+            let down = msg == WM_KEYDOWN as WPARAM || msg == WM_SYSKEYDOWN as WPARAM;
+            let stop = KEYS.with(|state| {
+                let mut keys = state.get();
+                let stop = keys.event(key.vkCode, down, key.flags, key.dwExtraInfo, Instant::now());
+                state.set(keys);
+                stop
+            });
+            if stop {
+                unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_LOCAL_STOP, 0, 0); }
+                return 1;
+            }
+        }
+        unsafe { CallNextHookEx(null_mut(), code, msg, data) }
+    }
+
+    struct ExitKeys {
+        hook: HHOOK,
+        reserved: bool,
+    }
+
+    impl ExitKeys {
+        fn install() -> Result<Self> {
+            let selected = HOTKEYS.iter().find(|&&(key, _)| unsafe {
+                RegisterHotKey(null_mut(), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, key) != 0
+            });
+            SHORTCUT.set(selected.map(|&(_, label)| label));
+            KEYS.set(Keys { key: selected.map_or(0, |&(key, _)| key), ..Keys::default() });
+            let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_hook), GetModuleHandleW(null()), 0) };
+            let guard = Self { hook, reserved: selected.is_some() };
+            anyhow::ensure!(!hook.is_null(), "无法启用本机退出键：{}", std::io::Error::last_os_error());
+            Ok(guard)
+        }
+    }
+
+    impl Drop for ExitKeys {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hook.is_null() { UnhookWindowsHookEx(self.hook); }
+                if self.reserved { UnregisterHotKey(null_mut(), 1); }
+            }
+        }
+    }
+
+    #[test]
+    fn privacy_exit_accepts_only_physical_keys() {
+        let now = Instant::now();
+        let mut keys = Keys { key: 0x7A, ..Default::default() };
+        keys.event(0xA2, true, LLKHF_INJECTED, 0, now);
+        keys.event(0xA4, true, LLKHF_INJECTED, 0, now);
+        assert!(!keys.event(0x7A, true, 0, 0, now));
+        keys.event(0xA2, true, 0, 0, now);
+        keys.event(0xA4, true, 0, 0, now);
+        assert!(!keys.event(0x7A, true, 0, REMOTE_INPUT_TAG, now));
+        assert!(!keys.event(0x7A, true, LLKHF_INJECTED, 0, now));
+        assert!(keys.event(0x7A, true, 0, 0, now));
+        keys.event(0x1B, true, LLKHF_INJECTED, 0, now);
+        assert!(keys.escape.is_none());
+        keys.event(0x1B, true, 0, 0, now);
+        keys.event(0x1B, true, 0, 0, now + Duration::from_secs(1));
+        assert_eq!(keys.escape, Some(now));
+        keys.event(0x1B, false, 0, 0, now + HOLD);
+        assert!(keys.escape.is_none());
+    }
+
+
     const WM_PRIVACY_CLOSE: u32 = WM_APP + 1;
-    const BTN_WIDTH: i32 = 176;
-    const BTN_HEIGHT: i32 = 44;
+    const NOTICE_WIDTH: i32 = 420;
+    const NOTICE_HEIGHT: i32 = 44;
 
     const OVERLAY_CLASS: &str = "GDeskPrivacyOverlayWindow";
-    const BUTTON_CLASS: &str = "GDeskPrivacyStopButton";
+    const NOTICE_CLASS: &str = "GDeskPrivacyExitNotice";
 
     struct OverlayState {
         monitors: Vec<MonitorRect>,
         overlays: Vec<HWND>,
-        stop_btn: HWND,
+        exit_notice: HWND,
         on_disconnect: Arc<dyn Fn() + Send + Sync>,
         disconnected: Arc<AtomicBool>,
         loss_tx: watch::Sender<Option<String>>,
@@ -321,20 +464,20 @@ mod win {
                 }
             }
 
-            let btn_name = crate::desktop::wide(BUTTON_CLASS);
-            let btn_wc = WNDCLASSEXW {
+            let notice_name = crate::desktop::wide(NOTICE_CLASS);
+            let notice_wc = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
                 style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(button_wnd_proc),
+                lpfnWndProc: Some(notice_wnd_proc),
                 hInstance: hinst,
-                hCursor: LoadCursorW(null_mut(), IDC_HAND),
-                lpszClassName: btn_name.as_ptr(),
+                hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+                lpszClassName: notice_name.as_ptr(),
                 ..Default::default()
             };
-            if RegisterClassExW(&btn_wc) == 0 {
+            if RegisterClassExW(&notice_wc) == 0 {
                 let err = std::io::Error::last_os_error();
                 if err.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
-                    return Err(format!("注册结束远程按钮类失败: {err}"));
+                    return Err(format!("注册退出提示类失败: {err}"));
                 }
             }
             Ok(())
@@ -350,6 +493,7 @@ mod win {
     ) -> LRESULT {
         unsafe {
             match msg {
+                WM_NCHITTEST => HTTRANSPARENT as LRESULT,
                 WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
                 WM_ERASEBKGND => 1,
                 WM_PAINT => {
@@ -471,12 +615,7 @@ mod win {
         }
     }
 
-    struct ButtonContext {
-        on_disconnect: Arc<dyn Fn() + Send + Sync>,
-        disconnected: Arc<AtomicBool>,
-    }
-
-    unsafe extern "system" fn button_wnd_proc(
+    unsafe extern "system" fn notice_wnd_proc(
         hwnd: HWND,
         msg: u32,
         wparam: WPARAM,
@@ -484,24 +623,8 @@ mod win {
     ) -> LRESULT {
         unsafe {
             match msg {
+                WM_NCHITTEST => HTTRANSPARENT as LRESULT,
                 WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-                WM_SETCURSOR => {
-                    SetCursor(LoadCursorW(null_mut(), IDC_HAND));
-                    1
-                }
-                WM_LBUTTONUP => {
-                    // Ignore clicks injected by the remote controller.
-                    if GetMessageExtraInfo() as usize != REMOTE_INPUT_TAG {
-                        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const ButtonContext;
-                        if !ptr.is_null() {
-                            let ctx = &*ptr;
-                            if !ctx.disconnected.swap(true, Ordering::SeqCst) {
-                                (ctx.on_disconnect)();
-                            }
-                        }
-                    }
-                    0
-                }
                 WM_ERASEBKGND => 1,
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
@@ -509,8 +632,8 @@ mod win {
                     if !hdc.is_null() {
                         let mut rc = RECT::default();
                         GetClientRect(hwnd, &mut rc);
-                        let bg = CreateSolidBrush(colorref(186, 49, 57));
-                        let pen = CreatePen(PS_SOLID, 1, colorref(220, 76, 84));
+                        let bg = CreateSolidBrush(colorref(51, 65, 85));
+                        let pen = CreatePen(PS_SOLID, 1, colorref(71, 85, 105));
                         let old_b = SelectObject(hdc, bg as _);
                         let old_p = SelectObject(hdc, pen as _);
                         RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 10, 10);
@@ -539,7 +662,11 @@ mod win {
                             font_name.as_ptr(),
                         );
                         let old_font = SelectObject(hdc, font as _);
-                        let label = crate::desktop::wide("结束远程");
+                        let text = SHORTCUT.get().map_or_else(
+                            || "本机长按 Esc 3 秒结束远程并锁屏".to_owned(),
+                            |key| format!("本机 Ctrl + Alt + {key} 或长按 Esc 3 秒结束远程并锁屏"),
+                        );
+                        let label = crate::desktop::wide(&text);
                         DrawTextW(
                             hdc,
                             label.as_ptr(),
@@ -552,13 +679,6 @@ mod win {
                     }
                     EndPaint(hwnd, &ps);
                     0
-                }
-                WM_NCDESTROY => {
-                    let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *mut ButtonContext;
-                    if !ptr.is_null() {
-                        drop(Box::from_raw(ptr));
-                    }
-                    DefWindowProcW(hwnd, msg, wparam, lparam)
                 }
                 _ => DefWindowProcW(hwnd, msg, wparam, lparam),
             }
@@ -581,11 +701,11 @@ mod win {
         }
     }
 
-    unsafe fn destroy_all(overlays: &mut Vec<HWND>, stop_btn: &mut HWND) {
+    unsafe fn destroy_all(overlays: &mut Vec<HWND>, exit_notice: &mut HWND) {
         unsafe {
-            if !stop_btn.is_null() {
-                DestroyWindow(*stop_btn);
-                *stop_btn = null_mut();
+            if !exit_notice.is_null() {
+                DestroyWindow(*exit_notice);
+                *exit_notice = null_mut();
             }
             for hwnd in overlays.drain(..) {
                 if !hwnd.is_null() {
@@ -595,19 +715,15 @@ mod win {
         }
     }
 
-    unsafe fn create_all_windows(
-        monitors: &[MonitorRect],
-        on_disconnect: Arc<dyn Fn() + Send + Sync>,
-        disconnected: Arc<AtomicBool>,
-    ) -> Result<(Vec<HWND>, HWND)> {
+    unsafe fn create_all_windows(monitors: &[MonitorRect]) -> Result<(Vec<HWND>, HWND)> {
         unsafe {
             anyhow::ensure!(!monitors.is_empty(), "未检测到可用实体显示器");
             let hinst = GetModuleHandleW(null());
             let overlay_class = crate::desktop::wide(OVERLAY_CLASS);
-            let btn_class = crate::desktop::wide(BUTTON_CLASS);
+            let notice_class = crate::desktop::wide(NOTICE_CLASS);
             let title = crate::desktop::wide("GDesk 隐私屏");
             let mut overlays = Vec::with_capacity(monitors.len());
-            let mut stop_btn = null_mut();
+            let mut exit_notice = null_mut();
 
             let build = (|| -> Result<()> {
                 for m in monitors {
@@ -646,32 +762,28 @@ mod win {
                     .find(|m| m.primary)
                     .copied()
                     .unwrap_or(monitors[0]);
-                let bx = primary.x + (primary.w - BTN_WIDTH) / 2;
+                let bx = primary.x + (primary.w - NOTICE_WIDTH) / 2;
                 let by = primary.y + primary.h / 2 + 44;
-                let btn = CreateWindowExW(
-                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                    btn_class.as_ptr(),
+                let notice = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    notice_class.as_ptr(),
                     crate::desktop::wide("结束远程").as_ptr(),
                     WS_POPUP,
                     bx,
                     by,
-                    BTN_WIDTH,
-                    BTN_HEIGHT,
+                    NOTICE_WIDTH,
+                    NOTICE_HEIGHT,
                     null_mut(),
                     null_mut(),
                     hinst,
                     null(),
                 );
-                if btn.is_null() {
-                    anyhow::bail!("创建结束远程按钮失败: {}", std::io::Error::last_os_error());
+                if notice.is_null() {
+                    anyhow::bail!("创建退出提示失败: {}", std::io::Error::last_os_error());
                 }
-                stop_btn = btn;
-                let ctx = Box::new(ButtonContext {
-                    on_disconnect,
-                    disconnected,
-                });
-                SetWindowLongPtrW(btn, GWLP_USERDATA, Box::into_raw(ctx) as isize);
-                apply_exclude_from_capture(btn)?;
+                exit_notice = notice;
+                anyhow::ensure!(SetLayeredWindowAttributes(notice, 0, 255, LWA_ALPHA) != 0, "无法启用退出提示穿透");
+                apply_exclude_from_capture(notice)?;
 
                 // Show and verify every monitor is covered.
                 for (&hwnd, m) in overlays.iter().zip(monitors.iter()) {
@@ -701,26 +813,26 @@ mod win {
                     }
                 }
                 if SetWindowPos(
-                    stop_btn,
+                    exit_notice,
                     HWND_TOPMOST,
                     bx,
                     by,
-                    BTN_WIDTH,
-                    BTN_HEIGHT,
+                    NOTICE_WIDTH,
+                    NOTICE_HEIGHT,
                     SWP_NOACTIVATE | SWP_SHOWWINDOW,
                 ) == 0
                 {
-                    anyhow::bail!("显示结束远程按钮失败: {}", std::io::Error::last_os_error());
+                    anyhow::bail!("显示退出提示失败: {}", std::io::Error::last_os_error());
                 }
-                UpdateWindow(stop_btn);
+                UpdateWindow(exit_notice);
                 Ok(())
             })();
 
             if let Err(e) = build {
-                destroy_all(&mut overlays, &mut stop_btn);
+                destroy_all(&mut overlays, &mut exit_notice);
                 return Err(e);
             }
-            Ok((overlays, stop_btn))
+            Ok((overlays, exit_notice))
         }
     }
 
@@ -814,12 +926,15 @@ mod win {
                 let mut init_msg = MSG::default();
                 PeekMessageW(&mut init_msg, null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
 
-                let created = create_all_windows(
-                    &monitors_for_thread,
-                    on_disconnect.clone(),
-                    disconnected.clone(),
-                );
-                let (overlays, stop_btn) = match created {
+                let _keys = match ExitKeys::install() {
+                    Ok(keys) => keys,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let created = create_all_windows(&monitors_for_thread);
+                let (overlays, exit_notice) = match created {
                     Ok(v) => v,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -831,7 +946,7 @@ mod win {
                 let mut state = OverlayState {
                     monitors: monitors_for_thread,
                     overlays,
-                    stop_btn,
+                    exit_notice,
                     on_disconnect,
                     disconnected,
                     loss_tx,
@@ -844,6 +959,12 @@ mod win {
                         if msg.message == WM_QUIT || msg.message == WM_PRIVACY_CLOSE {
                             break 'pump;
                         }
+                        if msg.message == WM_LOCAL_STOP {
+                            if !state.disconnected.swap(true, Ordering::SeqCst) {
+                                (state.on_disconnect)();
+                            }
+                            break 'pump;
+                        }
                         if msg.message == WM_DISPLAYCHANGE {
                             last_check = Instant::now() - Duration::from_secs(1);
                         }
@@ -851,20 +972,22 @@ mod win {
                         DispatchMessageW(&msg);
                     }
 
+                    if KEYS.get().escape.is_some_and(|since| since.elapsed() >= HOLD) {
+                        if !state.disconnected.swap(true, Ordering::SeqCst) {
+                            (state.on_disconnect)();
+                        }
+                        break 'pump;
+                    }
                     if last_check.elapsed() >= Duration::from_millis(500) {
                         last_check = Instant::now();
                         match enumerate_monitors() {
                             Ok(current) if current != state.monitors => {
-                                destroy_all(&mut state.overlays, &mut state.stop_btn);
-                                match create_all_windows(
-                                    &current,
-                                    state.on_disconnect.clone(),
-                                    state.disconnected.clone(),
-                                ) {
-                                    Ok((new_overlays, new_btn)) => {
+                                destroy_all(&mut state.overlays, &mut state.exit_notice);
+                                match create_all_windows(&current) {
+                                    Ok((new_overlays, new_notice)) => {
                                         state.monitors = current;
                                         state.overlays = new_overlays;
-                                        state.stop_btn = new_btn;
+                                        state.exit_notice = new_notice;
                                     }
                                     Err(e) => {
                                         state.loss_tx.send_replace(Some(format!(
@@ -887,7 +1010,7 @@ mod win {
                     std::thread::sleep(Duration::from_millis(16));
                 }
 
-                destroy_all(&mut state.overlays, &mut state.stop_btn);
+                destroy_all(&mut state.overlays, &mut state.exit_notice);
             })?;
 
         let thread_id = match ready_rx.recv() {

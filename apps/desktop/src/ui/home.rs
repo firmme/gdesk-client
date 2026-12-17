@@ -943,7 +943,7 @@ impl App {
         ui.weak("默认不更改远端系统分辨率。此开关与传输画质独立。");
         toggle(ui, &mut p.privacy_screen, "连接时默认开启隐私屏");
         toggle(ui, &mut p.lock_on_disconnect, "连接结束自动锁屏");
-        ui.weak("这两项由主控端设置。自动锁屏会在远程桌面断开时锁定被控电脑。");
+        ui.weak("这两项只用于同账号设备的远程桌面，远程协助不适用。");
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("default-route")
                 .selected_text(format!("连接线路：{}", route.label()))
