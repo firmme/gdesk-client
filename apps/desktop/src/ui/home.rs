@@ -732,27 +732,6 @@ impl App {
                 });
             });
         }
-        ui.add_space(6.);
-        ui.separator();
-        ui.add_space(4.);
-        let mut privacy_allowed = m.privacy_screen.allowed();
-        if toggle(ui, &mut privacy_allowed, "允许主控端开启隐私屏") {
-            self.home.feedback = match m.privacy_screen.set(privacy_allowed) {
-                Ok(()) => String::new(),
-                Err(e) => format!("保存隐私屏设置失败：{e}"),
-            };
-        }
-        ui.weak(
-            "默认关闭。开启后，主控端可从会话工具栏开启隐私屏，本机每块实体显示器仅显示「正在远程控制」并保留「结束远程」入口；断开会话后立即恢复。",
-        );
-        let mut host_lock = m.privacy_screen.lock_on_disconnect();
-        if toggle(ui, &mut host_lock, "被控结束时自动锁屏") {
-            self.home.feedback = match m.privacy_screen.set_lock_on_disconnect(host_lock) {
-                Ok(()) => String::new(),
-                Err(e) => format!("保存自动锁屏设置失败：{e}"),
-            };
-        }
-        ui.weak("默认关闭。开启后，任意远程桌面会话断开时自动锁定本机屏幕。");
         if !self.home.feedback.is_empty() {
             ui.label(&self.home.feedback);
         }
@@ -964,7 +943,7 @@ impl App {
         ui.weak("默认不更改远端系统分辨率。此开关与传输画质独立。");
         toggle(ui, &mut p.privacy_screen, "连接时默认开启隐私屏");
         toggle(ui, &mut p.lock_on_disconnect, "连接结束自动锁屏");
-        ui.weak("默认开启隐私屏需被控端已允许；自动锁屏会在断开远程桌面时锁定被控电脑。");
+        ui.weak("这两项由主控端设置。自动锁屏会在远程桌面断开时锁定被控电脑。");
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("default-route")
                 .selected_text(format!("连接线路：{}", route.label()))

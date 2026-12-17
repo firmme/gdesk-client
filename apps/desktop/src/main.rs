@@ -78,7 +78,6 @@ struct Model {
     codes: HashMap<String, String>,
     benchmarks: HashMap<String, String>,
     preferences: preferences::Store,
-    privacy_screen: privacy_screen::Permission,
     connecting_viewport: Option<[u32; 3]>,
     controller: Option<(String, String)>,
     switch: Option<Switch>,
@@ -197,7 +196,6 @@ fn main() -> Result<()> {
             let mut model = state.lock().unwrap();
             model.assist = assist::Access::load();
             model.preferences = preferences::Store::load();
-            model.privacy_screen.load();
         }
         match admin::Unattended::load() {
             Ok(policy) => state.lock().unwrap().set_unattended(policy),
@@ -205,7 +203,6 @@ fn main() -> Result<()> {
         }
     }
     if service::is_host() {
-        state.lock().unwrap().privacy_screen.load();
         let guard = power::Awake::request(false);
         if guard.is_none() {
             note(&state, "无法阻止系统自动睡眠");

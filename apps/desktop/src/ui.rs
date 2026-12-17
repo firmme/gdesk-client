@@ -107,7 +107,7 @@ pub fn show(
             .with_decorations(cfg!(target_os = "macos"))
             .with_has_shadow(true)
             .with_inner_size([1020., 700.])
-            .with_min_inner_size([760., 500.]),
+            .with_min_inner_size(HOME_WINDOW_MIN),
         ..Default::default()
     };
     eframe::run_native(
@@ -330,7 +330,7 @@ struct View {
     privacy_initialized: bool,
     focus_after_restore: Option<RestoreFocus>,
     viewport_candidate: Option<([u32; 3], Instant)>,
-    fitted_frame: Option<(usize, usize)>,
+    fitted_window: bool,
     show_stats: bool,
     hidden: bool,
     toolbar_until: f64,
@@ -419,6 +419,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        recover_window(ctx, HOME_WINDOW_MIN, [1020., 700.]);
         if ctx.input(|i| i.viewport().close_requested()) {
             // Disconnect before waiting for native windows and the renderer to shut down.
             self.connection.abort();
@@ -539,17 +540,17 @@ impl eframe::App for App {
                     attempts: 0,
                 });
             }
-            let desktop_window = panel.lock().unwrap().kind == Some(Kind::Desktop);
+            let window_min = if panel.lock().unwrap().kind == Some(Kind::Desktop) {
+                DESKTOP_WINDOW_MIN
+            } else {
+                [650., 360.]
+            };
             ctx.show_viewport_deferred(
                 viewport,
                 egui::ViewportBuilder::default()
                     .with_title(title)
                     .with_has_shadow(true)
-                    .with_min_inner_size(if desktop_window {
-                        [240., 160.]
-                    } else {
-                        [650., 360.]
-                    })
+                    .with_min_inner_size(window_min)
                     .with_drag_and_drop(true)
                     .with_inner_size([1100., 720.]),
                 move |ctx, _| {
@@ -561,6 +562,7 @@ impl eframe::App for App {
                     }
                     // Release the frame slot before the viewport draws and swaps.
                     let mut view = view.lock().unwrap();
+                    recover_window(ctx, window_min, [1100., 720.]);
                     if let Some(restore) = &mut view.focus_after_restore {
                         let step = ctx.input(|i| {
                             restore.next(
@@ -1042,7 +1044,7 @@ impl View {
             } else if !p.privacy_screen_supported {
                 "对端版本较旧，不支持隐私屏"
             } else if !p.privacy_screen_allowed {
-                "被控端未允许隐私屏，请先在被控端「本机」设置中开启"
+                "对端旧版仍限制隐私屏，请更新对端 GDesk"
             } else if p.privacy_screen_pending {
                 "正在切换隐私屏…"
             } else if p.privacy_screen_active {
@@ -1369,12 +1371,13 @@ impl View {
             )
         });
         if normal
-            && self.fitted_frame != Some((w, h))
+            && !self.fitted_window
             && let Some(monitor) = monitor
         {
-            let size = window_size((w, h), ctx.pixels_per_point(), monitor);
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-            self.fitted_frame = Some((w, h));
+            if let Some(size) = window_size((w, h), ctx.pixels_per_point(), monitor) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                self.fitted_window = true;
+            }
         }
         let rect = resp.rect;
         if let Some(err) = p.privacy_screen_error.as_deref() {
@@ -1728,25 +1731,147 @@ impl View {
         }
     }
 }
-fn window_size((w, h): (usize, usize), pixels_per_point: f32, monitor: egui::Vec2) -> egui::Vec2 {
-    let content = egui::vec2(w as f32, h as f32) / pixels_per_point;
-    let scale = 1.0_f32
-        .min(monitor.x * 0.94 / content.x)
-        .min(monitor.y * 0.88 / content.y);
-    content * scale
+const HOME_WINDOW_MIN: [f32; 2] = [760., 500.];
+const DESKTOP_WINDOW_MIN: [f32; 2] = [360., 240.];
+
+fn usable_viewport(v: &egui::ViewportInfo) -> bool {
+    v.fullscreen != Some(true) && v.maximized != Some(true) && v.minimized != Some(true)
 }
+
+fn recover_window(ctx: &egui::Context, minimum: [f32; 2], fallback: [f32; 2]) {
+    let state = ctx.input(|i| {
+        let v = i.viewport();
+        if !usable_viewport(v) {
+            return None;
+        }
+        recovery_size(v.inner_rect?.size(), v.monitor_size, minimum, fallback)
+    });
+    let id = egui::Id::new(("window-size-recovery", ctx.viewport_id()));
+    const RETRY: Duration = Duration::from_millis(150);
+    let now = Instant::now();
+    let attempt = ctx.data_mut(|d| {
+        if state.is_none() {
+            d.remove::<(u8, Instant)>(id);
+            return false;
+        }
+        let (count, last) = d.get_temp::<(u8, Instant)>(id).unwrap_or((0, now));
+        if count < 2 && (count == 0 || now.duration_since(last) >= RETRY) {
+            d.insert_temp(id, (count + 1, now));
+            return true;
+        }
+        false
+    });
+    if let Some(size) = state.filter(|_| attempt) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        ctx.request_repaint_after(RETRY);
+    }
+}
+
+fn recovery_size(
+    current: egui::Vec2,
+    monitor: Option<egui::Vec2>,
+    [min_w, min_h]: [f32; 2],
+    [default_w, default_h]: [f32; 2],
+) -> Option<egui::Vec2> {
+    // Ignore tiny rounding differences from fractional Windows display scaling.
+    let too_small = |size: f32, min: f32| !size.is_finite() || size < min - 2.;
+    let (width_bad, height_bad) = (too_small(current.x, min_w), too_small(current.y, min_h));
+    if !width_bad && !height_bad {
+        return None;
+    }
+    let monitor = monitor?;
+    let limit = available_window_size(monitor)?;
+    let limit = limit.max(egui::vec2(min_w, min_h)).min(monitor);
+    if limit.x < min_w || limit.y < min_h {
+        return None;
+    }
+    Some(egui::vec2(
+        if width_bad { default_w } else { current.x }.clamp(min_w, limit.x),
+        if height_bad { default_h } else { current.y }.clamp(min_h, limit.y),
+    ))
+}
+
+fn available_window_size(monitor: egui::Vec2) -> Option<egui::Vec2> {
+    (monitor.x.is_finite() && monitor.y.is_finite() && monitor.x > 0. && monitor.y > 0.)
+        .then_some(egui::vec2(monitor.x * 0.94, monitor.y * 0.88))
+}
+
+fn window_size(
+    (w, h): (usize, usize),
+    pixels_per_point: f32,
+    monitor: egui::Vec2,
+) -> Option<egui::Vec2> {
+    let limit = available_window_size(monitor)?;
+    let [min_w, min_h] = DESKTOP_WINDOW_MIN;
+    if w == 0
+        || h == 0
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.
+        || limit.x < min_w
+        || limit.y < min_h
+    {
+        return None;
+    }
+    let content = egui::vec2(w as f32, h as f32) / pixels_per_point;
+    if !content.x.is_finite() || !content.y.is_finite() {
+        return None;
+    }
+    let scale = 1.0_f32.min(limit.x / content.x).min(limit.y / content.y);
+    let content = content * scale;
+    // The renderer already preserves the remote aspect ratio with black bars.
+    Some(egui::vec2(content.x.max(min_w), content.y.max(min_h)))
+}
+
 #[test]
 fn window_fits_decoded_frame_on_scaled_and_portrait_displays() {
     let monitor = egui::vec2(1920., 1080.);
     assert_eq!(
         window_size((1920, 1080), 2., monitor),
-        egui::vec2(960., 540.)
+        Some(egui::vec2(960., 540.))
     );
     for (w, h) in [(2160, 3840), (3840, 2160), (3440, 1440)] {
-        let size = window_size((w, h), 1., monitor);
+        let size = window_size((w, h), 1., monitor).unwrap();
         assert!(size.x <= monitor.x && size.y <= monitor.y);
         assert!((size.x / size.y - w as f32 / h as f32).abs() < 0.001);
     }
+    let small = egui::vec2(1366., 768.) / 1.5;
+    let size = window_size((4096, 240), 1.5, small).unwrap();
+    assert_eq!(size.y, DESKTOP_WINDOW_MIN[1]);
+    assert!(size.x <= small.x);
+    assert_eq!(window_size((1920, 1080), 0., small), None);
+    assert_eq!(window_size((1920, 1080), 1., egui::Vec2::ZERO), None);
+}
+
+#[test]
+fn window_recovery_repairs_strip_without_resizing_a_valid_window() {
+    let monitor = Some(egui::vec2(1366., 768.) / 1.5);
+    let repaired = recovery_size(
+        egui::vec2(800., 12.),
+        monitor,
+        HOME_WINDOW_MIN,
+        [1020., 700.],
+    )
+    .unwrap();
+    assert_eq!(repaired.x, 800.);
+    assert!(repaired.y >= 500. && repaired.y <= 512.);
+    assert!(
+        recovery_size(
+            egui::vec2(359., 240.),
+            monitor,
+            DESKTOP_WINDOW_MIN,
+            [1100., 720.]
+        )
+        .is_none()
+    );
+    assert!(
+        recovery_size(
+            egui::vec2(12., 640.),
+            None,
+            DESKTOP_WINDOW_MIN,
+            [1100., 720.]
+        )
+        .is_none()
+    );
 }
 
 fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {

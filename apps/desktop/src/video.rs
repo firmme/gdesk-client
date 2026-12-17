@@ -1889,8 +1889,6 @@ pub async fn run(
             .enumerate()
             .map(|(i, d)| (d.index, format!("屏幕 {} · {}×{}", i + 1, d.w, d.h)))
             .collect();
-        let mut privacy_allowed_rx = state.lock().unwrap().privacy_screen.subscribe();
-        let initial_privacy_allowed = *privacy_allowed_rx.borrow();
         if hello.enhanced {
             write(
                 &mut tx,
@@ -1899,7 +1897,7 @@ pub async fn run(
                     mac: cfg!(target_os = "macos"),
                     clip_files: true,
                     privacy_screen_supported: true,
-                    privacy_screen_allowed: initial_privacy_allowed,
+                    privacy_screen_allowed: true,
                 },
             )
             .await?;
@@ -1934,8 +1932,7 @@ pub async fn run(
         }
         impl Drop for DisconnectLockGuard {
             fn drop(&mut self) {
-                let should_lock = self.requested.load(std::sync::atomic::Ordering::Relaxed)
-                    || self.state.lock().unwrap().privacy_screen.lock_on_disconnect();
+                let should_lock = self.requested.load(std::sync::atomic::Ordering::Relaxed);
                 if should_lock
                     && let Err(e) = crate::privacy_screen::lock_screen()
                 {
@@ -2045,25 +2042,6 @@ pub async fn run(
                                 write(&mut tx,&Reply::Blocked(is_blocked)).await?;
                                 continue;
                             }
-                            Ok(())=privacy_allowed_rx.changed()=>{
-                                let allowed=*privacy_allowed_rx.borrow_and_update();
-                                if !allowed && privacy_guard.is_some() {
-                                    privacy_guard = None;
-                                    privacy_loss_rx = None;
-                                }
-                                if hello.privacy_screen {
-                                    write(
-                                        &mut tx,
-                                        &Reply::PrivacyScreen(PrivacyScreenReply {
-                                            allowed,
-                                            active: privacy_guard.is_some(),
-                                            error: None,
-                                        }),
-                                    )
-                                    .await?;
-                                }
-                                continue;
-                            }
                             Ok(())=async {
                                 match privacy_loss_rx.as_mut() {
                                     Some(rx) => rx.changed().await,
@@ -2077,11 +2055,10 @@ pub async fn run(
                                     privacy_guard = None;
                                     privacy_loss_rx = None;
                                     if hello.privacy_screen {
-                                        let allowed = *privacy_allowed_rx.borrow();
                                         write(
                                             &mut tx,
                                             &Reply::PrivacyScreen(PrivacyScreenReply {
-                                                allowed,
+                                                allowed: true,
                                                 active: false,
                                                 error: Some(msg),
                                             }),
@@ -2185,20 +2162,13 @@ pub async fn run(
                             lock_requested.store(enable, std::sync::atomic::Ordering::Relaxed);
                         }
                         Action::PrivacyScreen(enable) => {
-                            let allowed = *privacy_allowed_rx.borrow();
                             let reply = if !enable {
                                 privacy_guard = None;
                                 privacy_loss_rx = None;
                                 PrivacyScreenReply {
-                                    allowed,
+                                    allowed: true,
                                     active: false,
                                     error: None,
-                                }
-                            } else if !allowed {
-                                PrivacyScreenReply {
-                                    allowed: false,
-                                    active: false,
-                                    error: Some("被控端未允许隐私屏".into()),
                                 }
                             } else if privacy_guard.is_some() {
                                 PrivacyScreenReply {
