@@ -31,6 +31,117 @@ pub struct Profile {
     pub mouse: ui::MousePolicy,
     pub gain: Option<f32>,
 }
+
+macro_rules! profile_overrides {
+    ($($field:ident: $ty:ty),+ $(,)?) => {
+        #[derive(Default, Serialize, Deserialize)]
+        #[serde(default)]
+        pub struct ProfileOverrides {
+            #[serde(skip_serializing_if = "VideoOverrides::is_empty")]
+            video: VideoOverrides,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            gain: Option<f32>,
+            $(#[serde(skip_serializing_if = "Option::is_none")] $field: Option<$ty>,)+
+        }
+
+        impl ProfileOverrides {
+            fn apply(&self, mut base: Profile) -> Profile {
+                $(if let Some(value) = self.$field { base.$field = value; })+
+                if let Some(gain) = self.gain {
+                    base.gain = (gain != 1.).then_some(gain);
+                }
+                base
+            }
+
+            fn record(&mut self, before: Profile, after: Profile) -> bool {
+                let mut changed = false;
+                $(if before.$field != after.$field {
+                    self.$field = Some(after.$field);
+                    changed = true;
+                })+
+                if before.gain.unwrap_or(1.) != after.gain.unwrap_or(1.) {
+                    self.gain = Some(after.gain.unwrap_or(1.));
+                    changed = true;
+                }
+                changed
+            }
+        }
+    };
+}
+
+profile_overrides! {
+    match_remote_display: bool,
+    clipboard_flags: u8,
+    clipboard_files_on_paste: bool,
+    watch: bool,
+    stats: bool,
+    sound: bool,
+    zoom: bool,
+    arrow: bool,
+    privacy_screen: bool,
+    lock_on_disconnect: bool,
+    color: tools::ColorMode,
+    mouse: ui::MousePolicy,
+}
+
+#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct VideoOverrides {
+    // Preset and its aspect-fit metadata describe a single setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resolution: Option<(u8, Option<video::Fit>)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fps: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hevc: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    target_cursor: Option<bool>,
+}
+
+impl VideoOverrides {
+    fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    fn apply(&self, mut mode: video::Settings) -> video::Settings {
+        if let Some((size, fit)) = self.resolution {
+            let candidate = video::Settings { size, fit, ..mode };
+            if candidate.checked().is_ok() {
+                mode = candidate;
+            }
+        }
+        if let Some(fps) = self.fps.filter(|fps| video::FPS.contains(fps)) {
+            mode.fps = fps;
+        }
+        if let Some(rate) = self.rate.filter(|rate| (1..=150).contains(rate)) {
+            mode.rate = rate;
+        }
+        mode.hevc = self.hevc.unwrap_or(mode.hevc);
+        mode.target_cursor = self.target_cursor.unwrap_or(mode.target_cursor);
+        mode
+    }
+
+    fn record(&mut self, before: video::Settings, after: video::Settings) -> bool {
+        let mut changed = false;
+        if (before.size, before.fit) != (after.size, after.fit) {
+            self.resolution = Some((after.size, after.fit));
+            changed = true;
+        }
+        macro_rules! record {
+            ($($field:ident),+) => {
+                $(if before.$field != after.$field {
+                    self.$field = Some(after.$field);
+                    changed = true;
+                })+
+            };
+        }
+        record!(fps, rate, hevc, target_cursor);
+        changed
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteChoice {
     #[default]
@@ -59,41 +170,148 @@ impl RouteChoice {
 #[serde(default)]
 pub struct Store {
     pub defaults: Profile,
-    pub devices: HashMap<String, Profile>,
+    #[serde(rename = "device_overrides")]
+    pub devices: HashMap<String, ProfileOverrides>,
     pub routes: HashMap<String, RouteChoice>,
     pub default_route: RouteChoice,
 }
 impl Store {
     pub fn load() -> Self {
-        let mut s: Self = std::fs::read(identity::home().join("connections.json"))
+        std::fs::read(identity::home().join("connections.json"))
             .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
-        for p in s.devices.values_mut().chain([&mut s.defaults]) {
-            p.mode = p.mode.map(|m| m.with_monitor(None)).filter(|m| m.checked().is_ok());
-            // Retain opt-in, never resume automatic image uploads.
-            p.clipboard_flags = if p.clipboard_flags & (clipboard::TEXT | clipboard::IMAGE) != 0
-                || p.clipboard_files_on_paste
-            {
-                clipboard::TEXT
-            } else {
-                0
-            };
-            p.gain = p.gain.filter(|g| (0.25..=4.).contains(g));
-        }
-        s
+            .and_then(|bytes| Self::from_json(&bytes).ok())
+            .unwrap_or_default()
     }
+
+    fn from_json(bytes: &[u8]) -> serde_json::Result<Self> {
+        #[derive(Deserialize)]
+        struct LegacyDevices {
+            #[serde(default)]
+            devices: HashMap<String, Profile>,
+        }
+
+        let mut store: Self = serde_json::from_slice(bytes)?;
+        let legacy: LegacyDevices = serde_json::from_slice(bytes)?;
+        normalize_profile(&mut store.defaults);
+        let base = store.default_profile();
+        for (id, mut old) in legacy.devices {
+            if store.devices.contains_key(&id) {
+                continue;
+            }
+            normalize_profile(&mut old);
+            let edits = old
+                .mode
+                .zip(base.mode)
+                .map(|(after, before)| (connection_preset(before), connection_preset(after)));
+            store.record(&id, base, old, edits);
+            if let Some(mode) = old.mode.filter(|_| base.mode.is_none()) {
+                // With no remembered automatic baseline, preserve legacy video values.
+                let mode = connection_preset(mode);
+                store.devices.entry(id).or_default().video = VideoOverrides {
+                    resolution: Some((mode.size, mode.fit)),
+                    fps: Some(mode.fps),
+                    rate: Some(mode.rate),
+                    hevc: Some(mode.hevc),
+                    target_cursor: Some(mode.target_cursor),
+                };
+            }
+        }
+        for overrides in store.devices.values_mut() {
+            if overrides.clipboard_flags.is_some() || overrides.clipboard_files_on_paste.is_some() {
+                let enabled = opted_in(
+                    overrides.clipboard_flags.unwrap_or_default(),
+                    overrides.clipboard_files_on_paste.unwrap_or_default(),
+                );
+                overrides.clipboard_flags = Some(if enabled { clipboard::TEXT } else { 0 });
+            }
+            overrides.gain = overrides.gain.filter(|g| (0.25..=4.).contains(g));
+        }
+        Ok(store)
+    }
+
     pub fn route(&self, id: &str) -> RouteChoice {
         self.routes.get(id).copied().unwrap_or(self.default_route)
     }
-    pub fn profile(&self, id: &str) -> Profile {
-        self.devices.get(id).copied().unwrap_or(Profile {
+
+    fn default_profile(&self) -> Profile {
+        Profile {
             clipboard_flags: 0,
             clipboard_files_on_paste: false,
             ..self.defaults
-        })
+        }
+    }
+
+    pub fn profile(&self, id: &str) -> Profile {
+        let base = self.default_profile();
+        self.devices.get(id).map_or(base, |edits| edits.apply(base))
+    }
+
+    pub fn video_mode(&self, id: &str, relay: bool) -> video::Settings {
+        let mode = connection_preset(self.defaults.mode.unwrap_or_else(|| {
+            if relay {
+                video::Settings::relay()
+            } else {
+                video::Settings::default()
+            }
+        }));
+        self.devices
+            .get(id)
+            .map_or(mode, |edits| edits.video.apply(mode))
+    }
+
+    pub fn record(
+        &mut self,
+        id: &str,
+        before: Profile,
+        after: Profile,
+        video: Option<(video::Settings, video::Settings)>,
+    ) -> bool {
+        use std::collections::hash_map::Entry;
+        let update = |edits: &mut ProfileOverrides| {
+            let profile = edits.record(before, after);
+            let video = video.is_some_and(|(before, after)| edits.video.record(before, after));
+            profile || video
+        };
+        match self.devices.entry(id.into()) {
+            Entry::Occupied(mut entry) => update(entry.get_mut()),
+            Entry::Vacant(entry) => {
+                let mut edits = ProfileOverrides::default();
+                if !update(&mut edits) {
+                    return false;
+                }
+                entry.insert(edits);
+                true
+            }
+        }
     }
 }
+
+fn opted_in(flags: u8, files: bool) -> bool {
+    flags & (clipboard::TEXT | clipboard::IMAGE) != 0 || files
+}
+
+fn normalize_profile(p: &mut Profile) {
+    p.mode = p
+        .mode
+        .map(|m| m.with_monitor(None))
+        .filter(|m| m.checked().is_ok());
+    // Retain opt-in, never resume automatic image uploads.
+    p.clipboard_flags = if opted_in(p.clipboard_flags, p.clipboard_files_on_paste) {
+        clipboard::TEXT
+    } else {
+        0
+    };
+    p.gain = p.gain.filter(|g| (0.25..=4.).contains(g));
+}
+
+fn connection_preset(mode: video::Settings) -> video::Settings {
+    if mode.fit.is_none() && mode.size <= 11 {
+        mode.preset(mode.size)
+    } else {
+        mode
+    }
+}
+
 impl Model {
     pub fn save_preferences(&mut self) {
         if let Err(e) = save("connections.json", &self.preferences) {
@@ -102,31 +320,108 @@ impl Model {
     }
 }
 
-#[test]
-fn devices_override_defaults_until_reset() {
-    let mut store = Store::default();
-    assert!(!store.defaults.privacy_screen);
-    assert!(!store.defaults.lock_on_disconnect);
-    store.defaults.watch = true;
-    store.defaults.privacy_screen = true;
-    store.defaults.lock_on_disconnect = true;
-    store.routes.insert("a".into(), RouteChoice::Relay);
-    let mut p = store.profile("a");
-    p.mode = Some(video::Settings::relay());
-    p.watch = false;
-    p.clipboard_flags = clipboard::TEXT;
-    store.devices.insert("a".into(), p);
-    let mut restored: Store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
-    assert!(restored.profile("a") == p);
-    assert!(restored.profile("b").watch);
-    assert_eq!(restored.profile("a").clipboard_flags, clipboard::TEXT);
-    assert_eq!(restored.profile("b").clipboard_flags, 0);
-    assert_eq!(restored.route("a"), RouteChoice::Relay);
-    assert_eq!(restored.route("b"), RouteChoice::Auto);
-    restored.default_route = RouteChoice::Direct;
-    assert_eq!(restored.route("b"), RouteChoice::Direct);
-    restored.routes.insert("b".into(), RouteChoice::Auto);
-    assert_eq!(restored.route("b"), RouteChoice::Auto);
-    restored.devices.remove("a");
-    assert!(restored.profile("a") == restored.defaults);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reload(store: &Store) -> Store {
+        Store::from_json(&serde_json::to_vec(store).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn device_changes_only_override_modified_fields() {
+        let mut store = Store::default();
+        let before = store.profile("a");
+        assert!(!store.record("a", before, before, None));
+        let watched = Profile {
+            watch: true,
+            ..before
+        };
+        assert!(store.record("a", before, watched, None));
+        assert!(store.record(
+            "a",
+            watched,
+            Profile {
+                clipboard_flags: clipboard::TEXT,
+                ..watched
+            },
+            None
+        ));
+        store.defaults.sound = true;
+        store.defaults.zoom = true;
+        store.defaults.clipboard_flags = clipboard::TEXT;
+        let mut store = reload(&store);
+        let a = store.profile("a");
+        assert!(a.watch && a.sound && a.zoom);
+        assert_eq!(a.clipboard_flags, clipboard::TEXT);
+        let b = store.profile("b");
+        assert!(!b.watch && b.sound && b.zoom);
+        assert_eq!(b.clipboard_flags, 0);
+
+        assert!(store.record("a", a, Profile { sound: false, ..a }, None));
+        assert!(!reload(&store).profile("a").sound);
+        store.devices.remove("a");
+        assert!(store.profile("a").sound);
+        assert!(!store.profile("a").watch);
+    }
+
+    #[test]
+    fn video_fields_follow_manual_and_adaptive_defaults_independently() {
+        let mut store = Store::default();
+        let profile = store.profile("a");
+        let mode = store.video_mode("a", false);
+        let resolution = mode.preset(2);
+        assert!(store.record("a", profile, profile, Some((mode, resolution))));
+        let relay = reload(&store).video_mode("a", true);
+        assert_eq!(relay.fps, video::Settings::relay().fps);
+        assert_eq!(relay.rate, video::Settings::relay().rate);
+        assert_eq!(relay.size, resolution.size);
+
+        store.defaults.mode = Some(video::Settings {
+            fps: 30,
+            rate: 5,
+            hevc: true,
+            ..mode
+        });
+        let a = reload(&store).video_mode("a", false);
+        assert_eq!((a.size, a.fps, a.rate, a.hevc), (2, 30, 5, true));
+        assert!(!store.record(
+            "b",
+            profile,
+            profile,
+            Some((mode, mode.with_monitor(Some([1, 1, 100]))))
+        ));
+        assert!(store.record(
+            "a",
+            profile,
+            profile,
+            Some((a, video::Settings { hevc: false, ..a }))
+        ));
+        assert!(!reload(&store).video_mode("a", false).hevc);
+    }
+
+    #[test]
+    fn migrate_legacy_snapshots_and_keep_route_overrides() {
+        let quality = video::Settings::default().preset(5);
+        let old = video::Settings { fps: 30, ..quality };
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "defaults": { "sound": true, "mode": quality },
+            "devices": {
+                "a": { "watch": true, "sound": true, "mode": old }
+            },
+            "routes": { "a": "Auto" },
+            "default_route": "Relay"
+        }))
+        .unwrap();
+        let mut store = Store::from_json(&bytes).unwrap();
+        store.defaults.sound = false;
+        store.defaults.mode = Some(video::Settings { rate: 8, ..quality });
+        let store = reload(&store);
+        assert!(store.profile("a").watch);
+        assert!(!store.profile("a").sound);
+        let a = store.video_mode("a", false);
+        assert_eq!((a.fps, a.rate), (30, 8));
+        assert_eq!(store.route("a"), RouteChoice::Auto);
+        assert_eq!(store.route("b"), RouteChoice::Relay);
+    }
 }

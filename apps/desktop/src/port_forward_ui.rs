@@ -1,7 +1,7 @@
 //! TCP forward port mapping UI: presets, manual start/stop, loopback address copy, live telemetry & categorized errors.
 use crate::{
     files,
-    port_forward::{PortCmd, PortPreset, PortSessionState, RuleStatus},
+    port_forward::{ListenScope, PortCmd, PortPreset, PortSessionState, RuleStatus},
 };
 use eframe::egui::{self, Color32, RichText, Stroke};
 use std::sync::{Arc, Mutex, atomic::Ordering};
@@ -10,10 +10,20 @@ fn stroke(w: f32, color: Color32) -> Stroke {
     Stroke::new(w, color)
 }
 
+const COMMON_PRESETS: [(&str, u16, u16); 6] = [
+    ("SSH", 2222, 22),
+    ("远程桌面 (RDP)", 13389, 3389),
+    ("HTTP", 8080, 80),
+    ("HTTPS", 8443, 443),
+    ("开发服务", 13000, 3000),
+    ("开发服务", 18080, 8080),
+];
+
 pub struct PortForwardView {
     editing_id: Option<String>,
     name: String,
     local_port: String,
+    listen_scope: ListenScope,
     remote_host: String,
     remote_port: String,
     form_error: Option<String>,
@@ -26,6 +36,7 @@ impl Default for PortForwardView {
             editing_id: None,
             name: String::new(),
             local_port: String::new(),
+            listen_scope: ListenScope::Loopback,
             remote_host: "127.0.0.1".into(),
             remote_port: String::new(),
             form_error: None,
@@ -39,9 +50,24 @@ impl PortForwardView {
         self.editing_id = None;
         self.name.clear();
         self.local_port.clear();
+        self.listen_scope = ListenScope::Loopback;
         self.remote_host = "127.0.0.1".into();
         self.remote_port.clear();
         self.form_error = None;
+    }
+
+    fn fill_common_preset(&mut self, (name, local_port, remote_port): (&str, u16, u16)) {
+        // Quick fill is a form action, not a command for the running session.
+        self.name = name.into();
+        if name == "开发服务" {
+            self.name.push_str(&format!(" {remote_port}"));
+        }
+        self.local_port = local_port.to_string();
+        self.listen_scope = ListenScope::Loopback;
+        self.remote_host = "127.0.0.1".into();
+        self.remote_port = remote_port.to_string();
+        self.form_error = None;
+        self.notice = Some("已填入，可修改；尚未保存或启动。".into());
     }
 
     fn parse_form(&mut self) -> Option<PortPreset> {
@@ -52,14 +78,17 @@ impl PortForwardView {
             match local_str.parse::<u16>() {
                 Ok(p) => p,
                 Err(_) => {
-                    self.form_error = Some("本地端口须为 0–65535（留空或填 0 表示自动分配）".into());
+                    self.form_error =
+                        Some("本地端口须为 0–65535（留空或填 0 表示自动分配）".into());
                     return None;
                 }
             }
         };
         let remote_host = self.remote_host.trim();
         if remote_host.is_empty()
-            || remote_host.chars().any(|c| c.is_whitespace() || c.is_control())
+            || remote_host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
         {
             self.form_error = Some("请输入有效的被控端目标主机（如 127.0.0.1）".into());
             return None;
@@ -82,6 +111,7 @@ impl PortForwardView {
                 .unwrap_or_else(|| protocol::token()[..16].to_owned()),
             name: final_name,
             local_port,
+            listen_scope: self.listen_scope,
             remote_host: remote_host.to_owned(),
             remote_port,
         })
@@ -102,11 +132,9 @@ impl PortForwardView {
 
         ui.horizontal_wrapped(|ui| {
             ui.heading("TCP 正向端口映射");
-            ui.weak("主控端本地监听 (127.0.0.1) → 被控端可访问的目标");
+            ui.weak("主控端监听 → 被控端可访问的目标");
         });
-        ui.weak(
-            "默认仅监听本机回环地址，不开放公网监听，不包含反向映射、UDP 或 SOCKS。断线或撤销授权后立即关闭本地监听，不静默恢复。",
-        );
+        ui.weak("默认仅监听本机。不包含反向映射、UDP 或 SOCKS；断线或撤销授权后自动停止监听。");
         if !policy_summary.is_empty() {
             ui.weak(&policy_summary);
         }
@@ -151,10 +179,25 @@ impl PortForwardView {
             .corner_radius(8.0)
             .inner_margin(10.0)
             .show(ui, |ui| {
-                ui.strong(if self.editing_id.is_some() {
-                    "编辑映射预设"
-                } else {
-                    "新建 TCP 正向映射预设"
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(if self.editing_id.is_some() {
+                        "编辑映射预设"
+                    } else {
+                        "新建 TCP 正向映射预设"
+                    });
+                    if self.editing_id.is_none() {
+                        egui::ComboBox::from_id_salt("common_tcp_presets")
+                            .selected_text("常用预设")
+                            .show_ui(ui, |ui| {
+                                for preset @ (name, local_port, remote_port) in COMMON_PRESETS {
+                                    let label = format!("{name}  {local_port} → {remote_port}");
+                                    if ui.selectable_label(false, label).clicked() {
+                                        self.fill_common_preset(preset);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    }
                 });
                 ui.horizontal_wrapped(|ui| {
                     ui.label("名称");
@@ -165,7 +208,10 @@ impl PortForwardView {
                             .hint_text("如：测试 HTTP 服务"),
                         false,
                     );
-                    ui.label("主控端监听  127.0.0.1 :");
+                    ui.label("主控端监听");
+                    ui.selectable_value(&mut self.listen_scope, ListenScope::Loopback, "监听本机");
+                    ui.selectable_value(&mut self.listen_scope, ListenScope::AllInterfaces, "监听所有网卡");
+                    ui.label(format!("{} :", self.listen_scope.address()));
                     crate::ui::edit_menu(
                         ui,
                         egui::TextEdit::singleline(&mut self.local_port)
@@ -191,6 +237,12 @@ impl PortForwardView {
                         false,
                     );
                 });
+                if self.listen_scope == ListenScope::AllInterfaces {
+                    ui.colored_label(
+                        Color32::from_rgb(148, 80, 0),
+                        "所有 IPv4 网卡均可接入。能访问本机端口的其他设备也可使用此映射，请确认网络可信。",
+                    );
+                }
                 ui.horizontal_wrapped(|ui| {
                     let can_operate = ready && disconnected.is_none();
                     if ui
@@ -307,6 +359,7 @@ impl PortForwardView {
                                             if ui.small_button("编辑").clicked() {
                                                 self.editing_id = Some(rule.preset.id.clone());
                                                 self.name = rule.preset.name.clone();
+                                                self.listen_scope = rule.preset.listen_scope;
                                                 self.local_port = if rule.preset.local_port == 0 {
                                                     String::new()
                                                 } else {
@@ -331,12 +384,13 @@ impl PortForwardView {
                                 );
                             });
 
+                            let local_address = rule.preset.listen_scope.address();
                             let local_display = match rule.status {
                                 RuleStatus::Running { effective_port } => {
-                                    format!("127.0.0.1:{effective_port}")
+                                    format!("{local_address}:{effective_port}")
                                 }
-                                _ if rule.preset.local_port == 0 => "127.0.0.1:自动".into(),
-                                _ => format!("127.0.0.1:{}", rule.preset.local_port),
+                                _ if rule.preset.local_port == 0 => format!("{local_address}:自动"),
+                                _ => format!("{local_address}:{}", rule.preset.local_port),
                             };
                             let target_display =
                                 format!("{}:{}", rule.preset.remote_host, rule.preset.remote_port);
@@ -380,12 +434,45 @@ impl PortForwardView {
                             if let Some(conn_err) = &rule.last_conn_error {
                                 ui.colored_label(
                                     Color32::from_rgb(185, 38, 48),
-                                    format!("最近连接错误 [{}]：{}", conn_err.label(), conn_err.message),
+                                    format!(
+                                        "最近连接错误 [{}]：{}",
+                                        conn_err.label(),
+                                        conn_err.message
+                                    ),
                                 );
                             }
                         });
                     ui.add_space(4.0);
                 }
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_presets_fill_editable_loopback_targets() {
+        let mut view = PortForwardView::default();
+        for (name, local, remote) in COMMON_PRESETS {
+            view.form_error = Some("old error".into());
+            view.remote_host = "old-target".into();
+            view.listen_scope = ListenScope::AllInterfaces;
+            view.fill_common_preset((name, local, remote));
+            assert_eq!(view.editing_id, None);
+            assert_eq!(view.form_error, None);
+            let preset = view.parse_form().unwrap();
+            assert_eq!(preset.local_port, local);
+            assert_eq!(preset.listen_scope, ListenScope::Loopback);
+            assert_eq!(preset.remote_host, "127.0.0.1");
+            assert_eq!(preset.remote_port, remote);
+            assert!(preset.name.starts_with(name));
+        }
+        view.local_port = "2444".into();
+        view.listen_scope = ListenScope::AllInterfaces;
+        let edited = view.parse_form().unwrap();
+        assert_eq!(edited.local_port, 2444);
+        assert_eq!(edited.listen_scope, ListenScope::AllInterfaces);
     }
 }

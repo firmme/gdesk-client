@@ -122,7 +122,9 @@ fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
     model
         .panels
         .insert("sid2".into(), tools::PanelRef::default());
-    model.sessions.insert("sid2".into(), "Win · 远程桌面".into());
+    model
+        .sessions
+        .insert("sid2".into(), "Win · 远程桌面".into());
     assert!(!is_connecting(&model, "win", Kind::Desktop));
     model.user = None;
     assert!(existing_session(&model, "win", Kind::Tcp).is_none());
@@ -299,6 +301,7 @@ enum Icon {
     Route,
     Speed,
     Paste,
+    Check,
 }
 
 fn icon(ui: &egui::Ui, center: egui::Pos2, kind: Icon, color: Color32) {
@@ -378,6 +381,10 @@ fn icon(ui: &egui::Ui, center: egui::Pos2, kind: Icon, color: Color32) {
             line(0., 1., 4., -4.);
             p.circle_filled(at(0., 1.), 1.7, color);
         }
+        Icon::Check => {
+            line(-7., 0., -2., 5.);
+            line(-2., 5., 7., -5.);
+        }
         Icon::Paste => {
             rect(-6., -6., 12., 14.);
             rect(-3., -8., 6., 4.);
@@ -387,38 +394,142 @@ fn icon(ui: &egui::Ui, center: egui::Pos2, kind: Icon, color: Color32) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionState {
+    Idle,
+    Busy,
+    Open,
+}
+
+fn device_action_state(model: &Model, peer: &str, kind: Kind) -> ActionState {
+    if is_connecting(model, peer, kind) {
+        ActionState::Busy
+    } else if kind != Kind::Benchmark && existing_session(model, peer, kind).is_some() {
+        ActionState::Open
+    } else {
+        ActionState::Idle
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DeviceAction {
+    kind: Kind,
+    icon: Icon,
+    labels: [&'static str; 3],
+}
+
+const DEVICE_ACTIONS: [DeviceAction; 5] = [
+    DeviceAction {
+        kind: Kind::Desktop,
+        icon: Icon::Monitor,
+        labels: ["连接桌面", "连接中…", "打开窗口"],
+    },
+    DeviceAction {
+        kind: Kind::Terminal,
+        icon: Icon::Terminal,
+        labels: ["终端", "连接中…", "打开终端"],
+    },
+    DeviceAction {
+        kind: Kind::Files,
+        icon: Icon::Folder,
+        labels: ["文件", "连接中…", "打开文件"],
+    },
+    DeviceAction {
+        kind: Kind::Tcp,
+        icon: Icon::Route,
+        labels: ["端口映射", "连接中…", "查看映射"],
+    },
+    DeviceAction {
+        kind: Kind::Benchmark,
+        icon: Icon::Speed,
+        labels: ["测速", "测速中…", "测速"],
+    },
+];
+
+fn device_action(
+    ui: &mut egui::Ui,
+    spec: DeviceAction,
+    state: ActionState,
+    can_connect: bool,
+) -> egui::Response {
+    let title = spec.labels[match state {
+        ActionState::Idle => 0,
+        ActionState::Busy => 1,
+        ActionState::Open => 2,
+    }];
+    action(
+        ui,
+        spec.icon,
+        title,
+        &spec.labels,
+        can_connect || state == ActionState::Open,
+        spec.kind == Kind::Desktop,
+        state,
+    )
+}
+
 fn action(
     ui: &mut egui::Ui,
     symbol: Icon,
     title: &str,
+    labels: &[&str],
     enabled: bool,
     primary: bool,
-    loading: bool,
-) -> bool {
-    let width = title.chars().count() as f32 * 16. + 48.;
-    let mut button = egui::Button::new(RichText::new(format!("      {title}")).color(if primary {
-        Color32::WHITE
-    } else {
-        INK
-    }))
+    state: ActionState,
+) -> egui::Response {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let width = labels.iter().fold(0.0_f32, |width, label| {
+        let text_width = ui
+            .painter()
+            .layout_no_wrap(format!("      {label}"), font.clone(), INK)
+            .size()
+            .x;
+        width
+            .max(label.chars().count() as f32 * 16. + 48.)
+            .max(text_width + 2. * ui.spacing().button_padding.x)
+    });
+    let loading = state == ActionState::Busy;
+    let open = state == ActionState::Open;
+    let mut button = egui::Button::new(
+        RichText::new(format!("      {title}"))
+            .text_style(egui::TextStyle::Button)
+            .color(if primary && !open {
+                Color32::WHITE
+            } else {
+                INK
+            }),
+    )
+    .wrap_mode(egui::TextWrapMode::Extend)
     .min_size(vec2(width, 38.));
-    if primary {
+    if open {
+        button = button.fill(Color32::from_rgb(228, 245, 236));
+    } else if primary {
         button = button.fill(BLUE);
     }
+
     let response = ui.add_enabled(enabled && !loading, button);
     let icon_center = response.rect.left_center() + vec2(17., 0.);
     if loading {
         let spinner_color = if primary { Color32::WHITE } else { BLUE };
-        ui.put(
-            egui::Rect::from_center_size(icon_center, vec2(16., 16.)),
-            egui::Spinner::new().size(15.).color(spinner_color),
+        // Painting the spinner must not advance the wrapping row's layout cursor.
+        let mut overlay = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt((response.id, "spinner"))
+                .max_rect(egui::Rect::from_center_size(icon_center, vec2(16., 16.)))
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::LeftToRight,
+                )),
         );
+        overlay.set_clip_rect(ui.clip_rect().intersect(response.rect));
+        overlay.add(egui::Spinner::new().size(15.).color(spinner_color));
     } else {
         icon(
             ui,
             icon_center,
-            symbol,
-            if !enabled {
+            if open { Icon::Check } else { symbol },
+            if open {
+                GREEN
+            } else if !enabled {
                 Color32::GRAY
             } else if primary {
                 Color32::WHITE
@@ -427,7 +538,203 @@ fn action(
             },
         );
     }
-    response.clicked()
+    response
+}
+
+#[test]
+fn device_action_states_keep_button_row_positions_and_sizes() {
+    fn positions(width: f32, state: ActionState) -> Vec<egui::Rect> {
+        let ctx = egui::Context::default();
+        let mut buttons = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 260.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        buttons.clear();
+                        buttons.extend(
+                            DEVICE_ACTIONS.map(|spec| device_action(ui, spec, state, true).rect),
+                        );
+                    });
+                });
+            },
+        );
+        buttons
+    }
+    for width in [155., 315., 600.] {
+        let idle = positions(width, ActionState::Idle);
+        assert_eq!(idle, positions(width, ActionState::Busy), "busy at {width}");
+        assert_eq!(idle, positions(width, ActionState::Open), "open at {width}");
+        for (i, rect) in idle.iter().enumerate() {
+            assert!(idle[i + 1..].iter().all(|other| !rect.intersects(*other)));
+        }
+    }
+}
+
+#[test]
+fn tool_buttons_only_show_open_for_an_existing_ready_window() {
+    let mut model = Model::default();
+    for kind in [
+        Kind::Desktop,
+        Kind::Terminal,
+        Kind::Files,
+        Kind::Tcp,
+        Kind::Benchmark,
+    ] {
+        assert_eq!(device_action_state(&model, "peer", kind), ActionState::Idle);
+        model.pending.insert("peer".into(), Instant::now());
+        model.pending_kind.insert("peer".into(), kind);
+        assert_eq!(device_action_state(&model, "peer", kind), ActionState::Busy);
+        model.pending.clear();
+        model.pending_kind.clear();
+        model
+            .outbound_sessions
+            .insert("sid".into(), ("peer".into(), kind));
+        assert_eq!(device_action_state(&model, "peer", kind), ActionState::Busy);
+        model
+            .panels
+            .insert("sid".into(), tools::PanelRef::default());
+        assert_eq!(
+            device_action_state(&model, "peer", kind),
+            if kind == Kind::Benchmark {
+                ActionState::Busy
+            } else {
+                ActionState::Open
+            },
+        );
+        model.outbound_sessions.clear();
+        model.panels.clear();
+        assert_eq!(device_action_state(&model, "peer", kind), ActionState::Idle);
+    }
+}
+
+fn connection_profile_controls(ui: &mut egui::Ui, p: &mut preferences::Profile) {
+    toggle(ui, &mut p.watch, "仅观看");
+    toggle(ui, &mut p.sound, "接收远程声音");
+    toggle(ui, &mut p.stats, "显示帧率、延迟与码率");
+    toggle(ui, &mut p.zoom, "触控板捏合缩放");
+    toggle(ui, &mut p.match_remote_display, "让远端显示器匹配本机");
+    ui.weak("默认不更改远端系统分辨率。此开关与传输画质独立。");
+    toggle(ui, &mut p.privacy_screen, "连接时默认开启隐私屏");
+    toggle(ui, &mut p.lock_on_disconnect, "连接结束自动锁屏");
+    ui.weak("这两项只用于同账号设备的远程桌面，远程协助不适用。");
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt("default-color")
+            .selected_text(format!("色彩：{}", p.color.label()))
+            .show_ui(ui, |ui| {
+                use tools::ColorMode::*;
+                for value in [True, High, Indexed, Gray] {
+                    ui.selectable_value(&mut p.color, value, value.label());
+                }
+            });
+        egui::ComboBox::from_id_salt("default-mouse")
+            .selected_text(match p.mouse {
+                MousePolicy::Auto => "鼠标：自动",
+                MousePolicy::Desktop => "鼠标：桌面定位",
+                MousePolicy::Game => "鼠标：相对移动",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut p.mouse, MousePolicy::Auto, "自动");
+                ui.selectable_value(&mut p.mouse, MousePolicy::Desktop, "桌面定位");
+                ui.selectable_value(&mut p.mouse, MousePolicy::Game, "相对移动");
+            });
+    });
+    toggle(ui, &mut p.arrow, "默认显示本机鼠标箭头");
+}
+
+fn connection_video_controls(ui: &mut egui::Ui, mode: &mut video::Settings) {
+    ui.horizontal_wrapped(|ui| {
+        egui::ComboBox::from_id_salt("res")
+            .selected_text(format!("传输分辨率：{}", resolution_choice(*mode)))
+            .show_ui(ui, |ui| {
+                for &i in video::TARGET_SIZES {
+                    let preset = mode.preset(i);
+                    ui.selectable_value(mode, preset, resolution_choice(preset));
+                }
+            });
+        egui::ComboBox::from_id_salt("fps")
+            .selected_text(format!("{} FPS", mode.fps))
+            .show_ui(ui, |ui| {
+                for &fps in video::FPS {
+                    ui.selectable_value(&mut mode.fps, fps, format!("{fps} FPS"));
+                }
+            });
+        ui.add(
+            egui::DragValue::new(&mut mode.rate)
+                .range(1..=150)
+                .suffix(" Mbps"),
+        );
+        ui.checkbox(&mut mode.hevc, "H.265");
+    });
+}
+
+fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str) {
+    egui::CollapsingHeader::new("连接设置")
+        .id_salt(("device-connection-settings", peer))
+        .show(ui, |ui| {
+            let preferences = &model.preferences;
+            let before = preferences.profile(peer);
+            let mut profile = before;
+            let before_route = preferences.route(peer);
+            let mut route = before_route;
+            let before_video =
+                preferences.video_mode(peer, route == preferences::RouteChoice::Relay);
+            let mut video = before_video;
+            let customized =
+                preferences.devices.contains_key(peer) || preferences.routes.contains_key(peer);
+
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(if customized {
+                    "未单独设置的项目跟随默认；更改在下次连接生效。"
+                } else {
+                    "当前使用默认设置；修改仅应用到此设备。"
+                });
+            });
+            if ui
+                .add_enabled(customized, egui::Button::new("恢复默认"))
+                .clicked()
+            {
+                model.preferences.devices.remove(peer);
+                model.preferences.routes.remove(peer);
+                model.save_preferences();
+                return;
+            }
+
+            let routes =
+                preferences::RouteChoice::ALL.map(|choice| (choice, choice.label().into()));
+            if let Some(index) = segmented_choice(ui, "连接线路", &route, &routes).inner {
+                route = routes[index].0;
+            }
+            ui.separator();
+            ui.label("传输画质");
+            if preferences.defaults.mode.is_none() {
+                ui.weak("默认自动选择画质。只记住你改动的参数。");
+            }
+            connection_video_controls(ui, &mut video);
+            ui.separator();
+            connection_profile_controls(ui, &mut profile);
+
+            let changed =
+                model
+                    .preferences
+                    .record(peer, before, profile, Some((before_video, video)));
+            if route != before_route {
+                if route == model.preferences.default_route {
+                    model.preferences.routes.remove(peer);
+                } else {
+                    model.preferences.routes.insert(peer.into(), route);
+                }
+            }
+            if changed || route != before_route {
+                model.save_preferences();
+            }
+        });
 }
 
 fn segmented_choice<T: PartialEq>(
@@ -556,7 +863,10 @@ fn segmented_choice_wraps_and_selects_without_reclicking_active_option() {
         "{stacked:?} / {horizontal:?}"
     );
 
-    assert!(horizontal.width() < 300. && horizontal.height() <= 32., "{horizontal:?}");
+    assert!(
+        horizontal.width() < 300. && horizontal.height() <= 32.,
+        "{horizontal:?}"
+    );
     let pos = egui::pos2(horizontal.right() - 25., horizontal.center().y);
     let event = |pressed| egui::Event::PointerButton {
         pos,
@@ -595,6 +905,189 @@ fn card(ui: &mut egui::Ui, symbol: Icon, title: &str, draw: impl FnOnce(&mut egu
             draw(ui);
         });
     ui.add_space(9.);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SettingsSection {
+    Account,
+    Logs,
+    Notifications,
+    Connection,
+    Assistance,
+    Updates,
+}
+
+impl SettingsSection {
+    const ALL: [Self; 6] = [
+        Self::Account,
+        Self::Logs,
+        Self::Notifications,
+        Self::Connection,
+        Self::Assistance,
+        Self::Updates,
+    ];
+
+    fn visible(self, elevated: bool) -> bool {
+        !elevated || !matches!(self, Self::Connection | Self::Assistance)
+    }
+
+    fn label(self) -> (&'static str, &'static str, Icon) {
+        match self {
+            Self::Account => ("账号", "GDesk 账号", Icon::User),
+            Self::Logs => ("日志", "连接日志", Icon::Monitor),
+            Self::Notifications => ("通知", "飞书通知", Icon::Settings),
+            Self::Connection => ("连接", "默认连接", Icon::Route),
+            Self::Assistance => ("协助", "远程协助", Icon::Lock),
+            Self::Updates => ("更新", "软件更新", Icon::Update),
+        }
+    }
+}
+
+fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection) -> egui::Response {
+    let (short, title, symbol) = section.label();
+    let (_, r) = ui.allocate_space(vec2(58., 44.));
+    let response = ui.interact(
+        r,
+        egui::Id::new(("settings-chapter-button", section)),
+        egui::Sense::click(),
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
+    let p = ui.painter();
+    if response.hovered() || response.has_focus() {
+        p.rect_filled(r, 7., Color32::from_rgb(230, 241, 255));
+    }
+    icon(ui, r.center_top() + vec2(0., 13.), symbol, BLUE);
+    p.text(
+        r.center_bottom() - vec2(0., 4.),
+        egui::Align2::CENTER_BOTTOM,
+        short,
+        egui::FontId::proportional(13.),
+        INK,
+    );
+    response.on_hover_text(title)
+}
+
+fn settings_page(
+    ui: &mut egui::Ui,
+    elevated: bool,
+    mut draw: impl FnMut(&mut egui::Ui, SettingsSection),
+) {
+    ui.label(RichText::new("设置").size(25.).strong().color(INK));
+    ui.add_space(5.);
+    let mut target = None;
+    let sections = SettingsSection::ALL
+        .into_iter()
+        .filter(|section| section.visible(elevated));
+    egui::ScrollArea::horizontal()
+        .id_salt("settings-chapters")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.;
+                for section in sections.clone() {
+                    if settings_nav_button(ui, section).clicked() {
+                        target = Some(section);
+                    }
+                }
+            });
+        });
+    ui.add_space(5.);
+    ui.separator();
+    ui.add_space(5.);
+    egui::ScrollArea::vertical()
+        .id_salt("settings-content")
+        .animated(false)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            for section in sections {
+                let top = ui.next_widget_position();
+                draw(ui, section);
+                if target == Some(section) {
+                    ui.scroll_to_rect(
+                        egui::Rect::from_min_size(top, vec2(1., 1.)),
+                        Some(egui::Align::Min),
+                    );
+                }
+            }
+        });
+}
+
+#[test]
+fn settings_chapter_buttons_jump_without_scrolling_navigation_away() {
+    let ctx = egui::Context::default();
+    ctx.style_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
+    let render = |events| {
+        let mut title_positions = HashMap::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(440., 320.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    settings_page(ui, false, |ui, section| {
+                        title_positions.insert(section, ui.next_widget_position().y);
+                        ui.allocate_space(vec2(250., 280.));
+                    });
+                });
+            },
+        );
+        title_positions
+    };
+    let click = |section, pressed| {
+        let pos = ctx
+            .read_response(egui::Id::new(("settings-chapter-button", section)))
+            .unwrap()
+            .rect
+            .center();
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]
+    };
+
+    let before = render(vec![]);
+    let update_id = egui::Id::new(("settings-chapter-button", SettingsSection::Updates));
+    let pos = ctx.read_response(update_id).unwrap().rect.center();
+    render(vec![egui::Event::PointerMoved(pos)]);
+    assert!(
+        ctx.read_response(update_id).unwrap().hovered(),
+        "nav {:?} outside {:?}",
+        pos,
+        ctx.read_response(update_id).unwrap().interact_rect
+    );
+    render(click(SettingsSection::Updates, true));
+    render(click(SettingsSection::Updates, false));
+    assert!(
+        ctx.read_response(update_id).unwrap().clicked(),
+        "nav click was not delivered"
+    );
+    let jumped = render(vec![]);
+    assert!(
+        jumped[&SettingsSection::Updates] < before[&SettingsSection::Updates] - 700.,
+        "before={before:?}, jumped={jumped:?}"
+    );
+    assert!(jumped[&SettingsSection::Updates] > 70. && jumped[&SettingsSection::Updates] < 250.);
+    let account_id = egui::Id::new(("settings-chapter-button", SettingsSection::Account));
+    render(vec![egui::Event::PointerMoved(
+        ctx.read_response(account_id).unwrap().rect.center(),
+    )]);
+    render(click(SettingsSection::Account, true));
+    render(click(SettingsSection::Account, false));
+    let returned = render(vec![]);
+    assert_eq!(
+        returned[&SettingsSection::Account],
+        before[&SettingsSection::Account]
+    );
 }
 
 fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
@@ -786,7 +1279,17 @@ impl App {
                         .desired_width(112.),
                     true,
                 );
-                if self::action(ui, Icon::Paste, "粘贴验证码", true, false, false) {
+                if self::action(
+                    ui,
+                    Icon::Paste,
+                    "粘贴验证码",
+                    &["粘贴验证码"],
+                    true,
+                    false,
+                    ActionState::Idle,
+                )
+                .clicked()
+                {
                     match clipboard::legacy_read() {
                         Ok(text) if valid_pin(text.trim()) => {
                             self.home.pin = text.trim().to_owned();
@@ -862,29 +1365,22 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("设置").size(25.).strong().color(INK));
-        ui.add_space(10.);
-        card(ui, Icon::User, "GDesk 账号", |ui| self.account(ui));
-        card(ui, Icon::Monitor, "连接日志", |ui| {
-            crate::audit::settings(ui, &self.state, &self.tx)
-        });
-        card(ui, Icon::Settings, "飞书通知", |ui| {
-            self.home.feishu.show(ui, &self.state, &self.tx)
-        });
-        if !admin::elevated() {
-            card(ui, Icon::Settings, "默认连接", |ui| {
-                self.connection_settings(ui)
+        settings_page(ui, admin::elevated(), |ui, section| {
+            let (_, section_title, symbol) = section.label();
+            let title = if section == SettingsSection::Updates {
+                format!("{section_title}   v{}", updates::CURRENT)
+            } else {
+                section_title.to_owned()
+            };
+            card(ui, symbol, &title, |ui| match section {
+                SettingsSection::Account => self.account(ui),
+                SettingsSection::Logs => crate::audit::settings(ui, &self.state, &self.tx),
+                SettingsSection::Notifications => self.home.feishu.show(ui, &self.state, &self.tx),
+                SettingsSection::Connection => self.connection_settings(ui),
+                SettingsSection::Assistance => self.access_settings(ui),
+                SettingsSection::Updates => self.update_settings(ui),
             });
-            card(ui, Icon::Lock, "远程协助", |ui| {
-                self.access_settings(ui)
-            });
-        }
-        card(
-            ui,
-            Icon::Update,
-            &format!("软件更新   v{}", updates::CURRENT),
-            |ui| self.update_settings(ui),
-        );
+        });
     }
     fn update_settings(&mut self, ui: &mut egui::Ui) {
         let mut m = self.state.lock().unwrap();
@@ -935,15 +1431,7 @@ impl App {
         let mut m = self.state.lock().unwrap();
         let mut p = m.preferences.defaults;
         let mut route = m.preferences.default_route;
-        toggle(ui, &mut p.watch, "仅观看");
-        toggle(ui, &mut p.sound, "接收远程声音");
-        toggle(ui, &mut p.stats, "显示帧率、延迟与码率");
-        toggle(ui, &mut p.zoom, "触控板捏合缩放");
-        toggle(ui, &mut p.match_remote_display, "让远端显示器匹配本机");
-        ui.weak("默认不更改远端系统分辨率。此开关与传输画质独立。");
-        toggle(ui, &mut p.privacy_screen, "连接时默认开启隐私屏");
-        toggle(ui, &mut p.lock_on_disconnect, "连接结束自动锁屏");
-        ui.weak("这两项只用于同账号设备的远程桌面，远程协助不适用。");
+        connection_profile_controls(ui, &mut p);
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("default-route")
                 .selected_text(format!("连接线路：{}", route.label()))
@@ -952,27 +1440,7 @@ impl App {
                         ui.selectable_value(&mut route, value, value.label());
                     }
                 });
-            egui::ComboBox::from_id_salt("default-color")
-                .selected_text(format!("色彩：{}", p.color.label()))
-                .show_ui(ui, |ui| {
-                    use tools::ColorMode::*;
-                    for value in [True, High, Indexed, Gray] {
-                        ui.selectable_value(&mut p.color, value, value.label());
-                    }
-                });
-            egui::ComboBox::from_id_salt("default-mouse")
-                .selected_text(match p.mouse {
-                    MousePolicy::Auto => "鼠标：自动",
-                    MousePolicy::Desktop => "鼠标：桌面定位",
-                    MousePolicy::Game => "鼠标：相对移动",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut p.mouse, MousePolicy::Auto, "自动");
-                    ui.selectable_value(&mut p.mouse, MousePolicy::Desktop, "桌面定位");
-                    ui.selectable_value(&mut p.mouse, MousePolicy::Game, "相对移动");
-                });
         });
-        toggle(ui, &mut p.arrow, "默认显示本机鼠标箭头");
         ui.weak("剪贴板选择按设备记忆；新设备及远程协助不会自动开启。");
         ui.separator();
         let mut auto = p.mode.is_none();
@@ -980,29 +1448,7 @@ impl App {
             p.mode = (!auto).then(video::Settings::default);
         }
         if let Some(mode) = &mut p.mode {
-            ui.horizontal_wrapped(|ui| {
-                egui::ComboBox::from_id_salt("res")
-                    .selected_text(format!("传输分辨率：{}", resolution_choice(*mode)))
-                    .show_ui(ui, |ui| {
-                        for &i in video::TARGET_SIZES {
-                            let preset = mode.preset(i);
-                            ui.selectable_value(mode, preset, resolution_choice(preset));
-                        }
-                    });
-                egui::ComboBox::from_id_salt("fps")
-                    .selected_text(format!("{} FPS", mode.fps))
-                    .show_ui(ui, |ui| {
-                        for &fps in video::FPS {
-                            ui.selectable_value(&mut mode.fps, fps, format!("{fps} FPS"));
-                        }
-                    });
-                ui.add(
-                    egui::DragValue::new(&mut mode.rate)
-                        .range(1..=150)
-                        .suffix(" Mbps"),
-                );
-                ui.checkbox(&mut mode.hevc, "H.265");
-            });
+            connection_video_controls(ui, mode);
         }
         if p != m.preferences.defaults || route != m.preferences.default_route {
             m.preferences.defaults = p;
@@ -1011,7 +1457,7 @@ impl App {
         }
         if !m.preferences.devices.is_empty() {
             ui.weak(format!(
-                "{} 台设备使用独立配置",
+                "{} 台设备有单独设置，未修改的项目跟随默认值",
                 m.preferences.devices.len()
             ));
         }
@@ -1897,17 +2343,15 @@ impl App {
                     ui.collapsing("账号与更新", |ui| self.settings(ui));
                     return;
                 }
+                if self.home.page == Page::Settings {
+                    self.settings(ui);
+                    return;
+                }
                 if self.home.page != Page::Devices {
                     egui::ScrollArea::vertical()
                         .id_salt(("options", self.home.page as u8))
                         .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if self.home.page == Page::Settings {
-                                self.settings(ui)
-                            } else {
-                                self.assistance(ui, peers, online_local)
-                            }
-                        });
+                        .show(ui, |ui| self.assistance(ui, peers, online_local));
                     return;
                 }
                 if login {
@@ -2036,86 +2480,44 @@ impl App {
                             ui.weak(presence);
                         }
                         ui.add_space(8.);
-                        let mut route = self.state.lock().unwrap().preferences.route(&peer.id);
-                        let before_route = route;
-                        let routes = preferences::RouteChoice::ALL
-                            .map(|choice| (choice, choice.label().into()));
-                        ui.add_enabled_ui(!pending.contains_key(&peer.id), |ui| {
-                            if let Some(index) =
-                                segmented_choice(ui, "连接线路", &route, &routes).inner
-                            {
-                                route = routes[index].0;
-                            }
-                        });
-                        ui.weak("更改将在下次连接时生效");
-                        if route != before_route {
-                            let mut m = self.state.lock().unwrap();
-                            if route == m.preferences.default_route {
-                                m.preferences.routes.remove(&peer.id);
-                            } else {
-                                m.preferences.routes.insert(peer.id.clone(), route);
-                            }
-                            m.save_preferences();
-                        }
-                        ui.add_space(12.);
-                        let (desktop_loading, active_desktop) = {
-                            let m = self.state.lock().unwrap();
-                            let loading = is_connecting(&m, &peer.id, Kind::Desktop);
-                            let active = !loading
-                                && existing_session(&m, &peer.id, Kind::Desktop).is_some();
-                            (loading, active)
-                        };
                         ui.horizontal_wrapped(|ui| {
-                            if action(
-                                ui,
-                                Icon::Monitor,
-                                if active_desktop {
-                                    "打开桌面窗口"
-                                } else if desktop_loading {
-                                    "连接中…"
-                                } else {
-                                    "连接桌面"
-                                },
-                                active_desktop
-                                    || (online_local
-                                        && peer.online
-                                        && !pending.contains_key(&peer.id)),
-                                true,
-                                desktop_loading,
-                            ) {
-                                self.connect(ui.ctx(), &peer.id, Kind::Desktop, vec![]);
-                            }
-                            for (title, busy_title, kind, symbol) in [
-                                ("终端", "连接中…", Kind::Terminal, Icon::Terminal),
-                                ("文件", "连接中…", Kind::Files, Icon::Folder),
-                                ("端口映射", "连接中…", Kind::Tcp, Icon::Route),
-                                ("测速", "测速中…", Kind::Benchmark, Icon::Speed),
-                            ] {
-                                let target = if kind == Kind::Tcp {
-                                    group
-                                        .iter()
-                                        .copied()
-                                        .find(|x| x.online && x.role.as_deref() != Some("svc"))
-                                        .unwrap_or(peer)
-                                } else {
-                                    peer
+                            for spec in DEVICE_ACTIONS {
+                                let (target, state) = {
+                                    let model = self.state.lock().unwrap();
+                                    let target = if spec.kind == Kind::Tcp {
+                                        // Keep the existing mapping window reachable even if the
+                                        // selected endpoint or its presence changes.
+                                        group
+                                            .iter()
+                                            .copied()
+                                            .find(|x| {
+                                                x.role.as_deref() != Some("svc")
+                                                    && device_action_state(&model, &x.id, spec.kind)
+                                                        != ActionState::Idle
+                                            })
+                                            .or_else(|| {
+                                                group.iter().copied().find(|x| {
+                                                    x.online && x.role.as_deref() != Some("svc")
+                                                })
+                                            })
+                                            .unwrap_or(peer)
+                                    } else {
+                                        peer
+                                    };
+                                    (target, device_action_state(&model, &target.id, spec.kind))
                                 };
-                                let target_perms = target.permissions.unwrap_or_default();
-                                let feature_allowed = target_perms.allows(kind);
-                                let kind_loading =
-                                    is_connecting(&self.state.lock().unwrap(), &target.id, kind);
-                                if action(
-                                    ui,
-                                    symbol,
-                                    if kind_loading { busy_title } else { title },
-                                    online_local
-                                        && target.online
-                                        && feature_allowed
-                                        && !pending.contains_key(&target.id),
-                                    false,
-                                    kind_loading,
-                                ) {
-                                    self.connect(ui.ctx(), &target.id, kind, vec![]);
+                                let feature_allowed = spec.kind == Kind::Desktop
+                                    || target.permissions.unwrap_or_default().allows(spec.kind);
+                                let can_connect = online_local
+                                    && target.online
+                                    && feature_allowed
+                                    && !pending.contains_key(&target.id);
+                                if device_action(ui, spec, state, can_connect).clicked() {
+                                    if state == ActionState::Open {
+                                        self.focus_existing(ui.ctx(), &target.id, spec.kind);
+                                    } else {
+                                        self.connect(ui.ctx(), &target.id, spec.kind, vec![]);
+                                    }
                                 }
                             }
                         });
@@ -2129,23 +2531,7 @@ impl App {
                                     ui.colored_label(GREEN, format!("上次测速    {result}"));
                                 });
                         }
-                        let mut pref = model.preferences.profile(&peer.id);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui.checkbox(&mut pref.watch, "观看模式").changed() {
-                                model.preferences.devices.insert(peer.id.clone(), pref);
-                                model.save_preferences();
-                            }
-                            if model.preferences.devices.contains_key(&peer.id)
-                                || model.preferences.routes.contains_key(&peer.id)
-                            {
-                                ui.weak("已记住此设备的连接设置");
-                                if ui.small_button("恢复默认").clicked() {
-                                    model.preferences.devices.remove(&peer.id);
-                                    model.preferences.routes.remove(&peer.id);
-                                    model.save_preferences();
-                                }
-                            }
-                        });
+                        device_connection_settings(ui, &mut model, &peer.id);
                         drop(model);
                         ui.add_space(14.);
                         for (sid, label) in sessions {

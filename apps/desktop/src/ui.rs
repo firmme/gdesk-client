@@ -731,14 +731,13 @@ impl eframe::App for App {
                             let mode = p.video.mode;
                             let initialized = view.initialized;
                             view.video(ui, &gpu, &mut p, &name);
-                            if initialized && (before != view.profile(&p) || mode != p.video.mode) {
-                                if mode.with_monitor(None) != p.video.mode.with_monitor(None) {
-                                    p.profile.mode = Some(p.video.mode.with_monitor(None));
-                                }
-                                p.profile = view.profile(&p);
+                            let after = view.profile(&p);
+                            if initialized && (before != after || mode != p.video.mode) {
+                                p.profile = after;
                                 let mut m = state.lock().unwrap();
-                                m.preferences.devices.insert(peer.clone(), p.profile);
-                                m.save_preferences();
+                                if m.preferences.record(&peer, before, after, Some((mode, p.video.mode))) {
+                                    m.save_preferences();
+                                }
                             }
                         }
                         Kind::Terminal => view.terminal(ui, &p),

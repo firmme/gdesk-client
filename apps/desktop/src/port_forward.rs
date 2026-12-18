@@ -1,4 +1,4 @@
-//! TCP forward port mapping v2 (loopback-only listener -> policy-checked remote target, presets, telemetry, and clean teardown).
+//! TCP forward port mapping v2 (local listener -> policy-checked remote target, presets, telemetry, and clean teardown).
 use crate::{
     Shared, admin, identity, net, preferences, service,
     tools::{self, Action, PanelRef},
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     io::ErrorKind,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     sync::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
@@ -30,12 +30,31 @@ const MAGIC_DATA: &[u8; 4] = b"PFD2";
 const MAX_CONNS_PER_RULE: usize = 128;
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListenScope {
+    #[default]
+    Loopback,
+    AllInterfaces,
+}
+
+impl ListenScope {
+    pub fn address(self) -> Ipv4Addr {
+        match self {
+            Self::Loopback => Ipv4Addr::LOCALHOST,
+            Self::AllInterfaces => Ipv4Addr::UNSPECIFIED,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PortPreset {
     pub id: String,
     pub name: String,
-    /// Local loopback listen port (`0` = auto-assign an available port).
+    /// Local listen port (`0` = auto-assign an available port).
     pub local_port: u16,
+    #[serde(default)]
+    pub listen_scope: ListenScope,
     /// Target host reachable from the controlled device (default `"127.0.0.1"`).
     pub remote_host: String,
     pub remote_port: u16,
@@ -104,7 +123,9 @@ impl TcpHostPolicy {
         ensure!(port > 0, "目标端口无效（须为 1–65535）");
         let h = host.trim();
         ensure!(
-            !h.is_empty() && h.len() <= 253 && !h.chars().any(|c| c.is_whitespace() || c.is_control()),
+            !h.is_empty()
+                && h.len() <= 253
+                && !h.chars().any(|c| c.is_whitespace() || c.is_control()),
             "目标主机地址格式无效"
         );
         if self.denied_ports.contains(&port) {
@@ -333,7 +354,15 @@ pub async fn run_host(
     p: &PanelRef,
     state: &Shared,
 ) -> Result<()> {
-    run_host_with_policy(r, c, p, state, TcpHostPolicy::load(), REMOTE_CONNECT_TIMEOUT).await
+    run_host_with_policy(
+        r,
+        c,
+        p,
+        state,
+        TcpHostPolicy::load(),
+        REMOTE_CONNECT_TIMEOUT,
+    )
+    .await
 }
 
 pub(crate) async fn run_host_with_policy(
@@ -452,7 +481,8 @@ async fn serve_v2_host(
         }
     }
 
-    let authorized: Arc<Mutex<HashMap<String, (String, u16)>>> = Arc::new(Mutex::new(HashMap::new()));
+    let authorized: Arc<Mutex<HashMap<String, (String, u16)>>> =
+        Arc::new(Mutex::new(HashMap::new()));
     let mut data_jobs = tokio::task::JoinSet::new();
 
     let res: Result<()> = loop {
@@ -772,8 +802,9 @@ pub(crate) async fn run_controller_with_presets(
                             continue;
                         }
 
-                        // Step 1: Strictly bind loopback 127.0.0.1 BEFORE asking host consent so local port conflicts fail immediately!
-                        let listener = match TcpListener::bind(("127.0.0.1", preset.local_port)).await {
+                        // Reserve the endpoint first; traffic is only forwarded after authorization.
+                        let local_address = preset.listen_scope.address();
+                        let listener = match TcpListener::bind((local_address, preset.local_port)).await {
                             Ok(l) => l,
                             Err(e) => {
                                 let err = if e.kind() == ErrorKind::AddrInUse {
@@ -787,7 +818,7 @@ pub(crate) async fn run_controller_with_presets(
                                 } else {
                                     ForwardError {
                                         kind: ErrorKindTag::Other,
-                                        message: format!("无法监听 127.0.0.1:{}：{e}", preset.local_port),
+                                        message: format!("无法监听 {local_address}:{}：{e}", preset.local_port),
                                     }
                                 };
                                 let mut st = state.lock().unwrap();
@@ -1138,6 +1169,7 @@ mod tests {
             id: "http".into(),
             name: "测试 HTTP 服务".into(),
             local_port: 0,
+            listen_scope: ListenScope::Loopback,
             remote_host: "127.0.0.1".into(),
             remote_port: http_port,
         }))?;
@@ -1190,6 +1222,7 @@ mod tests {
             id: "conflict".into(),
             name: "端口冲突测试".into(),
             local_port: occupied_port,
+            listen_scope: ListenScope::Loopback,
             remote_host: "127.0.0.1".into(),
             remote_port: http_port,
         }))?;
@@ -1220,6 +1253,7 @@ mod tests {
             id: "policy".into(),
             name: "公网目标拒绝".into(),
             local_port: 0,
+            listen_scope: ListenScope::Loopback,
             remote_host: "8.8.8.8".into(),
             remote_port: 80,
         }))?;
@@ -1249,6 +1283,7 @@ mod tests {
             id: "refused".into(),
             name: "拒绝连接测试".into(),
             local_port: 0,
+            listen_scope: ListenScope::Loopback,
             remote_host: "127.0.0.1".into(),
             remote_port: closed_port,
         }))?;
@@ -1354,10 +1389,30 @@ mod tests {
             }
         })
         .await?;
-        assert!(msg.contains("不兼容") || msg.contains("版本较旧"), "got: {msg}");
+        assert!(
+            msg.contains("不兼容") || msg.contains("版本较旧"),
+            "got: {msg}"
+        );
         ctrl_task.abort();
         legacy.abort();
         Ok(())
     }
 }
 
+#[test]
+fn listener_scope_defaults_to_loopback_and_rejects_unknown_values() {
+    let mut json = serde_json::json!({
+        "id":"test", "name":"Test", "local_port":0, "remote_host":"127.0.0.1", "remote_port":80
+    });
+    let old: PortPreset = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(old.listen_scope.address(), Ipv4Addr::LOCALHOST);
+    json["listen_scope"] = serde_json::json!("all_interfaces");
+    let wide: PortPreset = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(wide.listen_scope.address(), Ipv4Addr::UNSPECIFIED);
+    assert_eq!(
+        serde_json::to_value(wide).unwrap()["listen_scope"],
+        "all_interfaces"
+    );
+    json["listen_scope"] = serde_json::json!("192.0.2.1");
+    assert!(serde_json::from_value::<PortPreset>(json).is_err());
+}

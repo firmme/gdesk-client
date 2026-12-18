@@ -53,6 +53,9 @@ public final class Main extends Activity {
     private String retryPeer;
     private long retryAccount, retryUntil, nextRetryAllowed;
     private boolean retryViewOnly;
+    private String retryFailure, pendingSessionNotice;
+    private boolean resumed;
+    private final Runnable retryExpiry = this::endDesktopRetry;
     private volatile SessionMetrics metrics = new SessionMetrics();
     private TextView statistics;
     private final Runnable refreshStats = new Runnable() {
@@ -111,6 +114,9 @@ public final class Main extends Activity {
     private static final String[] PATHS = {"auto", "direct", "udp", "ws"};
     private static final String[] COLORS = {"真彩", "高彩", "256 色", "黑白"};
     private static final String[] COLOR_IDS = {"True", "High", "Indexed", "Gray"};
+    private static final String[] INPUT_MODES = {"鼠标指针", "屏幕触控"};
+    private static final String[] SWITCHES = {"关闭", "开启"};
+    private static final String CONNECTION_DEFAULTS = "connectionDefault.";
     private SharedPreferences prefs;
     private JSONArray peers = new JSONArray(), screens = new JSONArray();
     private EditText search;
@@ -125,18 +131,41 @@ public final class Main extends Activity {
     private String delay = "", issue = "";
     private float zoom = 1, offsetX, offsetY;
 
+    private int connectionChoice(String key,String field,String[] choices,int fallback) {
+        int value=prefs.getInt(CONNECTION_DEFAULTS+field,fallback);
+        if(value<0 || value>=choices.length) value=fallback;
+        if(key==null) return value;
+        int override=prefs.getInt(field+key,value);
+        return override>=0 && override<choices.length ? override : value;
+    }
+
+    private boolean connectionToggle(String key,String field,boolean fallback) {
+        boolean value=prefs.getBoolean(CONNECTION_DEFAULTS+field,fallback);
+        return key==null ? value : prefs.getBoolean(field+key,value);
+    }
+
     private int savedResolution(String key) {
-        int value=prefs.getInt("resolution"+key,0);
-        return value>=0 && value<RESOLUTIONS.length ? value : 0;
+        return connectionChoice(key,"resolution",RESOLUTIONS,0);
     }
 
     private boolean savedDisplayMatch(String key) {
-        return prefs.getBoolean("matchRemoteDisplay"+key,prefs.getInt("resolution"+key,0)==5);
+        boolean value=connectionToggle(null,"matchRemoteDisplay",false);
+        if(key==null) return value;
+        return prefs.getBoolean("matchRemoteDisplay"+key,prefs.getInt("resolution"+key,0)==5 || value);
     }
 
     private void saveResolution(String key,int value) {
-        prefs.edit().putBoolean("matchRemoteDisplay"+key,savedDisplayMatch(key))
-            .putInt("resolution"+key,value).apply();
+        SharedPreferences.Editor edit=prefs.edit();
+        if(prefs.getInt("resolution"+key,0)==5 && !prefs.contains("matchRemoteDisplay"+key))
+            edit.putBoolean("matchRemoteDisplay"+key,true);
+        edit.putInt("resolution"+key,value).apply();
+    }
+
+    private void useGlobalConnectionDefaults(String key) {
+        SharedPreferences.Editor edit=prefs.edit();
+        for(String field:new String[]{"quality","resolution","matchRemoteDisplay","direct","color","route","syncClipboard"})
+            edit.remove(field+key);
+        edit.apply();
     }
 
     private String settings() {
@@ -617,6 +646,7 @@ public final class Main extends Activity {
         deviceDetails.setOnClickListener(v->openLocalDeviceDetails());
         LinearLayout accountActions=profileSection("账号与连接");
         profileAction(accountActions,Symbol.Kind.USER,"账号与设备","登录、关联和管理设备",this::openAccount);
+        profileAction(accountActions,Symbol.Kind.SETTINGS,"连接默认参数","画质、线路、输入和剪贴板",this::openConnectionDefaults);
         profileAction(accountActions,Symbol.Kind.SETTINGS,"连接日志","查看连接记录与通知设置",this::openConnectionAudit);
         profileAction(accountActions,Symbol.Kind.ROTATE,"重新连接","重新连接服务器并刷新设备",this::restart);
 
@@ -630,6 +660,41 @@ public final class Main extends Activity {
             "快捷键","轻点快捷键即可发送完整组合键。",
             "电脑键盘","先选 Ctrl、Shift 等修饰键，再点目标键。发送后自动取消选中。"));
         profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","查看版本和更新设置",()->detail("软件更新",updatePanel));
+    }
+
+    private void openConnectionDefaults() { renderConnectionDefaults(0); }
+
+    private void renderConnectionDefaults(int position) {
+        guidePanel.removeAllViews();
+        detail("连接默认参数",guidePanel);
+        label(guidePanel,"仅在本机保存，下次连接生效。设备单独设置优先，可在设备的「更多」里恢复使用全局默认值。",13,SUB);
+        LinearLayout picture=lightCard(guidePanel);
+        label(picture,"画面",13,SUB);
+        defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
+        defaultChoice(picture,Symbol.Kind.DISPLAY,"传输分辨率","resolution",RESOLUTIONS,0);
+        defaultToggle(picture,Symbol.Kind.DISPLAY,"远端系统分辨率","matchRemoteDisplay",DISPLAY_MATCH,false);
+        defaultChoice(picture,Symbol.Kind.COLOR,"色彩","color",COLORS,0);
+        LinearLayout behavior=lightCard(guidePanel);
+        label(behavior,"连接与操作",13,SUB);
+        defaultChoice(behavior,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0);
+        defaultToggle(behavior,Symbol.Kind.DISPLAY,"输入方式","direct",INPUT_MODES,false);
+        defaultToggle(behavior,Symbol.Kind.SOUND,"远端声音","sound",SWITCHES,false);
+        defaultToggle(behavior,Symbol.Kind.CLIP,"剪贴板","syncClipboard",SWITCHES,true);
+        if(position>0) scroll.post(()->{ if(inDetail && guidePanel.isShown()) scroll.scrollTo(0,position); });
+    }
+
+    private void defaultChoice(LinearLayout body,Symbol.Kind icon,String title,String field,String[] values,int fallback) {
+        externalDeviceChoice(body,icon,title,values,connectionChoice(null,field,values,fallback),n->{
+            prefs.edit().putInt(CONNECTION_DEFAULTS+field,n).apply();
+            renderConnectionDefaults(scroll.getScrollY());
+        });
+    }
+
+    private void defaultToggle(LinearLayout body,Symbol.Kind icon,String title,String field,String[] values,boolean fallback) {
+        externalDeviceChoice(body,icon,title,values,connectionToggle(null,field,fallback)?1:0,n->{
+            prefs.edit().putBoolean(CONNECTION_DEFAULTS+field,n==1).apply();
+            renderConnectionDefaults(scroll.getScrollY());
+        });
     }
 
     private void openLocalDeviceDetails() {
@@ -887,7 +952,7 @@ public final class Main extends Activity {
         }
 
         label(body,"连接偏好",13,SUB);
-        int routeIndex=Math.max(0,Math.min(ROUTES.length-1,prefs.getInt("route"+key,0)));
+        int routeIndex=connectionChoice(key,"route",ROUTES,0);
         externalDeviceChoice(body,Symbol.Kind.ROUTE,"连接线路",ROUTES,routeIndex,n->{
             prefs.edit().putInt("route"+key,n).apply();
             refresh.run();
@@ -924,6 +989,12 @@ public final class Main extends Activity {
             });
         }
 
+        profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","清除这台设备的连接参数覆盖",()->{
+            useGlobalConnectionDefaults(key);
+            refresh.run();
+            toast("已恢复使用全局连接默认值");
+        });
+
         label(body,"设备管理",13,SUB);
         profileAction(body,Symbol.Kind.PIN,pinned?"取消置顶":"置顶设备","",()->{
             SharedPreferences.Editor edit=prefs.edit();
@@ -952,12 +1023,6 @@ public final class Main extends Activity {
                 openTool(key,"Benchmark",name);
             });
             else if(prefs.contains("speed"+key)) label(body,lastSpeed(key),13,SUB);
-            profileAction(body,Symbol.Kind.REFRESH,"恢复连接默认值","画质、分辨率、色彩、触控与线路",()->{
-                prefs.edit().remove("quality"+key).remove("resolution"+key).remove("matchRemoteDisplay"+key)
-                        .remove("direct"+key).remove("color"+key).remove("route"+key).apply();
-                refresh.run();
-                toast("已恢复默认值");
-            });
         }
     }
 
@@ -1152,6 +1217,10 @@ public final class Main extends Activity {
         return prefs.contains("speed"+key)?"上次 "+prefs.getString("speed"+key,""):"4 MiB";
     }
     private boolean available(String key) {
+        if(connState!=1) {
+            toast("正在等待服务器连接，请稍后重试");
+            return false;
+        }
         for(int i=0;i<peers.length();i++){
             JSONObject d=peers.optJSONObject(i);
             if(d!=null && !key.equals(localKey) && key.equals(d.optString("id")) && d.optBoolean("online") && !d.optBoolean("controllerOnly")) return true;
@@ -1188,7 +1257,7 @@ public final class Main extends Activity {
         startRequest(kind,"{}");
     }
     private void startRequest(String kind,String options) {
-        command(session,"open ["+JSONObject.quote(peer)+","+JSONObject.quote(PATHS[prefs.getInt("route"+peer,0)])+
+        command(session,"open ["+JSONObject.quote(peer)+","+JSONObject.quote(PATHS[connectionChoice(peer,"route",PATHS,0)])+
                 ","+JSONObject.quote(kind)+","+options+"]");
     }
     void sendTool(String message) {if (peer!=null && work.active()) command(session,message);}
@@ -1282,12 +1351,13 @@ public final class Main extends Activity {
         updateClipAction();
         tools.setVisibility(View.GONE);
         screens = new JSONArray();
-        quality = Math.max(0, Math.min(QUALITY.length-1,prefs.getInt("quality"+key,1)));
+        quality = connectionChoice(key,"quality",QUALITY,1);
         resolution = savedResolution(key);
         matchRemoteDisplay = savedDisplayMatch(key);
         sentVideoMode = "";
-        color = prefs.getInt("color"+key,0);
-        pad.pointer.direct = prefs.getBoolean("direct"+key,false);
+        color = connectionChoice(key,"color",COLORS,0);
+        pad.pointer.direct = connectionToggle(key,"direct",false);
+        listening = connectionToggle(null,"sound",false);
         pad.pointer.x = pad.pointer.y = .5f;
         panel.setVisibility(View.GONE);
         handle.setVisibility(View.GONE);
@@ -1568,7 +1638,7 @@ public final class Main extends Activity {
         return true;
     }
     private boolean clipboardEnabled() {
-        return peer!=null && prefs.getBoolean("syncClipboard"+peer,true);
+        return peer!=null && connectionToggle(peer,"syncClipboard",true);
     }
 
     private long clipboardStamp() {
@@ -1858,7 +1928,7 @@ public final class Main extends Activity {
         super.onStart();
         foreground = true;
         sessionTimer.removeCallbacks(backgroundExpiry);
-        if (session==0) restart();
+        if (session==0) restart(pendingSessionNotice!=null);
         else if (peer!=null && backgroundSound) {
             backgroundSound=false;
             listening=true;
@@ -1869,10 +1939,21 @@ public final class Main extends Activity {
         refreshStats.run();
     }
 
+    @Override protected void onResume() {
+        super.onResume();
+        resumed=true;
+        showSessionNotice();
+    }
+
+    @Override protected void onPause() {
+        resumed=false;
+        super.onPause();
+    }
+
     @Override protected void onStop() {
         foreground = false;
         sessionTimer.removeCallbacks(refreshStats);
-        clearRetry();
+        endDesktopRetry();
         android.os.PowerManager power=getSystemService(android.os.PowerManager.class);
         android.app.KeyguardManager keyguard=getSystemService(android.app.KeyguardManager.class);
         boolean canKeep = android.os.Build.VERSION.SDK_INT>=34
@@ -1966,11 +2047,18 @@ public final class Main extends Activity {
         showHome(true);
         devices.removeAllViews();
     }
-    void restart() {
+    void restart() { restart(false); }
+
+    private void restart(boolean keepDeviceList) {
+        JSONArray previous=peers;
         reset();
-        if (!foreground) return;
         connState = 0;
         connError = "";
+        if(keepDeviceList) {
+            peers=previous;
+            renderPeers();
+        }
+        if (!foreground) return;
         updateConnBanner();
         refreshAccount();
         renderConnectionAudit();
@@ -1985,13 +2073,36 @@ public final class Main extends Activity {
             }
         });
     }
-    private void clearRetry() { retryPeer=null; }
+    private void clearRetry() {
+        retryPeer=null;
+        retryFailure=null;
+        sessionTimer.removeCallbacks(retryExpiry);
+    }
+
+    private void endDesktopRetry() {
+        String reason=retryFailure;
+        clearRetry();
+        if(reason!=null) notifySessionEnded(reason);
+    }
+
+    private void notifySessionEnded(String reason) {
+        pendingSessionNotice=reason;
+        showSessionNotice();
+    }
+
+    private void showSessionNotice() {
+        if(!resumed || isFinishing() || isDestroyed() || pendingSessionNotice==null) return;
+        String reason=pendingSessionNotice;
+        pendingSessionNotice=null;
+        dialog=new android.app.AlertDialog.Builder(this).setTitle("远程会话已结束")
+                .setMessage(reason).setPositiveButton("知道了",null).show();
+    }
 
     private void resumeRetriedDesktop() {
         if (retryPeer==null) return;
         long now=android.os.SystemClock.elapsedRealtime();
         if (!foreground || now>=retryUntil || (accountReady && user!=retryAccount)) {
-            clearRetry();
+            endDesktopRetry();
             return;
         }
         if (!accountReady || connState!=1) return;
@@ -2007,34 +2118,46 @@ public final class Main extends Activity {
         }
     }
 
-    private void fail(long id, String reason) {
+    private void fail(long id,String reason) { fail(id,reason,false); }
+
+    private void fail(long id,String reason,boolean revoked) {
         runOnUiThread(() -> {
             if (session != id) return;
-            if (work != null && work.active() && work.retainedNotice) return;
+            if (!revoked && work != null && work.active() && work.retainedNotice) return;
+            String message=reason==null || reason.trim().isEmpty()?"连接已断开":reason.trim();
             long now=android.os.SystemClock.elapsedRealtime();
             boolean transientNetwork="网络中断，远程连接超时".equals(reason)
                     || "当前网络不可用，请检查 Wi-Fi 或移动数据".equals(reason)
                     || "与服务器的连接已中断".equals(reason);
-            if (transientNetwork && foreground && ownerDesktop && hasFrame && !protectedDesktop()
+            if (!revoked && transientNetwork && foreground && ownerDesktop && hasFrame && !protectedDesktop()
                     && peer!=null && user!=0 && now>=nextRetryAllowed) {
                 String destination=peer;
                 long account=user;
                 boolean only=viewOnly;
                 nextRetryAllowed=now+RETRY_COOLDOWN_MS;
-                restart();
+                restart(true);
                 retryPeer=destination;
+                retryFailure=message;
                 retryAccount=account;
                 retryViewOnly=only;
                 retryUntil=now+RETRY_WINDOW_MS;
+                sessionTimer.postDelayed(retryExpiry,RETRY_WINDOW_MS);
                 toast("网络中断，正在尝试恢复");
                 return;
             }
+            if (!revoked && peer!=null) {
+                restart(true);
+                notifySessionEnded(message);
+                return;
+            }
+            String interrupted=retryFailure;
             reset();
             connState = 2;
-            connError = reason == null ? "连接已断开" : reason.trim();
+            connError = message;
             updateConnBanner();
             refreshAccount();
             renderConnectionAudit();
+            if(interrupted!=null) notifySessionEnded(interrupted);
         });
     }
 
@@ -2226,8 +2349,8 @@ public final class Main extends Activity {
             if(localIdentityValue!=null) localIdentityValue.setText(localKey);
             renderPeers();
         }
-        if (s.startsWith("error ")) fail(id, s.substring(6));
-        if (s.equals("revoked")) fail(id, "本机权限已撤销，请联系管理员");
+        if (s.startsWith("error ")) {fail(id,s.substring(6));return;}
+        if (s.equals("revoked")) {fail(id,"本机权限已撤销，请联系管理员",true);return;}
         if (s.startsWith("speed ") && work.active()) {
             speedResult(peer,toolName,s.substring(6));
             return;
@@ -2263,6 +2386,7 @@ public final class Main extends Activity {
             tools.setVisibility(View.VISIBLE);
             updateControls();
             if (color!=0) sendColor();
+            if(listening && foreground) command(session,"{\"Sound\":true}");
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));

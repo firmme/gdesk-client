@@ -247,6 +247,10 @@ pub async fn run(
         if r.caller && r.kind.is_desktop() {
             let model = state.lock().unwrap();
             panel.profile = model.preferences.profile(&r.peer);
+            panel.profile.mode = Some(model.preferences.video_mode(
+                &r.peer,
+                c.remote_address().ip().is_loopback(),
+            ));
             panel.monitor_target = model.connecting_viewport.filter(|_| panel.profile.match_remote_display);
             panel.view_only = panel.profile.watch;
         }
