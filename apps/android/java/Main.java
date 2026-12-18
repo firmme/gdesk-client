@@ -844,18 +844,6 @@ public final class Main extends Activity {
             return;
         }
         more.setOnClickListener(v->openExternalDeviceSheet(machine,members,d,pinned,platform));
-        JSONObject appHost=frontAppHost(d,members);
-        if(accountReady && user!=0 && appHost!=null){
-            String appPeer=appHost.optString("id");
-            ((LinearLayout.LayoutParams)box.getLayoutParams()).bottomMargin=dp(3);
-            LinearLayout apps=column();
-            apps.setPadding(dp(7),dp(2),dp(7),dp(8));
-            LinearLayout.LayoutParams appArea=new LinearLayout.LayoutParams(-1,-2);
-            appArea.bottomMargin=dp(9);
-            devices.addView(apps,appArea);
-            appLibrary.render(apps,appPeer,application->connectApp(appPeer,application),
-                    ()->scanAppCatalog(appPeer),this::renderPeers);
-        }
         box.setOnClickListener(v->{
             if(!online) more.performClick();
             else connect(key,false);
@@ -983,10 +971,9 @@ public final class Main extends Activity {
             JSONObject appHost=frontAppHost(device,members);
             if(appHost!=null) {
                 String appHostId=appHost.optString("id");
-                label(body,"远程应用 · Beta",13,SUB);
-                profileAction(body,Symbol.Kind.WINDOWS,"选择运行中的窗口","只查看或控制该窗口",()->{
+                profileAction(body,Symbol.Kind.WINDOWS,"远程应用","打开已添加的应用，或从电脑选择",()->{
                     sheet.dismiss();
-                    connectApp(appHostId,"");
+                    openAppLibrary(appHostId);
                 });
             }
         }
@@ -1379,6 +1366,11 @@ public final class Main extends Activity {
         connect(key,true,false,true,application);
     }
 
+    private void openAppLibrary(String key) {
+        dialog=appLibrary.library(key,application->connectApp(key,application),
+                ()->scanAppCatalog(key));
+    }
+
     private void scanAppCatalog(String key) {
         if(peer!=null || !accountReady || user==0 || !available(key))return;
         clearRetry();
@@ -1564,6 +1556,34 @@ public final class Main extends Activity {
         if(peer!=null) prefs.edit().putBoolean("direct"+peer,pad.pointer.direct).apply();
         updateControls();
         pad.invalidate();
+    }
+
+    private Boolean portraitControls;
+    private void layoutSessionControls(boolean portrait,int width) {
+        int barWidth=portrait?Math.min(dp(280),Math.max(1,width-dp(12))):dp(72);
+        if(portraitControls!=null && portraitControls==portrait && rail.getLayoutParams().width==barWidth) return;
+        portraitControls=portrait;
+        rail.setOrientation(portrait?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
+        FrameLayout.LayoutParams bar=portrait
+                ?new FrameLayout.LayoutParams(barWidth,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL)
+                :new FrameLayout.LayoutParams(barWidth,-1,Gravity.END);
+        if(portrait)bar.topMargin=dp(6);
+        rail.setLayoutParams(bar);
+        rail.setBackground(portrait?shape(0xed101722,16):shape(0xed101722,0));
+        for(int i=0;i<rail.getChildCount();i++){
+            View action=rail.getChildAt(i);
+            LinearLayout.LayoutParams slot=portrait
+                    ?new LinearLayout.LayoutParams(0,dp(52),1)
+                    :new LinearLayout.LayoutParams(-1,0,1);
+            slot.setMargins(dp(2),dp(2),dp(2),dp(2));
+            action.setPadding(0,dp(portrait?4:10),0,dp(portrait?4:6));
+            action.setLayoutParams(slot);
+        }
+        FrameLayout.LayoutParams grip=portrait
+                ?new FrameLayout.LayoutParams(dp(64),dp(34),Gravity.TOP|Gravity.CENTER_HORIZONTAL)
+                :new FrameLayout.LayoutParams(dp(32),dp(74),Gravity.END|Gravity.CENTER_VERTICAL);
+        handle.setLayoutParams(grip);
+        handle.setText(portrait?"⌄":"‹");
     }
 
     private void sessionMenu() {
@@ -1948,7 +1968,11 @@ public final class Main extends Activity {
             video.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
         }
         stage.addView(video);
-        stage.addView(pad);
+        stage.addView(pad,new FrameLayout.LayoutParams(-1,-1));
+        video.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+            if(or>ol && (r-l!=or-ol || b-t!=ob-ot) && !pad.twoFingers) pad.release();
+            pad.invalidate();
+        });
         waiting=new TextView(this);
         waiting.setGravity(Gravity.CENTER);
         waiting.setTextColor(MUTED);
@@ -1981,10 +2005,12 @@ public final class Main extends Activity {
 
     private void fit() {
         int sw=stage.getWidth(), sh=stage.getHeight();
+        if(sw<=0 || sh<=0) return;
         boolean portrait=sw<sh;
-        int panelWidth=portrait ? -1 : Math.min(dp(316),Math.max(dp(200),sw-dp(72)));
-        int panelHeight=portrait ? Math.min(sh,Math.max(dp(220),(int)(sh*.58f))) : -1;
-        int gravity=portrait?Gravity.BOTTOM:Gravity.END;
+        layoutSessionControls(portrait,sw);
+        int panelWidth=portrait ? Math.min(dp(460),Math.max(1,sw-dp(16))) : Math.min(dp(316),Math.max(dp(200),sw-dp(72)));
+        int panelHeight=portrait ? Math.min(sh,Math.max(dp(220),(int)(sh*.64f))) : -1;
+        int gravity=portrait?(Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL):Gravity.END;
         int side=portrait?0:dp(72);
         FrameLayout.LayoutParams menu=(FrameLayout.LayoutParams)panel.getLayoutParams();
         if(menu.width!=panelWidth || menu.height!=panelHeight || menu.gravity!=gravity || menu.getMarginEnd()!=side) {
@@ -1999,14 +2025,13 @@ public final class Main extends Activity {
         int w=Math.round(displayWidth*scale*zoom), h=Math.round(displayHeight*scale*zoom);
         offsetX=GestureMotion.offset(centerX,w,sw);
         offsetY=GestureMotion.offset(centerY,h,sh);
-        for (View layer:new View[]{video,pad}) {
-            ViewGroup.LayoutParams old=layer.getLayoutParams();
-            if (old.width!=w || old.height!=h)
-                layer.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));
-            layer.setTranslationX(offsetX);
-            float dock=keyboard.isShown()?Math.max(0,(stage.getHeight()-h)/2f):0;
-            layer.setTranslationY(offsetY+dock);
-        }
+        ViewGroup.LayoutParams old=video.getLayoutParams();
+        if (old.width!=w || old.height!=h)
+            video.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));
+        video.setTranslationX(offsetX);
+        float dock=keyboard.isShown()?Math.max(0,(sh-h)/2f):0;
+        video.setTranslationY(offsetY+dock);
+        pad.invalidate();
     }
 
     private void positionViewport(float x,float y,float nextZoom,boolean changeX,boolean changeY) {
@@ -2486,23 +2511,15 @@ public final class Main extends Activity {
             boolean truncated=result.optBoolean("truncated");
             restart(true);
             dialog=appLibrary.catalog(appPeer,entries,truncated,()->{
-                renderPeers();
-                toast("远程应用已添加到设备卡片");
+                openAppLibrary(appPeer);
             });
             return;
         }
         if (s.startsWith("app-windows ")) {
             if(!singleApp || peer==null) return;
             JSONArray windows=new JSONArray(s.substring("app-windows ".length()));
-            String[] names=new String[windows.length()];
-            for(int i=0;i<windows.length();i++) {
-                JSONObject window=windows.getJSONObject(i);
-                String title=window.optString("title").replaceAll("[\\p{Cntrl}\\p{Cf}]"," ").trim();
-                names[i]=(title.isEmpty()?"无标题窗口":title)+"  ·  "+
-                        window.getLong("width")+"×"+window.getLong("height");
-            }
             waiting.setText("选择要连接的窗口");
-            dialog=AppLibrary.choices(this,"选择远程应用","只共享选中的窗口",names,-1,true,index->{
+            dialog=appLibrary.windowPicker(windows,index->{
                 if(session!=id || !singleApp) return;
                 JSONObject window=windows.optJSONObject(index);
                 command(id,"app-select {\"id\":"+window.optLong("id")+",\"pid\":"+window.optLong("pid")+"}");
@@ -2611,16 +2628,16 @@ public final class Main extends Activity {
                 float dt=panTime==0 ? .016f : Math.min(.032f,(now-panTime)/1000f);
                 panTime=0;
                 if(!acceptsInput() || !pointer.isDragging() || zoom<=1) return;
-                float screenX=getLeft()+getTranslationX()+pointer.x*getWidth();
-                float screenY=getTop()+getTranslationY()+pointer.y*getHeight();
+                float screenX=videoLeft()+pointer.x*video.getWidth();
+                float screenY=videoTop()+pointer.y*video.getHeight();
                 float dx=dt*GestureMotion.edgeVelocity(screenX,stage.getWidth(),dp(46),dp(475));
                 float dy=dt*GestureMotion.edgeVelocity(screenY,stage.getHeight(),dp(46),dp(475));
                 float oldX=offsetX,oldY=offsetY;
-                float nx=GestureMotion.clampOffset(oldX+dx,getWidth(),stage.getWidth());
-                float ny=GestureMotion.clampOffset(oldY+dy,getHeight(),stage.getHeight());
+                float nx=GestureMotion.clampOffset(oldX+dx,video.getWidth(),stage.getWidth());
+                float ny=GestureMotion.clampOffset(oldY+dy,video.getHeight(),stage.getHeight());
                 if(nx==oldX && ny==oldY) return;
                 positionViewport(nx,ny,zoom,nx!=oldX,ny!=oldY);
-                pointer.followPan(offsetX-oldX,offsetY-oldY,getWidth(),getHeight());
+                pointer.followPan(offsetX-oldX,offsetY-oldY,video.getWidth(),video.getHeight());
                 invalidate();
                 panTime=now;
                 postOnAnimation(this);
@@ -2639,6 +2656,8 @@ public final class Main extends Activity {
             arrow.close();
             paint.setStrokeJoin(Paint.Join.ROUND);
         }
+        private float videoLeft() { return video.getLeft()+video.getTranslationX(); }
+        private float videoTop() { return video.getTop()+video.getTranslationY(); }
         private boolean acceptsInput() {
             return foreground && resumed && ready && !viewOnly && !blocked && !paused;
         }
@@ -2663,12 +2682,12 @@ public final class Main extends Activity {
         }
         @Override protected void onDraw(Canvas c) {
             if (!ready || viewOnly) return;
-            float x = pointer.x*getWidth(), y = pointer.y*getHeight();
+            float x = pointer.x*video.getWidth(), y = pointer.y*video.getHeight();
             // Keep the tip at the actual click coordinate, including at the edges.
             float unit=getResources().getDisplayMetrics().density;
             c.save();
-            c.translate(x,y);
-            c.scale(x+22*unit>getWidth()?-unit:unit,y+28*unit>getHeight()?-unit:unit);
+            c.translate(videoLeft()+x,videoTop()+y);
+            c.scale(x+22*unit>video.getWidth()?-unit:unit,y+28*unit>video.getHeight()?-unit:unit);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(3.5f);
             paint.setColor(0x66000000);
@@ -2685,14 +2704,13 @@ public final class Main extends Activity {
             boolean remoteInput=acceptsInput();
             boolean localOnly=singleApp && foreground && resumed && ready && !paused && !remoteInput;
             if(!remoteInput && !localOnly) return true;
-            float x=e.getX(),y=e.getY();
-            float tx=getLeft()+getTranslationX(),ty=getTop()+getTranslationY();
-            float px=x+tx,py=y+ty;
+            float px=e.getX(),py=e.getY();
+            float x=px-videoLeft(),y=py-videoTop();
             switch(e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     twoFingers=false;
                     if(remoteInput) {
-                        pointer.down(px,py,x,y,getWidth(),getHeight(),e.getEventTime(),
+                        pointer.down(px,py,x,y,video.getWidth(),video.getHeight(),e.getEventTime(),
                                 ViewConfiguration.getDoubleTapTimeout(),touchConfig.getScaledDoubleTapSlop());
                         postDelayed(hold,ViewConfiguration.getLongPressTimeout());
                     }
@@ -2701,7 +2719,7 @@ public final class Main extends Activity {
                     removeCallbacks(hold);
                     stopPan();
                     if(e.getPointerCount()==2) {
-                        float bx=e.getX(1)+tx,by=e.getY(1)+ty;
+                        float bx=e.getX(1),by=e.getY(1);
                         span=GestureMotion.span(px,py,bx,by);
                         midX=(px+bx)/2;
                         midY=(py+by)/2;
@@ -2712,7 +2730,7 @@ public final class Main extends Activity {
                     break;
                 case MotionEvent.ACTION_MOVE:
                     if(twoFingers && e.getPointerCount()==2) {
-                        float bx=e.getX(1)+tx,by=e.getY(1)+ty;
+                        float bx=e.getX(1),by=e.getY(1);
                         float cx=(px+bx)/2,cy=(py+by)/2;
                         switch(fingers.update(px,py,bx,by)) {
                             case TRANSLATE:
@@ -2736,7 +2754,7 @@ public final class Main extends Activity {
                         midX=cx;
                         midY=cy;
                     } else if(e.getPointerCount()==1 && remoteInput) {
-                        pointer.move(px,py,x,y,getWidth(),getHeight());
+                        pointer.move(px,py,x,y,video.getWidth(),video.getHeight());
                         startPan();
                     }
                     break;
@@ -2747,7 +2765,7 @@ public final class Main extends Activity {
                     removeCallbacks(hold);
                     stopPan();
                     if(remoteInput) {
-                        pointer.move(px,py,x,y,getWidth(),getHeight());
+                        pointer.move(px,py,x,y,video.getWidth(),video.getHeight());
                         pointer.up(e.getEventTime());
                     }
                     twoFingers=false;

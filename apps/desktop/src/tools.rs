@@ -78,7 +78,7 @@ pub struct Position {
 pub struct Panel {
     pub app_window: bool,
     pub(crate) app_intent: Option<AppIntent>,
-    pub app_windows: Option<Vec<protocol::app_window::AppWindow>>,
+    pub app_windows: Option<protocol::app_window::Offer>,
     pub app_window_title: Option<String>,
     pub app_window_interactive: bool,
     pub profile: preferences::Profile,

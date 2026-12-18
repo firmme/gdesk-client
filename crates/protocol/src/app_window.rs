@@ -5,7 +5,10 @@ pub const MARKER: &str = "single-app";
 pub const CATALOG_MARKER: &str = "single-app-catalog";
 pub const MAX_WINDOWS: usize = 128;
 pub const MAX_APPS: usize = 96;
+pub const MAX_SCAN_APPS: usize = 1024;
 pub const MAX_ICON_BYTES: usize = 2048;
+pub const MAX_WINDOW_ART: usize = 8;
+pub const MAX_PREVIEW_BYTES: usize = 48 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -22,6 +25,10 @@ pub struct Hello<T> {
     pub settings: T,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<CatalogRequest>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub window_art: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full_catalog: bool,
 }
 
 impl<T> Hello<T> {
@@ -31,6 +38,8 @@ impl<T> Hello<T> {
             single_app: VERSION,
             settings,
             catalog: None,
+            window_art: false,
+            full_catalog: false,
         }
     }
 
@@ -111,10 +120,35 @@ pub struct AppWindow {
     pub height: u32,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Offer {
     pub single_app: u8,
     pub windows: Vec<AppWindow>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub art: Vec<WindowArt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowArt {
+    pub id: u64,
+    pub pid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_png: Option<String>,
+}
+
+impl WindowArt {
+    pub fn sanitize(&mut self) {
+        fn png(value: &mut Option<String>, limit: usize) {
+            if value.as_ref().is_some_and(|s| {
+                s.len() > limit * 2 || !s.len().is_multiple_of(2)
+                    || !s.starts_with("89504e470d0a1a0a") || !s.bytes().all(|b| b.is_ascii_hexdigit())
+            }) { *value = None; }
+        }
+        png(&mut self.icon_png, MAX_ICON_BYTES);
+        png(&mut self.preview_png, MAX_PREVIEW_BYTES);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +193,27 @@ mod tests {
         let mut mixed = request;
         mixed.size = MARKER.into();
         assert!(!mixed.supported());
+    }
+
+    #[test]
+    fn picker_art_is_optional_and_bounded() {
+        let offer: Offer = serde_json::from_value(serde_json::json!({
+            "single_app": VERSION, "windows": []
+        })).unwrap();
+        assert!(offer.art.is_empty());
+        assert!(serde_json::to_value(offer).unwrap().get("art").is_none());
+        let mut art = WindowArt {
+            id: 1, pid: 9,
+            icon_png: Some("89504e470d0a1a0a".into()),
+            preview_png: Some(format!("89504e470d0a1a0a{}", "00".repeat(MAX_PREVIEW_BYTES))),
+        };
+        art.sanitize();
+        assert!(art.icon_png.is_some());
+        assert!(art.preview_png.is_none());
+        let mut request = Hello::scan(0);
+        assert!(serde_json::to_value(&request).unwrap().get("full_catalog").is_none());
+        request.full_catalog = true;
+        assert_eq!(serde_json::to_value(&request).unwrap()["full_catalog"], true);
     }
 
     #[test]

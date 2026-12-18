@@ -14,6 +14,15 @@ unsafe extern "C" {
         x: u16,
         y: u16,
         point: *mut f64,
+        click_mode: u8,
+        target: *mut *const std::ffi::c_void,
+    ) -> bool;
+    fn uh_app_input_click_release(target: *const std::ffi::c_void);
+    fn uh_app_input_click_activate(
+        pid: i32,
+        started: u64,
+        pressed: *const std::ffi::c_void,
+        released: *const std::ffi::c_void,
     ) -> bool;
     fn uh_app_input_scroll(pid: i32, started: u64, x: f64, y: f64, dx: i32, dy: i32, tag: i64);
 }
@@ -27,6 +36,41 @@ fn app_key(vk: u16) -> Option<u16> {
     }
 }
 
+struct ClickTarget(*const std::ffi::c_void);
+
+// An owned immutable pair of a CF Accessibility reference and action name;
+// released through CFRelease. The session uses it serially on one worker at a time.
+unsafe impl Send for ClickTarget {}
+
+impl Drop for ClickTarget {
+    fn drop(&mut self) {
+        unsafe { uh_app_input_click_release(self.0) };
+    }
+}
+
+enum Press {
+    Native,
+    Accessibility {
+        target: ClickTarget,
+        origin: [f64; 2],
+        moved: bool,
+    },
+}
+
+fn hit_action(action: &Action, last_move: u64) -> Option<Position> {
+    match action {
+        Action::Move(p) if p.seq > last_move && !p.relative => Some(*p),
+        // Buttons and scroll use a reliable ordered stream. A newer, lossy
+        // movement packet must not cancel an already queued click.
+        Action::Button(0..=2, _, p) | Action::Wheel(_, p) | Action::Scroll(_, _, p)
+            if !p.relative =>
+        {
+            Some(*p)
+        }
+        _ => None,
+    }
+}
+
 // Separate from desktop Input. Nothing in this session uses the system-wide event stream.
 pub(in crate::video) struct WindowInput {
     id: u32,
@@ -34,7 +78,7 @@ pub(in crate::video) struct WindowInput {
     started: u64,
     size: [u32; 2],
     keys: HashSet<u16>,
-    buttons: HashSet<u8>,
+    buttons: [Option<Press>; 3],
     pointer: [f64; 2],
     last_click: Option<(Instant, u8, [f64; 2], i64)>,
     last_seq: u64,
@@ -49,20 +93,26 @@ impl WindowInput {
             started: unsafe { uh_app_process_start(pid) },
             size: [target.width, target.height],
             keys: HashSet::new(),
-            buttons: HashSet::new(),
+            buttons: [None, None, None],
             pointer: [0.; 2],
             last_click: None,
             last_seq: 0,
         }
     }
 
-    fn resolve(&self, at: Option<Position>, keyboard: bool) -> Option<[f64; 2]> {
+    fn resolve(
+        &self,
+        at: Option<Position>,
+        keyboard: bool,
+        click_mode: u8,
+    ) -> Option<([f64; 2], Option<ClickTarget>)> {
+        let mut target = std::ptr::null();
         let mut point = [0.; 2];
         let p = at.unwrap_or_default();
         if p.relative || self.id == 0 {
             return None;
         }
-        unsafe {
+        let matched = unsafe {
             uh_app_input_point(
                 self.id,
                 self.pid,
@@ -74,17 +124,20 @@ impl WindowInput {
                 p.x,
                 p.y,
                 point.as_mut_ptr(),
+                click_mode,
+                &mut target,
             )
-        }
-        .then_some(point)
+        };
+        let click = (!target.is_null()).then(|| ClickTarget(target));
+        matched.then_some((point, click))
     }
 
     pub(in crate::video) fn foreground(&self) -> bool {
-        self.resolve(None, false).is_some()
+        self.resolve(None, false, 0).is_some()
     }
 
     pub(in crate::video) fn held(&self) -> bool {
-        !self.keys.is_empty() || !self.buttons.is_empty()
+        !self.keys.is_empty() || self.buttons.iter().any(Option::is_some)
     }
 
     fn post(&self, event: CGEvent) {
@@ -134,7 +187,9 @@ impl WindowInput {
         let keys = std::mem::take(&mut self.keys);
         let buttons = std::mem::take(&mut self.buttons);
         self.last_click = None;
-        if (keys.is_empty() && buttons.is_empty()) || !unsafe { CGPreflightPostEventAccess() } {
+        if (keys.is_empty() && buttons.iter().all(Option::is_none))
+            || !unsafe { CGPreflightPostEventAccess() }
+        {
             return;
         }
         // Only balance held inputs in the original process, never in the new foreground app.
@@ -146,8 +201,10 @@ impl WindowInput {
                     self.post(e);
                 }
             }
-            for b in buttons {
-                self.mouse(self.pointer, b, Some(false), source.clone());
+            for (b, press) in buttons.into_iter().enumerate() {
+                if matches!(press, Some(Press::Native)) {
+                    self.mouse(self.pointer, b as u8, Some(false), source.clone());
+                }
             }
         }
     }
@@ -159,26 +216,31 @@ impl WindowInput {
                 return;
             }
             Action::Key(k, _) if app_key(*k).is_some() => None,
-            Action::Move(p) if p.seq > self.last_seq && !p.relative => Some(*p),
-            Action::Button(0..=2, _, p) | Action::Wheel(_, p) | Action::Scroll(_, _, p)
-                if p.seq >= self.last_seq && !p.relative =>
-            {
-                Some(*p)
-            }
-            // Late button-up must never leave a remote drag held.
-            Action::Button(b, false, _) if self.buttons.contains(b) => {
-                self.release();
-                return;
-            }
-            _ => return,
+            _ => match hit_action(&action, self.last_seq) {
+                Some(p) => Some(p),
+                None => return,
+            },
         };
-        let Some(at) = self.resolve(pos, matches!(action, Action::Key(..))) else {
+        let click_mode = match action {
+            Action::Button(b @ 0..=1, true, _) => b + 1,
+            Action::Button(b @ 0..=1, false, _)
+                if matches!(
+                    self.buttons[b as usize],
+                    Some(Press::Accessibility { moved: false, .. })
+                ) =>
+            {
+                b + 1
+            }
+            _ => 0,
+        };
+        let Some((at, click)) = self.resolve(pos, matches!(action, Action::Key(..)), click_mode)
+        else {
             self.release();
             return;
         };
         if let Some(pos) = pos {
             self.pointer = at;
-            self.last_seq = pos.seq;
+            self.last_seq = self.last_seq.max(pos.seq);
         }
         if let Action::Wheel(dy, _) | Action::Scroll(_, dy, _) = action {
             let dx = match action {
@@ -213,17 +275,41 @@ impl WindowInput {
                     self.post(e);
                 }
             }
-            Action::Move(_) => self.mouse(
-                at,
-                self.buttons.iter().copied().min().unwrap_or(255),
-                None,
-                source,
-            ),
+            Action::Move(_) => {
+                let mut native = None;
+                let mut accessibility = false;
+                for (b, press) in self.buttons.iter_mut().enumerate() {
+                    match press {
+                        Some(Press::Native) => {
+                            native.get_or_insert(b as u8);
+                        }
+                        Some(Press::Accessibility { origin, moved, .. }) => {
+                            *moved |=
+                                (origin[0] - at[0]).abs() > 5. || (origin[1] - at[1]).abs() > 5.;
+                            accessibility = true;
+                        }
+                        None => {}
+                    }
+                }
+                if let Some(b) = native.or((!accessibility).then_some(255)) {
+                    self.mouse(at, b, None, source);
+                }
+            }
             Action::Button(b, down, _) => {
+                let idx = b as usize;
                 if down {
-                    if !self.buttons.insert(b) {
+                    if self.buttons[idx].is_some() {
                         return;
                     }
+                    if let Some(target) = click {
+                        self.buttons[idx] = Some(Press::Accessibility {
+                            target,
+                            origin: at,
+                            moved: false,
+                        });
+                        return;
+                    }
+                    self.buttons[idx] = Some(Press::Native);
                     let count = match self.last_click {
                         Some((when, old, p, n))
                             if old == b
@@ -236,10 +322,31 @@ impl WindowInput {
                         _ => 1,
                     };
                     self.last_click = Some((Instant::now(), b, at, count));
-                } else if !self.buttons.remove(&b) {
-                    return;
+                    self.mouse(at, b, Some(true), source);
+                } else {
+                    match self.buttons[idx].take() {
+                        Some(Press::Native) => self.mouse(at, b, Some(false), source),
+                        Some(Press::Accessibility {
+                            target,
+                            origin,
+                            moved: false,
+                        }) if (origin[0] - at[0]).abs() <= 5.
+                            && (origin[1] - at[1]).abs() <= 5. =>
+                        {
+                            if let Some(released) = click {
+                                unsafe {
+                                    uh_app_input_click_activate(
+                                        self.pid,
+                                        self.started,
+                                        target.0,
+                                        released.0,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                self.mouse(at, b, Some(down), source);
             }
             _ => {}
         }
@@ -294,4 +401,35 @@ fn single_window_missing_target_rejects_all_input() {
     input.apply(Action::Button(0, true, p));
     input.apply(Action::Key(65, true));
     assert!(!input.held());
+}
+
+#[test]
+fn single_window_newer_move_does_not_discard_reliable_click() {
+    let point = Position {
+        seq: 4,
+        ..Default::default()
+    };
+    assert!(hit_action(&Action::Move(point), 5).is_none());
+    assert_eq!(
+        hit_action(&Action::Button(0, true, point), 5).unwrap().seq,
+        4
+    );
+    assert_eq!(
+        hit_action(&Action::Button(0, false, point), 5).unwrap().seq,
+        4
+    );
+    assert!(
+        hit_action(
+            &Action::Button(
+                0,
+                true,
+                Position {
+                    relative: true,
+                    ..point
+                }
+            ),
+            5
+        )
+        .is_none()
+    );
 }

@@ -455,6 +455,54 @@ pub fn capture(
     result
 }
 
+pub async fn picker_art(list: Vec<Window>) -> Vec<protocol::app_window::WindowArt> {
+    use protocol::app_window::{MAX_PREVIEW_BYTES, MAX_WINDOW_ART, WindowArt};
+    let mut items = Vec::new();
+    for window in list.into_iter().take(MAX_WINDOW_ART) {
+        let (id, pid) = (window.id, window.pid);
+        let (w, h) = if window.width * 80 >= window.height * 128 {
+            (128, ((window.height * 128 / window.width) as usize & !1).max(2))
+        } else {
+            (((window.width * 80 / window.height) as usize & !1).max(2), 80)
+        };
+        let (tx, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+        let worker = std::thread::Builder::new().name("gdesk-window-preview".into())
+            .spawn(move || capture(window, w, h, 30, tx));
+        let preview_png = if worker.is_ok()
+            && tokio::time::timeout(Duration::from_millis(450), rx.changed()).await.is_ok_and(|r| r.is_ok())
+        {
+            let nv = rx.borrow().1.clone();
+            let mut png = Vec::new();
+            use image::{ImageEncoder, codecs::png::PngEncoder};
+            if nv.len() == w*h*3/2 &&
+                PngEncoder::new(&mut png).write_image(&preview_rgb(&nv,w,h),w as u32,h as u32,image::ExtendedColorType::Rgb8).is_ok()
+                && png.len() <= MAX_PREVIEW_BYTES { Some(hex::encode(png)) } else { None }
+        } else { None };
+        drop(rx);
+        let icon_png = tokio::time::timeout(Duration::from_millis(200),
+            tokio::task::spawn_blocking(move || catalog::process_icon(pid)))
+            .await.ok().and_then(Result::ok).flatten();
+        items.push(WindowArt { id, pid, icon_png, preview_png });
+    }
+    items
+}
+
+fn preview_rgb(data: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut rgb = Vec::with_capacity(w*h*3);
+    for y in 0..h {
+        for x in 0..w {
+            let luma = i32::from(data[y*w+x]).saturating_sub(16).max(0);
+            let uv = w*h + y/2*w + x/2*2;
+            let u = i32::from(data[uv])-128;
+            let v = i32::from(data[uv+1])-128;
+            for c in [298*luma+459*v, 298*luma-55*u-136*v, 298*luma+541*u] {
+                rgb.push(((c+128)>>8).clamp(0,255) as u8);
+            }
+        }
+    }
+    rgb
+}
+
 /// Downsample to the transport resolution and convert BGRA into limited-range
 /// BT.709 NV12. Chroma averages the four sampled pixels.
 fn nv12(src: &[u8], pitch: usize, sw: usize, sh: usize, dst: &mut [u8], w: usize, h: usize) {
@@ -538,6 +586,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         anyhow::bail!("synthetic window is not visible to this interactive session")
+    }
+
+    #[tokio::test]
+    #[ignore = "opens an isolated synthetic window on an interactive Windows desktop"]
+    async fn picker_produces_target_only_preview() -> Result<()> {
+        let (_red, window) = spawn_test_window("red")?;
+        let (_blue, _) = spawn_test_window("blue")?;
+        let id = window.id;
+        let art = picker_art(vec![window]).await;
+        ensure!(art.len() == 1 && art[0].id == id, "missing preview metadata");
+        let bytes = hex::decode(art[0].preview_png.as_deref().ok_or_else(|| anyhow!("missing preview PNG"))?)?;
+        let rgb = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)?.into_rgb8();
+        ensure!(rgb.width() <= 128 && rgb.height() <= 80, "unbounded preview");
+        let p = rgb.get_pixel(rgb.width()/2,rgb.height()/2).0;
+        ensure!(p[0] > 195 && p[1] < 60 && p[2] < 60, "preview picked the wrong window");
+        Ok(())
     }
 
     #[test]

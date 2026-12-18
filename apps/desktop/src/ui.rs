@@ -320,6 +320,17 @@ impl GameMouse {
     }
 }
 
+fn picker_texture(ctx: &egui::Context, value: &str, preview: bool) -> Option<egui::TextureHandle> {
+    let bytes = hex::decode(value).ok()?;
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
+    let (w,h) = reader.into_dimensions().ok()?;
+    let (max_w,max_h) = if preview { (128,80) } else { (64,64) };
+    if !(1..=max_w).contains(&w) || !(1..=max_h).contains(&h) { return None; }
+    let rgba = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png).ok()?.to_rgba8();
+    Some(ctx.load_texture("remote-window-preview", egui::ColorImage::from_rgba_unmultiplied(
+        [w as usize,h as usize], rgba.as_raw()), egui::TextureOptions::LINEAR))
+}
+
 #[derive(Default)]
 struct View {
     finger: Option<gestures::Finger>,
@@ -332,6 +343,7 @@ struct View {
     viewport_candidate: Option<([u32; 3], Instant)>,
     fitted_window: bool,
     app_window_choice_sent: bool,
+    picker_textures: HashMap<(u64, u32, bool), Option<egui::TextureHandle>>,
     app_window_title_set: bool,
     show_stats: bool,
     advanced_open: bool,
@@ -1421,6 +1433,7 @@ impl View {
                 ));
                 self.app_window_title_set = true;
             }
+            self.picker_textures.clear();
             self.video(ui, gpu, p, &title);
             return;
         }
@@ -1437,35 +1450,71 @@ impl View {
                 ui.add_space(8.);
                 let list_height = (ui.available_height() - 64.).max(80.);
                 match p.app_windows.as_ref() {
-                    Some(windows) if windows.is_empty() => {
+                    Some(offer) if offer.windows.is_empty() => {
                         ui.colored_label(Color32::LIGHT_GRAY,
                             "没有可共享的窗口。请在被控端打开应用，再重新连接。");
                     }
-                    Some(windows) if !self.app_window_choice_sent => {
-                        egui::ScrollArea::vertical()
-                            .max_height(list_height)
-                            .auto_shrink([false, true])
-                            .show(ui, |ui| {
-                                for window in windows {
-                                    ui.push_id((window.id, window.pid), |ui| {
-                                        let label = format!("{}   ·   {} × {}",
-                                            window.title, window.width, window.height);
-                                        let row = ui.add(
-                                            egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
-                                                .truncate()
-                                                .min_size(egui::vec2(ui.available_width(), 30.))
-                                                .fill(Color32::from_rgb(39, 47, 59)),
-                                        );
-                                        if row.on_hover_text(&window.title).clicked() && !self.app_window_choice_sent {
-                                            send(p, Action::ChooseAppWindow(protocol::app_window::Selection {
-                                                id: window.id,
-                                                pid: window.pid,
-                                            }));
-                                            self.app_window_choice_sent = true;
+                    Some(offer) if !self.app_window_choice_sent => {
+                        let mut choice = None;
+                        egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
+                            let columns = if ui.available_width() >= 460. { 2 } else { 1 };
+                            let width = ((ui.available_width() - 10.) / columns as f32 - 4.).max(80.);
+                            for row in offer.windows.chunks(columns) {
+                                ui.horizontal(|ui| {
+                                    for window in row {
+                                        let art = offer.art.iter().find(|a| a.id == window.id && a.pid == window.pid);
+                                        let button = ui.push_id((window.id, window.pid), |ui| {
+                                            ui.add(egui::Button::new(egui::RichText::new(&window.title).color(Color32::TRANSPARENT))
+                                                .truncate().min_size(egui::vec2(width, 115.))
+                                                .fill(Color32::from_rgb(39, 47, 59)))
+                                        }).inner;
+                                        let r = button.rect;
+                                        if ui.is_rect_visible(r) {
+                                            let painter = ui.painter().with_clip_rect(r);
+                                            let area = egui::Rect::from_min_max(r.min + egui::vec2(6., 6.), egui::pos2(r.max.x - 6., r.min.y + 82.));
+                                            painter.rect_filled(area, 5., Color32::from_rgb(27, 33, 44));
+                                            let mut icon_found = false;
+                                            for preview in [true, false] {
+                                                let Some(encoded) = art.and_then(|a| if preview { a.preview_png.as_ref() } else { a.icon_png.as_ref() }) else { continue; };
+                                                let asset = self.picker_textures.entry((window.id, window.pid, preview))
+                                                    .or_insert_with(|| picker_texture(ui.ctx(), encoded, preview));
+                                                if let Some(texture) = asset {
+                                                    let (center, size) = if preview {
+                                                        let size=texture.size_vec2();
+                                                        (area.center(), size * (area.width()/size.x).min(area.height()/size.y))
+                                                    } else {
+                                                        icon_found=true;
+                                                        (r.left_bottom()+egui::vec2(20., -16.), egui::vec2(20.,20.))
+                                                    };
+                                                    painter.image(texture.id(), egui::Rect::from_center_size(center,size),
+                                                        egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)), Color32::WHITE);
+                                                }
+                                            }
+                                            if !icon_found {
+                                                painter.rect_filled(egui::Rect::from_center_size(r.left_bottom()+egui::vec2(20., -16.),egui::vec2(16.,13.)), 3., Color32::from_rgb(91,112,144));
+                                            }
+                                            if !self.picker_textures.get(&(window.id,window.pid,true)).is_some_and(|art| art.is_some()) {
+                                                painter.text(area.center(), egui::Align2::CENTER_CENTER, format!("{} × {}", window.width, window.height),
+                                                    egui::FontId::proportional(12.), Color32::LIGHT_GRAY);
+                                            }
+                                            let mut title = egui::text::LayoutJob::simple(window.title.clone(), egui::FontId::proportional(13.),
+                                                Color32::WHITE, (r.width()-40.).max(1.));
+                                            title.wrap.max_rows = 1;
+                                            title.wrap.break_anywhere = true;
+                                            painter.galley(r.left_bottom()+egui::vec2(36., -23.), ui.painter().layout_job(title), Color32::WHITE);
                                         }
-                                    });
-                                }
-                            });
+                                        if button.on_hover_text(&window.title).clicked() {
+                                            choice = Some(protocol::app_window::Selection { id: window.id, pid: window.pid });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                        if let Some(selection) = choice {
+                            send(p, Action::ChooseAppWindow(selection));
+                            self.app_window_choice_sent = true;
+                            self.picker_textures.clear();
+                        }
                     }
                     _ => {
                         ui.horizontal(|ui| {

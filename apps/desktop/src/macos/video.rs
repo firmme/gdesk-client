@@ -57,6 +57,7 @@ unsafe extern "C" {
     fn uh_app_running(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
     fn uh_app_launch(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
     fn uh_app_windows() -> *const std::ffi::c_void;
+    fn uh_window_picker_art(pairs: *const u32, count: usize) -> *const std::ffi::c_void;
     fn uh_app_window_json(json: *const std::ffi::c_void, len: *mut usize) -> *const u8;
     fn uh_app_window_json_release(json: *const std::ffi::c_void);
     fn uh_start_window(
@@ -244,6 +245,24 @@ pub(super) async fn app_windows() -> Result<Vec<protocol::app_window::AppWindow>
     .await?
 }
 
+pub(super) async fn picker_art(windows: &[protocol::app_window::AppWindow]) -> Vec<protocol::app_window::WindowArt> {
+    let pairs: Vec<u32> = windows.iter().take(protocol::app_window::MAX_WINDOW_ART)
+        .filter_map(|w| Some([u32::try_from(w.id).ok()?, w.pid]))
+        .flatten().collect();
+    tokio::task::spawn_blocking(move || {
+        if !crate::service::screen_access() { return Vec::new(); }
+        let json = unsafe { uh_window_picker_art(pairs.as_ptr(), pairs.len()/2) };
+        if json.is_null() { return Vec::new(); }
+        let mut len = 0;
+        let bytes = unsafe { uh_app_window_json(json, &mut len) };
+        let result = if !bytes.is_null() && len <= 1024*1024 {
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes,len) }).unwrap_or_default()
+        } else { Vec::new() };
+        unsafe { uh_app_window_json_release(json) };
+        result
+    }).await.unwrap_or_default()
+}
+
 pub(super) async fn capture_window(
     c: &Connection,
     mode: Settings,
@@ -334,12 +353,12 @@ fn native_app_catalog(with_icons: bool) -> Result<Vec<NativeCatalogApp>> {
     })?)
 }
 
-pub(super) async fn list_apps() -> Result<Vec<protocol::app_window::CatalogApp>> {
-    use protocol::app_window::{CatalogApp, MAX_APPS, MAX_ICON_BYTES};
-    tokio::task::spawn_blocking(|| {
+pub(super) async fn list_apps(limit: usize) -> Result<Vec<protocol::app_window::CatalogApp>> {
+    use protocol::app_window::{CatalogApp, MAX_ICON_BYTES};
+    tokio::task::spawn_blocking(move || {
         Ok(native_app_catalog(true)?
             .into_iter()
-            .take(MAX_APPS + 1)
+            .take(limit + 1)
             .filter_map(|app| {
                 let name: String = app
                     .name

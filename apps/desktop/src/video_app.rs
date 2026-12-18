@@ -39,13 +39,15 @@ pub(crate) async fn scan_app_catalog(
     c: &Connection,
     mode: Settings,
 ) -> Result<protocol::app_window::Catalog> {
-    use protocol::app_window::{Catalog, MAX_APPS, MAX_ICON_BYTES};
+    use protocol::app_window::{Catalog, MAX_SCAN_APPS, MAX_ICON_BYTES};
     let (mut tx, mut stream) = c.open_bi().await?;
-    write(&mut tx, &Hello::scan(mode)).await?;
+    let mut hello = Hello::scan(mode);
+    hello.full_catalog = true;
+    write(&mut tx, &hello).await?;
     let _: Result<_, _> = tx.finish();
     let mut catalog: Catalog = app_reply(&mut stream, "应用列表").await?;
     anyhow::ensure!(
-        catalog.single_app == VERSION && catalog.apps.len() <= MAX_APPS,
+        catalog.single_app == VERSION && catalog.apps.len() <= MAX_SCAN_APPS,
         "远程应用：应用列表格式不受支持。"
     );
     let mut seen = std::collections::HashSet::new();
@@ -92,13 +94,19 @@ pub(super) async fn view(
         write(&mut tx, &Hello::open(mode, id)).await?;
         app_reply(&mut input, "应用窗口").await?
     } else {
-        write(&mut tx, &Hello::new(mode)).await?;
-        let offer: Offer = app_reply(&mut input, "窗口列表").await?;
+        let mut hello = Hello::new(mode);
+        hello.window_art = true;
+        write(&mut tx, &hello).await?;
+        let mut offer: Offer = app_reply(&mut input, "窗口列表").await?;
         anyhow::ensure!(
             offer.single_app == VERSION && offer.windows.len() <= MAX_WINDOWS,
             "远程应用：窗口列表格式不受支持。"
         );
-        p.lock().unwrap().app_windows = Some(offer.windows.clone());
+        offer.art.truncate(protocol::app_window::MAX_WINDOW_ART);
+        let windows = &offer.windows;
+        offer.art.retain(|art| windows.iter().any(|w| w.id == art.id && w.pid == art.pid));
+        for art in &mut offer.art { art.sanitize(); }
+        p.lock().unwrap().app_windows = Some(offer.clone());
         notify(p);
         let selection = loop {
             tokio::select! {
@@ -214,17 +222,19 @@ pub(super) async fn host(
     use protocol::app_window::{Catalog, CatalogError, CatalogRequest, MAX_APPS, valid_catalog_id};
     let mode = hello.settings.checked()?;
     let request = hello.catalog;
+    let wants_art = hello.window_art;
+    let catalog_limit = if hello.full_catalog { protocol::app_window::MAX_SCAN_APPS } else { MAX_APPS };
     if matches!(&request, Some(CatalogRequest::Scan)) {
         #[cfg(windows)]
         let inventory =
-            tokio::task::spawn_blocking(crate::app_window_windows::scan_catalog).await?;
+            tokio::task::spawn_blocking(move || crate::app_window_windows::scan_catalog(catalog_limit)).await?;
         #[cfg(target_os = "macos")]
-        let inventory = mac::list_apps().await;
+        let inventory = mac::list_apps(catalog_limit).await;
         match inventory {
             Ok(mut apps) => {
                 apps.retain(|app| app.validate());
-                let truncated = apps.len() > MAX_APPS;
-                apps.truncate(MAX_APPS);
+                let truncated = apps.len() > catalog_limit;
+                apps.truncate(catalog_limit);
                 write(
                     &mut tx,
                     &Catalog {
@@ -329,9 +339,27 @@ pub(super) async fn host(
                 && !w.title.trim().is_empty()
         });
         windows.truncate(MAX_WINDOWS);
+        // Only authenticated same-account pickers request these ephemeral stills.
+        static PICKER_ART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+        let art = if wants_art && !windows.is_empty()
+            && let Ok(_permit) = PICKER_ART.try_acquire()
+        {
+            #[cfg(windows)]
+            {
+                crate::app_window_windows::picker_art(
+                    listed.iter().filter(|w| windows.iter().any(|v| v.id == w.id && v.pid == w.pid))
+                        .take(protocol::app_window::MAX_WINDOW_ART).cloned().collect()
+                ).await
+            }
+            #[cfg(target_os = "macos")]
+            {
+                mac::picker_art(&windows).await
+            }
+        } else { Vec::new() };
         let offer = Offer {
             single_app: VERSION,
             windows,
+            art,
         };
         write(&mut tx, &offer).await?;
         let selection: Selection = timeout(Duration::from_secs(120), read(&mut input)).await??;

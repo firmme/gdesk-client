@@ -269,6 +269,13 @@ fn known_folder(id: &GUID) -> Option<PathBuf> {
     }
 }
 
+fn safe_shortcut_arguments(target: &Path, arguments: &std::ffi::OsStr) -> bool {
+    arguments.is_empty()
+        || (target.file_name().is_some_and(|n| n.eq_ignore_ascii_case("chrome.exe"))
+            && matches!(arguments.to_str(), Some("--source-shortcut-location=start-menu" | "--source-shortcut-location=desktop")))
+}
+
+// Known shortcut metadata is discarded; remote launch still passes no arguments.
 fn from_link(path: &Path, display: String) -> Option<Entry> {
     let mut image_path = [0u16; 32768];
     let mut arguments = [0u16; 32768];
@@ -282,10 +289,10 @@ fn from_link(path: &Path, display: String) -> Option<Entry> {
             .ok()?;
         link.GetArguments(&mut arguments).ok()?;
     }
-    if arguments[0] != 0 {
+    let target = safe_executable(&PathBuf::from(os_text(&image_path)))?;
+    if !safe_shortcut_arguments(&target, &os_text(&arguments)) {
         return None;
     }
-    let target = safe_executable(&PathBuf::from(os_text(&image_path)))?;
     Some(Entry {
         name: display,
         target: Launch::Executable(target),
@@ -415,6 +422,15 @@ fn entries() -> Vec<Entry> {
     dedup(result)
 }
 
+pub(super) fn process_icon(pid: u32) -> Option<String> {
+    let _com = ShellApartment::init().ok()?;
+    let path = Process::open(pid)?.image()?;
+    if !fixed_absolute(&path) { return None; }
+    let path = wide_path(&path);
+    let item = unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(path.as_ptr()), None) }.ok()?;
+    icon(&item)
+}
+
 fn icon(item: &IShellItem) -> Option<String> {
     use image::{ImageEncoder, codecs::png::PngEncoder};
     unsafe {
@@ -484,15 +500,15 @@ fn icon(item: &IShellItem) -> Option<String> {
     }
 }
 
-pub fn scan_catalog() -> Result<Vec<CatalogApp>> {
+pub fn scan_catalog(limit: usize) -> Result<Vec<CatalogApp>> {
     ensure!(default_desktop(), "应用目录需要正常的用户桌面。");
     let _com = ShellApartment::init()?;
     Ok(entries()
         .into_iter()
-        .take(MAX_APPS + 1)
+        .take(limit + 1)
         .enumerate()
         .map(|(idx, entry)| {
-            let icon_png = if idx == MAX_APPS {
+            let icon_png = if idx >= MAX_APPS {
                 None
             } else {
                 match &entry.shell_item {
@@ -736,6 +752,27 @@ mod tests {
     }
 
     #[test]
+    fn chrome_shortcut_source_is_not_a_launch_argument() {
+        let chrome = Path::new(r"C:\Program Files\Google\Chrome\Application\chrome.exe");
+        for arg in ["--source-shortcut-location=start-menu", "--source-shortcut-location=desktop"] {
+            assert!(safe_shortcut_arguments(chrome, arg.as_ref()));
+            assert!(!safe_shortcut_arguments(Path::new("another.exe"), arg.as_ref()));
+        }
+        assert!(!safe_shortcut_arguments(chrome, "--source-shortcut-location=desktop --incognito".as_ref()));
+        assert!(!safe_shortcut_arguments(chrome, "https://example.invalid".as_ref()));
+    }
+
+    #[test]
+    #[ignore = "local GUI7 Chrome shortcut smoke test"]
+    fn local_chrome_is_in_scan() -> Result<()> {
+        let apps = scan_catalog(protocol::app_window::MAX_SCAN_APPS)?;
+        let count = apps.iter().filter(|app| app.name.eq_ignore_ascii_case("Google Chrome")).count();
+        ensure!(count == 1, "expected one Chrome entry, found {count} in {} applications", apps.len());
+        eprintln!("Chrome present once in {} applications", apps.len());
+        Ok(())
+    }
+
+    #[test]
     fn validates_packaged_identity_and_excludes_installers() {
         assert_eq!(
             packaged_id(r"::{...}\Microsoft.WindowsNotepad_8wekyb3d8bbwe!App"),
@@ -791,7 +828,7 @@ mod tests {
     #[test]
     #[ignore = "reads installed app names and icons on the interactive user desktop"]
     fn real_shell_catalog_and_unknown_id() -> Result<()> {
-        let apps = scan_catalog()?;
+        let apps = scan_catalog(MAX_APPS)?;
         ensure!(
             !apps.is_empty(),
             "the shell did not list any installed apps"

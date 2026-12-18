@@ -86,6 +86,27 @@ public final class PointerTest {
         p.move(60,60,60,60,100,100);
         p.up(1420);
         assert events.size()==1 && events.get(0).contains("Move");
+        events.clear();
+        p.x = p.y = .5f;
+        p.down(50,10,50,-30,100,100,2000,300,24);
+        p.move(60,30,60,-10,100,100);
+        p.up(2100);
+        assert events.size()==1 && events.get(0).contains("\"x\":39321,\"y\":45875");
+        p.down(80,5,80,-35,100,100,3000,300,24);
+        p.up(3100);
+        assert events.size()==3 && events.get(1).contains("[0,true,")
+                && events.get(2).contains("[0,false,");
+        assert events.get(1).contains("\"x\":39321,\"y\":45875");
+        p.down(120,50,120,50,100,100,4000,300,24);
+        p.second(50);
+        p.wheel(83);
+        p.up(4150);
+        assert events.size()==4 && events.get(3).contains("\"Wheel\":[120,");
+        p.direct=true;
+        p.down(80,5,80,-35,100,100,5000,300,24);
+        p.move(85,90,85,50,100,100);
+        p.up(5100);
+        assert events.size()==4 : "Black bars must not inject in direct-touch mode";
         System.out.println("Pointer tests passed");
     }
 }

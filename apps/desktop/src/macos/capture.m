@@ -316,9 +316,69 @@ static bool uh_input_ax_type(id v) {
     return v && CFGetTypeID((__bridge CFTypeRef)v) == AXUIElementGetTypeID();
 }
 
+// Retained accessibility element and a single supported action. Holding a
+// button never invokes an action until its release revalidates the same target.
+@interface UHWindowClick : NSObject
+@property(nonatomic, strong) id element;
+@property(nonatomic, copy) NSString *action;
+@end
+@implementation UHWindowClick
+@end
+
+static UHWindowClick *uh_find_window_click(id hit, id window, uint8_t button) {
+    for (int depth = 0; depth < 8 && uh_input_ax_type(hit) && ![hit isEqual:window]; depth++) {
+        AXUIElementRef element = (__bridge AXUIElementRef)hit;
+        id role = uh_input_ax(element, kAXRoleAttribute);
+        if ([uh_input_ax(element, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole])
+            return nil;
+        CFArrayRef actions = NULL;
+        if (AXUIElementCopyActionNames(element, &actions) != kAXErrorSuccess) actions = NULL;
+        NSArray *available = actions ? CFBridgingRelease(actions) : nil;
+        NSString *action = button == 1 ? (__bridge NSString *)kAXPressAction :
+                                          (__bridge NSString *)kAXShowMenuAction;
+        Boolean focusable = false;
+        if (button == 1 &&
+            ([role isEqual:(__bridge NSString *)kAXTextFieldRole] ||
+             [role isEqual:(__bridge NSString *)kAXTextAreaRole]) &&
+            AXUIElementIsAttributeSettable(element, kAXFocusedAttribute, &focusable) == kAXErrorSuccess &&
+            focusable) action = @"gdesk-focus-text";
+        else if (![available containsObject:action]) action = nil;
+        if (action) {
+            UHWindowClick *target = [UHWindowClick new];
+            target.element = hit;
+            target.action = action;
+            return target;
+        }
+        id parent = uh_input_ax(element, kAXParentAttribute);
+        if ([parent isEqual:hit]) break;
+        hit = parent;
+    }
+    return nil;
+}
+
+void uh_app_input_click_release(const void *target) {
+    if (target) CFRelease((CFTypeRef)target);
+}
+
+bool uh_app_input_click_activate(int32_t pid, uint64_t started, const void *pressed, const void *released) {
+    @autoreleasepool {
+        UHWindowClick *down = (__bridge UHWindowClick *)pressed;
+        UHWindowClick *up = (__bridge UHWindowClick *)released;
+        if (!down || !up || ![down.element isEqual:up.element] ||
+            ![down.action isEqual:up.action] || !AXIsProcessTrusted() ||
+            uh_app_process_start(pid) != started || !started) return false;
+        AXUIElementRef element = (__bridge AXUIElementRef)up.element;
+        if ([up.action isEqual:@"gdesk-focus-text"]) {
+            return AXUIElementSetAttributeValue(element, kAXFocusedAttribute, kCFBooleanTrue) == kAXErrorSuccess;
+        }
+        return AXUIElementPerformAction(element, (__bridge CFStringRef)up.action) == kAXErrorSuccess;
+    }
+}
+
 // Public Accessibility APIs do not expose a CG window ID. Match the actual
 // focused window by unique geometry and reject ambiguity, sheets and modal UI.
-static bool uh_input_focus_matches(pid_t pid, CGRect expected, bool keyboard) {
+static bool uh_input_focus_matches(pid_t pid, CGRect expected, const CGPoint *point,
+                                   bool keyboard, uint8_t clickMode, const void **target) {
     AXUIElementRef system = AXUIElementCreateSystemWide();
     if (!system) return false;
     AXUIElementSetMessagingTimeout(system, 0.04f);
@@ -348,6 +408,41 @@ static bool uh_input_focus_matches(pid_t pid, CGRect expected, bool keyboard) {
         !AXValueGetValue(pos, kAXValueCGPointType, &actual.origin) ||
         !AXValueGetValue(size, kAXValueCGSizeType, &actual.size) ||
         !uh_input_same_rect(actual, expected)) return false;
+    if (point) {
+        // WindowServer's rectangle list includes transparent/click-through
+        // windows. Ask the system which accessibility element is actually at
+        // the point, then require the same selected and focused AX window.
+        AXUIElementRef systemHit = AXUIElementCreateSystemWide();
+        if (!systemHit) return false;
+        AXUIElementSetMessagingTimeout(systemHit, 0.04f);
+        AXUIElementRef element = NULL;
+        AXError error = AXUIElementCopyElementAtPosition(systemHit, point->x, point->y, &element);
+        CFRelease(systemHit);
+        id hit = element ? CFBridgingRelease(element) : nil;
+        pid_t hitPID = 0;
+        if (error != kAXErrorSuccess || !uh_input_ax_type(hit) ||
+            AXUIElementGetPid((__bridge AXUIElementRef)hit, &hitPID) != kAXErrorSuccess ||
+            hitPID != pid) return false;
+        id originalHit = hit;
+        bool sameWindow = [hit isEqual:focused];
+        for (int depth = 0; !sameWindow && depth < 12 && uh_input_ax_type(hit); depth++) {
+            AXUIElementRef el = (__bridge AXUIElementRef)hit;
+            id container = uh_input_ax(el, kAXWindowAttribute);
+            if (uh_input_ax_type(container)) {
+                sameWindow = [container isEqual:focused];
+                break;
+            }
+            id parent = uh_input_ax(el, kAXParentAttribute);
+            if ([parent isEqual:hit]) break;
+            hit = parent;
+            sameWindow = [hit isEqual:focused];
+        }
+        if (!sameWindow) return false;
+        if (target && clickMode) {
+            UHWindowClick *click = uh_find_window_click(originalHit, focused, clickMode);
+            if (click) *target = (__bridge_retained const void *)click;
+        }
+    }
     if (keyboard) {
         id focus = uh_input_ax(appAX, kAXFocusedUIElementAttribute);
         if (!uh_input_ax_type(focus)) return false;
@@ -361,7 +456,8 @@ static bool uh_input_focus_matches(pid_t pid, CGRect expected, bool keyboard) {
 }
 
 bool uh_app_input_point(uint32_t id, int32_t pid, uint64_t started, uint32_t width, uint32_t height,
-                        bool hasPoint, bool keyboard, uint16_t x, uint16_t y, double point[2]) {
+                        bool hasPoint, bool keyboard, uint16_t x, uint16_t y, double point[2],
+                        uint8_t clickMode, const void **target) {
     @autoreleasepool {
         if (!started || !AXIsProcessTrusted() || !CGPreflightPostEventAccess() ||
             uh_app_process_start(pid) != started) return false;
@@ -387,23 +483,12 @@ bool uh_app_input_point(uint32_t id, int32_t pid, uint64_t started, uint32_t wid
         if (!found) return false;
         CGPoint at = CGPointMake(r.origin.x + (r.size.width - 1) * (x / 65535.0),
                                  r.origin.y + (r.size.height - 1) * (y / 65535.0));
-        if (hasPoint) {
-            bool hit = false;
-            for (NSDictionary *w in windows) {
-                CGRect bounds;
-                if ([w[alpha] doubleValue] <= 0.01 || !uh_input_rect(w, &bounds) ||
-                    !CGRectContainsPoint(bounds, at)) continue;
-                hit = [w[number] unsignedIntValue] == id;
-                break;
-            }
-            if (!hit) return false;
-        }
         for (NSDictionary *w in windows) {
             if ([w[number] unsignedIntValue] == id || [w[owner] intValue] != pid) continue;
             CGRect other;
             if (uh_input_rect(w, &other) && uh_input_same_rect(r, other)) return false;
         }
-        if (!uh_input_focus_matches(pid, r, keyboard)) return false;
+        if (!uh_input_focus_matches(pid, r, hasPoint ? &at : NULL, keyboard, clickMode, target)) return false;
         point[0] = at.x;
         point[1] = at.y;
         return uh_app_process_start(pid) == started;
@@ -531,6 +616,71 @@ static NSString *uh_catalog_icon(NSString *path) {
     return [[NSString alloc] initWithBytes:buffer length:png.length * 2 encoding:NSASCIIStringEncoding];
 }
 
+CFTypeRef uh_window_picker_art(const uint32_t *pairs, size_t count) {
+    @autoreleasepool {
+        NSMutableDictionary<NSNumber *, NSNumber *> *selected = [NSMutableDictionary new];
+        for (size_t i = 0; i < MIN(count, 8); ++i) selected[@(pairs[2*i])] = @(pairs[2*i+1]);
+        NSMutableArray<NSMutableDictionary *> *art = [NSMutableArray new];
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent *content, NSError *error) {
+            dispatch_group_t pending = dispatch_group_create();
+            for (SCWindow *w in content.windows) {
+                NSNumber *wid = @(w.windowID), *pid = @(w.owningApplication.processID);
+                if (error || ![selected[wid] isEqual:pid] || !uh_app_window_eligible(w)
+                    || !uh_window_still_valid(w.windowID, pid.intValue, w.frame.size)) continue;
+                NSMutableDictionary *entry = [@{@"id": wid, @"pid": pid} mutableCopy];
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid.intValue];
+                if (app.bundleURL.path.length) {
+                    NSString *icon = uh_catalog_icon(app.bundleURL.path);
+                    if (icon) entry[@"icon_png"] = icon;
+                }
+                @synchronized(art) { [art addObject:entry]; }
+                if (@available(macOS 14.0, *)) {
+                    SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                    double scale = MIN(128.0 / w.frame.size.width, 80.0 / w.frame.size.height);
+                    cfg.width = MAX(2, floor(w.frame.size.width * scale));
+                    cfg.height = MAX(2, floor(w.frame.size.height * scale));
+                    cfg.showsCursor = NO;
+                    SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:w];
+                    uint64_t start = uh_app_process_start(pid.intValue);
+                    if (!start) continue;
+                    dispatch_group_enter(pending);
+                    [SCScreenshotManager captureImageWithFilter:filter configuration:cfg
+                        completionHandler:^(CGImageRef image, NSError *captureError) {
+                        if (image && !captureError && CGImageGetWidth(image) <= 128 && CGImageGetHeight(image) <= 80
+                            && uh_app_process_start(pid.intValue) == start
+                            && uh_window_still_valid(w.windowID, pid.intValue, w.frame.size)) {
+                            NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:image];
+                            NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                            if (png.length > 0 && png.length <= 48 * 1024) {
+                                NSMutableData *hex = [NSMutableData dataWithLength:png.length * 2];
+                                const uint8_t *src = png.bytes;
+                                char *dst = hex.mutableBytes;
+                                const char *digits = "0123456789abcdef";
+                                for (NSUInteger i = 0; i < png.length; ++i) {
+                                    dst[2*i] = digits[src[i] >> 4];
+                                    dst[2*i+1] = digits[src[i] & 15];
+                                }
+                                @synchronized(art) { entry[@"preview_png"] = [[NSString alloc] initWithData:hex encoding:NSASCIIStringEncoding]; }
+                            }
+                        }
+                        dispatch_group_leave(pending);
+                    }];
+                }
+            }
+            dispatch_group_notify(pending, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                dispatch_semaphore_signal(done);
+            });
+        }];
+        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+        @synchronized(art) {
+            NSData *json = [NSJSONSerialization dataWithJSONObject:art options:0 error:NULL];
+            return json ? CFBridgingRetain(json) : NULL;
+        }
+    }
+}
+
 static NSArray<NSURL *> *uh_catalog_roots(void) {
     return @[[NSURL fileURLWithPath:@"/System/Applications" isDirectory:YES],
              [NSURL fileURLWithPath:@"/Applications" isDirectory:YES],
@@ -611,7 +761,7 @@ CFTypeRef uh_app_catalog(bool withIcons) {
         }];
         NSMutableArray *result = [NSMutableArray new];
         for (NSDictionary *app in ordered) {
-            if (result.count >= (withIcons ? 97 : 1024)) break;
+            if (result.count >= 1025) break;
             NSMutableDictionary *item = [app mutableCopy];
             [item removeObjectForKey:@"root"];
             if (withIcons && result.count < 96) {

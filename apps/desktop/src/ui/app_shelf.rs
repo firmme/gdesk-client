@@ -361,7 +361,7 @@ impl App {
                 }
                 AppCatalogState::Ready { apps, truncated } => {
                     if truncated {
-                        ui.weak("该设备应用较多，仅显示可用列表中的前 96 个。");
+                        ui.weak(format!("本次扫描返回 {} 项，仍有更多应用。旧版被控端最多返回 96 项。", apps.len()));
                     }
                     edit_menu(
                         ui,
@@ -371,46 +371,36 @@ impl App {
                         false,
                     );
                     let query = chooser.query.trim().to_lowercase();
-                    let mut visible = 0;
+                    let results: Vec<_> = apps.iter().filter(|a| a.name.to_lowercase().contains(&query)).collect();
+                    let visible = results.len();
+                    ui.weak(format!("{} 项", visible));
+                    let (cols, width) = columns((ui.available_width() - 12.).max(1.));
                     egui::ScrollArea::vertical()
                         .max_height(315.)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for app in &apps {
-                                if !app.name.to_lowercase().contains(&query) {
-                                    continue;
-                                }
-                                visible += 1;
-                                ui.push_id(&app.id, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let icon = self.home.apps.texture(ui.ctx(), app);
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            vec2(25., 26.),
-                                            egui::Sense::hover(),
-                                        );
-                                        app_icon(ui, rect.center(), icon, false);
-                                        let added = pinned.contains(&app.id);
-                                        let mut checked =
-                                            added || chooser.selected.contains(&app.id);
-                                        let can_select = !added
-                                            && (checked || chooser.selected.len() < available_pins);
-                                        if ui
-                                            .add_enabled(
-                                                can_select,
-                                                egui::Checkbox::new(&mut checked, &app.name),
-                                            )
-                                            .changed()
-                                        {
-                                            if checked {
-                                                chooser.selected.insert(app.id.clone());
-                                            } else {
-                                                chooser.selected.remove(&app.id);
+                        .auto_shrink([false, false])
+                        .show_rows(ui, TILE_HEIGHT + 4., visible.div_ceil(cols), |ui, rows| {
+                            for row in rows {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = TILE_GAP;
+                                    for app in results.iter().skip(row * cols).take(cols) {
+                                        ui.push_id(&app.id, |ui| {
+                                            let added = pinned.contains(&app.id);
+                                            let checked = chooser.selected.contains(&app.id);
+                                            let icon = self.home.apps.texture(ui.ctx(), app);
+                                            let badge = if added { "✓ 已添加" } else if checked { "✓ 已选" } else { "" };
+                                            let can_select = !added && (checked || chooser.selected.len() < available_pins);
+                                            let response = ui.add_enabled_ui(can_select, |ui| {
+                                                app_tile(ui, &app.name, width, icon, false, true)
+                                            }).inner;
+                                            if !badge.is_empty() {
+                                                ui.painter().text(response.rect.right_top() + vec2(-5., 4.), egui::Align2::RIGHT_TOP,
+                                                    badge, egui::FontId::proportional(10.), BLUE);
                                             }
-                                        }
-                                        if added {
-                                            ui.weak("已添加");
-                                        }
-                                    });
+                                            if response.clicked() && can_select && !chooser.selected.remove(&app.id) {
+                                                chooser.selected.insert(app.id.clone());
+                                            }
+                                        });
+                                    }
                                 });
                             }
                         });

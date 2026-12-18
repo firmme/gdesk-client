@@ -38,7 +38,7 @@ final class Pointer {
 
     void down(float px,float py,float localX,float localY,int w,int h,
               long time,int doubleTapTimeout,float doubleTapSlop) {
-        if(w<=0 || h<=0 || localX<0 || localX>=w || localY<0 || localY>=h) {
+        if(w<=0 || h<=0 || (direct && (localX<0 || localX>=w || localY<0 || localY>=h))) {
             lastTap=-1;
             return;
         }

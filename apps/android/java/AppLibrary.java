@@ -16,6 +16,7 @@ import java.util.function.IntConsumer;
 
 final class AppLibrary {
     static final int MAX=96;
+    private static final int MAX_SCAN=1024, PAGE=72;
     final Main host;
     private final android.util.LruCache<String,Bitmap> icons=new android.util.LruCache<>(64);
     AppLibrary(Main host){this.host=host;}
@@ -34,10 +35,16 @@ final class AppLibrary {
 
     private Bitmap icon(JSONObject item){
         String value=item.optString("icon_png","");
-        if(value.length()<16 || value.length()>4096 || value.length()%2!=0
-                || !value.startsWith("89504e470d0a1a0a"))return null;
         Bitmap cached=icons.get(value);
         if(cached!=null)return cached;
+        Bitmap bitmap=decodePng(value,4096,96,96);
+        if(bitmap!=null)icons.put(value,bitmap);
+        return bitmap;
+    }
+
+    private static Bitmap decodePng(String value,int maxHex,int maxWidth,int maxHeight){
+        if(value.length()<16 || value.length()>maxHex || value.length()%2!=0
+                || !value.startsWith("89504e470d0a1a0a"))return null;
         byte[] bytes=new byte[value.length()/2];
         for(int n=0;n<bytes.length;n++){
             int hi=Character.digit(value.charAt(2*n),16),lo=Character.digit(value.charAt(2*n+1),16);
@@ -47,11 +54,9 @@ final class AppLibrary {
         BitmapFactory.Options opt=new BitmapFactory.Options();
         opt.inJustDecodeBounds=true;
         BitmapFactory.decodeByteArray(bytes,0,bytes.length,opt);
-        if(opt.outWidth<1 || opt.outHeight<1 || opt.outWidth>96 || opt.outHeight>96)return null;
+        if(opt.outWidth<1 || opt.outHeight<1 || opt.outWidth>maxWidth || opt.outHeight>maxHeight)return null;
         opt.inJustDecodeBounds=false;
-        Bitmap bitmap=BitmapFactory.decodeByteArray(bytes,0,bytes.length,opt);
-        if(bitmap!=null)icons.put(value,bitmap);
-        return bitmap;
+        return BitmapFactory.decodeByteArray(bytes,0,bytes.length,opt);
     }
     private ImageView glyph(JSONObject app,Symbol.Kind fallback){
         ImageView view=new ImageView(host);
@@ -64,7 +69,26 @@ final class AppLibrary {
         return view;
     }
 
-    void render(LinearLayout body,String peer,Consumer<String> open,Runnable scan,Runnable refresh){
+    Dialog library(String peer,Consumer<String> open,Runnable scan){
+        Sheet sheet=new Sheet(host,"远程应用","只显示和操作选中的远端窗口",false);
+        renderLibrary(sheet,peer,open,scan);
+        sheet.entry("选择运行中的窗口","不添加到应用列表",()->{
+            sheet.dialog.dismiss();open.accept("");
+        });
+        host.lightButton(sheet.shell,"关闭",sheet.dialog::dismiss);
+        sheet.show(null);
+        return sheet.dialog;
+    }
+
+    private void renderLibrary(Sheet sheet,String peer,Consumer<String> open,Runnable scan){
+        sheet.body.removeAllViews();
+        if(saved(peer).length()==0)
+            host.label(sheet.body,"还没有添加应用。点「添加应用」从远端电脑选择。",14,Main.SUB);
+        render(sheet.body,peer,id->{sheet.dialog.dismiss();open.accept(id);},
+                ()->{sheet.dialog.dismiss();scan.run();},()->renderLibrary(sheet,peer,open,scan));
+    }
+
+    private void render(LinearLayout body,String peer,Consumer<String> open,Runnable scan,Runnable refresh){
         Grid grid=new Grid();
         body.addView(grid,-1,-2);
         JSONArray pinned=saved(peer);
@@ -118,7 +142,7 @@ final class AppLibrary {
 
     Dialog catalog(String peer,JSONArray entries,boolean truncated,Runnable done){
         LinkedHashMap<String,JSONObject> found=new LinkedHashMap<>();
-        for(int i=0;i<Math.min(MAX,entries.length());i++){
+        for(int i=0;i<Math.min(MAX_SCAN,entries.length());i++){
             JSONObject app=entries.optJSONObject(i);
             if(app!=null && app.optString("id").matches("[a-f0-9]{64}") && !clean(app.optString("name")).isEmpty())
                 found.putIfAbsent(app.optString("id"),app);
@@ -130,7 +154,7 @@ final class AppLibrary {
             if(app!=null) existing.add(app.optString("id"));
         }
         Sheet sheet=new Sheet(host,"添加远端应用",truncated
-                ?"仅显示远端列表的前 "+MAX+" 个应用，搜索仅限这些应用"
+                ?"远端只返回了部分应用，搜索范围为当前扫描结果"
                 :"选择常用应用，可一次添加多个",false);
         EditText search=new EditText(host);
         search.setSingleLine(true);
@@ -151,39 +175,116 @@ final class AppLibrary {
             done.run();
         });
         add.setEnabled(false);
-        Consumer<String> display=query->{
-            sheet.body.removeAllViews();
-            boolean matched=false;
-            String q=query.trim().toLowerCase(Locale.ROOT);
-            for(Map.Entry<String,JSONObject> item:found.entrySet()){
-                String id=item.getKey(), name=clean(item.getValue().optString("name"));
-                if(!name.toLowerCase(Locale.ROOT).contains(q))continue;
-                matched=true;
-                boolean already=existing.contains(id);
-                LinearLayout row=sheet.entry(name,already?"已添加":"",null);
-                row.addView(glyph(item.getValue(),Symbol.Kind.WINDOWS),0,new LinearLayout.LayoutParams(host.dp(28),host.dp(28)));
-                CheckBox check=new CheckBox(host);
-                check.setButtonTintList(ColorStateList.valueOf(Main.BLUE));
-                check.setContentDescription("选择 "+name);
-                check.setEnabled(!already);
-                check.setChecked(already||selected.contains(id));
-                check.setOnCheckedChangeListener((view,checked)->{
-                    if(checked)selected.add(id);else selected.remove(id);
-                    add.setEnabled(!selected.isEmpty() && existing.size()<MAX);
-                    add.setText(selected.isEmpty()?"添加所选":"添加所选（"+selected.size()+"）");
+        int[] limit={PAGE};
+        TextView resultCount=host.label(sheet.header,"",12,Main.SUB);
+        Consumer<String> display=new Consumer<String>(){
+            @Override public void accept(String query){
+                sheet.body.removeAllViews();
+                Grid grid=new Grid(96,88,5);
+                sheet.body.addView(grid,-1,-2);
+                int matched=0;
+                String q=query.trim().toLowerCase(Locale.ROOT);
+                for(Map.Entry<String,JSONObject> item:found.entrySet()){
+                    String id=item.getKey(), name=clean(item.getValue().optString("name"));
+                    if(!name.toLowerCase(Locale.ROOT).contains(q))continue;
+                    if(++matched>limit[0])continue;
+                    boolean already=existing.contains(id);
+                    FrameLayout cell=new FrameLayout(host);
+                    LinearLayout card=host.column();
+                    card.setGravity(Gravity.CENTER);
+                    card.setBackground(host.shape(0xffeef4ff,12));
+                    card.setPadding(host.dp(5),host.dp(10),host.dp(5),0);
+                    card.addView(glyph(item.getValue(),Symbol.Kind.WINDOWS),host.dp(28),host.dp(28));
+                    TextView title=host.label(card,name,11,Main.TEXT);
+                    title.setGravity(Gravity.CENTER);
+                    title.setMaxLines(2);
+                    title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    title.setPadding(0,host.dp(3),0,0);
+                    cell.addView(card,new FrameLayout.LayoutParams(-1,-1));
+                    CheckBox check=new CheckBox(host);
+                    check.setButtonTintList(ColorStateList.valueOf(Main.BLUE));
+                    check.setContentDescription((already?"已添加 ":"选择 ")+name);
+                    check.setEnabled(!already);
+                    check.setChecked(already||selected.contains(id));
+                    check.setOnCheckedChangeListener((view,checked)->{
+                        if(checked && existing.size()+selected.size()>=MAX){
+                            check.setChecked(false);
+                            return;
+                        }
+                        if(checked)selected.add(id);else selected.remove(id);
+                        card.setBackground(host.shape(checked?0xffdceaff:0xffeef4ff,12));
+                        add.setEnabled(!selected.isEmpty());
+                        add.setText(selected.isEmpty()?"添加所选":"添加所选（"+selected.size()+"）");
+                    });
+                    if(check.isChecked())card.setBackground(host.shape(0xffdceaff,12));
+                    cell.addView(check,new FrameLayout.LayoutParams(host.dp(36),host.dp(36),Gravity.TOP|Gravity.END));
+                    card.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+                    if(!already)card.setOnClickListener(v->check.toggle());
+                    grid.addView(cell);
+                }
+                resultCount.setText("找到 "+matched+" 个应用");
+                if(matched==0)host.label(sheet.body,found.isEmpty()?"远端未找到可启动的应用":"没有匹配的应用",14,Main.SUB);
+                else if(matched>limit[0])host.lightButton(sheet.body,"显示更多",()->{
+                    limit[0]+=PAGE;
+                    accept(query);
                 });
-                row.addView(check,host.dp(44),host.dp(44));
-                if(!already)row.setOnClickListener(v->check.toggle());
             }
-            if(!matched)host.label(sheet.body,found.isEmpty()?"远端未找到可启动的应用":"没有匹配的应用",14,Main.SUB);
         };
         search.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
-            public void onTextChanged(CharSequence s,int start,int before,int count){display.accept(s.toString());}
+            public void onTextChanged(CharSequence s,int start,int before,int count){limit[0]=PAGE;display.accept(s.toString());}
             public void afterTextChanged(Editable value){}
         });
         display.accept("");
         sheet.show(null);
+        return sheet.dialog;
+    }
+
+    Dialog windowPicker(JSONArray windows,IntConsumer select,Runnable cancel){
+        Sheet sheet=new Sheet(host,"选择远程窗口","只共享选中的窗口，不共享整个桌面",true);
+        Grid grid=new Grid(156,152,2);
+        sheet.body.addView(grid,-1,-2);
+        for(int i=0;i<windows.length();i++){
+            JSONObject window=windows.optJSONObject(i);
+            if(window==null)continue;
+            final int index=i;
+            String title=clean(window.optString("title"));
+            if(title.isEmpty())title="无标题窗口";
+            String size=window.optLong("width")+" × "+window.optLong("height");
+            LinearLayout card=host.column();
+            card.setPadding(host.dp(8),host.dp(8),host.dp(8),host.dp(6));
+            host.style(card,0xff303d50,12);
+            card.setFocusable(true);
+            card.setContentDescription(title+"，"+size);
+            card.setOnClickListener(v->{sheet.dialog.dismiss();select.accept(index);});
+            FrameLayout previewFrame=new FrameLayout(host);
+            previewFrame.setBackground(host.shape(0xff151e2c,8));
+            card.addView(previewFrame,new LinearLayout.LayoutParams(-1,0,1));
+            Bitmap preview=decodePng(window.optString("preview_png"),96*1024,128,80);
+            ImageView illustration=preview==null?glyph(window,Symbol.Kind.WINDOWS):new ImageView(host);
+            if(preview!=null)illustration.setImageBitmap(preview);
+            else if(illustration.getColorFilter()!=null)illustration.setColorFilter(0xffa0b5d0);
+            illustration.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            int extent=preview==null?host.dp(28):-1;
+            previewFrame.addView(illustration,new FrameLayout.LayoutParams(extent,extent,Gravity.CENTER));
+            LinearLayout details=host.row(card);
+            details.setPadding(0,host.dp(4),0,0);
+            details.addView(glyph(window,Symbol.Kind.WINDOWS),host.dp(18),host.dp(18));
+            TextView heading=host.label(details,title,13,Color.WHITE);
+            heading.setSingleLine();
+            heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            heading.setPadding(host.dp(6),0,0,0);
+            heading.setLayoutParams(new LinearLayout.LayoutParams(0,host.dp(24),1));
+            TextView caption=host.label(card,size,11,0xffb8c7dd);
+            caption.setPadding(0,0,0,0);
+            details.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            grid.addView(card);
+        }
+        Button back=host.lightButton(sheet.shell,"取消",()->{sheet.dialog.dismiss();cancel.run();});
+        host.style(back,0xff303d50,12);
+        back.setTextColor(Color.WHITE);
+        sheet.show(cancel);
         return sheet.dialog;
     }
 
@@ -228,20 +329,25 @@ final class AppLibrary {
 
     private final class Grid extends ViewGroup {
         int cols,cell,gap;
-        Grid(){super(host);}
+        final int minCell,height,maxCols;
+        Grid(){this(72,70,6);}
+        Grid(int minCell,int height,int maxCols){
+            super(host);
+            this.minCell=minCell;this.height=height;this.maxCols=maxCols;
+        }
         @Override protected void onMeasure(int width,int height){
             int w=MeasureSpec.getSize(width);
             gap=host.dp(6);
-            cols=Math.max(1,Math.min(6,(w+gap)/(host.dp(72)+gap)));
+            cols=Math.max(1,Math.min(maxCols,(w+gap)/(host.dp(minCell)+gap)));
             cell=Math.max(1,(w-(cols-1)*gap)/cols);
-            int h=host.dp(70);
+            int h=host.dp(height);
             for(int i=0;i<getChildCount();i++)getChildAt(i).measure(
                 MeasureSpec.makeMeasureSpec(cell,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(h,MeasureSpec.EXACTLY));
             int rows=(getChildCount()+cols-1)/cols;
             setMeasuredDimension(w,rows*h+Math.max(0,rows-1)*gap);
         }
         @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
-            int h=host.dp(70);
+            int h=host.dp(height);
             for(int i=0;i<getChildCount();i++){
                 int x=(i%cols)*(cell+gap),y=(i/cols)*(h+gap);
                 getChildAt(i).layout(x,y,x+cell,y+h);

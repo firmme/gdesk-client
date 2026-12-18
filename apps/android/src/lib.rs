@@ -501,15 +501,17 @@ async fn control(
     let single_app = hello.get("single_app").and_then(Value::as_bool) == Some(true);
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
     let (screens, interactive, app_size) = if single_app {
-        use protocol::app_window::{Catalog, Hello, Ready, MAX_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
+        use protocol::app_window::{Catalog, Hello, Ready, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
         let options = hello.as_object_mut().unwrap();
         options.remove("single_app");
         let scan = options.remove("app_catalog").is_some_and(|v| v == true);
         let launch = options.remove("app_launch").and_then(|v| v.as_str().map(str::to_owned));
         if scan {
-            let packet = app_catalog_request(&mut tx, &mut rx, Hello::scan(hello)).await?;
+            let mut request = Hello::scan(hello);
+            request.full_catalog = true;
+            let packet = app_catalog_request(&mut tx, &mut rx, request).await?;
             let mut catalog: Catalog = serde_json::from_value(packet)?;
-            ensure!(catalog.single_app == VERSION && catalog.apps.len() <= MAX_APPS,
+            ensure!(catalog.single_app == VERSION && catalog.apps.len() <= MAX_SCAN_APPS,
                 "远端返回的应用列表无效");
             catalog.apps.retain(|app| valid_catalog_id(&app.id) && !app.name.trim().is_empty()
                 && app.name.len() <= 512);
@@ -737,7 +739,9 @@ async fn negotiate_app(
     use protocol::app_window::{Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION};
     // A legacy host attempts to deserialize size as a u8 and rejects this
     // request before starting a desktop video stream. Never retry as desktop.
-    write(tx, &serde_json::to_string(&Hello::new(settings))?).await?;
+    let mut hello = Hello::new(settings);
+    hello.window_art = true;
+    write(tx, &serde_json::to_string(&hello)?).await?;
     let offer = timeout(Duration::from_secs(70), read(rx))
         .await
         .ok()
@@ -749,10 +753,18 @@ async fn negotiate_app(
         })?;
     ensure!(!offer.windows.is_empty(), "远端没有可共享的已打开窗口");
     ensure!(offer.windows.len() <= MAX_WINDOWS, "远端返回的窗口列表无效");
-    event(
-        &format!("app-windows {}", serde_json::to_string(&offer.windows)?),
-        &[],
-    )?;
+    let mut windows = serde_json::to_value(&offer.windows)?;
+    let rows = windows.as_array_mut().expect("AppWindow list serializes as an array");
+    let mut decorated = std::collections::HashSet::new();
+    for mut image in offer.art.into_iter().take(protocol::app_window::MAX_WINDOW_ART) {
+        if !decorated.insert((image.id, image.pid)) { continue; }
+        let Some(index) = offer.windows.iter().position(|w| w.id == image.id && w.pid == image.pid)
+        else { continue; };
+        image.sanitize();
+        if let Some(icon) = image.icon_png { rows[index]["icon_png"] = Value::String(icon); }
+        if let Some(preview) = image.preview_png { rows[index]["preview_png"] = Value::String(preview); }
+    }
+    event(&format!("app-windows {windows}"), &[])?;
     let choose = async {
         loop {
             let action = actions
