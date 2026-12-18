@@ -176,8 +176,8 @@ async fn native_pasteboards_over_quic() -> Result<()> {
         Ok(())
     };
     let result = tokio::select! {
-        res=sync(viewer.clone(),&c,&p,true)=>res,
-        res=sync(host.clone(),&d,&h,false)=>res,
+        res=sync(viewer.clone(),&c,&p,true,false)=>res,
+        res=sync(host.clone(),&d,&h,false,false)=>res,
         res=check=>res,
     };
     viewer.release();
