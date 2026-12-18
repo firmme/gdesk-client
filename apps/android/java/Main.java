@@ -129,7 +129,7 @@ public final class Main extends Activity {
     private boolean matchRemoteDisplay;
     private String sentVideoMode = "";
     private String delay = "", issue = "";
-    private float zoom = 1, offsetX, offsetY;
+    private float zoom = 1, offsetX, offsetY, centerX=.5f, centerY=.5f;
 
     private int connectionChoice(String key,String field,String[] choices,int fallback) {
         int value=prefs.getInt(CONNECTION_DEFAULTS+field,fallback);
@@ -1811,7 +1811,7 @@ public final class Main extends Activity {
 
     private void resetZoom() {
         zoom=1;
-        offsetX=offsetY=0;
+        centerX=centerY=.5f;
         fit();
     }
 
@@ -1904,12 +1904,11 @@ public final class Main extends Activity {
             menu.setMarginEnd(side);
             panel.setLayoutParams(menu);
         }
-        float scale = Math.min(stage.getWidth()/(float)displayWidth, stage.getHeight()/(float)displayHeight);
+        float scale = Math.min(sw/(float)displayWidth, sh/(float)displayHeight);
         if (scale <= 0) return;
-        int w = Math.round(displayWidth*scale*zoom), h = Math.round(displayHeight*scale*zoom);
-        float dx=Math.max(0,(w-stage.getWidth())/2f), dy=Math.max(0,(h-stage.getHeight())/2f);
-        offsetX=Math.max(-dx,Math.min(dx,offsetX));
-        offsetY=Math.max(-dy,Math.min(dy,offsetY));
+        int w=Math.round(displayWidth*scale*zoom), h=Math.round(displayHeight*scale*zoom);
+        offsetX=GestureMotion.offset(centerX,w,sw);
+        offsetY=GestureMotion.offset(centerY,h,sh);
         for (View layer:new View[]{video,pad}) {
             ViewGroup.LayoutParams old=layer.getLayoutParams();
             if (old.width!=w || old.height!=h)
@@ -1918,6 +1917,15 @@ public final class Main extends Activity {
             float dock=keyboard.isShown()?Math.max(0,(stage.getHeight()-h)/2f):0;
             layer.setTranslationY(offsetY+dock);
         }
+    }
+
+    private void positionViewport(float x,float y,float nextZoom,boolean changeX,boolean changeY) {
+        zoom=nextZoom;
+        float scale=Math.min(stage.getWidth()/(float)displayWidth,stage.getHeight()/(float)displayHeight);
+        if(scale<=0) return;
+        if(changeX) centerX=GestureMotion.center(x,Math.round(displayWidth*scale*zoom),stage.getWidth());
+        if(changeY) centerY=GestureMotion.center(y,Math.round(displayHeight*scale*zoom),stage.getHeight());
+        fit();
     }
 
     private boolean protectedDesktop() {
@@ -1945,8 +1953,16 @@ public final class Main extends Activity {
         showSessionNotice();
     }
 
+    @Override public void onConfigurationChanged(android.content.res.Configuration config) {
+        super.onConfigurationChanged(config);
+        if(pad!=null) pad.release();
+        if(keyboard!=null) keyboard.resetModifiers();
+    }
+
     @Override protected void onPause() {
         resumed=false;
+        if(pad!=null) pad.release();
+        if(keyboard!=null) keyboard.resetModifiers();
         super.onPause();
     }
 
@@ -1962,9 +1978,7 @@ public final class Main extends Activity {
                 && !mediaBusy && ownerDesktop && hasFrame && peer!=null && !protectedDesktop()
                 && surface!=null && surface.isValid();
         if (canKeep) {
-            pad.release();
             keyboard.close();
-            command(session,"\"Release\"");
             waitingCopy=mediaBusy=false;
             backgroundSound=listening;
             listening=false;
@@ -2418,7 +2432,10 @@ public final class Main extends Activity {
                     default: issue="采集异常，正在重试";
                 }
             }
-            if (v.has("Blocked")) blocked=v.getBoolean("Blocked");
+            if (v.has("Blocked")) {
+                blocked=v.getBoolean("Blocked");
+                if(blocked) pad.release();
+            }
             if (v.has("Delay")) delay=" · "+v.optLong("Delay")+" ms";
             if (v.has("Clipboard") && waitingCopy && !viewOnly) {
                 waitingCopy=false;
@@ -2445,8 +2462,33 @@ public final class Main extends Activity {
                 ViewConfiguration.get(Main.this).getScaledTouchSlop(), dp(36));
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         final Runnable hold = () -> pointer.hold();
-        float span, midX, midY;
-        boolean scaling;
+        final GestureMotion fingers=new GestureMotion(
+                ViewConfiguration.get(Main.this).getScaledTouchSlop(),dp(12));
+        final ViewConfiguration touchConfig=ViewConfiguration.get(Main.this);
+        float span,midX,midY;
+        boolean twoFingers;
+        long panTime;
+        final Runnable edgePan=new Runnable() {
+            @Override public void run() {
+                long now=android.os.SystemClock.uptimeMillis();
+                float dt=panTime==0 ? .016f : Math.min(.032f,(now-panTime)/1000f);
+                panTime=0;
+                if(!acceptsInput() || !pointer.isDragging() || zoom<=1) return;
+                float screenX=getLeft()+getTranslationX()+pointer.x*getWidth();
+                float screenY=getTop()+getTranslationY()+pointer.y*getHeight();
+                float dx=dt*GestureMotion.edgeVelocity(screenX,stage.getWidth(),dp(46),dp(475));
+                float dy=dt*GestureMotion.edgeVelocity(screenY,stage.getHeight(),dp(46),dp(475));
+                float oldX=offsetX,oldY=offsetY;
+                float nx=GestureMotion.clampOffset(oldX+dx,getWidth(),stage.getWidth());
+                float ny=GestureMotion.clampOffset(oldY+dy,getHeight(),stage.getHeight());
+                if(nx==oldX && ny==oldY) return;
+                positionViewport(nx,ny,zoom,nx!=oldX,ny!=oldY);
+                pointer.followPan(offsetX-oldX,offsetY-oldY,getWidth(),getHeight());
+                invalidate();
+                panTime=now;
+                postOnAnimation(this);
+            }
+        };
         final Path arrow=new Path();
         Pad() {
             super(Main.this);
@@ -2460,12 +2502,27 @@ public final class Main extends Activity {
             arrow.close();
             paint.setStrokeJoin(Paint.Join.ROUND);
         }
+        private boolean acceptsInput() {
+            return foreground && resumed && ready && !viewOnly && !blocked && !paused;
+        }
+        private void stopPan() {
+            panTime=0;
+            removeCallbacks(edgePan);
+        }
+        private void startPan() {
+            if(zoom>1 && pointer.isDragging() && panTime==0) {
+                panTime=android.os.SystemClock.uptimeMillis();
+                postOnAnimation(edgePan);
+            }
+        }
         void release() {
+            twoFingers=false;
             removeCallbacks(hold);
+            stopPan();
             if (peer != null) pointer.cancel();
         }
         @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
-            if (oldW > 0 && !scaling) release();
+            if(oldW>0 && !twoFingers) release();
         }
         @Override protected void onDraw(Canvas c) {
             if (!ready || viewOnly) return;
@@ -2488,50 +2545,73 @@ public final class Main extends Activity {
             c.restore();
         }
         @Override public boolean onTouchEvent(MotionEvent e) {
-            if (!foreground || !ready || viewOnly) return true;
-            float x=e.getX(), y=e.getY();
+            if(!acceptsInput()) return true;
+            float x=e.getX(),y=e.getY();
+            float tx=getLeft()+getTranslationX(),ty=getTop()+getTranslationY();
+            float px=x+tx,py=y+ty;
             switch(e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    scaling=false;
-                    pointer.down(x,y,getWidth(),getHeight());
-                    postDelayed(hold, ViewConfiguration.getLongPressTimeout());
+                    twoFingers=false;
+                    pointer.down(px,py,x,y,getWidth(),getHeight(),e.getEventTime(),
+                            ViewConfiguration.getDoubleTapTimeout(),touchConfig.getScaledDoubleTapSlop());
+                    postDelayed(hold,ViewConfiguration.getLongPressTimeout());
                     break;
                 case MotionEvent.ACTION_POINTER_DOWN:
                     removeCallbacks(hold);
-                    if (e.getPointerCount()==2) {
-                        span=Math.max(1,(float)Math.hypot(x-e.getX(1),y-e.getY(1)));
-                        midX=(x+e.getX(1))/2+getLeft()+getTranslationX();
-                        midY=(y+e.getY(1))/2+getTop()+getTranslationY();
-                        scaling=zoom>1;
-                        pointer.second((y+e.getY(1))/2);
-                    }
-                    else release();
+                    stopPan();
+                    if(e.getPointerCount()==2) {
+                        float bx=e.getX(1)+tx,by=e.getY(1)+ty;
+                        span=GestureMotion.span(px,py,bx,by);
+                        midX=(px+bx)/2;
+                        midY=(py+by)/2;
+                        fingers.begin(px,py,bx,by);
+                        twoFingers=true;
+                        pointer.second(midY);
+                    } else release();
                     break;
                 case MotionEvent.ACTION_MOVE:
-                    if (e.getPointerCount()==2) {
-                        float distance=Math.max(1,(float)Math.hypot(x-e.getX(1),y-e.getY(1)));
-                        float cx=(x+e.getX(1))/2+getLeft()+getTranslationX();
-                        float cy=(y+e.getY(1))/2+getTop()+getTranslationY();
-                        if (Math.abs(distance-span)>dp(12)) scaling=true;
-                        if (scaling) {
-                            float next=Math.max(1,Math.min(4,zoom*distance/span));
-                            offsetX+=cx-midX+(midX-stage.getWidth()/2f-offsetX)*(1-next/zoom);
-                            offsetY+=cy-midY+(midY-stage.getHeight()/2f-offsetY)*(1-next/zoom);
-                            zoom=next;
-                            span=distance;
-                            fit();
-                        } else pointer.wheel((y+e.getY(1))/2);
+                    if(twoFingers && e.getPointerCount()==2) {
+                        float bx=e.getX(1)+tx,by=e.getY(1)+ty;
+                        float cx=(px+bx)/2,cy=(py+by)/2;
+                        switch(fingers.update(px,py,bx,by)) {
+                            case TRANSLATE:
+                                if(zoom>1) {
+                                    positionViewport(offsetX+cx-midX,offsetY+cy-midY,zoom,cx!=midX,cy!=midY);
+                                } else pointer.wheel(cy);
+                                break;
+                            case PINCH:
+                                float nextSpan=GestureMotion.span(px,py,bx,by);
+                                float next=Math.max(1,Math.min(4,zoom*nextSpan/span));
+                                float nx=offsetX+cx-midX+(midX-stage.getWidth()/2f-offsetX)*(1-next/zoom);
+                                float ny=offsetY+cy-midY+(midY-stage.getHeight()/2f-offsetY)*(1-next/zoom);
+                                positionViewport(nx,ny,next,true,true);
+                                span=nextSpan;
+                                break;
+                            default:
+                                // Keep the original anchor until a gesture wins.
+                                invalidate();
+                                return true;
+                        }
                         midX=cx;
                         midY=cy;
+                    } else if(e.getPointerCount()==1) {
+                        pointer.move(px,py,x,y,getWidth(),getHeight());
+                        startPan();
                     }
-                    else pointer.move(x,y,getWidth(),getHeight());
+                    break;
+                case MotionEvent.ACTION_POINTER_UP:
+                    twoFingers=false;
                     break;
                 case MotionEvent.ACTION_UP:
                     removeCallbacks(hold);
-                    pointer.move(x,y,getWidth(),getHeight());
-                    pointer.up();
+                    stopPan();
+                    pointer.move(px,py,x,y,getWidth(),getHeight());
+                    pointer.up(e.getEventTime());
+                    twoFingers=false;
                     break;
-                case MotionEvent.ACTION_CANCEL: release(); break;
+                case MotionEvent.ACTION_CANCEL:
+                    release();
+                    break;
             }
             invalidate();
             return true;

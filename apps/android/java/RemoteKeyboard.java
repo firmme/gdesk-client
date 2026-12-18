@@ -4,7 +4,9 @@ import android.graphics.*;
 import android.view.*;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
-import java.util.LinkedHashMap;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.LinkedHashSet;
 
 // Modifier selections stay local until the next key, so hiding the panel cannot
 // leave a modifier held on the remote machine.
@@ -14,7 +16,9 @@ final class RemoteKeyboard extends LinearLayout {
     private final LinearLayout tabs, body;
     private final ScrollView scroll;
     private final EditText field;
-    private final LinkedHashMap<Integer,TextView> modifiers=new LinkedHashMap<>();
+    private final LinkedHashSet<Integer> modifiers=new LinkedHashSet<>();
+    private final HashMap<Integer,ArrayList<TextView>> modifierKeys=new HashMap<>();
+    private final TextView quickCtrl;
     private boolean mac, wide;
     private int page=1;
 
@@ -37,6 +41,19 @@ final class RemoteKeyboard extends LinearLayout {
                 t.setContentDescription("关闭键盘");
                 t.setLayoutParams(new LayoutParams(dp(44),dp(44)));
             }
+        }
+        LinearLayout quick=host.row(this);
+        quick.setPadding(dp(4),0,dp(4),0);
+        key(quick,"Esc",1.25f,33,KEY,()->press(27)).setContentDescription("Esc 退出键");
+        key(quick,"Tab",1.25f,33,KEY,()->press(9)).setContentDescription("Tab 制表键");
+        quickCtrl=key(quick,"Ctrl",1.25f,33,0xff3c4b63,()->toggleModifier(17));
+        quickCtrl.setContentDescription("Ctrl，仅作用于下一键");
+        String[] arrows={"←","↑","↓","→"};
+        String[] directions={"向左","向上","向下","向右"};
+        int[] codes={37,38,40,39};
+        for(int i=0;i<codes.length;i++) {
+            int code=codes[i];
+            key(quick,arrows[i],1,33,KEY,()->press(code)).setContentDescription(directions[i]+"方向键");
         }
         scroll=new ScrollView(host);
         addView(scroll,new LayoutParams(-1,-2));
@@ -81,7 +98,7 @@ final class RemoteKeyboard extends LinearLayout {
         if(getVisibility()!=VISIBLE) return;
         if(page==0) hideIme();
         field.setText("");
-        modifiers.clear();
+        resetModifiers();
         setVisibility(GONE);
         host.keyboardClosed();
     }
@@ -89,7 +106,9 @@ final class RemoteKeyboard extends LinearLayout {
     private void select(int index) {
         if(page==0 && index!=0) hideIme();
         page=index;
-        modifiers.clear();
+        resetModifiers();
+        modifierKeys.clear();
+        modifierKeys.computeIfAbsent(17,k->new ArrayList<>()).add(quickCtrl);
         body.removeAllViews();
         scroll.scrollTo(0,0);
         for(int i=0;i<3;i++) {
@@ -112,6 +131,7 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     private void paste() {
+        resetModifiers();
         if(host.sendText(field.getText().toString(),true)) field.setText("");
     }
 
@@ -159,7 +179,7 @@ final class RemoteKeyboard extends LinearLayout {
             android.text.SpannableString label=new android.text.SpannableString(title+"\n"+captions[i]);
             label.setSpan(new android.text.style.ForegroundColorSpan(DIM),title.length()+1,label.length(),0);
             label.setSpan(new android.text.style.RelativeSizeSpan(.83f),title.length()+1,label.length(),0);
-            TextView t=key(line,title,1,wide?56:66,KEY,()->host.chord(codes));
+            TextView t=key(line,title,1,wide?56:66,KEY,()->press(codes));
             t.setText(label);
             t.setLineSpacing(dp(2),1);
         }
@@ -188,26 +208,40 @@ final class RemoteKeyboard extends LinearLayout {
             t.setAutoSizeTextTypeUniformWithConfiguration(9,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             t.setSingleLine();
             t.setHorizontallyScrolling(false);
-            if(mod) t.setOnClickListener(v->{
-                boolean active=modifiers.remove(code)==null;
-                if(active) modifiers.put(code,t);
-                host.style(t,active?ACCENT:0xff3c4b63,7);
-                t.setSelected(active);
-            });
+            if(mod) {
+                modifierKeys.computeIfAbsent(code,k->new ArrayList<>()).add(t);
+                t.setOnClickListener(v->toggleModifier(code));
+            }
         }
     }
 
-    private void press(int code) {
-        int[] combo=new int[modifiers.size()+1];
-        int i=0;
-        for(int k:modifiers.keySet()) {
-            combo[i++]=k;
-            TextView t=modifiers.get(k);
-            t.setSelected(false);
-            host.style(t,0xff3c4b63,7);
+    private void setModifierStyle(int code,boolean active) {
+        ArrayList<TextView> keys=modifierKeys.get(code);
+        if(keys==null) return;
+        for(TextView key:keys) {
+            key.setSelected(active);
+            host.style(key,active?ACCENT:0xff3c4b63,7);
         }
-        combo[i]=code;
+    }
+
+    private void toggleModifier(int code) {
+        boolean active=!modifiers.remove(code);
+        if(active) modifiers.add(code);
+        setModifierStyle(code,active);
+    }
+
+    void resetModifiers() {
+        for(int code:modifiers) setModifierStyle(code,false);
         modifiers.clear();
+    }
+
+    private void press(int... codes) {
+        LinkedHashSet<Integer> chord=new LinkedHashSet<>(modifiers);
+        for(int code:codes) chord.add(code);
+        int[] combo=new int[chord.size()];
+        int i=0;
+        for(int code:chord) combo[i++]=code;
+        resetModifiers();
         host.chord(combo);
     }
 }

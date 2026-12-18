@@ -50,6 +50,42 @@ public final class PointerTest {
         p.wheel(45);
         p.up();
         assert events.size() == 1 && events.get(0).contains("\"Wheel\":[-120,");
+        p.direct=false;
+        events.clear();
+        p.down(30,30,30,30,100,100,100,300,24);
+        p.up(130);
+        p.down(31,30,31,30,100,100,211,300,24);
+        p.up(230);
+        assert events.size()==4;
+        assert events.stream().noneMatch(s->s.contains("[1,") || s.contains("Move"));
+        events.clear();
+
+        p.down(30,30,30,30,100,100,600,300,24);
+        p.up(630);
+        p.down(32,30,32,30,100,100,710,300,24);
+        p.hold();
+        p.move(55,43,55,43,100,100);
+        assert p.isDragging() && events.get(2).contains("[0,true,");
+        p.followPan(10,0,100,100);
+        assert events.get(4).contains("Move");
+        p.second(42);
+        p.up(800);
+        assert events.size()==6 && events.get(5).contains("[0,false,");
+        assert !p.isDragging();
+        events.clear();
+
+        p.down(30,30,30,30,100,100,1200,300,24);
+        p.up(1220);
+        p.down(31,31,31,31,100,100,1280,300,24);
+        p.move(65,64,65,64,100,100);
+        p.cancel();
+        p.up(1350);
+        assert events.get(4).equals("\"Release\"") && events.size()==5;
+        events.clear();
+        p.down(31,31,31,31,100,100,1380,300,24);
+        p.move(60,60,60,60,100,100);
+        p.up(1420);
+        assert events.size()==1 && events.get(0).contains("Move");
         System.out.println("Pointer tests passed");
     }
 }

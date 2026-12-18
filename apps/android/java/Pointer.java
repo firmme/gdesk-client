@@ -10,7 +10,9 @@ final class Pointer {
     float x = .5f, y = .5f;
     boolean direct;
     private float startX, startY, lastX, lastY, scroll;
-    private boolean active, moved, dragging, multi, held;
+    private boolean active, moved, dragging, multi, held, secondTap;
+    private long lastTap=-1;
+    private float tapX,tapY;
     private long seq;
 
     Pointer(Consumer<String> send, float slop, float step) {
@@ -30,38 +32,65 @@ final class Pointer {
 
     private static float clamp(float v) { return Math.min(1, Math.max(0, v)); }
 
-    void down(float px, float py, int w, int h) {
-        if (w <= 0 || h <= 0 || px < 0 || px >= w || py < 0 || py >= h) return;
-        active = true;
-        moved = dragging = multi = held = false;
-        lastX = startX = px;
-        lastY = startY = py;
-        if (direct) {
-            x = px / w;
-            y = py / h;
+    void down(float px,float py,int w,int h) {
+        down(px,py,px,py,w,h,-1,0,0);
+    }
+
+    void down(float px,float py,float localX,float localY,int w,int h,
+              long time,int doubleTapTimeout,float doubleTapSlop) {
+        if(w<=0 || h<=0 || localX<0 || localX>=w || localY<0 || localY>=h) {
+            lastTap=-1;
+            return;
+        }
+        active=true;
+        moved=dragging=multi=held=false;
+        lastX=startX=px;
+        lastY=startY=py;
+        secondTap=!direct && lastTap>=0 && time>=lastTap && time-lastTap<=doubleTapTimeout
+                && Math.hypot(px-tapX,py-tapY)<=doubleTapSlop;
+        lastTap=-1;
+        if(direct) {
+            x=localX/w;
+            y=localY/h;
         }
     }
 
     void hold() {
-        if (active && !moved && !multi) held = true;
+        if (active && !moved && !multi && !secondTap) held = true;
     }
 
-    void move(float px, float py, int w, int h) {
+    void move(float px,float py,int w,int h) {
+        move(px,py,px,py,w,h);
+    }
+
+    void move(float px,float py,float localX,float localY,int w,int h) {
         if (!active || multi || w <= 0 || h <= 0) return;
         if (!moved && Math.hypot(px - startX, py - startY) < slop) return;
-        if (!moved && (held || direct)) {
+        if (!moved && (held || direct || secondTap)) {
             button(0, true);
             dragging = true;
         }
         moved = true;
-        x = clamp(direct ? px / w : x + (px - lastX) / w);
-        y = clamp(direct ? py / h : y + (py - lastY) / h);
+        x = clamp(direct ? localX / w : x + (px - lastX) / w);
+        y = clamp(direct ? localY / h : y + (py - lastY) / h);
         lastX = px;
         lastY = py;
         send.accept("{\"Move\":" + position() + "}");
     }
 
+    boolean isDragging() { return active && dragging; }
+
+    void followPan(float dx,float dy,int w,int h) {
+        if(!isDragging() || w<=0 || h<=0) return;
+        float nx=clamp(x-dx/w), ny=clamp(y-dy/h);
+        if(nx==x && ny==y) return;
+        x=nx; y=ny;
+        send.accept("{\"Move\":"+position()+"}");
+    }
+
     void second(float middle) {
+        lastTap=-1;
+        secondTap=false;
         if (!active) return;
         if (dragging) button(0, false);
         dragging = false;
@@ -81,18 +110,26 @@ final class Pointer {
         }
     }
 
-    void up() {
+    void up() { up(-1); }
+
+    void up(long time) {
         if (!active) return;
         if (dragging) button(0, false);
         else if (!multi && !moved) {
             button(held ? 1 : 0, true);
             button(held ? 1 : 0, false);
+            if(!direct && !held && !secondTap) {
+                lastTap=time;
+                tapX=startX;
+                tapY=startY;
+            }
         }
-        active = false;
+        active=dragging=secondTap=false;
     }
 
     void cancel() {
-        active = false;
+        active=dragging=secondTap=false;
+        lastTap=-1;
         send.accept("\"Release\"");
     }
 }
