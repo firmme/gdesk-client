@@ -1,7 +1,9 @@
 //! Inventory only approved local shell roots. Never run a shortcut or controller text.
-use super::{Window, default_desktop, list};
+use super::{Window, default_desktop, list_visible};
 use anyhow::{Result, anyhow, ensure};
-use protocol::app_window::{CatalogApp, MAX_APPS, MAX_ICON_BYTES, valid_catalog_id};
+use protocol::app_window::{CatalogApp, MAX_ICON_BYTES, valid_catalog_id};
+#[cfg(test)]
+use protocol::app_window::MAX_APPS;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -506,12 +508,8 @@ pub fn scan_catalog(limit: usize) -> Result<Vec<CatalogApp>> {
     Ok(entries()
         .into_iter()
         .take(limit + 1)
-        .enumerate()
-        .map(|(idx, entry)| {
-            let icon_png = if idx >= MAX_APPS {
-                None
-            } else {
-                match &entry.shell_item {
+        .map(|entry| {
+            let icon_png = match &entry.shell_item {
                     Some(item) => icon(item),
                     None => {
                         let Launch::Executable(path) = &entry.target else {
@@ -529,7 +527,6 @@ pub fn scan_catalog(limit: usize) -> Result<Vec<CatalogApp>> {
                         .as_ref()
                         .and_then(icon)
                     }
-                }
             };
             CatalogApp {
                 id: entry.id(),
@@ -542,7 +539,7 @@ pub fn scan_catalog(limit: usize) -> Result<Vec<CatalogApp>> {
 
 fn matching_windows(target: &Launch) -> Result<Vec<Window>> {
     let mut matched = BTreeMap::new();
-    Ok(list()?
+    Ok(list_visible()?
         .into_iter()
         .filter(|w| *matched.entry(w.pid).or_insert_with(|| target.owns(w.pid)))
         .collect())

@@ -50,6 +50,14 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_command(
     };
     let cmd: String = cmd.into();
     let mut active = ACTIVE.lock().unwrap();
+    if cmd.starts_with("repeat-key ") {
+        if let Some((generation, tx)) = &*active
+            && *generation == id && tx.capacity() > tx.max_capacity() - 4
+        {
+            let _ = tx.try_send(cmd);
+        }
+        return;
+    }
     if let Some((generation, tx)) = &*active
         && *generation == id
         && (cmd == "stop" || tx.try_send(cmd).is_err())
@@ -188,7 +196,15 @@ async fn coordinate(
                     let Some(replace)=pending.take() else {continue};
                     Msg::Connect{peer:requested.clone().unwrap(),replace}
                 } else {
-                    if session.is_some(){input.try_send(cmd)?;}
+                    if session.is_some() {
+                        if cmd.starts_with("repeat-key ") {
+                            if input.capacity() > input.max_capacity() - 4 {
+                                let _ = input.try_send(cmd);
+                            }
+                        } else {
+                            input.try_send(cmd)?;
+                        }
+                    }
                     continue
                 }
             },
@@ -500,7 +516,7 @@ async fn control(
     let mut hello = mode;
     let single_app = hello.get("single_app").and_then(Value::as_bool) == Some(true);
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
-    let (screens, interactive, app_size) = if single_app {
+    let (screens, interactive, app_size, text_input, focus_recovery) = if single_app {
         use protocol::app_window::{Catalog, Hello, Ready, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
         let options = hello.as_object_mut().unwrap();
         options.remove("single_app");
@@ -525,14 +541,16 @@ async fn control(
         }
         if let Some(id) = launch {
             ensure!(valid_catalog_id(&id), "应用快捷入口已失效，请重新扫描添加");
-            let packet = app_catalog_request(&mut tx, &mut rx, Hello::open(hello,id)).await?;
+            let mut request = Hello::open(hello, id);
+            request.focus_recovery = true;
+            let packet = app_catalog_request(&mut tx, &mut rx, request).await?;
             let ready: Ready = serde_json::from_value(packet)?;
             ensure!(ready.single_app == VERSION, "远端未确认单应用模式");
             event(&format!("app-ready {}", serde_json::to_string(&ready)?), &[])?;
-            (Value::Null, ready.interactive, None)
+            (Value::Null, ready.interactive, None, ready.text_input, ready.focus_recovery)
         } else {
-            let (app_size, interactive) = negotiate_app(&mut tx, &mut rx, &mut actions, hello, event).await?;
-            (Value::Null, interactive, Some(app_size))
+            let (app_size, interactive, text_input, focus_recovery) = negotiate_app(&mut tx, &mut rx, &mut actions, hello, event).await?;
+            (Value::Null, interactive, Some(app_size), text_input, focus_recovery)
         }
     } else {
         hello["privacy_screen"] = json!(owner_desktop);
@@ -543,7 +561,7 @@ async fn control(
         write(&mut tx, &hello.to_string()).await?;
         let screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
         event(&format!("screens {screens}"), &[])?;
-        (screens, true, None)
+        (screens, true, None, false, false)
     };
     let (acks, mut decoded) = mpsc::channel::<String>(16);
     let media_enabled = screens["clip_files"] == true;
@@ -562,12 +580,36 @@ async fn control(
         std::future::pending::<()>().await
     };
     let selected = Cell::new(None);
+    let app_epoch = Cell::new(0u64);
     let controls = async {
         while let Some(s) = actions.recv().await {
+            if let Some(raw) = s.strip_prefix("repeat-key ") {
+                if (!single_app || interactive) && let Some((code, epoch)) = repeat_code(raw, wall_ms())
+                    && epoch == app_epoch.get()
+                {
+                    let mut pair = Vec::with_capacity(140);
+                    for down in [true, false] {
+                        let key = json!({"Key": [code, down]});
+                        let frame = if epoch == 0 { key } else {
+                            json!({"AppScoped": {"epoch": epoch, "action": key}})
+                        }.to_string();
+                        pair.extend_from_slice(&(frame.len() as u32).to_be_bytes());
+                        pair.extend_from_slice(frame.as_bytes());
+                    }
+                    tx.write_all(&pair).await?;
+                }
+                continue;
+            }
+            if let Some(stamp) = s.strip_prefix("app-recover ") {
+                if single_app && interactive && focus_recovery && fresh_event(stamp, wall_ms(), 750) {
+                    write(&mut tx, r#""AppRecoverFocus""#).await?;
+                }
+                continue;
+            }
             if single_app {
                 if s.starts_with("ack ") {
                     acks.try_send(s)?;
-                } else if interactive && app_input(&s) {
+                } else if interactive && app_input(&s, text_input, app_epoch.get()) {
                     write(&mut tx, &s).await?;
                 }
                 continue;
@@ -645,6 +687,12 @@ async fn control(
         for generation in 1u64.. {
             let (mut ack, mut stream) = c.accept_bi().await?;
             let header = read(&mut stream).await?;
+            let epoch = if single_app && focus_recovery {
+                header["app_epoch"].as_u64().unwrap_or(0)
+            } else {
+                0
+            };
+            app_epoch.set(epoch);
             let source_size = video_source_size(&header, &screens, selected.get()).or(app_size);
             let mut d = nut::Demux::default();
             let mut first = true;
@@ -659,10 +707,11 @@ async fn control(
                     };
                     if first {
                         let [sw, sh] = source_size.unwrap_or([d.width as u32, d.height as u32]);
-                        event(
-                            &format!("video {generation} {} {} {sw} {sh}", d.width, d.height),
-                            &d.config,
-                        )?;
+                        let mut ready = format!("video {generation} {} {} {sw} {sh}", d.width, d.height);
+                        if epoch != 0 {
+                            ready.push_str(&format!(" {epoch}"));
+                        }
+                        event(&ready, &d.config)?;
                         first = false;
                     }
                     event("frame", &data)?;
@@ -690,10 +739,41 @@ async fn control(
     }
 }
 
-fn app_input(message: &str) -> bool {
+fn wall_ms() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_millis()
+}
+
+fn fresh_event(stamp: &str, now: u128, max_age: u128) -> bool {
+    stamp.parse::<u128>().ok().and_then(|stamp| now.checked_sub(stamp))
+        .is_some_and(|age| age <= max_age)
+}
+
+fn repeat_code(raw: &str, now: u128) -> Option<(u16, u64)> {
+    let (stamp, key_epoch) = raw.split_once(' ')?;
+    let (key, epoch) = key_epoch.split_once(' ')?;
+    let code: u16 = key.parse().ok()?;
+    let epoch: u64 = epoch.parse().ok()?;
+    (fresh_event(stamp, now, 180)
+        && matches!(code, 8 | 9 | 32..=40 | 46 | 48..=57 | 65..=90 | 186..=192 | 219..=222))
+        .then_some((code, epoch))
+}
+
+fn app_input(message: &str, text_input: bool, epoch: u64) -> bool {
     let Ok(value) = serde_json::from_str::<Value>(message) else {
         return false;
     };
+    if epoch == 0 {
+        return app_input_action(&value, text_input);
+    }
+    value.as_object().is_some_and(|obj| obj.len() == 1)
+        && value.get("AppScoped").and_then(Value::as_object).is_some_and(|scoped| {
+            scoped.len() == 2 && scoped.get("epoch").and_then(Value::as_u64) == Some(epoch)
+                && scoped.get("action").is_some_and(|a| app_input_action(a, text_input))
+        })
+}
+
+fn app_input_action(value: &Value, text_input: bool) -> bool {
     if value == "Release" {
         return true;
     }
@@ -701,6 +781,7 @@ fn app_input(message: &str) -> bool {
         object.len() == 1
             && object.iter().all(|(kind, payload)| match kind.as_str() {
                 "Key" => payload.is_array(),
+                "AppText" => text_input && payload.as_str().is_some_and(protocol::app_window::valid_app_text),
                 "Move" => payload.is_object() && payload.get("relative").is_none_or(|v| v == false),
                 "Button" | "Wheel" | "Scroll" => payload
                     .as_array()
@@ -735,12 +816,13 @@ async fn negotiate_app(
     actions: &mut mpsc::Receiver<String>,
     settings: Value,
     event: &Event<'_>,
-) -> Result<([u32; 2], bool)> {
+) -> Result<([u32; 2], bool, bool, bool)> {
     use protocol::app_window::{Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION};
     // A legacy host attempts to deserialize size as a u8 and rejects this
     // request before starting a desktop video stream. Never retry as desktop.
     let mut hello = Hello::new(settings);
     hello.window_art = true;
+    hello.focus_recovery = true;
     write(tx, &serde_json::to_string(&hello)?).await?;
     let offer = timeout(Duration::from_secs(70), read(rx))
         .await
@@ -794,7 +876,7 @@ async fn negotiate_app(
         &format!("app-ready {}", serde_json::to_string(&ready)?),
         &[],
     )?;
-    Ok(([window.width, window.height], ready.interactive))
+    Ok(([window.width, window.height], ready.interactive, ready.text_input, ready.focus_recovery))
 }
 
 #[cfg(test)]

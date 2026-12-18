@@ -71,10 +71,10 @@ final class AppLibrary {
 
     Dialog library(String peer,Consumer<String> open,Runnable scan){
         Sheet sheet=new Sheet(host,"远程应用","只显示和操作选中的远端窗口",false);
-        renderLibrary(sheet,peer,open,scan);
-        sheet.entry("选择运行中的窗口","不添加到应用列表",()->{
+        host.lightButton(sheet.header,"选择运行中的窗口",()->{
             sheet.dialog.dismiss();open.accept("");
         });
+        renderLibrary(sheet,peer,open,scan);
         host.lightButton(sheet.shell,"关闭",sheet.dialog::dismiss);
         sheet.show(null);
         return sheet.dialog;
@@ -180,7 +180,7 @@ final class AppLibrary {
         Consumer<String> display=new Consumer<String>(){
             @Override public void accept(String query){
                 sheet.body.removeAllViews();
-                Grid grid=new Grid(96,88,5);
+                Grid grid=new Grid(92,100,5);
                 sheet.body.addView(grid,-1,-2);
                 int matched=0;
                 String q=query.trim().toLowerCase(Locale.ROOT);
@@ -193,8 +193,8 @@ final class AppLibrary {
                     LinearLayout card=host.column();
                     card.setGravity(Gravity.CENTER);
                     card.setBackground(host.shape(0xffeef4ff,12));
-                    card.setPadding(host.dp(5),host.dp(10),host.dp(5),0);
-                    card.addView(glyph(item.getValue(),Symbol.Kind.WINDOWS),host.dp(28),host.dp(28));
+                    card.setPadding(host.dp(5),host.dp(12),host.dp(5),host.dp(5));
+                    card.addView(glyph(item.getValue(),Symbol.Kind.WINDOWS),host.dp(30),host.dp(30));
                     TextView title=host.label(card,name,11,Main.TEXT);
                     title.setGravity(Gravity.CENTER);
                     title.setMaxLines(2);
@@ -232,7 +232,7 @@ final class AppLibrary {
         };
         search.addTextChangedListener(new TextWatcher(){
             public void beforeTextChanged(CharSequence s,int start,int count,int after){}
-            public void onTextChanged(CharSequence s,int start,int before,int count){limit[0]=PAGE;display.accept(s.toString());}
+            public void onTextChanged(CharSequence s,int start,int before,int count){limit[0]=PAGE;display.accept(s.toString());sheet.scroll.scrollTo(0,0);}
             public void afterTextChanged(Editable value){}
         });
         display.accept("");
@@ -240,7 +240,7 @@ final class AppLibrary {
         return sheet.dialog;
     }
 
-    Dialog windowPicker(JSONArray windows,IntConsumer select,Runnable cancel){
+    Dialog windowPicker(JSONArray windows,long lastWindow,long lastPid,IntConsumer select,Runnable cancel){
         Sheet sheet=new Sheet(host,"选择远程窗口","只共享选中的窗口，不共享整个桌面",true);
         Grid grid=new Grid(156,152,2);
         sheet.body.addView(grid,-1,-2);
@@ -251,9 +251,12 @@ final class AppLibrary {
             String title=clean(window.optString("title"));
             if(title.isEmpty())title="无标题窗口";
             String size=window.optLong("width")+" × "+window.optLong("height");
+            boolean previous=lastWindow!=0 && lastPid!=0
+                    && window.optLong("id")==lastWindow && window.optLong("pid")==lastPid;
+            if(previous)size="上次所选 · "+size;
             LinearLayout card=host.column();
             card.setPadding(host.dp(8),host.dp(8),host.dp(8),host.dp(6));
-            host.style(card,0xff303d50,12);
+            host.style(card,previous?0xff354e69:0xff303d50,12);
             card.setFocusable(true);
             card.setContentDescription(title+"，"+size);
             card.setOnClickListener(v->{sheet.dialog.dismiss();select.accept(index);});
@@ -329,25 +332,25 @@ final class AppLibrary {
 
     private final class Grid extends ViewGroup {
         int cols,cell,gap;
-        final int minCell,height,maxCols;
+        final int minCell,cellHeight,maxCols;
         Grid(){this(72,70,6);}
         Grid(int minCell,int height,int maxCols){
             super(host);
-            this.minCell=minCell;this.height=height;this.maxCols=maxCols;
+            this.minCell=minCell;this.cellHeight=height;this.maxCols=maxCols;
         }
         @Override protected void onMeasure(int width,int height){
             int w=MeasureSpec.getSize(width);
             gap=host.dp(6);
             cols=Math.max(1,Math.min(maxCols,(w+gap)/(host.dp(minCell)+gap)));
             cell=Math.max(1,(w-(cols-1)*gap)/cols);
-            int h=host.dp(height);
+            int h=host.dp(cellHeight);
             for(int i=0;i<getChildCount();i++)getChildAt(i).measure(
                 MeasureSpec.makeMeasureSpec(cell,MeasureSpec.EXACTLY),MeasureSpec.makeMeasureSpec(h,MeasureSpec.EXACTLY));
             int rows=(getChildCount()+cols-1)/cols;
             setMeasuredDimension(w,rows*h+Math.max(0,rows-1)*gap);
         }
         @Override protected void onLayout(boolean changed,int l,int t,int r,int b){
-            int h=host.dp(height);
+            int h=host.dp(cellHeight);
             for(int i=0;i<getChildCount();i++){
                 int x=(i%cols)*(cell+gap),y=(i/cols)*(h+gap);
                 getChildAt(i).layout(x,y,x+cell,y+h);
@@ -359,6 +362,7 @@ final class AppLibrary {
         final Main host;
         final Dialog dialog;
         final LinearLayout shell,header,body;
+        final ScrollView scroll;
         final boolean dark;
         final int ink,sub;
         Sheet(Main host,String title,String hint,boolean dark){
@@ -376,7 +380,7 @@ final class AppLibrary {
             TextView heading=host.label(header,title,20,ink);
             heading.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
             if(!hint.isEmpty())host.label(header,hint,13,sub);
-            ScrollView scroll=new ScrollView(host){
+            scroll=new ScrollView(host){
                 @Override protected void onMeasure(int w,int h){
                     int height=host.getResources().getConfiguration().screenHeightDp;
                     int cap=Math.min(480,(int)(height*.54));
@@ -385,6 +389,11 @@ final class AppLibrary {
                         MeasureSpec.AT_MOST));
                 }
             };
+            scroll.setVerticalScrollBarEnabled(true);
+            scroll.setScrollbarFadingEnabled(false);
+            scroll.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
+            if(android.os.Build.VERSION.SDK_INT>=29)
+                scroll.setVerticalScrollbarThumbDrawable(host.shape(dark?0xff8498b5:0xff7d9ec4,3));
             body=host.column();
             body.setPadding(0,host.dp(8),0,0);
             scroll.addView(body,-1,-2);

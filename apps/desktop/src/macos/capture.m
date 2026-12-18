@@ -495,6 +495,27 @@ bool uh_app_input_point(uint32_t id, int32_t pid, uint64_t started, uint32_t wid
     }
 }
 
+void uh_app_input_text(int32_t pid, uint64_t started, const uint16_t *text, size_t len, int64_t tag) {
+    if (!started || uh_app_process_start(pid) != started || len == 0 || len > 256) return;
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!source) return;
+    CGEventRef down = CGEventCreateKeyboardEvent(source, 0, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, 0, false);
+    if (down && up) {
+        CGEventKeyboardSetUnicodeString(down, len, text);
+        CGEventKeyboardSetUnicodeString(up, 0, NULL);
+        CGEventSetFlags(down, 0);
+        CGEventSetFlags(up, 0);
+        CGEventSetIntegerValueField(down, kCGEventSourceUserData, tag);
+        CGEventSetIntegerValueField(up, kCGEventSourceUserData, tag);
+        CGEventPostToPid(pid, down);
+        CGEventPostToPid(pid, up);
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    CFRelease(source);
+}
+
 void uh_app_input_scroll(int32_t pid, uint64_t started, double x, double y,
                          int32_t dx, int32_t dy, int64_t tag) {
     if (!started || uh_app_process_start(pid) != started) return;
@@ -760,13 +781,19 @@ CFTypeRef uh_app_catalog(bool withIcons) {
             return order == NSOrderedSame ? [a[@"bundle"] compare:b[@"bundle"]] : order;
         }];
         NSMutableArray *result = [NSMutableArray new];
+        NSUInteger iconBudget = 2 * 1024 * 1024;
         for (NSDictionary *app in ordered) {
             if (result.count >= 1025) break;
             NSMutableDictionary *item = [app mutableCopy];
             [item removeObjectForKey:@"root"];
-            if (withIcons && result.count < 96) {
-                NSString *icon = uh_catalog_icon(app[@"path"]);
-                if (icon) item[@"icon_png"] = icon;
+            if (withIcons && iconBudget > 0) {
+                @autoreleasepool {
+                    NSString *icon = uh_catalog_icon(app[@"path"]);
+                    if (icon && icon.length <= iconBudget) {
+                        item[@"icon_png"] = icon;
+                        iconBudget -= icon.length;
+                    }
+                }
             }
             [result addObject:item];
         }

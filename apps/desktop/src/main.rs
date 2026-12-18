@@ -75,7 +75,7 @@ enum AppIntent {
 #[derive(Clone)]
 enum AppCatalogState {
     Loading,
-    Ready { apps: Vec<protocol::app_window::CatalogApp>, truncated: bool },
+    Ready { apps: std::sync::Arc<[protocol::app_window::CatalogApp]>, truncated: bool },
     Error(String),
 }
 

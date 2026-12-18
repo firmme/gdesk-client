@@ -12,6 +12,7 @@ pub(super) struct Shelf {
     pins: HashMap<String, Vec<CatalogApp>>,
     textures: HashMap<(String, String), Option<egui::TextureHandle>>,
     chooser: Option<Chooser>,
+    texture_frame: Option<u64>,
 }
 
 struct Chooser {
@@ -81,8 +82,12 @@ impl Shelf {
         if icon.len() > MAX_ICON_BYTES * 2 {
             return None;
         }
-        if self.textures.len() >= MAX_APPS * 3 {
-            self.textures.clear();
+        let frame = ctx.cumulative_frame_nr();
+        if self.texture_frame != Some(frame) {
+            self.texture_frame = Some(frame);
+            if self.textures.len() >= protocol::app_window::MAX_SCAN_APPS * 2 {
+                self.textures.clear();
+            }
         }
         self.textures
             .entry((app.id.clone(), icon.clone()))
@@ -155,19 +160,17 @@ fn app_tile(
     plus: bool,
     enabled: bool,
 ) -> egui::Response {
-    let response = ui.add_enabled(
-        enabled || !plus,
-        egui::Button::new(RichText::new(text).color(Color32::TRANSPARENT).small())
-            .truncate()
-            .min_size(vec2(width, TILE_HEIGHT))
-            .fill(if plus {
-                Color32::from_rgb(244, 248, 254)
-            } else {
-                Color32::from_rgb(243, 245, 248)
-            })
-            .stroke(Stroke::new(1_f32, Color32::from_rgb(218, 224, 234))),
-    );
-    let r = response.rect;
+    let sense = if enabled || !plus { egui::Sense::click() } else { egui::Sense::hover() };
+    let (r, response) = ui.allocate_exact_size(vec2(width, TILE_HEIGHT), sense);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text));
+    let fill = if enabled && (response.hovered() || response.has_focus()) {
+        Color32::from_rgb(229, 239, 253)
+    } else if plus {
+        Color32::from_rgb(244, 248, 254)
+    } else {
+        Color32::from_rgb(243, 245, 248)
+    };
+    ui.painter().rect(r, 8., fill, Stroke::new(1_f32, Color32::from_rgb(218, 224, 234)), egui::StrokeKind::Inside);
     if ui.is_rect_visible(r) {
         app_icon(ui, r.center_top() + vec2(0., 19.), asset, plus);
         let mut job = egui::text::LayoutJob::simple(
@@ -179,7 +182,7 @@ fn app_tile(
         job.wrap.max_rows = 1;
         job.wrap.break_anywhere = true;
         let galley = ui.painter().layout_job(job);
-        ui.painter().galley(
+        ui.painter().with_clip_rect(r.shrink2(vec2(4., 0.))).galley(
             egui::pos2(r.center().x - galley.size().x / 2., r.bottom() - 19.),
             galley,
             Color32::GRAY,
@@ -374,11 +377,13 @@ impl App {
                     let results: Vec<_> = apps.iter().filter(|a| a.name.to_lowercase().contains(&query)).collect();
                     let visible = results.len();
                     ui.weak(format!("{} 项", visible));
-                    let (cols, width) = columns((ui.available_width() - 12.).max(1.));
+                    let (cols, width) = columns((ui.available_width() - 16.).max(1.));
+                    ui.scope(|ui| {
+                    ui.spacing_mut().item_spacing.y = TILE_GAP;
                     egui::ScrollArea::vertical()
                         .max_height(315.)
                         .auto_shrink([false, false])
-                        .show_rows(ui, TILE_HEIGHT + 4., visible.div_ceil(cols), |ui, rows| {
+                        .show_rows(ui, TILE_HEIGHT, visible.div_ceil(cols), |ui, rows| {
                             for row in rows {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = TILE_GAP;
@@ -404,6 +409,7 @@ impl App {
                                 });
                             }
                         });
+                    });
                     if visible == 0 {
                         ui.weak(if apps.is_empty() {
                             "这台设备未返回可用应用。"
@@ -423,8 +429,9 @@ impl App {
                         .clicked()
                     {
                         selected = Some(
-                            apps.into_iter()
+                            apps.iter()
                                 .filter(|a| chooser.selected.contains(&a.id))
+                                .cloned()
                                 .collect::<Vec<_>>(),
                         );
                     }
@@ -473,7 +480,7 @@ fn native_layout_keeps_plus_last_at_windows_scaling() {
                         .num_columns(cols)
                         .spacing(vec2(TILE_GAP, TILE_GAP))
                         .show(ui, |ui| {
-                            for (i, name) in ["记事本", "计算器", "画图", "Edge", "添加应用"]
+                            for (i, name) in ["很长的应用名测试LongApplicationName123456789", "计算器", "画图", "Edge", "添加应用"]
                                 .iter()
                                 .enumerate()
                             {
@@ -488,6 +495,8 @@ fn native_layout_keeps_plus_last_at_windows_scaling() {
         );
         assert_eq!(positions.len(), 5);
         assert!(positions[4].center().y > positions[0].center().y);
+        assert!(positions.iter().all(|r| (r.width() - positions[0].width()).abs() < 0.05
+            && (r.height() - TILE_HEIGHT).abs() < 0.05));
         assert!(
             positions
                 .iter()

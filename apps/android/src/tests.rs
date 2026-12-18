@@ -761,16 +761,16 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
     };
     let client = async {
         let (mut tx, mut rx) = viewer.open_bi().await?;
-        let (source_size, interactive) =
+        let (source_size, interactive, text_input, focus_recovery) =
             negotiate_app(&mut tx, &mut rx, &mut actions, json!({"size":2}), &event).await?;
-        ensure!(!interactive && ready.get());
+        ensure!(!interactive && !text_input && !focus_recovery && ready.get());
         ensure!(source_size == [600, 900]);
         Ok::<_, anyhow::Error>(())
     };
     let server = async {
         let (mut tx, mut rx) = host.accept_bi().await?;
         let hello: Hello<Value> = serde_json::from_value(read(&mut rx).await?)?;
-        ensure!(hello.supported() && hello.settings["size"] == 2);
+        ensure!(hello.supported() && hello.focus_recovery && hello.settings["size"] == 2);
         write(
             &mut tx,
             &json!({
@@ -790,6 +790,8 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
                 single_app: VERSION,
                 title: "Report".into(),
                 interactive: false,
+                text_input: false,
+                focus_recovery: false,
             })?,
         )
         .await?;
@@ -833,26 +835,60 @@ async fn single_app_rejects_old_desktop_without_rendering_or_fallback() -> Resul
 }
 
 #[test]
+fn held_keys_reject_stale_events_modifiers_and_shortcuts() {
+    assert_eq!(repeat_code("1000 8 3", 1000), Some((8, 3)));
+    assert_eq!(repeat_code("1000 32 0", 1180), Some((32, 0)));
+    assert_eq!(repeat_code("1000 39 4", 1090), Some((39, 4)));
+    assert_eq!(repeat_code("1000 65 4", 1090), Some((65, 4)));
+    for command in ["1000 13 0", "1000 16 2", "1000 17 2", "1000 18 2", "1000 20 2", "1000 27 2",
+        "1000 91 2", "1000 17 67 2", "1000 -1 2", "1000 hello 2", "1190 65 2", "999 65 2", "1000 65"]
+    {
+        assert_eq!(repeat_code(command, 1180), None, "{command}");
+    }
+}
+
+#[test]
+fn single_app_rejects_untagged_or_old_frame_input() {
+    let wrap = |epoch, action: serde_json::Value| json!({"AppScoped": {"epoch": epoch, "action": action}}).to_string();
+    assert!(app_input(&wrap(2, json!({"Key":[13,true]})), true, 2));
+    assert!(app_input(&wrap(2, json!("Release")), true, 2));
+    assert!(!app_input(&wrap(1, json!("Release")), true, 2));
+    assert!(!app_input(&wrap(2, json!({"AppText":"测试"})), false, 2));
+    assert!(!app_input(&wrap(2, json!({"Clipboard":"forbidden"})), true, 2));
+    assert!(!app_input(&wrap(2, json!("AppRecoverFocus")), true, 2));
+    assert!(!app_input(&wrap(0, json!("Release")), true, 0));
+    assert!(!app_input(r#""Release""#, true, 2));
+    assert!(fresh_event("1000", 1750, 750));
+    assert!(!fresh_event("1000", 1751, 750));
+}
+
+#[test]
 fn single_app_only_forwards_absolute_input() {
     for action in [
         r#""Release""#,
         r#"{"Key":[13,true]}"#,
+        r#"{"AppText":"你好 👋"}"#,
         r#"{"Move":{"seq":123,"x":200,"y":400}}"#,
         r#"{"Button":[0,true,{"seq":124,"x":200,"y":400,"relative":false}]}"#,
     ] {
-        assert!(app_input(action), "{action}");
+        assert!(app_input(action, true, 0), "{action}");
     }
     for action in [
         r#"{"Sound":true}"#,
         r#"{"Screen":0}"#,
         r#"{"Clipboard":"not shared"}"#,
+        r#"{"AppText":["hello"]}"#,
+        r#"{"AppText":"line\nbreak"}"#,
+        r#"{"AppText":""}"#,
         r#"{"LockOnDisconnect":true}"#,
         r#"{"PrivacyScreen":true}"#,
         r#"{"Move":{"seq":123,"x":200,"y":400,"relative":true}}"#,
         r#"{"Button":[0,true,{"seq":124,"x":200,"y":400,"relative":true}]}"#,
     ] {
-        assert!(!app_input(action), "{action}");
+        assert!(!app_input(action, true, 0), "{action}");
     }
+    assert!(!app_input(r#"{"AppText":"hello"}"#, false, 0));
+    assert!(!app_input(&json!({"AppText":"你".repeat(257)}).to_string(), true, 0));
 }
 
 #[tokio::test]

@@ -17,6 +17,18 @@ final class RemoteKeyboard extends LinearLayout {
     private final EditText field;
     private final LinkedHashSet<Integer> modifiers=new LinkedHashSet<>();
     private final HashMap<Integer,TextView> modifierKeys=new HashMap<>();
+    private final android.os.Handler repeatTimer=new android.os.Handler(android.os.Looper.getMainLooper());
+    private TextView heldKey;
+    private int heldPointer=-1, heldCode;
+    private boolean repeated;
+    private final Runnable repeat=new Runnable(){
+        @Override public void run(){
+            if(heldKey==null || !isShown() || page!=2 || !modifiers.isEmpty()
+                    || !host.repeatKey(heldCode)) return;
+            repeated=true;
+            repeatTimer.postDelayed(this,85);
+        }
+    };
     private boolean mac, wide;
     private int page=1;
 
@@ -83,9 +95,11 @@ final class RemoteKeyboard extends LinearLayout {
         mac=isMac;
         wide=((View)getParent()).getWidth()>=dp(560);
         boolean oneApp=host.inSingleApp();
-        tabs.getChildAt(0).setVisibility(oneApp?GONE:VISIBLE);
+        boolean canText=!oneApp || host.appTextInput();
+        tabs.getChildAt(0).setVisibility(canText?VISIBLE:GONE);
+        field.setHint(oneApp?"输入文字后发送":"粘贴会覆盖电脑剪贴板");
         setVisibility(VISIBLE);
-        select(oneApp?2:index);
+        select(canText?index:2);
     }
 
     private void hideIme() {
@@ -119,7 +133,7 @@ final class RemoteKeyboard extends LinearLayout {
             LinearLayout line=host.row(body);
             if(field.getParent()!=null) ((ViewGroup)field.getParent()).removeView(field);
             line.addView(field,new LayoutParams(0,dp(44),3));
-            key(line,"粘贴",1,44,ACCENT,this::paste);
+            key(line,host.inSingleApp()?"发送":"粘贴",1,44,ACCENT,this::paste);
             field.requestFocus();
             field.post(()->{
                 if(field.isShown()) host.getSystemService(InputMethodManager.class).showSoftInput(field,0);
@@ -210,8 +224,62 @@ final class RemoteKeyboard extends LinearLayout {
             if(mod) {
                 modifierKeys.put(code,t);
                 t.setOnClickListener(v->toggleModifier(code));
+            } else if(code!=20 && code!=27 && code!=13) {
+                t.setOnTouchListener((v,event)->holdKey(t,code,event));
             }
         }
+    }
+
+    private boolean holdKey(TextView key,int code,MotionEvent e) {
+        switch(e.getActionMasked()){
+            case MotionEvent.ACTION_DOWN:
+                stopRepeat();
+                heldKey=key;
+                heldCode=code;
+                heldPointer=e.getPointerId(0);
+                repeated=false;
+                key.setPressed(true);
+                if(modifiers.isEmpty())repeatTimer.postDelayed(repeat,ViewConfiguration.getKeyRepeatTimeout());
+                break;
+            case MotionEvent.ACTION_MOVE:
+                int index=e.findPointerIndex(heldPointer);
+                int slop=ViewConfiguration.get(getContext()).getScaledTouchSlop();
+                if(heldKey==key && (index<0 || e.getX(index)<-slop || e.getX(index)>=key.getWidth()+slop
+                        || e.getY(index)<-slop || e.getY(index)>=key.getHeight()+slop))stopRepeat();
+                break;
+            case MotionEvent.ACTION_UP:
+                if(heldKey==key && e.getPointerId(e.getActionIndex())==heldPointer){
+                    boolean tap=!repeated && e.getX()>=0 && e.getX()<key.getWidth()
+                            && e.getY()>=0 && e.getY()<key.getHeight();
+                    stopRepeat();
+                    if(tap)key.performClick();
+                }
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+            case MotionEvent.ACTION_CANCEL:
+                if(heldKey==key)stopRepeat();
+                break;
+            default:
+                break;
+        }
+        return true;
+    }
+
+    void stopRepeat(){
+        repeatTimer.removeCallbacks(repeat);
+        if(heldKey!=null)heldKey.setPressed(false);
+        heldKey=null;
+        heldPointer=-1;
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused){
+        super.onWindowFocusChanged(focused);
+        if(!focused)stopRepeat();
+    }
+
+    @Override protected void onDetachedFromWindow(){
+        stopRepeat();
+        super.onDetachedFromWindow();
     }
 
     private void setModifierStyle(int code,boolean active) {
@@ -222,12 +290,14 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     private void toggleModifier(int code) {
+        stopRepeat();
         boolean active=!modifiers.remove(code);
         if(active) modifiers.add(code);
         setModifierStyle(code,active);
     }
 
     void resetModifiers() {
+        stopRepeat();
         for(int code:modifiers) setModifierStyle(code,false);
         modifiers.clear();
     }

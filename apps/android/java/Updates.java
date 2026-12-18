@@ -26,6 +26,7 @@ final class Updates {
     private final TextView status;
     private final String version;
     private boolean busy, ready;
+    private enum CheckSource { STARTUP, PAGE, MANUAL }
 
     private static final class Release {
         final String tag, digest;
@@ -48,36 +49,39 @@ final class Updates {
         automatic.setChecked(prefs.getBoolean("autoUpdate",true));
         automatic.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean("autoUpdate",on).apply());
         parent.addView(automatic);
-        app.lightButton(parent,"检查更新",()->check(true));
+        app.lightButton(parent,"检查更新",()->check(CheckSource.MANUAL));
         status=app.label(parent,"",14,Main.SUB);
-        if(automatic.isChecked()) check(false);
+        if(automatic.isChecked()) check(CheckSource.STARTUP);
     }
 
     private boolean alive() { return !app.isFinishing() && !app.isDestroyed(); }
 
-    private void check(boolean manual) {
-        if(busy) { if(manual) app.toast("正在检查或下载更新"); return; }
+    void onPageOpened() { check(CheckSource.PAGE); }
+
+    private void check(CheckSource source) {
+        if(busy) { if(source==CheckSource.MANUAL) app.toast("正在检查或下载更新"); return; }
         busy=true;
+        status.setOnClickListener(null);
         status.setText("正在检查更新…");
         new Thread(()->{
             try {
                 Release release=latest();
-                app.runOnUiThread(()->finish(release,release==null?"已是最新版本":"发现新版本 "+release.tag,manual));
+                app.runOnUiThread(()->finish(release,release==null?"已是最新版本":"发现新版本 "+release.tag,source));
             } catch(Exception e) {
-                app.runOnUiThread(()->finish(null,"检查失败，请检查网络或稍后重试",manual));
+                app.runOnUiThread(()->finish(null,"检查失败，请检查网络或稍后重试",source));
             }
         },"GDesk-update").start();
     }
 
-    private void finish(Release release,String text,boolean manual) {
+    private void finish(Release release,String text,CheckSource source) {
         busy=false;
         if(!alive()) return;
         status.setOnClickListener(null);
         status.setText(text);
-        if(release==null) { if(manual) app.toast(text); return; }
+        if(release==null) { if(source==CheckSource.MANUAL) app.toast(text); return; }
         status.setText(text+" · 点击更新");
         status.setOnClickListener(v->download(release));
-        if(app.isForeground() || manual) new AlertDialog.Builder(app).setTitle(text)
+        if(source==CheckSource.MANUAL || (source==CheckSource.STARTUP && app.isForeground())) new AlertDialog.Builder(app).setTitle(text)
             .setMessage("应用会在内部下载并验证 APK，随后打开系统安装确认。")
             .setPositiveButton("下载并安装",(d,i)->download(release)).setNegativeButton("稍后",null).show();
     }
@@ -100,7 +104,7 @@ final class Updates {
                     if(app.isForeground()) install();
                 });
             } catch(Exception e) {
-                app.runOnUiThread(()->finish(release,"下载或验证失败，请重试",false));
+                app.runOnUiThread(()->finish(release,"下载或验证失败，请重试",CheckSource.PAGE));
             }
         },"GDesk-download").start();
     }

@@ -43,6 +43,9 @@ pub enum Action {
     Rename(String, String),
     Delete(String),
     Text(String),
+    AppText(String),
+    AppRecoverFocus,
+    AppScoped { epoch: u64, action: Box<Action> },
     Key(u16, bool),
     Move(Position),
     PointerMode {
@@ -81,6 +84,9 @@ pub struct Panel {
     pub app_windows: Option<protocol::app_window::Offer>,
     pub app_window_title: Option<String>,
     pub app_window_interactive: bool,
+    pub app_focus_recovery: bool,
+    pub app_presented_epoch: Option<u64>,
+    pub app_motion: Option<tokio::sync::watch::Sender<(u64, Position)>>,
     pub profile: preferences::Profile,
     pub monitor_target: Option<[u32; 3]>,
     pub clipboard: u8,
@@ -281,7 +287,7 @@ pub async fn run(
         let result = crate::video::scan_app_catalog(c, mode).await;
         match result {
             Ok(catalog) => {
-                state.lock().unwrap().app_catalogs.insert(r.peer.clone(), AppCatalogState::Ready { apps: catalog.apps, truncated: catalog.truncated });
+                state.lock().unwrap().app_catalogs.insert(r.peer.clone(), AppCatalogState::Ready { apps: catalog.apps.into(), truncated: catalog.truncated });
                 return Ok(());
             }
             Err(e) => return Err(e),

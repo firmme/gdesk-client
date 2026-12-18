@@ -345,7 +345,7 @@ fn native_app_catalog(with_icons: bool) -> Result<Vec<NativeCatalogApp>> {
     let mut len = 0;
     let bytes = unsafe { uh_app_window_json(json.0, &mut len) };
     anyhow::ensure!(
-        !bytes.is_null() && len <= 1024 * 1024,
+        !bytes.is_null() && len <= 4 * 1024 * 1024,
         "Invalid macOS application catalog"
     );
     Ok(serde_json::from_slice(unsafe {

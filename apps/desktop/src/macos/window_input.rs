@@ -24,6 +24,7 @@ unsafe extern "C" {
         pressed: *const std::ffi::c_void,
         released: *const std::ffi::c_void,
     ) -> bool;
+    fn uh_app_input_text(pid: i32, started: u64, text: *const u16, len: usize, tag: i64);
     fn uh_app_input_scroll(pid: i32, started: u64, x: f64, y: f64, dx: i32, dy: i32, tag: i64);
 }
 
@@ -216,6 +217,7 @@ impl WindowInput {
                 return;
             }
             Action::Key(k, _) if app_key(*k).is_some() => None,
+            Action::AppText(text) if protocol::app_window::valid_app_text(text) => None,
             _ => match hit_action(&action, self.last_seq) {
                 Some(p) => Some(p),
                 None => return,
@@ -233,11 +235,20 @@ impl WindowInput {
             }
             _ => 0,
         };
-        let Some((at, click)) = self.resolve(pos, matches!(action, Action::Key(..)), click_mode)
+        let Some((at, click)) = self.resolve(pos, matches!(action, Action::Key(..) | Action::AppText(_)), click_mode)
         else {
             self.release();
             return;
         };
+        if let Action::AppText(text) = action {
+            self.release();
+            let text: Vec<_> = text.encode_utf16().collect();
+            if self.resolve(None, true, 0).is_some() {
+                unsafe { uh_app_input_text(self.pid, self.started, text.as_ptr(), text.len(),
+                    crate::privacy_screen::REMOTE_INPUT_TAG as i64) };
+            }
+            return;
+        }
         if let Some(pos) = pos {
             self.pointer = at;
             self.last_seq = self.last_seq.max(pos.seq);

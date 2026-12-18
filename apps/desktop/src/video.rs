@@ -887,6 +887,8 @@ pub struct Settings {
     /// Logical source dimensions, used only in a host video-stream header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_size: Option<[u32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_epoch: Option<u64>,
     #[serde(default)]
     pub target_cursor: bool,
     #[serde(default)]
@@ -903,6 +905,7 @@ impl Default for Settings {
             hevc: false,
             fit: None,
             source_size: None,
+            app_epoch: None,
             monitor: None,
             target_cursor: false,
             cursor_updates: true,
@@ -919,6 +922,7 @@ impl Settings {
             hevc: false,
             fit: None,
             source_size: None,
+            app_epoch: None,
             monitor: None,
             target_cursor: false,
             cursor_updates: true,
@@ -1292,9 +1296,19 @@ async fn encode(
     mode: Settings,
     rate: u32,
     encoders: &[String],
-    mut rx: watch::Receiver<Captured>,
-
+    rx: watch::Receiver<Captured>,
     delay: &watch::Sender<u64>,
+) -> Result<()> {
+    encode_observed(c, mode, rate, encoders, rx, delay, None).await
+}
+async fn encode_observed(
+    c: &Connection,
+    mode: Settings,
+    rate: u32,
+    encoders: &[String],
+    mut rx: watch::Receiver<Captured>,
+    delay: &watch::Sender<u64>,
+    decoded_epoch: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     let (w, h, fps, _) = profile(mode);
     for enc in encoders {
@@ -1419,6 +1433,9 @@ async fn encode(
                             result?;
                             let elapsed=pending.pop_front().unwrap().elapsed();
                             if primed {window.observe(elapsed,interval);}
+                            if !primed && let (Some(out), Some(epoch)) = (decoded_epoch, mode.app_epoch) {
+                                out.store(epoch, std::sync::atomic::Ordering::Release);
+                            }
                             primed=true;
                             // The reverse path of the decode ACK is approximated by half the RTT.
                             delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);
@@ -2542,6 +2559,7 @@ mod tests {
                         hevc,
                         fit: None,
                         source_size: None,
+                        app_epoch: None,
                         monitor: None,
                         target_cursor: hevc,
                         cursor_updates: true,

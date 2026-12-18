@@ -41,8 +41,10 @@ use windows_sys::Win32::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
         WindowsAndMessaging::{
             EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetCursorPos,
-            GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongW, GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+            GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowLongW,
+            GetWindowTextW,
+            GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            SW_RESTORE, SetForegroundWindow, ShowWindowAsync, WINDOWPLACEMENT,
             WS_EX_TOOLWINDOW, WindowFromPoint,
         },
     },
@@ -103,14 +105,14 @@ fn process_start(pid: u32) -> Option<u64> {
     }
 }
 
-fn snapshot(hwnd: HWND, title: bool) -> Option<Window> {
+fn snapshot_window(hwnd: HWND, title: bool, owned: bool, minimized: bool) -> Option<Window> {
     unsafe {
         if hwnd.is_null()
             || hwnd == GetShellWindow()
             || IsWindowVisible(hwnd) == 0
-            || IsIconic(hwnd) != 0
-            || !GetWindow(hwnd, GW_OWNER).is_null()
-            || (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0
+            || (!minimized && IsIconic(hwnd) != 0)
+            || (!owned && (!GetWindow(hwnd, GW_OWNER).is_null()
+                || (GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW) != 0))
         {
             return None;
         }
@@ -131,8 +133,17 @@ fn snapshot(hwnd: HWND, title: bool) -> Option<Window> {
             return None;
         }
         let process_start = process_start(pid)?;
+        let iconic = IsIconic(hwnd) != 0;
         let mut rect: RECT = std::mem::zeroed();
-        if DwmGetWindowAttribute(
+        if minimized && iconic {
+            let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
+            placement.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut placement) == 0 {
+                return None;
+            }
+            // Picker dimensions only; recompute physical geometry after restore.
+            rect = placement.rcNormalPosition;
+        } else if DwmGetWindowAttribute(
             hwnd,
             DWMWA_EXTENDED_FRAME_BOUNDS as u32,
             (&mut rect as *mut RECT).cast(),
@@ -176,21 +187,34 @@ fn snapshot(hwnd: HWND, title: bool) -> Option<Window> {
 }
 
 pub fn list() -> Result<Vec<Window>> {
+    list_windows(true)
+}
+
+fn list_visible() -> Result<Vec<Window>> {
+    list_windows(false)
+}
+
+fn list_windows(minimized: bool) -> Result<Vec<Window>> {
     ensure!(
         default_desktop(),
         "single-window capture requires the normal user desktop"
     );
     let _dpi = PhysicalDpi::enter()?;
-    unsafe extern "system" fn visit(hwnd: HWND, state: LPARAM) -> BOOL {
-        let windows = unsafe { &mut *(state as *mut Vec<Window>) };
-        if let Some(w) = snapshot(hwnd, true) {
-            windows.push(w);
-        }
-        i32::from(windows.len() < 128)
+    struct List {
+        windows: Vec<Window>,
+        minimized: bool,
     }
-    let mut windows = Vec::new();
+    unsafe extern "system" fn visit(hwnd: HWND, state: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(state as *mut List) };
+        if let Some(w) = snapshot_window(hwnd, true, false, list.minimized) {
+            list.windows.push(w);
+        }
+        i32::from(list.windows.len() < 128)
+    }
+    let mut list = List { windows: Vec::new(), minimized };
     let enumerated =
-        unsafe { EnumWindows(Some(visit), (&mut windows as *mut Vec<Window>) as LPARAM) };
+        unsafe { EnumWindows(Some(visit), (&mut list as *mut List) as LPARAM) };
+    let windows = list.windows;
     ensure!(
         enumerated != 0 || windows.len() == 128,
         "unable to enumerate the user desktop"
@@ -204,7 +228,7 @@ pub fn resolve(id: u64, pid: u32) -> Result<Window> {
         "single-window capture requires the normal user desktop"
     );
     let _dpi = PhysicalDpi::enter()?;
-    snapshot(id as usize as HWND, true)
+    snapshot_window(id as usize as HWND, true, false, true)
         .filter(|w| w.pid == pid)
         .ok_or_else(|| anyhow!("selected window is no longer available"))
 }
@@ -217,6 +241,10 @@ impl Window {
             && self.process_start == current.process_start
     }
 
+    pub fn same_target(&self, current: &Self) -> bool {
+        self.same_identity(current) && self.same_geometry(current)
+    }
+
     fn same_geometry(&self, current: &Self) -> bool {
         self.width == current.width
             && self.height == current.height
@@ -224,29 +252,135 @@ impl Window {
             && self.y == current.y
     }
 
-    fn current(&self) -> Option<Self> {
-        snapshot(self.id as usize as HWND, false).filter(|w| self.same_identity(w))
+}
+
+fn root_is_live(root: &Window) -> bool {
+    snapshot_window(root.id as usize as HWND, false, false, true)
+        .is_some_and(|current| root.same_identity(&current))
+}
+
+fn owned_by(
+    root: u64,
+    first: u64,
+    mut owner_in_process: impl FnMut(u64) -> Option<u64>,
+) -> bool {
+    let mut current = first;
+    for _ in 0..16 {
+        if current == root {
+            return true;
+        }
+        let Some(owner) = owner_in_process(current) else { return false };
+        if owner == 0 || owner == current {
+            return false;
+        }
+        current = owner;
     }
+    false
+}
+
+/// A separate top-level window belongs to the scope only through an unbroken,
+/// same-process owner chain. Equal executable names or PIDs alone are not enough.
+fn scoped_window(root: &Window, hwnd: HWND) -> Option<Window> {
+    if hwnd as usize as u64 == root.id {
+        let candidate = snapshot_window(hwnd, false, false, false)?;
+        return root.same_identity(&candidate).then(|| Window {
+            title: root.title.clone(),
+            ..candidate
+        });
+    }
+    if !root_is_live(root) {
+        return None;
+    }
+    let candidate = snapshot_window(hwnd, false, true, false)?;
+    if candidate.pid != root.pid || candidate.process_start != root.process_start {
+        return None;
+    }
+    let in_scope = owned_by(root.id, candidate.id, |id| unsafe {
+        let window = id as usize as HWND;
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(window, &mut pid);
+        (thread != 0 && pid == root.pid).then(|| GetWindow(window, GW_OWNER) as usize as u64)
+    });
+    if !in_scope {
+        return None;
+    }
+    Some(Window {
+        title: root.title.clone(),
+        ..candidate
+    })
+}
+
+pub fn scoped_foreground(root: &Window) -> Option<Window> {
+    if !default_desktop() {
+        return None;
+    }
+    let _dpi = PhysicalDpi::enter().ok()?;
+    let hwnd = unsafe { GetForegroundWindow() };
+    let candidate = scoped_window(root, hwnd)?;
+    (default_desktop() && unsafe { GetForegroundWindow() } == hwnd).then_some(candidate)
+}
+
+/// Restore only the already-authorized window. Windows can refuse a foreground
+/// change. Never synthesize input, attach input queues, or repeatedly steal focus.
+pub fn restore_and_activate(root: &Window) -> Option<Window> {
+    if let Some(current) = scoped_foreground(root) {
+        return Some(current);
+    }
+    if !default_desktop() {
+        return None;
+    }
+    let _dpi = PhysicalDpi::enter().ok()?;
+    let hwnd = root.id as usize as HWND;
+    if !root_is_live(root) {
+        return None;
+    }
+    if unsafe { IsIconic(hwnd) } != 0 {
+        if unsafe { ShowWindowAsync(hwnd, SW_RESTORE) } == 0 {
+            return None;
+        }
+        for _ in 0..24 {
+            if !default_desktop() || !root_is_live(root) {
+                return None;
+            }
+            if unsafe { IsIconic(hwnd) } == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    if let Some(current) = scoped_foreground(root) {
+        return Some(current);
+    }
+    if !default_desktop() {
+        return None;
+    }
+    // A disabled owner can still have a visible same-process modal. Try that
+    // modal first, but never follow LastActivePopup to an unrelated process.
+    let popup = unsafe { GetLastActivePopup(hwnd) };
+    let target = scoped_window(root, popup).or_else(|| scoped_window(root, hwnd))?;
+    if !default_desktop() {
+        return None;
+    }
+    unsafe { SetForegroundWindow(target.id as usize as HWND) };
+    scoped_foreground(root)
+}
+
+pub fn refresh_root(root: &Window) -> Option<Window> {
+    if !default_desktop() {
+        return None;
+    }
+    let _dpi = PhysicalDpi::enter().ok()?;
+    scoped_window(root, root.id as usize as HWND)
 }
 
 /// Best-effort focus for an explicitly selected window; respect Windows foreground policy.
 pub fn try_activate(target: &Window) -> bool {
-    if !default_desktop() {
-        return false;
-    }
-    let Ok(_dpi) = PhysicalDpi::enter() else {
-        return false;
-    };
-    if !target.current().is_some_and(|w| target.same_geometry(&w)) {
-        return false;
-    }
-    let hwnd = target.id as usize as HWND;
-    unsafe { GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd) != 0 }
+    restore_and_activate(target).is_some_and(|w| w.same_target(target))
 }
 
 /// No input into covered content or a different foreground window. Check this
 /// at injection time, on the input thread. It is not an input-isolation boundary.
-pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
+pub fn allows_scoped_input(root: &Window, target: &Window, at: Option<(i32, i32)>) -> bool {
     if !default_desktop() {
         return false;
     }
@@ -256,9 +390,7 @@ pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
     let hwnd = target.id as usize as HWND;
     unsafe {
         if GetForegroundWindow() != hwnd
-            || !target
-                .current()
-                .is_some_and(|current| target.same_geometry(&current))
+            || !scoped_window(root, hwnd).is_some_and(|current| target.same_target(&current))
         {
             return false;
         }
@@ -270,6 +402,48 @@ pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
             && i64::from(y) < i64::from(target.y) + i64::from(target.height);
         inside && GetAncestor(WindowFromPoint(p), GA_ROOT) == hwnd
     }
+}
+
+pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
+    allows_scoped_input(target, target, at)
+}
+
+pub fn post_text(target: &Window, text: &str) -> bool {
+    post_scoped_text(target, target, text)
+}
+
+pub fn post_scoped_text(scope: &Window, target: &Window, text: &str) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GUITHREADINFO, GetGUIThreadInfo, IsWindowUnicode, PostMessageW, WM_CHAR,
+    };
+    if !protocol::app_window::valid_app_text(text) || !allows_scoped_input(scope, target, None) {
+        return false;
+    }
+    let root = target.id as usize as HWND;
+    let focus = || unsafe {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..std::mem::zeroed()
+        };
+        if GetGUIThreadInfo(target.thread, &mut info) == 0 || info.hwndActive != root
+            || info.hwndFocus.is_null() || GetAncestor(info.hwndFocus, GA_ROOT) != root
+            || IsWindowUnicode(info.hwndFocus) == 0
+        {
+            return None;
+        }
+        let mut pid = 0;
+        let thread = GetWindowThreadProcessId(info.hwndFocus, &mut pid);
+        (thread == target.thread && pid == target.pid).then_some(info.hwndFocus)
+    };
+    let Some(hwnd) = focus() else { return false; };
+    for unit in text.encode_utf16() {
+        if !allows_scoped_input(scope, target, None) || focus() != Some(hwnd)
+            || unsafe { PostMessageW(hwnd, WM_CHAR, usize::from(unit), 1) } == 0
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Use for a wheel/button operation when the protocol omits its physical point.
@@ -295,6 +469,17 @@ pub fn capture(
     fps: u32,
     tx: watch::Sender<(Instant, Arc<Vec<u8>>)>,
 ) -> Result<()> {
+    capture_scoped(target.clone(), target, width, height, fps, tx)
+}
+
+pub fn capture_scoped(
+    root: Window,
+    target: Window,
+    width: usize,
+    height: usize,
+    fps: u32,
+    tx: watch::Sender<(Instant, Arc<Vec<u8>>)>,
+) -> Result<()> {
     ensure!(
         width > 0
             && height > 0
@@ -310,7 +495,7 @@ pub fn capture(
     );
     let _dpi = PhysicalDpi::enter()?;
     ensure!(
-        target.current().is_some_and(|w| target.same_geometry(&w)),
+        scoped_window(&root, target.id as usize as HWND).is_some_and(|w| target.same_target(&w)),
         "selected window changed"
     );
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
@@ -373,7 +558,8 @@ pub fn capture(
             ensure!(
                 !invalid.load(Ordering::Acquire)
                     && default_desktop()
-                    && target.current().is_some_and(|w| target.same_geometry(&w)),
+                    && scoped_window(&root, target.id as usize as HWND)
+                        .is_some_and(|w| target.same_target(&w)),
                 "selected window was closed, moved, resized, minimized, or left the normal desktop"
             );
             match pool.TryGetNextFrame() {
@@ -431,7 +617,8 @@ pub fn capture(
                     ensure!(
                         !invalid.load(Ordering::Acquire)
                             && default_desktop()
-                            && target.current().is_some_and(|w| target.same_geometry(&w)),
+                            && scoped_window(&root, target.id as usize as HWND)
+                        .is_some_and(|w| target.same_target(&w)),
                         "selected window changed"
                     );
                     if !first || tx.borrow().1.as_ref() != &next {
@@ -542,6 +729,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_scope_requires_an_unbroken_owner_chain() {
+        let links = |id| match id {
+            2 => Some(1),
+            3 => Some(2),
+            4 => None, // intermediate window from another process
+            5 => Some(4),
+            6 => Some(0), // independent window, even if process is identical
+            7 => Some(8),
+            8 => Some(7),
+            _ => None,
+        };
+        assert!(owned_by(1, 1, links));
+        assert!(owned_by(1, 2, links));
+        assert!(owned_by(1, 3, links));
+        assert!(!owned_by(1, 5, links));
+        assert!(!owned_by(1, 6, links));
+        assert!(!owned_by(1, 7, links));
+    }
+
+    #[test]
     fn samples_only_window_content_not_texture_row_padding() {
         let src = [
             255, 255, 255, 255, 255, 255, 255, 255, 0, 0, 0, 0, 255, 255, 255, 255, 255, 255, 255,
@@ -586,6 +793,39 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         anyhow::bail!("synthetic window is not visible to this interactive session")
+    }
+
+    #[test]
+    #[ignore = "opens synthetic no-activation windows on an interactive Windows desktop"]
+    fn native_window_scope_accepts_owned_modals_and_rejects_other_windows() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+        let (_owner, root) = spawn_test_window("scope")?;
+        let (_elsewhere, foreign) = spawn_test_window("blue")?;
+        let dialog_title = crate::desktop::wide("GDesk scoped synthetic dialog");
+        let other_title = crate::desktop::wide("GDesk scoped unrelated window");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let dialog = loop {
+            let hwnd = unsafe { FindWindowW(std::ptr::null(), dialog_title.as_ptr()) };
+            if !hwnd.is_null() {
+                break hwnd;
+            }
+            ensure!(Instant::now() < deadline, "synthetic dialog not visible");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let other = unsafe { FindWindowW(std::ptr::null(), other_title.as_ptr()) };
+        ensure!(!other.is_null(), "missing unrelated synthetic window");
+        let _dpi = PhysicalDpi::enter()?;
+        let actual = scoped_window(&root, dialog)
+            .ok_or_else(|| anyhow!("same-process owned dialog not captured by scope"))?;
+        assert_ne!(actual.id, root.id);
+        assert_eq!(actual.pid, root.pid);
+        assert_eq!(actual.process_start, root.process_start);
+        assert!(scoped_window(&root, other).is_none(), "same-process unowned window was accepted");
+        assert!(scoped_window(&root, foreign.id as usize as HWND).is_none(), "foreign process was accepted");
+        let mut reused_root = root.clone();
+        reused_root.process_start ^= 1;
+        assert!(scoped_window(&reused_root, dialog).is_none(), "stale root was accepted");
+        Ok(())
     }
 
     #[tokio::test]
@@ -695,6 +935,23 @@ mod tests {
                 std::ptr::null(),
             );
             ensure!(!window.is_null(), "create synthetic window");
+            if role == "scope" {
+                for (title, owner) in [
+                    ("GDesk scoped unrelated window", std::ptr::null_mut()),
+                    ("GDesk scoped synthetic dialog", window),
+                ] {
+                    let title = crate::desktop::wide(title);
+                    let popup = CreateWindowExW(
+                        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                        class.as_ptr(),
+                        title.as_ptr(),
+                        WS_POPUP | WS_VISIBLE,
+                        100, 140, 180, 100,
+                        owner, std::ptr::null_mut(), instance, std::ptr::null(),
+                    );
+                    ensure!(!popup.is_null(), "create synthetic popup");
+                }
+            }
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);

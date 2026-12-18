@@ -29,6 +29,8 @@ pub struct Hello<T> {
     pub window_art: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub full_catalog: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focus_recovery: bool,
 }
 
 impl<T> Hello<T> {
@@ -40,6 +42,7 @@ impl<T> Hello<T> {
             catalog: None,
             window_art: false,
             full_catalog: false,
+            focus_recovery: false,
         }
     }
 
@@ -162,6 +165,15 @@ pub struct Ready {
     pub single_app: u8,
     pub title: String,
     pub interactive: bool,
+    #[serde(default)]
+    pub text_input: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub focus_recovery: bool,
+}
+
+pub fn valid_app_text(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 1024 && text.encode_utf16().count() <= 256
+        && !text.chars().any(char::is_control)
 }
 
 impl Offer {

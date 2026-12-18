@@ -320,6 +320,23 @@ impl GameMouse {
     }
 }
 
+fn window_picker_grid(available: f32) -> (usize, f32, f32) {
+    let gap = 12.;
+    let columns = (((available + gap) / (220. + gap)).floor() as usize).clamp(1, 6);
+    let width = ((available - gap * (columns - 1) as f32) / columns as f32).clamp(1., 310.);
+    (columns, width, gap)
+}
+
+#[test]
+fn window_picker_uses_compact_columns_without_overflow() {
+    for (available, expected) in [(375., 1), (480., 2), (840., 3), (1240., 5), (1600., 6)] {
+        let (cols, width, gap) = window_picker_grid(available);
+        assert_eq!(cols, expected);
+        assert!(width <= 310.);
+        assert!(cols as f32 * width + (cols - 1) as f32 * gap <= available + 0.01);
+    }
+}
+
 fn picker_texture(ctx: &egui::Context, value: &str, preview: bool) -> Option<egui::TextureHandle> {
     let bytes = hex::decode(value).ok()?;
     let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
@@ -506,6 +523,14 @@ fn desktop_toolbar_floats_without_moving_picture_or_wrapping_disconnect() {
 }
 
 fn send(p: &Panel, a: Action) {
+    let a = if p.app_focus_recovery
+        && matches!(a, Action::Move(_) | Action::Button(..) | Action::Wheel(..) |
+            Action::Scroll(..) | Action::Key(..) | Action::AppText(_) | Action::Release)
+    {
+        let Some(epoch) = p.app_presented_epoch else { return; };
+        if p.video.blocked && !matches!(a, Action::Release) { return; }
+        Action::AppScoped { epoch, action: Box::new(a) }
+    } else { a };
     if let Some(tx) = &p.controls {
         let _ = tx.send(a);
     } else if let Some(tx) = &p.tx {
@@ -1446,8 +1471,7 @@ impl View {
                 ui.set_width(ui.available_width());
                 let launch = matches!(&p.app_intent, Some(AppIntent::Open(_)));
                 ui.heading(egui::RichText::new(if launch { "打开远程应用" } else { "选择远程应用" }).color(Color32::WHITE));
-                ui.colored_label(Color32::LIGHT_GRAY, "只共享所选窗口，不会切换到完整桌面。");
-                ui.add_space(8.);
+                ui.add_space(12.);
                 let list_height = (ui.available_height() - 64.).max(80.);
                 match p.app_windows.as_ref() {
                     Some(offer) if offer.windows.is_empty() => {
@@ -1457,23 +1481,30 @@ impl View {
                     Some(offer) if !self.app_window_choice_sent => {
                         let mut choice = None;
                         egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
-                            let columns = if ui.available_width() >= 460. { 2 } else { 1 };
-                            let width = ((ui.available_width() - 10.) / columns as f32 - 4.).max(80.);
+                            let (columns, width, gap) = window_picker_grid(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 10.;
+                            let preview_h = (width * 0.54).clamp(94., 162.);
                             for row in offer.windows.chunks(columns) {
                                 ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = gap;
                                     for window in row {
                                         let art = offer.art.iter().find(|a| a.id == window.id && a.pid == window.pid);
                                         let button = ui.push_id((window.id, window.pid), |ui| {
-                                            ui.add(egui::Button::new(egui::RichText::new(&window.title).color(Color32::TRANSPARENT))
-                                                .truncate().min_size(egui::vec2(width, 115.))
-                                                .fill(Color32::from_rgb(39, 47, 59)))
+                                            ui.allocate_exact_size(egui::vec2(width, preview_h + 48.), egui::Sense::click())
                                         }).inner;
-                                        let r = button.rect;
+                                        let (r, button) = button;
+                                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &window.title));
                                         if ui.is_rect_visible(r) {
                                             let painter = ui.painter().with_clip_rect(r);
-                                            let area = egui::Rect::from_min_max(r.min + egui::vec2(6., 6.), egui::pos2(r.max.x - 6., r.min.y + 82.));
-                                            painter.rect_filled(area, 5., Color32::from_rgb(27, 33, 44));
+                                            let active = button.hovered() || button.has_focus();
+                                            painter.rect(r, 9., Color32::from_rgb(35, 43, 55),
+                                                egui::Stroke::new(1_f32, if active { Color32::from_rgb(124, 170, 246) } else { Color32::from_rgb(56, 69, 87) }),
+                                                egui::StrokeKind::Inside);
+                                            let inset = (width * 0.04).min(8.);
+                                            let area = egui::Rect::from_min_max(r.min + egui::vec2(inset, 8.), egui::pos2(r.max.x - inset, r.min.y + preview_h + 8.));
+                                            painter.rect_filled(area, 6., Color32::from_rgb(27, 33, 44));
                                             let mut icon_found = false;
+                                            let has_preview = art.is_some_and(|a| a.preview_png.is_some());
                                             for preview in [true, false] {
                                                 let Some(encoded) = art.and_then(|a| if preview { a.preview_png.as_ref() } else { a.icon_png.as_ref() }) else { continue; };
                                                 let asset = self.picker_textures.entry((window.id, window.pid, preview))
@@ -1486,15 +1517,19 @@ impl View {
                                                         icon_found=true;
                                                         (r.left_bottom()+egui::vec2(20., -16.), egui::vec2(20.,20.))
                                                     };
-                                                    painter.image(texture.id(), egui::Rect::from_center_size(center,size),
-                                                        egui::Rect::from_min_max(egui::Pos2::ZERO,egui::pos2(1.,1.)), Color32::WHITE);
+                                                    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+                                                    painter.image(texture.id(), egui::Rect::from_center_size(center, size), uv, Color32::WHITE);
+                                                    if !preview && !has_preview {
+                                                        painter.image(texture.id(), egui::Rect::from_center_size(area.center() - egui::vec2(0., 10.), egui::vec2(34., 34.)), uv, Color32::WHITE);
+                                                    }
                                                 }
                                             }
                                             if !icon_found {
                                                 painter.rect_filled(egui::Rect::from_center_size(r.left_bottom()+egui::vec2(20., -16.),egui::vec2(16.,13.)), 3., Color32::from_rgb(91,112,144));
                                             }
                                             if !self.picker_textures.get(&(window.id,window.pid,true)).is_some_and(|art| art.is_some()) {
-                                                painter.text(area.center(), egui::Align2::CENTER_CENTER, format!("{} × {}", window.width, window.height),
+                                                let offset = if icon_found && !has_preview { 22. } else { 0. };
+                                                painter.text(area.center() + egui::vec2(0., offset), egui::Align2::CENTER_CENTER, format!("{} × {}", window.width, window.height),
                                                     egui::FontId::proportional(12.), Color32::LIGHT_GRAY);
                                             }
                                             let mut title = egui::text::LayoutJob::simple(window.title.clone(), egui::FontId::proportional(13.),
@@ -1530,7 +1565,9 @@ impl View {
                     }
                 }
                 ui.add_space(8.);
-                if ui.button("取消连接").clicked() {
+                if ui.add(egui::Button::new(egui::RichText::new("取消连接").color(Color32::WHITE))
+                    .min_size(egui::vec2(88., 30.))
+                    .fill(Color32::from_rgb(42, 53, 70))).clicked() {
                     self.disconnect = true;
                 }
             });
@@ -1654,6 +1691,7 @@ impl View {
             && !over_button
             && !menu_open
             && !p.video.paused
+            && !(p.app_window && p.video.blocked)
             && !self.view_only
             && !exited
             && !released
@@ -1699,7 +1737,14 @@ impl View {
             });
             return;
         }
-        if p.video.blocked {
+        if p.video.blocked && p.app_focus_recovery {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("远端窗口未取得焦点，输入已暂停。独立验证请从设备页打开远程桌面。");
+                if !self.view_only && ui.button("恢复控制").clicked() {
+                    send(p, Action::AppRecoverFocus);
+                }
+            });
+        } else if p.video.blocked {
             ui.colored_label(
                 Color32::from_rgb(184, 60, 20),
                 if p.app_window {
@@ -1713,7 +1758,13 @@ impl View {
         if p.spare.is_none() {
             p.spare = self.surface.take_spare();
         }
-        let Some(resp) = self.surface.paint(ui, gpu, p.frame.take()) else {
+        let frame = p.frame.take();
+        let epoch = if frame.is_some() { p.video.actual.app_epoch } else { p.app_presented_epoch };
+        if p.app_focus_recovery && epoch != p.app_presented_epoch {
+            self.release_input(ui, p);
+            self.surface.crop = Default::default();
+        }
+        let Some(resp) = self.surface.paint(ui, gpu, frame) else {
             ui.vertical_centered(|ui| {
                 ui.add_space(ui.available_height() * 0.4);
                 ui.spinner();
@@ -1730,6 +1781,7 @@ impl View {
             });
             return;
         };
+        p.app_presented_epoch = epoch;
         let (w, h, _, _) = video::profile(p.video.actual);
         let ctx = ui.ctx();
         let (normal, monitor) = ctx.input(|i| {
@@ -2107,8 +2159,14 @@ impl View {
                     _ => {}
                 }
             }
-            if let (Some(tx), Some(pos)) = (&p.motion, motion) {
-                tx.send_replace(pos);
+            if let Some(pos) = motion {
+                if let Some(tx) = &p.motion {
+                    tx.send_replace(pos);
+                } else if let (Some(tx), Some(epoch)) = (&p.app_motion, p.app_presented_epoch)
+                    && !p.video.blocked
+                {
+                    tx.send_replace((epoch, pos));
+                }
             }
         });
         if let Some(seq) = deferred

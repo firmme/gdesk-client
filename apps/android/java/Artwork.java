@@ -2,21 +2,61 @@ package fun.gblg.udphole;
 
 import android.content.Context;
 import android.graphics.*;
+import java.util.Locale;
 import android.view.View;
 
 // Vector artwork only. Never cache remote pixels on the phone.
 final class Artwork extends View {
-    enum Icon { DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, LANDSCAPE }
+    enum Icon { DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID }
+    enum Platform {
+        WINDOWS, MAC, ANDROID, GENERIC;
+
+        static Platform from(String role, boolean mobile, boolean service) {
+            String value=role==null?"":role.toLowerCase(Locale.ROOT);
+            if(service || "win".equals(value) || "windows".equals(value)) return WINDOWS;
+            if("mac".equals(value) || "macos".equals(value) || "darwin".equals(value)) return MAC;
+            if(mobile || "android".equals(value)) return ANDROID;
+            return GENERIC;
+        }
+    }
+
     private final Icon icon;
     private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
-    private int seed, palette;
-    private static final int[][] PALETTES={
-        {0xff65477e,0xffffbd88,0xffb25f68,0xff713f60,0xff382e52},
-        {0xff11557f,0xffc0f3e8,0xff5cb7bd,0xff267d96,0xff103d62},
-        {0xff31428b,0xffefb6ed,0xff9185d8,0xff5657a3,0xff272760},
-        {0xff127884,0xffffe6ac,0xff64ac98,0xff2c8175,0xff164952},
-        {0xff4978ce,0xffffe4dc,0xffa0b8df,0xff5173af,0xff283c71}
+    private final Path shape=new Path();
+    private Platform platform=Platform.GENERIC;
+    private int accent, light, shade, signature;
+    private Shader backdrop;
+
+    // Background, deep background, main accent and light accent, grouped by OS.
+    private static final int[][][] COLORS={
+        { // Windows: clear, straight-edged cool panes.
+            {0xff174e8e,0xff11294c,0xff58bafc,0xffbceaff},
+            {0xff184e90,0xff18285e,0xff8c9cff,0xffd3d9ff},
+            {0xff116783,0xff10334e,0xff59dfeb,0xffc1f4f2},
+            {0xff225eaa,0xff152849,0xff83bcff,0xffd0e5ff},
+            {0xff3a4d91,0xff222b58,0xffa5b6ff,0xffe4e6ff},
+        },
+        { // macOS: translucent, warm and saturated overlapping forms.
+            {0xff543477,0xff242147,0xffd994e5,0xffffd9f6},
+            {0xff75516e,0xff41243e,0xffffa68c,0xffffdfc9},
+            {0xff364778,0xff262849,0xffafa0fa,0xffdedbff},
+            {0xff783f68,0xff362341,0xffef90b0,0xffffd3e1},
+            {0xff3d587a,0xff25364f,0xff8dcee9,0xffdbf3fb},
+        },
+        { // Android: high-contrast blocks and a consistent green family.
+            {0xff235a4e,0xff0f342f,0xffa7e49c,0xffe1f8bd},
+            {0xff396555,0xff203e32,0xffcce68c,0xfff1fac7},
+            {0xff25626a,0xff183846,0xff8cdfc1,0xffcaf6dd},
+            {0xff455e35,0xff243720,0xffc2e585,0xffeef6c4},
+            {0xff355d5a,0xff203637,0xffa5e7bf,0xffdaf6e9},
+        },
+        { // Unknown hosts: deliberately not attributed to another system.
+            {0xff445472,0xff263247,0xff99b8de,0xffe2ecfa},
+            {0xff4d5569,0xff2b303c,0xffb2bfd4,0xffe7edf5},
+            {0xff415e67,0xff273840,0xff9dd1da,0xffd9eff2},
+        },
     };
+
     Artwork(Context ctx,Icon icon,int color) {
         super(ctx);
         this.icon=icon;
@@ -26,15 +66,35 @@ final class Artwork extends View {
         p.setStrokeJoin(Paint.Join.ROUND);
         p.setStyle(Paint.Style.STROKE);
     }
-    Artwork(Context ctx,String key,int index) {
-        this(ctx,Icon.LANDSCAPE,Color.WHITE);
-        seed=key.hashCode();
-        palette=index%PALETTES.length;
+    Artwork(Context ctx,Platform platform,String deviceKey) {
+        this(ctx,Icon.COVER,Color.WHITE);
+        this.platform=platform==null?Platform.GENERIC:platform;
+        int seed=deviceKey==null?0:mixKey(deviceKey.hashCode());
+        int[][] palette=COLORS[this.platform.ordinal()];
+        int[] colors=palette[Math.floorMod(seed,palette.length)];
+        signature=(seed>>>7)&15;
+        shade=colors[1];
+        accent=colors[2];
+        light=colors[3];
+        backdrop=new LinearGradient(154,2,6,108,colors[0],shade,Shader.TileMode.CLAMP);
+        setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
     }
+
+    private static int mixKey(int key) {
+        key^=key>>>16;
+        key*=0x7feb352d;
+        key^=key>>>15;
+        key*=0x846ca68b;
+        return key^(key>>>16);
+    }
+
     @Override protected void onDraw(Canvas c) {
-        if(icon==Icon.LANDSCAPE) {
-            c.scale(getWidth()/160f,getHeight()/96f);
-            landscape(c);
+        if(getWidth()<=0 || getHeight()<=0)return;
+        c.save();
+        if(icon==Icon.COVER) {
+            c.scale(getWidth()/160f,getHeight()/104f);
+            cover(c);
+            c.restore();
             return;
         }
         float unit=Math.min(getWidth()-getPaddingLeft()-getPaddingRight(),getHeight()-getPaddingTop()-getPaddingBottom())/24f;
@@ -50,6 +110,12 @@ final class Artwork extends View {
             case WINDOWS:
                 p.setStyle(Paint.Style.FILL);
                 for(int x:new int[]{2,13}) for(int y:new int[]{2,13}) c.drawRect(x,y,x+9,y+9,p);
+                break;
+            case APPLE:
+                appleMark(c);
+                break;
+            case ANDROID:
+                androidMark(c);
                 break;
             case PROFILE:
                 c.drawCircle(12,7,4.4f,p);
@@ -73,37 +139,157 @@ final class Artwork extends View {
                 p.setStrokeWidth(3);
                 for(int x=5;x<=19;x+=7) c.drawPoint(x,12,p);
                 break;
+            case COVER:
+                break;
+        }
+        c.restore();
+    }
+
+    private void appleMark(Canvas c) {
+        p.setStyle(Paint.Style.FILL);
+        shape.rewind();
+        shape.moveTo(12,7);
+        shape.cubicTo(14,7,15,5.5f,17.9f,6.7f);
+        shape.cubicTo(19,7.1f,19.9f,7.9f,20.4f,8.8f);
+        shape.cubicTo(17.3f,10.7f,17.6f,14.1f,21,15.6f);
+        shape.cubicTo(20,18.9f,17.7f,22,15.6f,22);
+        shape.cubicTo(14.2f,22,13.7f,21.1f,12,21.1f);
+        shape.cubicTo(10.3f,21.1f,9.8f,22,8.4f,22);
+        shape.cubicTo(6,22,3.1f,17.5f,3,13.5f);
+        shape.cubicTo(2.8f,9.5f,5.1f,6.5f,8.2f,6.5f);
+        shape.cubicTo(9.8f,6.5f,10.7f,7,12,7);
+        shape.close();
+        shape.moveTo(11.8f,6);
+        shape.cubicTo(11.7f,3.7f,13.9f,1.7f,16.4f,1.5f);
+        shape.cubicTo(16.4f,3.9f,14.2f,6.1f,11.8f,6);
+        shape.close();
+        c.drawPath(shape,p);
+    }
+
+    private void androidMark(Canvas c) {
+        p.setStyle(Paint.Style.STROKE);
+        p.setStrokeWidth(1.5f);
+        c.drawLine(6.8f,9.5f,4.4f,5.2f,p);
+        c.drawLine(17.2f,9.5f,19.6f,5.2f,p);
+        p.setStyle(Paint.Style.FILL);
+        shape.rewind();
+        shape.setFillType(Path.FillType.EVEN_ODD);
+        shape.moveTo(1,19);
+        shape.cubicTo(1,12.9f,5.8f,7.9f,12,7.9f);
+        shape.cubicTo(18.2f,7.9f,23,12.9f,23,19);
+        shape.close();
+        shape.addCircle(7,14.5f,1.2f,Path.Direction.CW);
+        shape.addCircle(17,14.5f,1.2f,Path.Direction.CW);
+        c.drawPath(shape,p);
+    }
+
+    private void cover(Canvas c) {
+        p.setStyle(Paint.Style.FILL);
+        p.setShader(backdrop);
+        c.drawRect(0,0,160,104,p);
+        p.setShader(null);
+        switch(platform) {
+            case WINDOWS: windows(c); break;
+            case MAC: mac(c); break;
+            case ANDROID: android(c); break;
+            case GENERIC: generic(c); break;
         }
     }
-    private void landscape(Canvas c) {
-        int[] colors=PALETTES[palette];
-        java.util.Random random=new java.util.Random(seed);
-        p.setStyle(Paint.Style.FILL);
-        p.setShader(new LinearGradient(0,0,0,64,colors[0],colors[1],Shader.TileMode.CLAMP));
-        c.drawRect(0,0,160,96,p);
-        p.setShader(null);
-        float sun=84+random.nextInt(54);
-        p.setColor(0x22fff6d7);
-        c.drawCircle(sun,30,20,p);
-        c.drawCircle(sun,30,15,p);
-        p.setColor(0xfffff6dd);
-        c.drawCircle(sun,30,10,p);
-        for(int i=0;i<3;i++) {
-            Path ridge=new Path();
-            ridge.moveTo(0,96);
-            for(int x=0;x<=170;x+=10)
-                ridge.lineTo(x,45+i*16+10*(float)Math.sin(x*.055+i*2+seed%7)+random.nextInt(10));
-            ridge.lineTo(170,96);
-            p.setColor(colors[i+2]);
-            c.drawPath(ridge,p);
+
+    private static int opacity(int color,int alpha) {
+        return (alpha<<24)|(color&0x00ffffff);
+    }
+
+    private void round(Canvas c,float l,float t,float r,float b,float radius,int color) {
+        p.setColor(color);
+        c.drawRoundRect(l,t,r,b,radius,radius,p);
+    }
+
+    private void dot(Canvas c,float x,float y,float radius,int color) {
+        p.setColor(color);
+        c.drawCircle(x,y,radius,p);
+    }
+
+    private void panel(Canvas c,float l,float t,float r,float b,float skew,int color) {
+        shape.rewind();
+        shape.moveTo(l,t);
+        shape.lineTo(r,t-skew);
+        shape.lineTo(r,b+skew);
+        shape.lineTo(l,b);
+        shape.close();
+        p.setColor(color);
+        c.drawPath(shape,p);
+    }
+
+    private void windows(Canvas c) {
+        // Four angular panes, with a single vanishing direction and clear gutters.
+        float shift=(signature&3)-1.5f;
+        c.save();
+        c.translate(shift,0);
+        panel(c,58,38,154,92,18,opacity(accent,36));
+        panel(c,24,72,91,104,10,opacity(accent,32));
+        panel(c,67,39,99,88,9,opacity(shade,133));
+        panel(c,105,31,148,87,10,opacity(shade,133));
+        panel(c,72,42,100,61,5,accent);
+        panel(c,105,35,143,60,6,light);
+        panel(c,72,65,100,83,0,opacity(accent,225));
+        panel(c,105,66,143,84,5,opacity(light,213));
+        c.restore();
+    }
+
+    private void mac(Canvas c) {
+        // An overlapping desktop window, traffic-light controls, and Dock.
+        float shift=(signature&3)-1.5f;
+        dot(c,143,67,36,opacity(accent,47));
+        dot(c,55+signature,105,37,opacity(accent,45));
+        c.save();
+        c.translate(shift,0);
+        round(c,77,23,146,69,8,opacity(accent,88));
+        round(c,57,33,136,81,8,opacity(shade,220));
+        round(c,58,32,137,79,8,opacity(light,227));
+        round(c,62,44,133,73,5,shade);
+        round(c,69,49,95,67,3,opacity(accent,185));
+        round(c,100,49,125,52,1.5f,opacity(light,215));
+        round(c,100,56,121,59,1.5f,opacity(light,140));
+        round(c,100,63,128,66,1.5f,opacity(light,115));
+        dot(c,67,39,1.9f,0xffc54d5d);
+        dot(c,73,39,1.9f,0xffb67922);
+        dot(c,79,39,1.9f,0xff429169);
+        round(c,76,82,129,94,6,opacity(light,120));
+        for(int i=0;i<5;i++) {
+            float x=81+i*9;
+            round(c,x,84.5f,x+6,90.5f,1.7f,i==(signature%5)?light:opacity(accent,232-i*20));
         }
-        for(int i=0;i<24;i++) {
-            float x=random.nextInt(160),h=7+random.nextInt(12)+Math.abs(x-80)*.23f;
-            Path tree=new Path();
-            tree.moveTo(x,96-h);
-            tree.lineTo(x-h*.19f,96);
-            tree.lineTo(x+h*.19f,96);
-            c.drawPath(tree,p);
-        }
+        c.restore();
+    }
+
+    private void android(Canvas c) {
+        // A phone silhouette, Material controls, and the two familiar antennae.
+        float x=92+(signature&3);
+        dot(c,141,63,37,opacity(accent,44));
+        round(c,47,60,80,82,11,opacity(accent,74));
+        round(c,x-2,16,x+51,99,12,opacity(shade,210));
+        round(c,x,14,x+49,96,11,light);
+        round(c,x+3,17,x+46,93,8,shade);
+        dot(c,x+24.5f,22,1.5f,opacity(light,209));
+        round(c,x+8,49,x+40,72,8,accent);
+        p.setColor(accent);
+        p.setStrokeWidth(1.55f);
+        c.drawLine(x+15,53,x+11,45,p);
+        c.drawLine(x+32,53,x+36,45,p);
+        dot(c,x+17,59,2.15f,shade);
+        dot(c,x+31,59,2.15f,shade);
+        round(c,x+8,77,x+40,84,3.5f,opacity(light,signature%2==0?103:157));
+        round(c,x+18,88,x+31,89.5f,.75f,opacity(light,187));
+    }
+
+    private void generic(Canvas c) {
+        dot(c,134,67,40,opacity(accent,34));
+        round(c,66,33,142,81,9,opacity(light,220));
+        round(c,70,37,138,76,6,shade);
+        round(c,77,47,115+signature,53,3,opacity(accent,195));
+        round(c,77,58,104,64,3,opacity(light,100));
+        round(c,100,80,109,90,4,accent);
+        round(c,88,89,123,94,2.5f,light);
     }
 }
