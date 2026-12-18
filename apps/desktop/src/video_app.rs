@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "macos")]
+use mac::WindowInput;
 use protocol::app_window::{AppWindow, Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION};
 
 fn notify(p: &PanelRef) {
@@ -350,6 +352,8 @@ pub(super) async fn host(
     };
     #[cfg(target_os = "macos")]
     let _ = selected;
+    #[cfg(target_os = "macos")]
+    let captured = std::sync::atomic::AtomicBool::new(false);
     let mode = mode_for_window(mode, &target);
     let (delay, mut samples) = watch::channel(0u64);
 
@@ -400,6 +404,7 @@ pub(super) async fn host(
         ColorMode::True,
         mode.rate,
         &delay,
+        &captured,
     );
 
     write(
@@ -407,7 +412,7 @@ pub(super) async fn host(
         &Ready {
             single_app: VERSION,
             title: target.title.clone(),
-            interactive: cfg!(windows),
+            interactive: cfg!(any(windows, target_os = "macos")),
         },
     )
     .await?;
@@ -416,6 +421,12 @@ pub(super) async fn host(
     let control = async {
         #[cfg(windows)]
         let mut scoped = WindowInput::new(selected);
+        #[cfg(target_os = "macos")]
+        let mut scoped = WindowInput::new(&target);
+        #[cfg(target_os = "macos")]
+        let mut blocked = true;
+        #[cfg(target_os = "macos")]
+        write(&mut tx, &Reply::Blocked(true)).await?;
         use futures_util::StreamExt;
         let mut actions = std::pin::pin!(futures_util::stream::unfold(
             input,
@@ -427,27 +438,24 @@ pub(super) async fn host(
         let mut report = tokio::time::interval(Duration::from_millis(300));
         #[cfg(windows)]
         let mut focus = tokio::time::interval(Duration::from_millis(40));
-        #[cfg(windows)]
+        #[cfg(target_os = "macos")]
+        let mut focus = tokio::time::interval(Duration::from_millis(125));
         focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let action = tokio::select! {
                 action = actions.next() => Some(action.unwrap()?),
                 packet = c.read_datagram() => Position::parse(&packet?).map(Action::Move),
-                _ = async {
+                _ = focus.tick() => {
                     #[cfg(windows)]
-                    focus.tick().await;
+                    let denied = !scoped.foreground();
                     #[cfg(target_os = "macos")]
-                    std::future::pending::<()>().await;
-                } => {
-                    #[cfg(windows)]
-                    {
-                        let denied = !scoped.foreground();
-                        if denied && scoped.held() { scoped.release(); }
-                        if denied != blocked {
-                            blocked = denied;
-                            write(&mut tx, &Reply::Blocked(denied)).await?;
-                        }
+                    let denied = !captured.load(std::sync::atomic::Ordering::Acquire)
+                        || !tokio::task::block_in_place(|| scoped.foreground());
+                    if denied && scoped.held() { scoped.release(); }
+                    if denied != blocked {
+                        blocked = denied;
+                        write(&mut tx, &Reply::Blocked(denied)).await?;
                     }
                     continue;
                 }
@@ -466,7 +474,12 @@ pub(super) async fn host(
                 let _ = scoped.apply(action);
             }
             #[cfg(target_os = "macos")]
-            let _ = action;
+            if let Some(action) = action
+                && input_action(&action)
+                && captured.load(std::sync::atomic::Ordering::Acquire)
+            {
+                tokio::task::block_in_place(|| scoped.apply(action));
+            }
         }
     };
     tokio::select! { biased; res = video => res, res = control => res }

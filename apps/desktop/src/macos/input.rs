@@ -281,3 +281,7 @@ fn ansi_key_positions() {
     assert_eq!(keycode(91), Some(55));
     assert_eq!(keycode(0xffff), None);
 }
+
+#[path = "window_input.rs"]
+mod scoped;
+pub(in crate::video) use scoped::WindowInput;

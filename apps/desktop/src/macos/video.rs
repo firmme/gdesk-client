@@ -3,6 +3,7 @@ use core_graphics::display::CGDisplay;
 
 #[path = "input.rs"]
 mod input;
+pub(super) use input::WindowInput;
 
 pub(super) fn frame_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
     use std::os::fd::OwnedFd;
@@ -251,6 +252,7 @@ pub(super) async fn capture_window(
     color: ColorMode,
     rate: u32,
     delay: &watch::Sender<u64>,
+    captured: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     let id = u32::try_from(id)?;
     let pid = i32::try_from(pid)?;
@@ -278,6 +280,7 @@ pub(super) async fn capture_window(
         _ = errors.changed() => anyhow::bail!("Selected window is no longer available; select it again"),
         result = async {
             timeout(Duration::from_secs(6), rx.changed()).await??;
+            captured.store(true, std::sync::atomic::Ordering::Release);
             let encoders = if mode.hevc {
                 vec!["libx265".into(), "libx264".into()]
             } else {

@@ -216,6 +216,7 @@ void uh_stop(void *handle) {
 
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#include <libproc.h>
 
 static BOOL uh_app_window_eligible(SCWindow *w) {
     SCRunningApplication *app = w.owningApplication;
@@ -283,6 +284,145 @@ static BOOL uh_window_still_valid(CGWindowID target, pid_t owner, CGSize initial
                fabs(rect.size.width - initial.width) <= 1 && fabs(rect.size.height - initial.height) <= 1;
     }
     return NO;
+}
+
+// Bind all events, including cleanup, to the original process, not a reused PID.
+uint64_t uh_app_process_start(int32_t pid) {
+    struct proc_bsdinfo info = {0};
+    if (pid <= 0 || pid == getpid() ||
+        proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) return 0;
+    return info.pbi_start_tvsec * UINT64_C(1000000) + info.pbi_start_tvusec;
+}
+
+static bool uh_input_rect(NSDictionary *w, CGRect *r) {
+    id bounds = w[(__bridge NSString *)kCGWindowBounds];
+    return [bounds isKindOfClass:[NSDictionary class]] &&
+           CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, r) &&
+           !CGRectIsNull(*r) && !CGRectIsInfinite(*r) && !CGRectIsEmpty(*r);
+}
+
+static bool uh_input_same_rect(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) <= 1 && fabs(a.origin.y - b.origin.y) <= 1 &&
+           fabs(a.size.width - b.size.width) <= 1 && fabs(a.size.height - b.size.height) <= 1;
+}
+
+static id uh_input_ax(AXUIElementRef el, CFStringRef key) {
+    CFTypeRef v = NULL;
+    if (AXUIElementCopyAttributeValue(el, key, &v) != kAXErrorSuccess) return nil;
+    return CFBridgingRelease(v);
+}
+
+static bool uh_input_ax_type(id v) {
+    return v && CFGetTypeID((__bridge CFTypeRef)v) == AXUIElementGetTypeID();
+}
+
+// Public Accessibility APIs do not expose a CG window ID. Match the actual
+// focused window by unique geometry and reject ambiguity, sheets and modal UI.
+static bool uh_input_focus_matches(pid_t pid, CGRect expected, bool keyboard) {
+    AXUIElementRef system = AXUIElementCreateSystemWide();
+    if (!system) return false;
+    AXUIElementSetMessagingTimeout(system, 0.04f);
+    id app = uh_input_ax(system, kAXFocusedApplicationAttribute);
+    CFRelease(system);
+    if (!uh_input_ax_type(app)) return false;
+    AXUIElementRef appAX = (__bridge AXUIElementRef)app;
+    pid_t frontPID = 0;
+    if (AXUIElementGetPid(appAX, &frontPID) != kAXErrorSuccess || frontPID != pid) return false;
+    AXUIElementSetMessagingTimeout(appAX, 0.04f);
+    id focused = uh_input_ax(appAX, kAXFocusedWindowAttribute);
+    if (!uh_input_ax_type(focused)) return false;
+    AXUIElementRef win = (__bridge AXUIElementRef)focused;
+    NSArray *keys = @[(__bridge NSString *)kAXRoleAttribute, (__bridge NSString *)kAXPositionAttribute,
+        (__bridge NSString *)kAXSizeAttribute, (__bridge NSString *)kAXModalAttribute, @"AXSheets"];
+    CFArrayRef values = NULL;
+    if (AXUIElementCopyMultipleAttributeValues(win, (__bridge CFArrayRef)keys, 0, &values) != kAXErrorSuccess)
+        return false;
+    NSArray *attrs = CFBridgingRelease(values);
+    if (attrs.count != keys.count || ![attrs[0] isEqual:(__bridge NSString *)kAXWindowRole]) return false;
+    if ([attrs[3] isEqual:@YES] ||
+        ([attrs[4] isKindOfClass:[NSArray class]] && [attrs[4] count] != 0)) return false;
+    AXValueRef pos = (__bridge AXValueRef)attrs[1];
+    AXValueRef size = (__bridge AXValueRef)attrs[2];
+    CGRect actual = CGRectZero;
+    if (CFGetTypeID(pos) != AXValueGetTypeID() || CFGetTypeID(size) != AXValueGetTypeID() ||
+        !AXValueGetValue(pos, kAXValueCGPointType, &actual.origin) ||
+        !AXValueGetValue(size, kAXValueCGSizeType, &actual.size) ||
+        !uh_input_same_rect(actual, expected)) return false;
+    if (keyboard) {
+        id focus = uh_input_ax(appAX, kAXFocusedUIElementAttribute);
+        if (!uh_input_ax_type(focus)) return false;
+        AXUIElementRef el = (__bridge AXUIElementRef)focus;
+        if ([uh_input_ax(el, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole])
+            return false;
+        if (![focus isEqual:focused] && ![uh_input_ax(el, kAXWindowAttribute) isEqual:focused])
+            return false;
+    }
+    return true;
+}
+
+bool uh_app_input_point(uint32_t id, int32_t pid, uint64_t started, uint32_t width, uint32_t height,
+                        bool hasPoint, bool keyboard, uint16_t x, uint16_t y, double point[2]) {
+    @autoreleasepool {
+        if (!started || !AXIsProcessTrusted() || !CGPreflightPostEventAccess() ||
+            uh_app_process_start(pid) != started) return false;
+        CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly |
+                         kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        if (!list) return false;
+        NSArray<NSDictionary *> *windows = CFBridgingRelease(list);
+        NSString *number = (__bridge NSString *)kCGWindowNumber;
+        NSString *owner = (__bridge NSString *)kCGWindowOwnerPID;
+        NSString *layer = (__bridge NSString *)kCGWindowLayer;
+        NSString *alpha = (__bridge NSString *)kCGWindowAlpha;
+        CGRect r = CGRectZero;
+        bool found = false;
+        for (NSDictionary *w in windows) {
+            if ([w[number] unsignedIntValue] != id) continue;
+            found = [w[owner] intValue] == pid && [w[layer] intValue] == 0 &&
+                    [w[alpha] doubleValue] > 0.01 &&
+                    [w[(__bridge NSString *)kCGWindowSharingState] intValue] != kCGWindowSharingNone &&
+                    uh_input_rect(w, &r) &&
+                    fabs(r.size.width - width) <= 1 && fabs(r.size.height - height) <= 1;
+            break;
+        }
+        if (!found) return false;
+        CGPoint at = CGPointMake(r.origin.x + (r.size.width - 1) * (x / 65535.0),
+                                 r.origin.y + (r.size.height - 1) * (y / 65535.0));
+        if (hasPoint) {
+            bool hit = false;
+            for (NSDictionary *w in windows) {
+                CGRect bounds;
+                if ([w[alpha] doubleValue] <= 0.01 || !uh_input_rect(w, &bounds) ||
+                    !CGRectContainsPoint(bounds, at)) continue;
+                hit = [w[number] unsignedIntValue] == id;
+                break;
+            }
+            if (!hit) return false;
+        }
+        for (NSDictionary *w in windows) {
+            if ([w[number] unsignedIntValue] == id || [w[owner] intValue] != pid) continue;
+            CGRect other;
+            if (uh_input_rect(w, &other) && uh_input_same_rect(r, other)) return false;
+        }
+        if (!uh_input_focus_matches(pid, r, keyboard)) return false;
+        point[0] = at.x;
+        point[1] = at.y;
+        return uh_app_process_start(pid) == started;
+    }
+}
+
+void uh_app_input_scroll(int32_t pid, uint64_t started, double x, double y,
+                         int32_t dx, int32_t dy, int64_t tag) {
+    if (!started || uh_app_process_start(pid) != started) return;
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    if (!source) return;
+    CGEventRef event = CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 2, dy, dx, 0);
+    CFRelease(source);
+    if (!event) return;
+    CGEventSetLocation(event, CGPointMake(x, y));
+    CGEventSetFlags(event, 0);
+    CGEventSetIntegerValueField(event, kCGEventSourceUserData, tag);
+    CGEventPostToPid(pid, event);
+    CFRelease(event);
 }
 
 // Keep window capture entirely separate from display capture, which can change its
