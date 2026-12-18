@@ -1125,7 +1125,8 @@ dependencies = [
 ]
 
 [[package]]
-10.5.42
+name = "gdesk-android"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1146,7 +1147,8 @@ dependencies = [
 ]
 
 [[package]]
-10.5.42
+name = "gdesk-desktop"
+version = "0.5.4"
 dependencies = [
  "anyhow",
  "arboard",
