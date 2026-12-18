@@ -56,7 +56,8 @@ async fn reply_error(mut tx: quinn::SendStream, error: CatalogError) -> Result<(
 }
 
 fn notify(p: &PanelRef) {
-    if let Some((ctx, id)) = p.lock().unwrap().repaint.clone() {
+    let repaint = p.lock().unwrap().repaint.clone();
+    if let Some((ctx, id)) = repaint {
         ctx.request_repaint_of(id);
     }
 }
@@ -274,12 +275,19 @@ pub(super) async fn view(
         }
     } else {
         let mut hello = Hello::new(mode);
-        hello.window_art = true;
+        hello.window_art = allow_unlock;
         hello.wait_for_unlock = allow_unlock;
         hello.focus_recovery = true;
         write(&mut tx, &hello).await?;
-        let Some(offer) = initial_reply::<Offer>(p, rx, &mut tx, &mut input, "窗口列表", allow_unlock).await?
-            else { return Ok(()); };
+        let offer = if allow_unlock {
+            let Some(offer) = initial_reply::<Offer>(p, rx, &mut tx, &mut input, "窗口列表", true).await?
+                else { return Ok(()); };
+            offer
+        } else {
+            // Consent is already complete. No further unlock negotiation.
+            timeout(Duration::from_secs(30), app_reply(&mut input, "窗口列表")).await
+                .map_err(|_| anyhow::anyhow!("远程应用：解锁后等待窗口列表超时。"))??
+        };
         let Some(ready) = choose_window(p, rx, &mut tx, &mut input, offer).await? else { return Ok(()); };
         ready
     };
@@ -1366,6 +1374,94 @@ mod tests {
         assert_eq!(changes.take(), Some(landscape));
         changes.queue(portrait);
         assert_eq!(changes.take(), None);
+    }
+
+    #[tokio::test]
+    async fn protected_unlock_keeps_picker_alive_during_desktop_stream_reset() -> Result<()> {
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let (actions, mut rx) = mpsc::unbounded_channel();
+        let panel = PanelRef::default();
+        {
+            let mut p = panel.lock().unwrap();
+            p.owner_desktop = true;
+            p.app_window = true;
+            p.app_intent = Some(AppIntent::Picker);
+            p.profile.privacy_screen = true;
+            p.profile.lock_on_disconnect = true;
+        }
+        let shared = Shared::default();
+        let peer = async {
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            assert!(read::<Hello<Settings>>(&mut recv).await?.wait_for_unlock);
+            actions.send(Action::UnlockAppDesktop)?;
+            let choice = wait_for_unlock(&mut tx, &mut recv, || DesktopState::Locked).await?;
+            assert_eq!(choice, UnlockChoice::RemoteDesktop);
+            tx.finish()?;
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            assert!(read::<VideoHello>(&mut recv).await?.app_handoff);
+            write(&mut tx, &serde_json::json!({
+                "screens":[[0,"Mac"]], "mac":true, "app_handoff":true,
+                "privacy_screen_supported":true, "privacy_screen_allowed":true,
+                "lock_on_disconnect_supported":true
+            })).await?;
+            write(&mut tx, &Reply::DesktopState(DesktopState::Ready)).await?;
+            actions.send(Action::LockOnDisconnect(true))?;
+            actions.send(Action::PrivacyScreen(true))?;
+            assert!(matches!(read::<Action>(&mut recv).await?, Action::LockOnDisconnect(true)));
+            write(&mut tx, &Reply::LockOnDisconnect(true)).await?;
+            assert!(matches!(read::<Action>(&mut recv).await?, Action::PrivacyScreen(true)));
+            write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
+                active: true, allowed: true, error: None,
+            })).await?;
+            // A refused park must leave the desktop control path usable.
+            actions.send(Action::ParkForApp { privacy: true, lock_after: true })?;
+            assert!(matches!(read::<Action>(&mut recv).await?, Action::ParkForApp { .. }));
+            write(&mut tx, &Reply::AppParked(false)).await?;
+            while !panel.lock().unwrap().app_park_denied {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            actions.send(Action::Release)?;
+            assert!(matches!(read::<Action>(&mut recv).await?, Action::Release));
+            // Capture restart opened a stream whose header is still in flight.
+            let (mut video, _ack) = host.open_bi().await?;
+            video.write_all(&[0, 0]).await?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            actions.send(Action::ParkForApp { privacy: true, lock_after: true })?;
+            assert!(matches!(read::<Action>(&mut recv).await?,
+                Action::ParkForApp { privacy: true, lock_after: true }));
+            video.reset(0u32.into())?;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            write(&mut tx, &Reply::AppParked(true)).await?;
+            tx.finish()?;
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            let request = read::<Hello<Settings>>(&mut recv).await?;
+            assert!(!request.wait_for_unlock && request.catalog.is_none());
+            let window = AppWindow {
+                id: 42, pid: 7, title: "Chrome".into(), width: 1024, height: 768,
+            };
+            write(&mut tx, &Offer { single_app: VERSION, windows: vec![window], art: vec![] }).await?;
+            while panel.lock().unwrap().app_windows.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            {
+                let p = panel.lock().unwrap();
+                assert!(p.app_parked && p.app_window && p.privacy_screen_active);
+                assert_eq!(p.lock_on_disconnect_confirmed, Some(true));
+                assert!(p.frame.is_none() && p.motion.is_none());
+            }
+            let choice = Selection { id: 42, pid: 7 };
+            actions.send(Action::ChooseAppWindow(choice))?;
+            assert_eq!(read::<Selection>(&mut recv).await?, choice);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res = run(true, &viewer, &panel, &mut rx, &shared, "unlock-picker") => {
+                res?;
+                anyhow::bail!("unexpected disconnect");
+            }
+            res = timeout(Duration::from_secs(4), peer) => res??,
+        }
+        Ok(())
     }
 
     #[tokio::test]

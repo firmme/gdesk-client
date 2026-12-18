@@ -1068,6 +1068,10 @@ mod mac {
         fn uh_privacy_disable();
     }
 
+    // A cancelled capture may leave its blocking AppKit call in flight.
+    // Keep the native callback slot exclusive through teardown.
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
     struct CallbackBox {
         on_disconnect: Arc<dyn Fn() + Send + Sync>,
         disconnected: AtomicBool,
@@ -1087,7 +1091,7 @@ mod mac {
     extern "C" fn loss_trampoline(ctx: *mut c_void) {
         if let Some(cb) = unsafe { (ctx as *const CallbackBox).as_ref() } {
             cb.loss_tx.send_replace(Some(
-                "macOS privacy cover or active console could no longer be verified".into(),
+                "无法确认 macOS 隐私屏仍完整覆盖当前桌面".into(),
             ));
         }
     }
@@ -1111,6 +1115,7 @@ mod mac {
 
     pub(super) struct Active {
         cb_ptr: *mut CallbackBox,
+        _slot: tokio::sync::SemaphorePermit<'static>,
     }
 
     unsafe impl Send for Active {}
@@ -1133,7 +1138,8 @@ mod mac {
             disconnected: AtomicBool::new(false),
             loss_tx,
         });
-        let res = tokio::task::spawn_blocking(move || {
+        let slot = SLOT.try_acquire().map_err(|_| anyhow::anyhow!("隐私屏仍在使用中，请稍后重试"))?;
+        tokio::task::spawn_blocking(move || {
             let cb_ptr = Box::into_raw(cb);
             let mut err_buf = [0 as c_char; 256];
             let ok = unsafe {
@@ -1147,7 +1153,12 @@ mod mac {
                 )
             };
             if ok {
-                Ok(cb_ptr as usize)
+                // Return the guard itself so dropping a cancelled task's result
+                // also closes its windows and frees the callback context.
+                Ok(Guard {
+                    inner: Some(Active { cb_ptr, _slot: slot }),
+                    loss_rx,
+                })
             } else {
                 unsafe {
                     drop(Box::from_raw(cb_ptr));
@@ -1162,14 +1173,7 @@ mod mac {
                 }))
             }
         })
-        .await??;
-
-        Ok(Guard {
-            inner: Some(Active {
-                cb_ptr: res as *mut CallbackBox,
-            }),
-            loss_rx,
-        })
+        .await?
     }
 }
 

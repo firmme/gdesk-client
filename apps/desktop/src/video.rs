@@ -1172,7 +1172,9 @@ async fn capture(
     };
 
     // Keep the last image for exact duplicate detection, including GDI polling.
-    let (latest, rx) = tokio::sync::watch::channel((Instant::now(), Arc::new(first)));
+    let first = Arc::new(first);
+    frame_tap.send_replace((w, h, first.clone()));
+    let (latest, rx) = tokio::sync::watch::channel((Instant::now(), first));
     let grab_frames = async {
         let mut next = vec![0; size];
         loop {
@@ -1181,7 +1183,9 @@ async fn capture(
                 Err(e) => break Err(e),
             }
             if *latest.borrow().1.as_ref() != next {
-                let old = latest.send_replace((Instant::now(), Arc::new(next))).1;
+                let frame = Arc::new(next);
+                frame_tap.send_replace((w, h, frame.clone()));
+                let old = latest.send_replace((Instant::now(), frame)).1;
                 next = Arc::try_unwrap(old).unwrap_or_else(|_| vec![0; size]);
             }
         }
@@ -1600,6 +1604,16 @@ fn source_geometry_repairs_legacy_aspect_without_guessing() {
     );
 }
 
+// ResetOnDrop retires obsolete media streams, including during login.
+// The length prefix uses Tokio IO, the payload uses Quinn's read_exact.
+fn retired_media_stream(error: &anyhow::Error) -> bool {
+    matches!(error.downcast_ref::<quinn::ReadExactError>(),
+        Some(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code))) if *code == 0u32.into())
+        || error.downcast_ref::<std::io::Error>().and_then(|e| e.get_ref())
+            .and_then(|e| e.downcast_ref::<quinn::ReadError>())
+            .is_some_and(|e| matches!(e, quinn::ReadError::Reset(code) if *code == 0u32.into()))
+}
+
 async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
     let mut incoming = c.accept_bi().await?;
     loop {
@@ -1608,7 +1622,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
         let mode = read::<Settings>(&mut stream).await;
         let mode = match mode {
             Ok(mode) if !scoped_only || mode.app_media => mode.checked()?,
-            _ if scoped_only => {
+            _ if scoped_only || mode.as_ref().is_err_and(retired_media_stream) => {
                 let _ = stream.stop(0u32.into());
                 let _ = ack.reset(0u32.into());
                 incoming = c.accept_bi().await?;
@@ -1895,8 +1909,7 @@ pub async fn run(
         }
         let (motion, mut moves) = tokio::sync::watch::channel(Position::default());
         p.lock().unwrap().motion = Some(motion);
-        let parking = std::sync::atomic::AtomicBool::new(false);
-        let (parked, mut media_parked) = watch::channel(false);
+        let (parking, mut media_parked) = watch::channel(false);
         let controls = async {
             let mut tail = None;
             let mut pending = VecDeque::new();
@@ -1915,7 +1928,7 @@ pub async fn run(
                         }
                         pending.pop_front().unwrap()
                     },
-                    Ok(())=moves.changed(), if !parking.load(std::sync::atomic::Ordering::Acquire)=>{
+                    Ok(())=moves.changed(), if !*parking.borrow()=>{
                         let pos=*moves.borrow_and_update();
                         let packet=pos.packet();
                         let size=if pos.relative {13} else {12};
@@ -1926,9 +1939,7 @@ pub async fn run(
                     _=tokio::time::sleep(Duration::from_millis(12)),if tail.is_some()=>Action::Move(tail.take().unwrap()),
                 };
                 if matches!(a, Action::ParkForApp { .. }) {
-                    if !p.lock().unwrap().app_handoff
-                        || parking.swap(true, std::sync::atomic::Ordering::AcqRel)
-                    {
+                    if !p.lock().unwrap().app_handoff || parking.send_replace(true) {
                         continue;
                     }
                     p.lock().unwrap().app_park_denied = false;
@@ -1937,7 +1948,7 @@ pub async fn run(
                     write(&mut tx, &a).await?;
                     continue;
                 }
-                if parking.load(std::sync::atomic::Ordering::Acquire) {
+                if *parking.borrow() {
                     tail = None;
                     continue;
                 }
@@ -2032,7 +2043,7 @@ pub async fn run(
                         if let Some((ctx, id)) = repaint { ctx.request_repaint_of(id); }
                     }
                     Reply::AppParked(accepted) if owner_desktop && p.lock().unwrap().app_handoff
-                        && parking.load(std::sync::atomic::Ordering::Acquire) =>
+                        && *parking.borrow() =>
                     {
                         if accepted {
                             let writes = p.lock().unwrap().clipboard_writes.clone();
@@ -2049,11 +2060,10 @@ pub async fn run(
                                 panel.clipboard = 0;
                             } else {
                                 panel.app_park_requested = false;
-                                parking.store(false, std::sync::atomic::Ordering::Release);
+                                parking.send_replace(false);
                             }
                             panel.repaint.clone()
                         };
-                        if accepted { parked.send_replace(true); }
                         if let Some((ctx, id)) = repaint { ctx.request_repaint_of(id); }
                         if accepted {
                             return Ok::<(), anyhow::Error>(());
@@ -2064,13 +2074,25 @@ pub async fn run(
             }
         };
         let media = async {
-            tokio::select! {
-                biased;
-                _ = media_parked.wait_for(|parked| *parked) => {},
-                _ = crate::clipboard::run(c, p, true) => unreachable!(),
-                res = render(c, p) => return res,
+            // The host resets its video stream *before* acknowledging the
+            // handoff. A reset mid-header must not tear down the connection
+            // and trigger lock-on-disconnect. Keep both futures for rejection.
+            let video = render(c, p);
+            let clips = crate::clipboard::run(c, p, true);
+            tokio::pin!(video, clips);
+            loop {
+                if *media_parked.borrow_and_update() {
+                    timeout(Duration::from_secs(15), media_parked.changed()).await
+                        .map_err(|_| anyhow::anyhow!("远程应用：等待桌面切换确认超时。"))??;
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    changed = media_parked.changed() => changed?,
+                    _ = &mut clips => unreachable!(),
+                    res = &mut video => return res,
+                }
             }
-            std::future::pending::<Result<()>>().await
         };
         tokio::select! { biased; res=replies=>res,res=controls=>res,res=media=>res }?;
         {
@@ -2081,6 +2103,7 @@ pub async fn run(
             panel.app_intent = Some(intent);
             panel.app_park_requested = false;
             panel.video.paused = false;
+            panel.video.pause_reason = None;
             panel.video.blocked = true;
             panel.app_presented_epoch = None;
             panel.frame = None;
@@ -2204,6 +2227,7 @@ pub async fn run(
         let mut clips = Box::pin(crate::clipboard::run(c, p, false));
         let mut retry = tokio::time::Instant::now();
         let mut display_match = display_mode::Session::default();
+        #[cfg(windows)]
         let (frame_tap_tx, frame_tap_rx) = watch::channel((0usize, 0usize, Arc::new(Vec::new())));
         struct DisconnectLockGuard {
             state: Shared,
@@ -2230,6 +2254,10 @@ pub async fn run(
         let mut privacy_failed = false;
         let mut privacy_loss_rx: Option<watch::Receiver<Option<String>>> = None;
         let (privacy_exit, mut local_exit) = mpsc::channel::<()>(1);
+        // A capture restart cancels the commands future. Keep an in-flight
+        // enable and its eventual acknowledgement across those restarts.
+        let mut enabling = None;
+        let mut privacy_deferred = false;
         loop {
             let expected = display_match.update(screen.index, mode.monitor);
             if let Some(output) = settle_display(screen.index, screen, expected).await {
@@ -2305,6 +2333,24 @@ pub async fn run(
             };
             let commands = async {
                 loop {
+                    if let Some(operation) = &mut enabling {
+                        let result: Result<crate::privacy_screen::Guard> = operation.await;
+                        enabling = None;
+                        let error = match result {
+                            Ok(guard) => {
+                                privacy_loss_rx = Some(guard.loss_receiver());
+                                privacy.guard = Some(guard);
+                                None
+                            }
+                            Err(e) => Some(e.to_string()),
+                        };
+                        privacy_failed = error.is_some();
+                        if hello.privacy_screen {
+                            write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
+                                allowed: true, active: !privacy_failed, error,
+                            })).await?;
+                        }
+                    }
                     let action = loop {
                         let pos = tokio::select! {
                             a=actions.next()=>break a.unwrap()?,
@@ -2359,15 +2405,20 @@ pub async fn run(
                                 write(&mut tx,&Reply::Paused(false)).await?;
                                 continue;
                             }
-                            _=desktop_state_tick.tick(), if owner_desktop && hello.desktop_state => {
+                            _=desktop_state_tick.tick(), if owner_desktop && (hello.desktop_state || privacy_deferred) => {
                                 // The login UI can disappear a tick before the user session,
                                 // capture services and the app worker are usable again.
                                 let current = if handoff { app::handoff_desktop_state() } else { app_desktop_state() };
                                 let stable = ready_sample;
                                 ready_sample = current == DesktopState::Ready;
-                                if (!handoff || !ready_sample || stable) && last_desktop_state != Some(current) {
+                                if hello.desktop_state && (!handoff || !ready_sample || stable)
+                                    && last_desktop_state != Some(current)
+                                {
                                     last_desktop_state = Some(current);
                                     write(&mut tx, &Reply::DesktopState(current)).await?;
+                                }
+                                if privacy_deferred && ready_sample && stable {
+                                    break Action::PrivacyScreen(true);
                                 }
                                 continue;
                             }
@@ -2470,7 +2521,7 @@ pub async fn run(
                             });
                             let eligible = can_park_for_app(
                                 app::handoff_desktop_state(), require_privacy, overlay_active,
-                                overlay_healthy && !privacy_failed,
+                                overlay_healthy && !privacy_failed && !privacy_deferred,
                                 lock_after, lock_requested.load(std::sync::atomic::Ordering::Relaxed),
                             );
                             if eligible {
@@ -2479,6 +2530,11 @@ pub async fn run(
                             write(&mut tx, &Reply::AppParked(false)).await?;
                         }
                         Action::PrivacyScreen(enable) => {
+                            // Older viewers may request protection on the login
+                            // screen. Keep input live until the session is ready.
+                            privacy_deferred = enable && owner_desktop && privacy.guard.is_none()
+                                && app_desktop_state() != DesktopState::Ready;
+                            if privacy_deferred { continue; }
                             let reply = if !owner_desktop {
                                 PrivacyScreenReply {
                                     allowed: false,
@@ -2505,31 +2561,14 @@ pub async fn run(
                                 let on_disconnect: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                                     let _ = exit.try_send(());
                                 });
-                                match crate::privacy_screen::enable(
+                                enabling = Some(Box::pin(crate::privacy_screen::enable(
                                     on_disconnect,
+                                    #[cfg(windows)]
                                     Some(frame_tap_rx.clone()),
-                                )
-                                .await
-                                {
-                                    Ok(guard) => {
-                                        privacy_loss_rx = Some(guard.loss_receiver());
-                                        privacy.guard = Some(guard);
-                                        privacy_failed = false;
-                                        PrivacyScreenReply {
-                                            allowed: true,
-                                            active: true,
-                                            error: None,
-                                        }
-                                    }
-                                    Err(e) => {
-                                        privacy_failed = true;
-                                        PrivacyScreenReply {
-                                            allowed: true,
-                                            active: false,
-                                            error: Some(e.to_string()),
-                                        }
-                                    },
-                                }
+                                    #[cfg(target_os = "macos")]
+                                    None,
+                                )));
+                                continue;
                             };
                             if hello.privacy_screen {
                                 write(&mut tx, &Reply::PrivacyScreen(reply)).await?;
@@ -2721,6 +2760,24 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn capture_restart_can_retire_a_partial_video_header() -> Result<()> {
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        for prefix in [&[0, 0][..], &[0, 0, 0, 12, b'{'][..]] {
+            let (mut send, _) = host.open_bi().await?;
+            send.write_all(prefix).await?;
+            let (_, mut recv) = viewer.accept_bi().await?;
+            // Wait for the partial header to be consumed before resetting.
+            let mut read = std::pin::pin!(read::<Settings>(&mut recv));
+            assert!(timeout(Duration::from_millis(20), &mut read).await.is_err());
+            send.reset(0u32.into())?;
+            let err = timeout(Duration::from_secs(2), read).await?.unwrap_err();
+            assert!(retired_media_stream(&err), "{err:#}");
+        }
+        assert!(!retired_media_stream(&anyhow::anyhow!("invalid settings")));
+        Ok(())
+    }
+
     #[test]
     fn app_handoff_checks_unlock_and_both_protections() {
         assert!(can_park_for_app(DesktopState::Ready, true, true, true, true, true));
@@ -2734,9 +2791,8 @@ mod tests {
         assert!(!can_park_for_app(DesktopState::Ready, true, true, true, true, false));
     }
 
-    #[cfg(windows)]
-    #[tokio::test]
-    #[ignore = "requires an unlocked interactive Windows test desktop; loopback only"]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires an unlocked interactive desktop with screen capture access; loopback only"]
     async fn native_desktop_switches_on_same_quic_and_ends_without_locking() -> Result<()> {
         anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "test desktop is not ready");
         let (_a, _b, viewer, host) = crate::tests::pair().await?;

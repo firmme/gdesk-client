@@ -362,6 +362,7 @@ struct View {
     pasted: bool,
     audio: bool,
     initialized: bool,
+    lock_initialized: bool,
     privacy_initialized: bool,
     focus_after_restore: Option<RestoreFocus>,
     viewport_candidate: Option<([u32; 3], Instant)>,
@@ -1250,11 +1251,50 @@ impl View {
         }
     }
 
+    fn desktop_allows_privacy(p: &Panel) -> bool {
+        // Older hosts don't publish desktop state. A negotiated handoff host
+        // reports Ready only after the login transition has settled.
+        match p.remote_desktop_state {
+            Some(state) => state == protocol::app_window::DesktopState::Ready,
+            None => !p.app_handoff,
+        }
+    }
+
+    fn initialize_protections(&mut self, p: &mut Panel) {
+        if p.app_window || !p.owner_desktop || self.view_only || p.video.started.is_none()
+            || !p.privacy_screen_supported
+        {
+            return;
+        }
+        if !self.lock_initialized {
+            self.lock_initialized = true;
+            if p.profile.lock_on_disconnect {
+                p.lock_on_disconnect = true;
+                send(p, Action::LockOnDisconnect(true));
+            }
+        }
+        if !Self::desktop_allows_privacy(p) {
+            self.privacy_initialized = false;
+            return;
+        }
+        if !self.privacy_initialized {
+            self.privacy_initialized = true;
+            if p.profile.privacy_screen && p.privacy_screen_allowed
+                && !p.privacy_screen_active && !p.privacy_screen_pending
+            {
+                p.privacy_screen_pending = true;
+                p.privacy_screen_error = None;
+                send(p, Action::PrivacyScreen(true));
+            }
+        }
+    }
+
     fn privacy_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         if p.owner_desktop {
             let can_toggle = !self.view_only
                 && p.privacy_screen_supported
                 && p.privacy_screen_allowed
+                && (p.privacy_screen_active || Self::desktop_allows_privacy(p))
                 && !p.privacy_screen_pending;
             let mut active = p.privacy_screen_active;
             let label = if p.privacy_screen_pending {
@@ -1268,6 +1308,8 @@ impl View {
                 "对端版本较旧，不支持隐私屏"
             } else if !p.privacy_screen_allowed {
                 "对端旧版仍限制隐私屏，请更新对端 GDesk"
+            } else if !Self::desktop_allows_privacy(p) && !p.privacy_screen_active {
+                "远端解锁后可开启隐私屏"
             } else if p.privacy_screen_pending {
                 "正在切换隐私屏…"
             } else if p.privacy_screen_active {
@@ -1476,8 +1518,8 @@ impl View {
         let lock_after = p.profile.lock_on_disconnect || p.lock_on_disconnect;
         (p.app_switch_intent.is_some() && p.video.started.is_some() && p.app_handoff && p.owner_desktop && !p.view_only
             && p.remote_desktop_state == Some(protocol::app_window::DesktopState::Ready)
-            && (!privacy || (p.privacy_screen_active && !p.privacy_screen_pending
-                && p.privacy_screen_error.is_none()))
+            && !p.privacy_screen_pending
+            && (!privacy || (p.privacy_screen_active && p.privacy_screen_error.is_none()))
             && (!lock_after || p.lock_on_disconnect_confirmed == Some(true))).then_some((privacy, lock_after))
     }
 
@@ -1576,6 +1618,9 @@ impl View {
                 ui.set_width(ui.available_width());
                 let launch = matches!(&p.app_intent, Some(AppIntent::Open(_)));
                 ui.heading(egui::RichText::new(if launch { "打开远程应用" } else { "选择远程应用" }).color(Color32::WHITE));
+                if p.app_parked && p.privacy_screen_active {
+                    ui.colored_label(Color32::LIGHT_GRAY, "隐私屏已开启");
+                }
                 ui.add_space(12.);
                 let list_height = (ui.available_height() - 64.).max(80.);
                 match p.app_windows.as_ref() {
@@ -1713,24 +1758,7 @@ impl View {
                 send(p, Action::Sound(true));
             }
         }
-        if !self.privacy_initialized
-            && p.video.started.is_some()
-            && (p.app_switch_intent.is_none()
-                || p.remote_desktop_state == Some(protocol::app_window::DesktopState::Ready))
-        {
-            self.privacy_initialized = true;
-            if !p.app_window && p.owner_desktop && !self.view_only && p.privacy_screen_supported {
-                if p.profile.privacy_screen && p.privacy_screen_allowed && !p.privacy_screen_active {
-                    p.privacy_screen_pending = true;
-                    p.privacy_screen_error = None;
-                    send(p, Action::PrivacyScreen(true));
-                }
-                if p.profile.lock_on_disconnect {
-                    p.lock_on_disconnect = true;
-                    send(p, Action::LockOnDisconnect(true));
-                }
-            }
-        }
+        self.initialize_protections(p);
         let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let was_open = egui::Popup::is_any_open(ui.ctx());
         #[cfg(windows)]
@@ -1925,7 +1953,7 @@ impl View {
             }
         }
         let rect = resp.rect;
-        if let Some(err) = p.privacy_screen_error.as_deref() {
+        if Self::desktop_allows_privacy(p) && let Some(err) = p.privacy_screen_error.as_deref() {
             let text = format!("隐私屏：{err}");
             let galley = ui.painter().layout_no_wrap(
                 text,
@@ -2578,6 +2606,34 @@ fn vk(k: Key) -> Option<u16> {
 #[cfg(test)]
 mod game_tests {
     use super::*;
+
+    #[test]
+    fn login_defers_privacy_until_ready_and_keeps_disconnect_lock() {
+        use protocol::app_window::DesktopState;
+        for intent in [None, Some(AppIntent::Picker)] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut p = Panel {
+                controls: Some(tx), app_handoff: true, owner_desktop: true,
+                privacy_screen_allowed: true, privacy_screen_supported: true,
+                app_switch_intent: intent, ..Default::default()
+            };
+            let mut view = View::default();
+            p.video.started = Some(Instant::now());
+            p.profile.privacy_screen = true;
+            p.profile.lock_on_disconnect = true;
+            view.initialize_protections(&mut p);
+            assert!(matches!(rx.try_recv(), Ok(Action::LockOnDisconnect(true))));
+            for state in [DesktopState::Locked, DesktopState::Unknown, DesktopState::Ready] {
+                p.remote_desktop_state = Some(state);
+                view.initialize_protections(&mut p);
+                assert_eq!(p.privacy_screen_pending, state == DesktopState::Ready);
+                if state != DesktopState::Ready { assert!(rx.is_empty()); }
+            }
+            view.initialize_protections(&mut p);
+            assert!(matches!(rx.try_recv(), Ok(Action::PrivacyScreen(true))));
+            assert!(rx.is_empty());
+        }
+    }
 
     #[test]
     fn staged_app_requires_confirmed_unlock_and_protections() {

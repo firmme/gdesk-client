@@ -192,6 +192,10 @@ void *uh_start(void *context, uint32_t display, size_t width, size_t height,
                     excludedIds = [uh_privacy_window_ids() copy];
                 }
                 NSArray<SCWindow *> *excluded = uh_excluded_windows(content, excludedIds);
+                // A restart (audio, bitrate or display change) can receive a
+                // snapshot from before the overlay was created. Retry capture
+                // instead of ever starting a stream with a partial exclusion.
+                if (excluded.count != excludedIds.count) { uh_failure(context); return; }
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
                 SCStreamConfiguration *cfg = [SCStreamConfiguration new];
                 cfg.width = width;
@@ -332,8 +336,9 @@ static bool uh_input_same_rect(CGRect a, CGRect b) {
 
 static id uh_input_ax(AXUIElementRef el, CFStringRef key) {
     CFTypeRef v = NULL;
-    if (AXUIElementCopyAttributeValue(el, key, &v) != kAXErrorSuccess) return nil;
-    return CFBridgingRelease(v);
+    AXError status = AXUIElementCopyAttributeValue(el, key, &v);
+    id result = v ? CFBridgingRelease(v) : nil;
+    return status == kAXErrorSuccess ? result : nil;
 }
 
 static bool uh_input_ax_type(id v) {
@@ -363,6 +368,15 @@ static bool uh_layout_rect(CGWindowID wid, pid_t pid, CGRect *rect) {
     return true;
 }
 
+static bool uh_ax_rect(AXUIElementRef element, CGRect *rect) {
+    id pos = uh_input_ax(element, kAXPositionAttribute);
+    id size = uh_input_ax(element, kAXSizeAttribute);
+    return pos && size && CFGetTypeID((__bridge CFTypeRef)pos) == AXValueGetTypeID() &&
+           CFGetTypeID((__bridge CFTypeRef)size) == AXValueGetTypeID() &&
+           AXValueGetValue((__bridge AXValueRef)pos, kAXValueCGPointType, &rect->origin) &&
+           AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &rect->size);
+}
+
 static id uh_layout_match(AXUIElementRef app, CGRect frame) {
     NSArray *windows = uh_input_ax(app, kAXWindowsAttribute);
     if (![windows isKindOfClass:NSArray.class]) return nil;
@@ -370,14 +384,8 @@ static id uh_layout_match(AXUIElementRef app, CGRect frame) {
     for (id item in windows) {
         if (!uh_input_ax_type(item)) continue;
         AXUIElementRef window = (__bridge AXUIElementRef)item;
-        id pos = uh_input_ax(window, kAXPositionAttribute);
-        id size = uh_input_ax(window, kAXSizeAttribute);
         CGRect r;
-        if (!pos || !size || CFGetTypeID((__bridge CFTypeRef)pos) != AXValueGetTypeID() ||
-            CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID() ||
-            !AXValueGetValue((__bridge AXValueRef)pos, kAXValueCGPointType, &r.origin) ||
-            !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &r.size) ||
-            !uh_input_same_rect(frame, r)) continue;
+        if (!uh_ax_rect(window, &r) || !uh_input_same_rect(frame, r)) continue;
         if (match) return nil;
         match = item;
     }
@@ -470,6 +478,51 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
 @implementation UHWindowClick
 @end
 
+// Chrome exposes a transparent AXGroup over the tab strip. A hit there
+// has no press action, but its sibling AXTabGroup contains the real tabs.
+// Resolve only a unique tab in that same window, on both press and release.
+static id uh_tab_hit(id hit, id window, CGPoint point) {
+    AXUIElementRef overlay = (__bridge AXUIElementRef)hit;
+    if (![uh_input_ax(overlay, kAXRoleAttribute) isEqual:(__bridge NSString *)kAXGroupRole]) return nil;
+    id parent = uh_input_ax(overlay, kAXParentAttribute);
+    if (!uh_input_ax_type(parent)) return nil;
+    NSArray *siblings = uh_input_ax((__bridge AXUIElementRef)parent, kAXChildrenAttribute);
+    if (![siblings isKindOfClass:NSArray.class] || siblings.count > 16) return nil;
+    id match = nil;
+    for (id sibling in siblings) {
+        if (!uh_input_ax_type(sibling) || [sibling isEqual:hit]) continue;
+        AXUIElementRef group = (__bridge AXUIElementRef)sibling;
+        if (![uh_input_ax(group, kAXRoleAttribute) isEqual:(__bridge NSString *)kAXTabGroupRole]) continue;
+        CGRect bounds, cover;
+        if (!uh_ax_rect(group, &bounds) || !uh_ax_rect(overlay, &cover) ||
+            !uh_input_same_rect(bounds, cover) || !CGRectContainsPoint(bounds, point)) continue;
+        NSArray *tabs = uh_input_ax(group, kAXChildrenAttribute);
+        if (![tabs isKindOfClass:NSArray.class] || tabs.count > 256) return nil;
+        for (id item in tabs) {
+            if (!uh_input_ax_type(item)) continue;
+            AXUIElementRef tab = (__bridge AXUIElementRef)item;
+            CGRect frame;
+            if (!uh_ax_rect(tab, &frame) || !CGRectContainsPoint(frame, point)) continue;
+            if (match || ![uh_input_ax(tab, kAXSubroleAttribute) isEqual:@"AXTabButton"] ||
+                ![uh_input_ax(tab, kAXWindowAttribute) isEqual:window]) return nil;
+            match = item;
+        }
+    }
+    if (!match) return nil;
+    // Preserve the tab's own controls (for example its close button).
+    NSArray *children = uh_input_ax((__bridge AXUIElementRef)match, kAXChildrenAttribute);
+    if (![children isKindOfClass:NSArray.class]) return match;
+    for (id child in children) {
+        if (!uh_input_ax_type(child)) continue;
+        AXUIElementRef button = (__bridge AXUIElementRef)child;
+        CGRect frame;
+        if (uh_ax_rect(button, &frame) && CGRectContainsPoint(frame, point) &&
+            [uh_input_ax(button, kAXRoleAttribute) isEqual:(__bridge NSString *)kAXButtonRole] &&
+            [uh_input_ax(button, kAXWindowAttribute) isEqual:window]) return child;
+    }
+    return match;
+}
+
 static UHWindowClick *uh_find_window_click(id hit, id window, uint8_t button) {
     for (int depth = 0; depth < 8 && uh_input_ax_type(hit) && ![hit isEqual:window]; depth++) {
         AXUIElementRef element = (__bridge AXUIElementRef)hit;
@@ -527,8 +580,20 @@ static bool uh_input_focus_matches(pid_t pid, CGRect expected, const CGPoint *po
     AXUIElementRef system = AXUIElementCreateSystemWide();
     if (!system) return false;
     AXUIElementSetMessagingTimeout(system, 0.04f);
-    id app = uh_input_ax(system, kAXFocusedApplicationAttribute);
+    CFTypeRef value = NULL;
+    AXError status = AXUIElementCopyAttributeValue(system, kAXFocusedApplicationAttribute, &value);
     CFRelease(system);
+    id app = value ? CFBridgingRelease(value) : nil;
+    // Chromium may report no focused UI element when changing tabs. In
+    // that state even the system-wide AXFocusedApplication has no value.
+    // Require independent frontmost checks, then verify the original window
+    // and the hit/focused element as usual. Never override another AX app.
+    if (status == kAXErrorNoValue &&
+        NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
+        if (!app) app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+        if (!uh_input_ax_type(app) || ![uh_input_ax((__bridge AXUIElementRef)app, kAXFrontmostAttribute) isEqual:@YES])
+            return false;
+    } else if (status != kAXErrorSuccess) return false;
     if (!uh_input_ax_type(app)) return false;
     AXUIElementRef appAX = (__bridge AXUIElementRef)app;
     pid_t frontPID = 0;
@@ -584,7 +649,8 @@ static bool uh_input_focus_matches(pid_t pid, CGRect expected, const CGPoint *po
         }
         if (!sameWindow) return false;
         if (target && clickMode) {
-            UHWindowClick *click = uh_find_window_click(originalHit, focused, clickMode);
+            id tab = uh_tab_hit(originalHit, focused, *point);
+            UHWindowClick *click = uh_find_window_click(tab ?: originalHit, focused, clickMode);
             if (click) *target = (__bridge_retained const void *)click;
         }
     }
@@ -1137,7 +1203,7 @@ static void uh_copy_err(char *buf, size_t len, const char *msg) {
     snprintf(buf, len, "%s", msg ? msg : "");
 }
 
-static bool uh_refresh_stream_filters(NSSet<NSNumber *> *excludedIds, bool requireAllFound, char *err_buf, size_t err_len) {
+static bool uh_exclude_privacy_windows(NSSet<NSNumber *> *excludedIds, char *err_buf, size_t err_len) {
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     __block bool ok = true;
     __block NSString *errMsg = nil;
@@ -1146,51 +1212,62 @@ static bool uh_refresh_stream_filters(NSSet<NSNumber *> *excludedIds, bool requi
         outputs = [uh_active_outputs() copy];
     }
 
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
-      completionHandler:^(SCShareableContent *content, NSError *error) {
-        if (error || !content) {
-            ok = false;
-            errMsg = @"无法获取 ScreenCaptureKit 窗口列表";
+    // WindowServer may not have published the transparent windows yet.
+    // Retry only enumeration, never issue overlapping stream updates.
+    __block SCShareableContent *content = nil;
+    NSArray<SCWindow *> *excluded = nil;
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC);
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        if (attempt) usleep(60000);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+          completionHandler:^(SCShareableContent *snapshot, NSError *error) {
+            content = error ? nil : snapshot;
             dispatch_semaphore_signal(sem);
-            return;
+        }];
+        if (dispatch_semaphore_wait(sem, deadline) != 0) {
+            uh_copy_err(err_buf, err_len, "获取 ScreenCaptureKit 窗口列表超时");
+            return false;
         }
-        NSArray<SCWindow *> *excluded = uh_excluded_windows(content, excludedIds);
-        if (requireAllFound && excluded.count < excludedIds.count) {
-            ok = false;
-            errMsg = @"ScreenCaptureKit 未找到全部隐私屏窗口，已取消";
-            dispatch_semaphore_signal(sem);
-            return;
+        excluded = uh_excluded_windows(content, excludedIds);
+        if (excluded.count == excludedIds.count) break;
+    }
+    if (excluded.count != excludedIds.count) {
+        uh_copy_err(err_buf, err_len, "ScreenCaptureKit 未找到全部隐私屏窗口，已取消");
+        return false;
+    }
+    dispatch_group_t group = dispatch_group_create();
+    for (UHOutput *out in outputs) {
+        SCStream *stream = nil;
+        uint32_t displayID = 0;
+        @synchronized(out) {
+            if (out.stopped || !out.stream) continue;
+            stream = out.stream;
+            displayID = out.displayID;
         }
-        dispatch_group_t group = dispatch_group_create();
-        for (UHOutput *out in outputs) {
-            SCStream *stream = nil;
-            uint32_t displayID = 0;
-            @synchronized(out) {
-                if (out.stopped || !out.stream) continue;
-                stream = out.stream;
-                displayID = out.displayID;
+        SCDisplay *target = nil;
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == displayID) { target = d; break; }
+        }
+        if (!target) {
+            @synchronized(outputs) {
+                ok = false;
+                errMsg = @"无法确认采集显示器，已取消隐私屏";
             }
-            SCDisplay *target = nil;
-            for (SCDisplay *d in content.displays) {
-                if (d.displayID == displayID) { target = d; break; }
-            }
-            if (!target) continue;
-            SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
-            dispatch_group_enter(group);
-            [stream updateContentFilter:filter completionHandler:^(NSError *updateErr) {
-                if (updateErr) {
+            continue;
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+        dispatch_group_enter(group);
+        [stream updateContentFilter:filter completionHandler:^(NSError *updateErr) {
+            if (updateErr) {
+                @synchronized(outputs) {
                     ok = false;
                     errMsg = @"更新 ScreenCaptureKit 排除过滤器失败";
                 }
-                dispatch_group_leave(group);
-            }];
-        }
-        dispatch_group_notify(group, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            dispatch_semaphore_signal(sem);
-        });
-    }];
-
-    if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) {
+            }
+            dispatch_group_leave(group);
+        }];
+    }
+    if (dispatch_group_wait(group, deadline) != 0) {
         uh_copy_err(err_buf, err_len, "更新 ScreenCaptureKit 过滤器超时");
         return false;
     }
@@ -1424,7 +1501,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void (*on_loss)(void *),
             [uh_privacy_window_ids() setSet:ids];
         }
 
-        if (!uh_refresh_stream_filters(ids, true, err_buf, err_len)) {
+        if (!uh_exclude_privacy_windows(ids, err_buf, err_len)) {
             @synchronized(uh_privacy_lock()) {
                 [uh_privacy_window_ids() removeAllObjects];
                 g_privacy_disconnect_cb = NULL;
@@ -1453,13 +1530,17 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void (*on_loss)(void *),
 void uh_privacy_disable(void) {
     @autoreleasepool {
         @synchronized(uh_privacy_lock()) {
-            [uh_privacy_window_ids() removeAllObjects];
             g_privacy_disconnect_cb = NULL;
             g_privacy_loss_cb = NULL;
             g_privacy_disconnect_ctx = NULL;
         }
+        // Keep exclusions published until the windows are really gone.
+        // Closed window IDs no longer affect a stream. An asynchronous
+        // unfiltered update could overwrite a subsequent session's filter.
         uh_close_privacy_windows_on_main();
-        uh_refresh_stream_filters([NSSet set], false, NULL, 0);
+        @synchronized(uh_privacy_lock()) {
+            [uh_privacy_window_ids() removeAllObjects];
+        }
     }
 }
 
