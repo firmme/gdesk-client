@@ -186,7 +186,37 @@ trait Board: Clone + Send + Sync + 'static {
     }
 }
 #[derive(Clone, Default)]
+pub(crate) struct WriteGate(std::sync::Arc<WriteGateInner>);
+
+#[derive(Default)]
+struct WriteGateInner {
+    closed: std::sync::atomic::AtomicBool,
+    writer: std::sync::Mutex<()>,
+}
+
+impl WriteGate {
+    fn write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _guard = self.0.writer.lock().map_err(|_| anyhow::anyhow!("剪贴板写入已停止"))?;
+        anyhow::ensure!(
+            !self.0.closed.load(std::sync::atomic::Ordering::Acquire),
+            "剪贴板写入已停止"
+        );
+        write()
+    }
+
+    pub(crate) async fn close(&self) -> Result<()> {
+        self.0.closed.store(true, std::sync::atomic::Ordering::Release);
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            drop(state.0.writer.lock().map_err(|_| anyhow::anyhow!("无法确认剪贴板写入已停止"))?);
+            Ok(())
+        }).await?
+    }
+}
+
+#[derive(Clone, Default)]
 struct SystemBoard {
+    writes: WriteGate,
     staged: std::sync::Arc<std::sync::Mutex<Option<tempfile::TempDir>>>,
     last_write: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
@@ -207,9 +237,11 @@ impl Board for SystemBoard {
     }
 
     fn publish_files(&self, dir: tempfile::TempDir, paths: &[std::path::PathBuf]) -> Result<u32> {
-        arboard::Clipboard::new()?.set().file_list(paths)?;
-        *self.staged.lock().unwrap() = Some(dir);
-        Ok(self.mark_write(sequence()))
+        self.writes.write(|| {
+            arboard::Clipboard::new()?.set().file_list(paths)?;
+            *self.staged.lock().unwrap() = Some(dir);
+            Ok(self.mark_write(sequence()))
+        })
     }
     fn count(&self) -> u32 {
         sequence()
@@ -228,7 +260,7 @@ impl Board for SystemBoard {
             let (dir, paths) = files::unpack(&data)?;
             return self.publish_files(dir, &paths);
         }
-        apply(kind, data).map(|seq| self.mark_write(seq))
+        self.writes.write(|| apply(kind, data).map(|seq| self.mark_write(seq)))
     }
     fn last_write(&self) -> u32 {
         self.last_write.load(std::sync::atomic::Ordering::Relaxed)
@@ -589,7 +621,10 @@ async fn control(
     }
 }
 pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool) {
-    let board = SystemBoard::default();
+    let board = SystemBoard {
+        writes: p.lock().unwrap().clipboard_writes.clone(),
+        ..Default::default()
+    };
     if let Err(e) = sync(board, c, p, caller, true).await {
         let mut panel = p.lock().unwrap();
         panel.clip_closed = true;
@@ -599,6 +634,30 @@ pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool) {
     }
     std::future::pending::<()>().await
 }
+#[tokio::test]
+async fn parking_waits_for_in_flight_clipboard_write_and_blocks_next() -> Result<()> {
+    let gate = WriteGate::default();
+    let (entered, entered_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = std::sync::mpsc::channel();
+    let writing = {
+        let gate = gate.clone();
+        tokio::task::spawn_blocking(move || gate.write(|| {
+            entered.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        }))
+    };
+    entered_rx.await?;
+    let mut closing = std::pin::pin!(gate.close());
+    assert!(futures_util::poll!(&mut closing).is_pending());
+    assert!(gate.0.closed.load(std::sync::atomic::Ordering::Acquire));
+    release.send(())?;
+    writing.await??;
+    closing.await?;
+    assert!(gate.write(|| -> Result<()> { panic!("accepted write after parking") }).is_err());
+    Ok(())
+}
+
 #[tokio::test]
 async fn automatic_stream_requires_opt_in_and_can_be_disabled() -> Result<()> {
     let (_a, _b, c, d) = crate::tests::pair().await?;

@@ -2,6 +2,16 @@ package fun.gblg.udphole;
 
 public final class GestureMotionTest {
     public static void main(String[] args) {
+        assert GestureMotion.logicalSize(1080,3,160)==360;
+        assert GestureMotion.logicalSize(115,3,120)==120;
+        assert GestureMotion.logicalSize(9000,2,160)==2048;
+        assert GestureMotion.readableZoom(360,760,1080,2280,3,96)==1;
+        assert GestureMotion.readableZoom(540,1140,1080,2280,3,144)==1;
+        assert GestureMotion.readableZoom(1440,900,1080,2280,3,96)==4;
+        assert GestureMotion.readableZoom(960,640,1080,2280,3,128)==2;
+        assert GestureMotion.readableZoom(900,600,1800,720,2,96)>1;
+        assert GestureMotion.offset(0,4320,1080)==1620;
+        assert GestureMotion.offset(1,4320,1080)==-1620;
         GestureMotion fingers=new GestureMotion(6,12);
         fingers.begin(40,50,100,50);
         assert fingers.update(41,54,100,52)==GestureMotion.Intent.UNDECIDED;

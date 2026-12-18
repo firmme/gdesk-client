@@ -1,7 +1,59 @@
 use super::*;
 #[cfg(target_os = "macos")]
 use mac::WindowInput;
-use protocol::app_window::{AppWindow, Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION};
+use protocol::app_window::{UnlockChoice, UnlockStatus, Viewport, AppWindow, CatalogError, DesktopState, Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION};
+
+pub(crate) fn app_desktop_state() -> DesktopState {
+    #[cfg(windows)]
+    {
+        crate::desktop::app_desktop_state()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn uh_app_desktop_state() -> u8;
+        }
+        match unsafe { uh_app_desktop_state() } {
+            1 => DesktopState::Ready,
+            2 => DesktopState::Locked,
+            _ => DesktopState::Unknown,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct AppDesktopUnavailable {
+    pub state: DesktopState,
+    message: String,
+}
+
+impl std::fmt::Display for AppDesktopUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "远程应用：{}", self.message)
+    }
+}
+
+impl std::error::Error for AppDesktopUnavailable {}
+
+fn desktop_unavailable() -> Option<CatalogError> {
+    let state = app_desktop_state();
+    let error = match state {
+        DesktopState::Ready => return None,
+        DesktopState::Locked => "远端已锁屏，请先解锁。",
+        DesktopState::Unknown => "无法确认远端用户桌面状态。请检查设备是否已登录、切回用户桌面并运行 GDesk。",
+    };
+    Some(CatalogError {
+        error: error.into(),
+        desktop_state: Some(state),
+    })
+}
+
+async fn reply_error(mut tx: quinn::SendStream, error: CatalogError) -> Result<()> {
+    write(&mut tx, &error).await?;
+    tx.finish()?;
+    let _ = timeout(Duration::from_secs(5), tx.stopped()).await;
+    Ok(())
+}
 
 fn notify(p: &PanelRef) {
     if let Some((ctx, id)) = p.lock().unwrap().repaint.clone() {
@@ -13,7 +65,7 @@ fn notify(p: &PanelRef) {
 #[serde(untagged)]
 enum AppReply<T> {
     Value(T),
-    Error { error: String },
+    Error(CatalogError),
 }
 
 async fn app_reply<T: serde::de::DeserializeOwned>(
@@ -22,12 +74,15 @@ async fn app_reply<T: serde::de::DeserializeOwned>(
 ) -> Result<T> {
     match timeout(Duration::from_secs(70), read::<AppReply<T>>(stream)).await {
         Ok(Ok(AppReply::Value(value))) => Ok(value),
-        Ok(Ok(AppReply::Error { error })) => {
+        Ok(Ok(AppReply::Error(CatalogError { error, desktop_state }))) => {
             let error: String = error
                 .chars()
                 .filter(|c| !c.is_control())
                 .take(180)
                 .collect();
+            if let Some(state @ (DesktopState::Locked | DesktopState::Unknown)) = desktop_state {
+                return Err(AppDesktopUnavailable { state, message: error }.into());
+            }
             anyhow::bail!("远程应用：{error}");
         }
         Ok(Err(_)) => anyhow::bail!("远程应用：未收到{description}，请检查被控端版本和采集权限。"),
@@ -76,6 +131,117 @@ pub(crate) async fn scan_app_catalog(
     Ok(catalog)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum OpenAppReply {
+    Ready(Ready),
+    Choose(Offer),
+}
+
+async fn choose_window(
+    p: &PanelRef,
+    rx: &mut mpsc::UnboundedReceiver<Action>,
+    tx: &mut quinn::SendStream,
+    input: &mut quinn::RecvStream,
+    mut offer: Offer,
+) -> Result<Option<Ready>> {
+    anyhow::ensure!(
+        offer.single_app == VERSION && offer.windows.len() <= MAX_WINDOWS,
+        "远程应用：窗口列表格式不受支持。"
+    );
+    offer.art.truncate(protocol::app_window::MAX_WINDOW_ART);
+    let windows = &offer.windows;
+    offer.art.retain(|art| windows.iter().any(|w| w.id == art.id && w.pid == art.pid));
+    for art in &mut offer.art { art.sanitize(); }
+    p.lock().unwrap().app_windows = Some(offer.clone());
+    notify(p);
+    let selection = loop {
+        tokio::select! {
+            action = rx.recv() => match action {
+                Some(Action::ChooseAppWindow(selection)) if offer.accepts(selection) => break selection,
+                Some(_) => {},
+                None => return Ok(None),
+            },
+            stopped = tx.stopped() => {
+                stopped?;
+                anyhow::bail!("远程应用：窗口列表已失效，请重新连接。");
+            },
+        }
+    };
+    write(tx, &selection).await?;
+    p.lock().unwrap().app_windows = None;
+    notify(p);
+    Ok(Some(app_reply(input, "所选窗口").await?))
+}
+
+pub(super) async fn wait_for_unlock(
+    tx: &mut quinn::SendStream,
+    input: &mut quinn::RecvStream,
+    state: impl Fn() -> DesktopState,
+) -> Result<UnlockChoice> {
+    let mut ready_since = None;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while Instant::now() < deadline {
+        write(tx, &UnlockStatus { awaiting_unlock: true }).await?;
+        let choice: UnlockChoice = timeout(Duration::from_secs(8), read(input)).await??;
+        if choice == UnlockChoice::RemoteDesktop { return Ok(choice); }
+        if state() == DesktopState::Ready {
+            if ready_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(350) {
+                write(tx, &UnlockStatus { awaiting_unlock: false }).await?;
+                return Ok(UnlockChoice::Wait);
+            }
+        } else {
+            ready_since = None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("远程应用：等待解锁超时。")
+}
+
+async fn initial_reply<T: serde::de::DeserializeOwned>(
+    p: &PanelRef, rx: &mut mpsc::UnboundedReceiver<Action>,
+    tx: &mut quinn::SendStream, input: &mut quinn::RecvStream,
+    description: &str, allow_unlock: bool,
+) -> Result<Option<T>> {
+    loop {
+        match app_reply::<Initial<T>>(input, description).await? {
+            Initial::Response(value) => return Ok(Some(value)),
+            Initial::Unlock(status) => {
+                anyhow::ensure!(allow_unlock, "远程应用：不能重复进入解锁界面。");
+                p.lock().unwrap().app_waiting_unlock = status.awaiting_unlock;
+                notify(p);
+                if !status.awaiting_unlock { return Ok(Some(app_reply(input, description).await?)); }
+                let choice = tokio::select! {
+                    action = rx.recv() => match action {
+                        Some(Action::UnlockAppDesktop) => UnlockChoice::RemoteDesktop,
+                        Some(_) => UnlockChoice::Wait,
+                        None => return Ok(None),
+                    },
+                    _ = tokio::time::sleep(Duration::from_millis(350)) => UnlockChoice::Wait,
+                };
+                write(tx, &choice).await?;
+                if choice == UnlockChoice::RemoteDesktop {
+                    tx.finish()?;
+                    let mut panel = p.lock().unwrap();
+                    panel.app_waiting_unlock = false;
+                    panel.app_switch_intent = panel.app_intent.take();
+                    panel.app_window = false;
+                    panel.view_only = panel.profile.watch;
+                    panel.monitor_target = None;
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(untagged)]
+enum Initial<T> {
+    Unlock(UnlockStatus),
+    Response(T),
+}
+
 pub(super) async fn view(
     c: &Connection,
     p: &PanelRef,
@@ -90,44 +256,32 @@ pub(super) async fn view(
             panel.app_intent.clone(),
         )
     };
+    let allow_unlock = !p.lock().unwrap().app_parked;
     let ready: Ready = if let Some(AppIntent::Open(id)) = intent {
         let mut hello = Hello::open(mode, id);
         hello.focus_recovery = true;
+        hello.choose_on_open = true;
+        hello.wait_for_unlock = allow_unlock;
         write(&mut tx, &hello).await?;
-        app_reply(&mut input, "应用窗口").await?
+        let Some(reply) = initial_reply::<OpenAppReply>(p, rx, &mut tx, &mut input, "应用窗口", allow_unlock).await?
+            else { return Ok(()); };
+        match reply {
+            OpenAppReply::Ready(ready) => ready,
+            OpenAppReply::Choose(offer) => {
+                let Some(ready) = choose_window(p, rx, &mut tx, &mut input, offer).await? else { return Ok(()); };
+                ready
+            }
+        }
     } else {
         let mut hello = Hello::new(mode);
         hello.window_art = true;
+        hello.wait_for_unlock = allow_unlock;
         hello.focus_recovery = true;
         write(&mut tx, &hello).await?;
-        let mut offer: Offer = app_reply(&mut input, "窗口列表").await?;
-        anyhow::ensure!(
-            offer.single_app == VERSION && offer.windows.len() <= MAX_WINDOWS,
-            "远程应用：窗口列表格式不受支持。"
-        );
-        offer.art.truncate(protocol::app_window::MAX_WINDOW_ART);
-        let windows = &offer.windows;
-        offer.art.retain(|art| windows.iter().any(|w| w.id == art.id && w.pid == art.pid));
-        for art in &mut offer.art { art.sanitize(); }
-        p.lock().unwrap().app_windows = Some(offer.clone());
-        notify(p);
-        let selection = loop {
-            tokio::select! {
-                action = rx.recv() => match action {
-                    Some(Action::ChooseAppWindow(selection)) if offer.accepts(selection) => break selection,
-                    Some(_) => {},
-                    None => return Ok(()),
-                },
-                stopped = tx.stopped() => {
-                    stopped?;
-                    anyhow::bail!("远程应用：窗口列表已失效，请重新连接。");
-                },
-            }
-        };
-        write(&mut tx, &selection).await?;
-        p.lock().unwrap().app_windows = None;
-        notify(p);
-        app_reply(&mut input, "所选窗口").await?
+        let Some(offer) = initial_reply::<Offer>(p, rx, &mut tx, &mut input, "窗口列表", allow_unlock).await?
+            else { return Ok(()); };
+        let Some(ready) = choose_window(p, rx, &mut tx, &mut input, offer).await? else { return Ok(()); };
+        ready
     };
     anyhow::ensure!(
         ready.single_app == VERSION,
@@ -191,6 +345,15 @@ pub(super) async fn view(
             match reply {
                 Reply::Blocked(value) => panel.video.blocked = value,
                 Reply::Delay(ms) => panel.video.delay_ms = Some(ms),
+                Reply::CaptureIssue(issue) => {
+                    panel.video.paused = true;
+                    panel.video.pause_reason = Some(issue);
+                    panel.frame = None;
+                }
+                Reply::Paused(false) => {
+                    panel.video.paused = false;
+                    panel.video.pause_reason = None;
+                }
                 _ => continue,
             }
             drop(panel);
@@ -227,7 +390,6 @@ fn catalog_icon_budget(apps: &mut [protocol::app_window::CatalogApp]) {
     }
 }
 
-#[cfg(windows)]
 fn scoped_action(expected: u64, decoded: u64, blocked: bool, received: u64, action: &Action) -> bool {
     expected != 0 && !blocked && expected == decoded && expected == received && input_action(action)
 }
@@ -257,27 +419,114 @@ fn mode_for_window(mode: Settings, target: &AppWindow) -> Settings {
         cursor_updates: false,
         target_cursor: false,
         app_epoch: None,
+        app_dpi: None,
+        app_media: true,
         ..mode
     }
+}
+
+pub(super) fn handoff_desktop_state() -> DesktopState {
+    let state = app_desktop_state();
+    #[cfg(windows)]
+    if state == DesktopState::Ready && crate::service::is_host()
+        && !crate::service::app_worker::unlocked_owner()
+    {
+        return DesktopState::Unknown;
+    }
+    state
+}
+
+pub(super) fn supports_same_connection() -> bool {
+    #[cfg(windows)]
+    if crate::service::is_host() {
+        return crate::service::app_worker::configured();
+    }
+    true
 }
 
 pub(super) async fn host(
     c: &Connection,
     p: &PanelRef,
-    mut tx: quinn::SendStream,
-    mut input: quinn::RecvStream,
+    tx: quinn::SendStream,
+    input: quinn::RecvStream,
     hello: Hello<Settings>,
     owner_desktop: bool,
+    #[cfg_attr(not(windows), allow(unused_variables))] handoff_log: Option<&Shared>,
 ) -> Result<()> {
     anyhow::ensure!(
-        owner_desktop && hello.supported() && !crate::service::is_host(),
+        owner_desktop && hello.supported(),
         "远程应用：仅支持同一账号的设备。"
     );
-    use protocol::app_window::{Catalog, CatalogError, CatalogRequest, MAX_APPS, valid_catalog_id};
+    hello.settings.checked()?;
+    if let Some(error) = desktop_unavailable() {
+        return reply_error(tx, error).await;
+    }
+    #[cfg(windows)]
+    if crate::service::is_host() {
+        if let Some(state) = handoff_log {
+            crate::note(state, "远程应用切换：启动本地应用进程");
+        }
+        let worker = match crate::service::app_worker::connect().await {
+            Ok(worker) => worker,
+            Err(error) => {
+                let reason = desktop_unavailable().unwrap_or_else(|| CatalogError {
+                    error: error.to_string(),
+                    desktop_state: None,
+                });
+                return reply_error(tx, reason).await;
+            }
+        };
+        if let Some(state) = handoff_log {
+            crate::note(state, "远程应用切换：本地应用进程已连接");
+        }
+        return worker.forward(c, p, tx, input, &hello, handoff_log).await;
+    }
+    host_inner(c, p, tx, input, hello, owner_desktop).await
+}
+
+fn sanitize_window_choices(windows: &mut Vec<AppWindow>) {
+    for window in windows.iter_mut() {
+        window.title = window
+            .title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(192)
+            .collect();
+    }
+    windows.retain(|w| {
+        w.id != 0
+            && w.pid != 0
+            && (64..=8192).contains(&w.width)
+            && (64..=8192).contains(&w.height)
+            && !w.title.trim().is_empty()
+    });
+    windows.truncate(MAX_WINDOWS);
+}
+
+async fn offer_selection(
+    tx: &mut quinn::SendStream,
+    input: &mut quinn::RecvStream,
+    offer: &Offer,
+) -> Result<Selection> {
+    write(tx, offer).await?;
+    let selection: Selection = timeout(Duration::from_secs(120), read(input)).await??;
+    anyhow::ensure!(offer.accepts(selection), "Invalid single-window selection");
+    Ok(selection)
+}
+
+pub(crate) async fn host_inner(
+    c: &Connection, p: &PanelRef, mut tx: quinn::SendStream, mut input: quinn::RecvStream,
+    hello: Hello<Settings>, owner_desktop: bool,
+) -> Result<()> {
+    anyhow::ensure!(owner_desktop && hello.supported(), "Invalid scoped application request");
+    use protocol::app_window::{Catalog, CatalogRequest, MAX_APPS, valid_catalog_id};
+    if let Some(error) = desktop_unavailable() {
+        return reply_error(tx, error).await;
+    }
     let mode = hello.settings.checked()?;
     let request = hello.catalog;
-    #[cfg(windows)]
     let focus_recovery = hello.focus_recovery;
+    let viewport = hello.viewport.filter(Viewport::valid);
     let wants_art = hello.window_art;
     let catalog_limit = if hello.full_catalog { protocol::app_window::MAX_SCAN_APPS } else { MAX_APPS };
     if matches!(&request, Some(CatalogRequest::Scan)) {
@@ -303,15 +552,11 @@ pub(super) async fn host(
                 .await?;
             }
             Err(_) => {
-                write(
-                    &mut tx,
-                    &CatalogError {
-                        error:
-                            "无法读取被控端的应用目录，请检查被控设备是否已登录并在桌面运行 GDesk。"
-                                .into(),
-                    },
-                )
-                .await?
+                let error = desktop_unavailable().unwrap_or_else(|| CatalogError {
+                    error: "无法读取被控端的应用目录，请检查被控设备是否已登录并在桌面运行 GDesk。".into(),
+                    desktop_state: None,
+                });
+                return reply_error(tx, error).await;
             }
         }
         tx.finish()?;
@@ -344,29 +589,51 @@ pub(super) async fn host(
                 },
                 window,
             ),
+            #[cfg(windows)]
+            Err(ref error) if hello.choose_on_open && error.is::<crate::app_window_windows::AmbiguousAppWindows>() => {
+                let listed = &error.downcast_ref::<crate::app_window_windows::AmbiguousAppWindows>().unwrap().0;
+                let mut windows = listed.iter().map(|w| AppWindow {
+                    id: w.id, pid: w.pid, title: w.title.clone(), width: w.width, height: w.height,
+                }).collect();
+                sanitize_window_choices(&mut windows);
+                let offer = Offer { single_app: VERSION, windows, art: Vec::new() };
+                let choice = offer_selection(&mut tx, &mut input, &offer).await?;
+                let target = offer.windows.into_iter().find(|w| w.id == choice.id && w.pid == choice.pid).unwrap();
+                let selected = listed.iter().find(|w| w.id == choice.id && w.pid == choice.pid).unwrap();
+                (target, selected.clone())
+            }
             #[cfg(target_os = "macos")]
             Ok(window) => (window, ()),
+            #[cfg(target_os = "macos")]
+            Err(ref error) if hello.choose_on_open && error.is::<mac::AmbiguousAppWindows>() => {
+                let mut windows = error.downcast_ref::<mac::AmbiguousAppWindows>().unwrap().0.clone();
+                sanitize_window_choices(&mut windows);
+                let offer = Offer { single_app: VERSION, windows, art: Vec::new() };
+                let selection = offer_selection(&mut tx, &mut input, &offer).await?;
+                let target = offer.windows.into_iter()
+                    .find(|w| w.id == selection.id && w.pid == selection.pid)
+                    .ok_or_else(|| anyhow::anyhow!("Invalid application window selection"))?;
+                (target, ())
+            }
             Err(error) => {
-                write(
-                    &mut tx,
-                    &CatalogError {
-                        error: error
-                            .to_string()
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(180)
-                            .collect(),
-                    },
-                )
-                .await?;
-                tx.finish()?;
-                let _ = timeout(Duration::from_secs(5), tx.stopped()).await;
-                return Ok(());
+                let error = desktop_unavailable().unwrap_or_else(|| CatalogError {
+                    error: error.to_string().chars().filter(|c| !c.is_control()).take(180).collect(),
+                    desktop_state: None,
+                });
+                return reply_error(tx, error).await;
             }
         }
     } else {
         #[cfg(windows)]
-        let listed = tokio::task::spawn_blocking(crate::app_window_windows::list).await??;
+        let listed = match tokio::task::spawn_blocking(crate::app_window_windows::list).await? {
+            Ok(windows) => windows,
+            Err(e) => {
+                if let Some(error) = desktop_unavailable() {
+                    return reply_error(tx, error).await;
+                }
+                return Err(e);
+            }
+        };
         #[cfg(windows)]
         let mut windows: Vec<AppWindow> = listed
             .iter()
@@ -379,23 +646,16 @@ pub(super) async fn host(
             })
             .collect();
         #[cfg(target_os = "macos")]
-        let mut windows = mac::app_windows().await?;
-        for window in &mut windows {
-            window.title = window
-                .title
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(192)
-                .collect();
-        }
-        windows.retain(|w| {
-            w.id != 0
-                && w.pid != 0
-                && (64..=8192).contains(&w.width)
-                && (64..=8192).contains(&w.height)
-                && !w.title.trim().is_empty()
-        });
-        windows.truncate(MAX_WINDOWS);
+        let mut windows = match mac::app_windows().await {
+            Ok(windows) => windows,
+            Err(e) => {
+                if let Some(error) = desktop_unavailable() {
+                    return reply_error(tx, error).await;
+                }
+                return Err(e);
+            }
+        };
+        sanitize_window_choices(&mut windows);
         // Only authenticated same-account pickers request these ephemeral stills.
         static PICKER_ART: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let art = if wants_art && !windows.is_empty()
@@ -418,9 +678,7 @@ pub(super) async fn host(
             windows,
             art,
         };
-        write(&mut tx, &offer).await?;
-        let selection: Selection = timeout(Duration::from_secs(120), read(&mut input)).await??;
-        anyhow::ensure!(offer.accepts(selection), "Invalid single-window selection");
+        let selection = offer_selection(&mut tx, &mut input, &offer).await?;
         let target = offer
             .windows
             .into_iter()
@@ -435,12 +693,19 @@ pub(super) async fn host(
         let selected = ();
         (target, selected)
     };
+    if let Some(error) = desktop_unavailable() {
+        return reply_error(tx, error).await;
+    }
     #[cfg(windows)]
     if focus_recovery {
-        return host_scoped_windows(c, p, tx, input, selected, mode).await;
+        return host_scoped_windows(c, p, tx, input, selected, mode, viewport).await;
     }
     #[cfg(target_os = "macos")]
     let _ = selected;
+    #[cfg(target_os = "macos")]
+    if focus_recovery {
+        return host_scoped_mac(c, p, tx, input, target, mode, viewport).await;
+    }
     #[cfg(target_os = "macos")]
     let captured = std::sync::atomic::AtomicBool::new(false);
     #[cfg(windows)]
@@ -502,6 +767,7 @@ pub(super) async fn host(
         mode.rate,
         &delay,
         &captured,
+        None,
     );
 
     write(
@@ -512,6 +778,7 @@ pub(super) async fn host(
             interactive: cfg!(any(windows, target_os = "macos")),
             text_input: cfg!(any(windows, target_os = "macos")),
             focus_recovery: false,
+            viewport_updates: false,
         },
     )
     .await?;
@@ -583,6 +850,125 @@ pub(super) async fn host(
     tokio::select! { biased; res = video => res, res = control => res }
 }
 
+struct ViewportChanges {
+    applied: Option<Viewport>,
+    pending: Option<Viewport>,
+    next: Instant,
+}
+
+impl ViewportChanges {
+    fn new(applied: Option<Viewport>) -> Self {
+        Self { applied, pending: None, next: Instant::now() }
+    }
+
+    fn queue(&mut self, size: Viewport) {
+        if self.applied.is_some() && size.valid() {
+            self.pending = (Some(size) != self.applied).then_some(size);
+        }
+    }
+
+    fn take(&mut self) -> Option<Viewport> {
+        if Instant::now() < self.next { return None; }
+        let size = self.pending.take()?;
+        self.applied = Some(size);
+        self.next = Instant::now() + Duration::from_millis(400);
+        Some(size)
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn host_scoped_mac(
+    c: &Connection, p: &PanelRef, mut tx: quinn::SendStream, input: quinn::RecvStream,
+    root: AppWindow, original: Settings, viewport: Option<Viewport>,
+) -> Result<()> {
+    use futures_util::StreamExt;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mut layout = mac::AppLayout::new(&root);
+    let mut sizes = ViewportChanges::new(viewport);
+    let mut active = match layout.prepare(true, viewport).await {
+        Ok(window) => window,
+        Err(error) => return reply_error(tx, desktop_unavailable().unwrap_or_else(|| CatalogError {
+            error: error.to_string(), desktop_state: None,
+        })).await,
+    };
+    write(&mut tx, &Ready {
+        single_app: VERSION, title: active.title.clone(),
+        interactive: crate::service::accessibility(), text_input: true,
+        focus_recovery: true, viewport_updates: viewport.is_some(),
+    }).await?;
+    crate::audit::opened(p).await;
+    let mut actions = std::pin::pin!(futures_util::stream::unfold(
+        input, |mut stream| async move { Some((read::<Action>(&mut stream).await, stream)) }
+    ));
+    let mut focus = tokio::time::interval(Duration::from_millis(125));
+    focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut last_recovery = None::<Instant>;
+    let mut failures = 0;
+    for epoch in 1u64.. {
+        let mut scoped = WindowInput::new(&active);
+        let mut blocked = true;
+        write(&mut tx, &Reply::Blocked(true)).await?;
+        let mut mode = Settings { app_epoch: Some(epoch), ..mode_for_window(original, &active) };
+        if viewport.is_some() {
+            // ScreenCaptureKit frames are in points. Request Retina detail
+            // within the selected quality tier, retaining points for input.
+            let fit = original.fit.unwrap_or_else(|| original.preset(original.size).fit.unwrap());
+            mode.fit = Some(fit.for_source(active.width * 2, active.height * 2));
+        }
+        let (delay, mut samples) = watch::channel(0u64);
+        let decoded = AtomicU64::new(0);
+        let captured = AtomicBool::new(false);
+        // Stop the old SCK stream before changing AX geometry. No input from
+        // this generation can reach the new one before its first decode ACK.
+        let (activate, size) = {
+            let video = mac::capture_window(c, mode, active.id, active.pid,
+                ColorMode::True, mode.rate, &delay, &captured, Some(&decoded));
+            tokio::pin!(video);
+            loop {
+                tokio::select! {
+                    result = &mut video => {
+                        if failures >= 2 { return result; }
+                        failures += 1;
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        break (false, None);
+                    }
+                    action = actions.next() => match action.unwrap()? {
+                        Action::AppViewport(size) => sizes.queue(size),
+                        Action::AppRecoverFocus if last_recovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
+                            last_recovery = Some(Instant::now());
+                            break (true, None);
+                        }
+                        Action::AppScoped { epoch: received, action }
+                            if scoped_action(epoch, decoded.load(Ordering::Acquire), blocked, received, &action) => {
+                            tokio::task::block_in_place(|| scoped.apply(*action));
+                        }
+                        _ => {}
+                    },
+                    _ = focus.tick() => {
+                        anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
+                        if let Some(size) = sizes.take() { break (false, Some(size)); }
+                        let presented = decoded.load(Ordering::Acquire) == epoch;
+                        if presented { failures = 0; }
+                        let denied = !presented || !tokio::task::block_in_place(|| scoped.foreground());
+                        if denied && scoped.held() { scoped.release(); }
+                        if denied != blocked {
+                            blocked = denied;
+                            write(&mut tx, &Reply::Blocked(denied)).await?;
+                        }
+                        if samples.has_changed()? {
+                            let ms = *samples.borrow_and_update();
+                            write(&mut tx, &Reply::Delay(ms)).await?;
+                        }
+                    }
+                }
+            }
+        };
+        scoped.release();
+        active = layout.prepare(activate, size).await?;
+    }
+    anyhow::bail!("Window generation exhausted")
+}
+
 #[cfg(windows)]
 async fn host_scoped_windows(
     c: &Connection,
@@ -591,13 +977,19 @@ async fn host_scoped_windows(
     input: quinn::RecvStream,
     root: crate::app_window_windows::Window,
     original: Settings,
+    viewport: Option<Viewport>,
 ) -> Result<()> {
     use crate::app_window_windows as windows;
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     let activation = root.clone();
-    let first = tokio::task::spawn_blocking(move || {
-        windows::restore_and_activate(&activation).or_else(|| windows::refresh_root(&activation))
+    let (first, mut layout) = tokio::task::spawn_blocking(move || {
+        let mut layout = windows::AppLayout::default();
+        let active = windows::restore_and_activate(&activation);
+        if let Some(viewport) = viewport && active.as_ref().is_none_or(|w| w.id == activation.id) {
+            layout.fit(&activation, viewport);
+        }
+        (windows::scoped_foreground(&activation).or_else(|| windows::refresh_root(&activation)), layout)
     }).await?;
     write(&mut tx, &Ready {
         single_app: VERSION,
@@ -605,6 +997,7 @@ async fn host_scoped_windows(
         interactive: true,
         text_input: true,
         focus_recovery: true,
+        viewport_updates: viewport.is_some(),
     }).await?;
     write(&mut tx, &Reply::Blocked(true)).await?;
     crate::audit::opened(p).await;
@@ -620,6 +1013,7 @@ async fn host_scoped_windows(
                 let send_video = async {
                     let mode = Settings {
                         app_epoch: Some(generation),
+                        app_dpi: Some(windows::window_dpi(&active)),
                         ..mode_for_window(original, &AppWindow {
                             id: active.id, pid: active.pid, title: String::new(),
                             width: active.width, height: active.height,
@@ -661,6 +1055,11 @@ async fn host_scoped_windows(
     let control = async {
         let mut scoped = first.map(WindowInput::new);
         let mut blocked = true;
+        let mut sizes = ViewportChanges::new(viewport);
+        if scoped.as_ref().is_some_and(|current| current.target.id != root.id) {
+            // The initial frame may be a modal. Fit the document when it returns.
+            sizes.pending = viewport;
+        }
         let mut had_focus = scoped.as_ref().is_some_and(|window| windows::allows_scoped_input(&root, &window.target, None));
         let mut last_recovery = None::<Instant>;
         let mut actions = std::pin::pin!(futures_util::stream::unfold(
@@ -674,6 +1073,7 @@ async fn host_scoped_windows(
             let mut recover = false;
             tokio::select! {
                 action = actions.next() => match action.unwrap()? {
+                    Action::AppViewport(size) => { sizes.queue(size); continue; }
                     Action::AppRecoverFocus if last_recovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
                         last_recovery = Some(Instant::now());
                         recover = true;
@@ -701,7 +1101,15 @@ async fn host_scoped_windows(
                 let initial = root.clone();
                 let _ = tokio::task::spawn_blocking(move || windows::restore_and_activate(&initial)).await?;
             }
-            let foreground = windows::scoped_foreground(&root);
+            anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
+            let mut foreground = windows::scoped_foreground(&root);
+            if foreground.as_ref().is_some_and(|w| w.id == root.id)
+                && let Some(size) = sizes.take()
+            {
+                if let Some(current) = scoped.as_mut() { current.release(); }
+                tokio::task::block_in_place(|| layout.fit(&root, size));
+                foreground = windows::scoped_foreground(&root);
+            }
             let regained = foreground.is_some() && !had_focus;
             had_focus = foreground.is_some();
             let refreshed = if recover && foreground.is_none() { windows::refresh_root(&root) } else { None };
@@ -938,6 +1346,194 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await??;
+        Ok(())
+    }
+
+    #[test]
+    fn viewport_changes_are_negotiated_bounded_and_coalesced() {
+        let portrait = Viewport { width: 360, height: 740 };
+        let landscape = Viewport { width: 740, height: 360 };
+        let mut legacy = ViewportChanges::new(None);
+        legacy.queue(portrait);
+        assert_eq!(legacy.take(), None);
+        let mut changes = ViewportChanges::new(Some(portrait));
+        changes.queue(Viewport { width: 0, height: u16::MAX });
+        assert_eq!(changes.take(), None);
+        changes.queue(landscape);
+        changes.queue(portrait);
+        assert_eq!(changes.take(), None);
+        changes.queue(landscape);
+        assert_eq!(changes.take(), Some(landscape));
+        changes.queue(portrait);
+        assert_eq!(changes.take(), None);
+    }
+
+    #[tokio::test]
+    async fn remote_unlock_resumes_catalog_id_after_park() -> Result<()> {
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let panel = PanelRef::default();
+        let id = "b".repeat(64);
+        let (actions, mut rx) = mpsc::unbounded_channel();
+        {
+            let mut p = panel.lock().unwrap();
+            p.app_window = true;
+            p.owner_desktop = true;
+            p.app_intent = Some(AppIntent::Open(id.clone()));
+        }
+        let shared = Shared::default();
+        let peer = async {
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            let hello = read::<Hello<Settings>>(&mut recv).await?;
+            assert!(hello.wait_for_unlock);
+            actions.send(Action::UnlockAppDesktop)?;
+            let choice = wait_for_unlock(&mut tx, &mut recv, || DesktopState::Locked).await?;
+            assert_eq!(choice, UnlockChoice::RemoteDesktop);
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            let desktop = read::<VideoHello>(&mut recv).await?;
+            assert!(desktop.desktop_state && desktop.app_handoff);
+            assert!(desktop.mode.monitor.is_none());
+            write(&mut tx, &serde_json::json!({"screens":[[0,"Mac"]],"mac":true,"app_handoff":true})).await?;
+            write(&mut tx, &Reply::DesktopState(DesktopState::Ready)).await?;
+            while panel.lock().unwrap().remote_desktop_state != Some(DesktopState::Ready) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(panel.lock().unwrap().app_switch_intent, Some(AppIntent::Open(id.clone())));
+            actions.send(Action::ParkForApp { privacy: false, lock_after: false })?;
+            assert!(matches!(read::<Action>(&mut recv).await?, Action::ParkForApp { .. }));
+            write(&mut tx, &Reply::AppParked(true)).await?;
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            let resumed = read::<Hello<Settings>>(&mut recv).await?;
+            assert_eq!(resumed.catalog, Some(protocol::app_window::CatalogRequest::Open { id }));
+            assert!(!resumed.wait_for_unlock);
+            write(&mut tx, &Ready {
+                single_app: VERSION, title: "Notes".into(), interactive: true, text_input: true,
+                focus_recovery: true, viewport_updates: false,
+            }).await?;
+            while panel.lock().unwrap().app_window_title.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let p = panel.lock().unwrap();
+            assert!(p.app_window && p.app_parked && p.frame.is_none());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res = run(true, &viewer, &panel, &mut rx, &shared, "unlock-app") => {
+                res?;
+                anyhow::bail!("unexpected disconnect");
+            }
+            res = timeout(Duration::from_secs(4), peer) => res??,
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn local_unlock_keeps_original_app_without_desktop() -> Result<()> {
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let panel = PanelRef::default();
+        let intent = AppIntent::Open("a".repeat(64));
+        panel.lock().unwrap().app_intent = Some(intent.clone());
+        let (_actions, mut rx) = mpsc::unbounded_channel();
+        let peer = async {
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            let hello = read::<Hello<Settings>>(&mut recv).await?;
+            assert!(hello.wait_for_unlock);
+            assert_eq!(hello.catalog, Some(protocol::app_window::CatalogRequest::Open { id: "a".repeat(64) }));
+            assert_eq!(wait_for_unlock(&mut tx, &mut recv, || DesktopState::Ready).await?, UnlockChoice::Wait);
+            write(&mut tx, &Ready {
+                single_app: VERSION, title: "Notes".into(), interactive: false, text_input: false,
+                focus_recovery: false, viewport_updates: false,
+            }).await?;
+            while panel.lock().unwrap().app_window_title.is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let p = panel.lock().unwrap();
+            assert!(!p.app_waiting_unlock && p.app_switch_intent.is_none());
+            assert_eq!(p.app_intent, Some(intent));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res = view(&viewer, &panel, &mut rx) => { res?; anyhow::bail!("unexpected disconnect"); }
+            res = timeout(Duration::from_secs(4), peer) => res??,
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn opening_ambiguous_app_selects_window_on_original_stream() -> Result<()> {
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let panel = PanelRef::default();
+        panel.lock().unwrap().app_intent = Some(AppIntent::Open("app".into()));
+        let (actions, mut rx) = mpsc::unbounded_channel();
+        let peer = async {
+            let (mut tx, mut recv) = host.accept_bi().await?;
+            let hello = read::<Hello<Settings>>(&mut recv).await?;
+            assert!(hello.choose_on_open);
+            let offer = Offer {
+                single_app: VERSION,
+                windows: [4, 5].map(|id| AppWindow {
+                    id, pid: 7, title: format!("Test {id}"), width: 640, height: 480,
+                }).to_vec(),
+                art: Vec::new(),
+            };
+            let selection = offer_selection(&mut tx, &mut recv, &offer).await?;
+            assert_eq!(selection, Selection { id: 5, pid: 7 });
+            write(&mut tx, &CatalogError { error: "test ended".into(), desktop_state: None }).await?;
+            tx.finish()?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let pick = async {
+            loop {
+                if panel.lock().unwrap().app_windows.is_some() { break; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            actions.send(Action::ChooseAppWindow(Selection { id: 99, pid: 7 }))?;
+            actions.send(Action::ChooseAppWindow(Selection { id: 5, pid: 7 }))?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, peer, pick) = timeout(Duration::from_secs(3), async {
+            tokio::join!(view(&viewer, &panel, &mut rx), peer, pick)
+        }).await?;
+        peer?;
+        pick?;
+        assert!(result.unwrap_err().to_string().contains("test ended"));
+        assert!(viewer.close_reason().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn locked_reply_is_typed_for_catalog_picker_and_launch() -> Result<()> {
+        for intent in [Some(AppIntent::Scan), Some(AppIntent::Picker), Some(AppIntent::Open("app".into()))] {
+            let (_a, _b, viewer, host) = crate::tests::pair().await?;
+            let panel = PanelRef::default();
+            panel.lock().unwrap().app_intent = intent.clone();
+            let (_actions, mut rx) = mpsc::unbounded_channel();
+            let host = async {
+                let (mut send, mut recv) = host.accept_bi().await?;
+                let _: Hello<Settings> = read(&mut recv).await?;
+                write(&mut send, &CatalogError {
+                    error: "locked".into(),
+                    desktop_state: Some(DesktopState::Locked),
+                }).await?;
+                send.finish()?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let controller = async {
+                let result = if intent == Some(AppIntent::Scan) {
+                    scan_app_catalog(&viewer, Settings::default()).await.map(|_| ())
+                } else {
+                    view(&viewer, &panel, &mut rx).await
+                };
+                let error = result.unwrap_err().downcast::<AppDesktopUnavailable>()?;
+                assert_eq!(error.state, DesktopState::Locked);
+                assert!(panel.lock().unwrap().frame.is_none());
+                Ok::<_, anyhow::Error>(())
+            };
+            let (host, controller) = timeout(Duration::from_secs(3), async {
+                tokio::join!(host, controller)
+            }).await?;
+            host?;
+            controller?;
+        }
         Ok(())
     }
 

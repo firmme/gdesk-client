@@ -31,6 +31,7 @@ final class AppLibrary {
     }
     private void save(String peer,JSONArray data){
         host.getPreferences(0).edit().putString("appPins:"+peer,data.toString()).apply();
+        host.renderPeers();
     }
 
     private Bitmap icon(JSONObject item){
@@ -67,6 +68,37 @@ final class AppLibrary {
             view.setColorFilter(Main.BLUE);
         }
         return view;
+    }
+
+    void shortcuts(LinearLayout parent,String peer,Consumer<String> open,Runnable library) {
+        HorizontalScrollView scroll=new HorizontalScrollView(host);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout row=new LinearLayout(host);
+        scroll.addView(row);
+        parent.addView(scroll,-1,host.dp(54));
+        JSONArray pins=saved(peer);
+        for(int i=-1;i<Math.min(8,pins.length());i++){
+            JSONObject app=i<0?null:pins.optJSONObject(i);
+            String id=app==null?"":app.optString("id");
+            String name=app==null?"远程应用":clean(app.optString("name"));
+            if(i>=0 && (name.isEmpty() || !id.matches("[a-f0-9]{64}")))continue;
+            LinearLayout button=new LinearLayout(host);
+            button.setPadding(host.dp(10),0,host.dp(12),0);
+            button.setGravity(Gravity.CENTER_VERTICAL);
+            button.setBackground(host.shape(i<0?0xffe1ecff:Color.WHITE,12));
+            button.setFocusable(true);
+            button.setContentDescription(name);
+            button.setOnClickListener(v->{if(id.isEmpty())library.run();else open.accept(id);});
+            button.addView(glyph(app,Symbol.Kind.WINDOWS),host.dp(20),host.dp(20));
+            TextView title=host.label(button,name,13,i<0?Main.BLUE:Main.TEXT);
+            title.setPadding(host.dp(6),0,0,0);
+            title.setSingleLine();
+            title.setMaxWidth(host.dp(128));
+            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,host.dp(44));
+            lp.setMarginEnd(host.dp(8));
+            row.addView(button,lp);
+        }
     }
 
     Dialog library(String peer,Consumer<String> open,Runnable scan){

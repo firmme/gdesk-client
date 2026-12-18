@@ -1059,6 +1059,7 @@ mod mac {
     unsafe extern "C" {
         fn uh_privacy_enable(
             on_disconnect: extern "C" fn(*mut c_void),
+            on_loss: extern "C" fn(*mut c_void),
             ctx: *mut c_void,
             remote_tag: i64,
             err_buf: *mut c_char,
@@ -1070,6 +1071,7 @@ mod mac {
     struct CallbackBox {
         on_disconnect: Arc<dyn Fn() + Send + Sync>,
         disconnected: AtomicBool,
+        loss_tx: watch::Sender<Option<String>>,
     }
 
     extern "C" fn disconnect_trampoline(ctx: *mut c_void) {
@@ -1080,6 +1082,31 @@ mod mac {
         if !cb.disconnected.swap(true, Ordering::SeqCst) {
             (cb.on_disconnect)();
         }
+    }
+
+    extern "C" fn loss_trampoline(ctx: *mut c_void) {
+        if let Some(cb) = unsafe { (ctx as *const CallbackBox).as_ref() } {
+            cb.loss_tx.send_replace(Some(
+                "macOS privacy cover or active console could no longer be verified".into(),
+            ));
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn native_loss_notifies_watch_without_dispatching_emergency_exit() {
+        let (loss_tx, mut loss_rx) = watch::channel(None);
+        let invoked = Arc::new(AtomicBool::new(false));
+        let signal = invoked.clone();
+        let mut cb = CallbackBox {
+            on_disconnect: Arc::new(move || signal.store(true, Ordering::SeqCst)),
+            disconnected: AtomicBool::new(false),
+            loss_tx,
+        };
+        loss_trampoline((&mut cb as *mut CallbackBox).cast());
+        assert!(loss_rx.has_changed().unwrap());
+        assert!(loss_rx.borrow_and_update().is_some());
+        assert!(!invoked.load(Ordering::SeqCst));
     }
 
     pub(super) struct Active {
@@ -1100,10 +1127,11 @@ mod mac {
     }
 
     pub(super) async fn enable(on_disconnect: Arc<dyn Fn() + Send + Sync>) -> Result<Guard> {
-        let (_, loss_rx) = watch::channel(None);
+        let (loss_tx, loss_rx) = watch::channel(None);
         let cb = Box::new(CallbackBox {
             on_disconnect,
             disconnected: AtomicBool::new(false),
+            loss_tx,
         });
         let res = tokio::task::spawn_blocking(move || {
             let cb_ptr = Box::into_raw(cb);
@@ -1111,6 +1139,7 @@ mod mac {
             let ok = unsafe {
                 uh_privacy_enable(
                     disconnect_trampoline,
+                    loss_trampoline,
                     cb_ptr.cast(),
                     REMOTE_INPUT_TAG as i64,
                     err_buf.as_mut_ptr(),

@@ -9,8 +9,10 @@ use tokio::sync::watch;
 #[path = "macos/video.rs"]
 mod mac;
 #[path = "video_app.rs"]
-mod app;
-pub(crate) use app::scan_app_catalog;
+pub(crate) mod app;
+use app::app_desktop_state;
+pub(crate) use app::{AppDesktopUnavailable, scan_app_catalog};
+use protocol::app_window::DesktopState;
 #[cfg(target_os = "macos")]
 pub use mac::test_sound;
 #[cfg(target_os = "macos")]
@@ -51,6 +53,8 @@ enum Reply {
     Cursor(CursorShape),
     PrivacyScreen(PrivacyScreenReply),
     LockOnDisconnect(bool),
+    DesktopState(DesktopState),
+    AppParked(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -75,6 +79,10 @@ struct VideoHello {
     privacy_screen: bool,
     #[serde(default)]
     lock_on_disconnect_ack: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    desktop_state: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    app_handoff: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -94,6 +102,8 @@ enum Screens {
         privacy_screen_allowed: bool,
         #[serde(default)]
         lock_on_disconnect_supported: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        app_handoff: bool,
     },
 }
 
@@ -889,6 +899,10 @@ pub struct Settings {
     pub source_size: Option<[u32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_dpi: Option<u32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub app_media: bool,
     #[serde(default)]
     pub target_cursor: bool,
     #[serde(default)]
@@ -906,6 +920,8 @@ impl Default for Settings {
             fit: None,
             source_size: None,
             app_epoch: None,
+            app_dpi: None,
+            app_media: false,
             monitor: None,
             target_cursor: false,
             cursor_updates: true,
@@ -923,6 +939,8 @@ impl Settings {
             fit: None,
             source_size: None,
             app_epoch: None,
+            app_dpi: None,
+            app_media: false,
             monitor: None,
             target_cursor: false,
             cursor_updates: true,
@@ -990,6 +1008,15 @@ impl Settings {
                 .map(|fit| fit.for_source(capture_size[0], capture_size[1])),
             ..self
         }
+    }
+
+    fn desktop_request(self) -> Result<Self> {
+        Ok(Self {
+            app_media: false,
+            app_epoch: None,
+            app_dpi: None,
+            ..self.checked()?
+        })
     }
 
     pub(crate) fn checked(self) -> Result<Self> {
@@ -1577,7 +1604,19 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
     let mut incoming = c.accept_bi().await?;
     loop {
         let (mut ack, mut stream) = incoming;
-        let mode = read::<Settings>(&mut stream).await?.checked()?;
+        let scoped_only = p.lock().unwrap().app_parked;
+        let mode = read::<Settings>(&mut stream).await;
+        let mode = match mode {
+            Ok(mode) if !scoped_only || mode.app_media => mode.checked()?,
+            _ if scoped_only => {
+                let _ = stream.stop(0u32.into());
+                let _ = ack.reset(0u32.into());
+                incoming = c.accept_bi().await?;
+                continue;
+            }
+            Err(e) => return Err(e),
+            Ok(_) => unreachable!(),
+        };
         let (w, h, fps, _) = profile(mode);
         let (software, source_size) = {
             let mut panel = p.lock().unwrap();
@@ -1724,6 +1763,52 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
 use crate::desktop::input_name;
 #[cfg(target_os = "macos")]
 use mac::input_name;
+fn can_park_for_app(
+    desktop: DesktopState,
+    privacy_required: bool,
+    overlay_active: bool,
+    overlay_healthy: bool,
+    lock_required: bool,
+    lock_enabled: bool,
+) -> bool {
+    desktop == DesktopState::Ready
+        && overlay_healthy
+        && (!privacy_required || overlay_active)
+        && (!lock_required || lock_enabled)
+}
+
+struct ParkPrivacy {
+    guard: Option<crate::privacy_screen::Guard>,
+    lock: Arc<std::sync::atomic::AtomicBool>,
+    state: Shared,
+}
+
+impl Drop for ParkPrivacy {
+    fn drop(&mut self) {
+        if !self.lock.load(std::sync::atomic::Ordering::Acquire) { return; }
+        let Some(guard) = self.guard.take() else { return; };
+        let state = self.state.clone();
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            let _ = crate::privacy_screen::lock_screen();
+            // App shutdown may cancel verification; don't uncover the desktop first.
+            std::mem::forget(guard);
+            return;
+        };
+        runtime.spawn(async move {
+            if app_desktop_state() != DesktopState::Locked {
+                let result = crate::privacy_screen::lock_for_local_exit().await;
+                if result.is_err() || app_desktop_state() != DesktopState::Locked {
+                    crate::note(&state, "未确认远端锁屏，暂不撤掉隐私屏".to_owned());
+                }
+                while app_desktop_state() != DesktopState::Locked {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+            }
+            drop(guard);
+        });
+    }
+}
+
 pub async fn run(
     caller: bool,
     c: &Connection,
@@ -1738,7 +1823,10 @@ pub async fn run(
         let app_window = p.lock().unwrap().app_window;
         if app_window {
             anyhow::ensure!(owner_desktop, "远程应用：仅支持同一账号的设备。");
-            return app::view(c, p, rx).await;
+            app::view(c, p, rx).await?;
+            let panel = p.lock().unwrap();
+            if panel.app_window || panel.app_switch_intent.is_none() { return Ok(()); }
+            anyhow::ensure!(!panel.view_only, "远程应用：仅观看模式不能远程解锁。");
         }
         let (mut tx, mut b) = c.open_bi().await?;
         tx.set_priority(10)?;
@@ -1765,7 +1853,9 @@ pub async fn run(
                 enhanced: true,
                 clipboard_bulk: owner_desktop,
                 privacy_screen: owner_desktop,
-                lock_on_disconnect_ack: false,
+                lock_on_disconnect_ack: owner_desktop,
+                desktop_state: owner_desktop,
+                app_handoff: owner_desktop,
             },
         )
         .await?;
@@ -1785,7 +1875,9 @@ pub async fn run(
                     privacy_screen_supported,
                     privacy_screen_allowed,
                     lock_on_disconnect_supported: _,
+                    app_handoff,
                 } => {
+                    panel.app_handoff = owner_desktop && app_handoff;
                     panel.clip_files = clip_files;
                     panel.clip_bulk = owner_desktop && clipboard_bulk;
                     panel.enhanced = true;
@@ -1795,7 +1887,7 @@ pub async fn run(
                     screens
                 }
             };
-            panel.apply_clipboard_preference();
+            if panel.app_switch_intent.is_none() { panel.apply_clipboard_preference(); }
             panel.video.started = Some(Instant::now());
             panel.video.relay = c.remote_address().ip().is_loopback();
             panel.video.mode = mode;
@@ -1803,6 +1895,8 @@ pub async fn run(
         }
         let (motion, mut moves) = tokio::sync::watch::channel(Position::default());
         p.lock().unwrap().motion = Some(motion);
+        let parking = std::sync::atomic::AtomicBool::new(false);
+        let (parked, mut media_parked) = watch::channel(false);
         let controls = async {
             let mut tail = None;
             let mut pending = VecDeque::new();
@@ -1821,7 +1915,7 @@ pub async fn run(
                         }
                         pending.pop_front().unwrap()
                     },
-                    Ok(())=moves.changed()=>{
+                    Ok(())=moves.changed(), if !parking.load(std::sync::atomic::Ordering::Acquire)=>{
                         let pos=*moves.borrow_and_update();
                         let packet=pos.packet();
                         let size=if pos.relative {13} else {12};
@@ -1831,6 +1925,22 @@ pub async fn run(
                     }
                     _=tokio::time::sleep(Duration::from_millis(12)),if tail.is_some()=>Action::Move(tail.take().unwrap()),
                 };
+                if matches!(a, Action::ParkForApp { .. }) {
+                    if !p.lock().unwrap().app_handoff
+                        || parking.swap(true, std::sync::atomic::Ordering::AcqRel)
+                    {
+                        continue;
+                    }
+                    p.lock().unwrap().app_park_denied = false;
+                    tail = None;
+                    sound = None;
+                    write(&mut tx, &a).await?;
+                    continue;
+                }
+                if parking.load(std::sync::atomic::Ordering::Acquire) {
+                    tail = None;
+                    continue;
+                }
                 if matches!(a, Action::Release | Action::PointerMode { .. }) {
                     tail = None;
                 }
@@ -1882,7 +1992,10 @@ pub async fn run(
                         p.lock().unwrap().video.blocked = value;
                     }
                     Reply::Clipboard(text) => {
-                        if !p.lock().unwrap().view_only {
+                        if {
+                            let panel = p.lock().unwrap();
+                            !panel.view_only && !panel.app_parked
+                        } {
                             p.lock().unwrap().clip_status = crate::clipboard::legacy_write(text);
                         }
                     }
@@ -1900,19 +2013,126 @@ pub async fn run(
                             ctx.request_repaint_of(id);
                         }
                     }
-                    Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) => {}
+                    Reply::DesktopState(state) if owner_desktop => {
+                        let repaint = {
+                            let mut panel = p.lock().unwrap();
+                            panel.remote_desktop_state = Some(state);
+                            panel.repaint.clone()
+                        };
+                        if let Some((ctx, id)) = repaint {
+                            ctx.request_repaint_of(id);
+                        }
+                    }
+                    Reply::LockOnDisconnect(enabled) if owner_desktop => {
+                        let repaint = {
+                            let mut panel = p.lock().unwrap();
+                            panel.lock_on_disconnect_confirmed = Some(enabled);
+                            panel.repaint.clone()
+                        };
+                        if let Some((ctx, id)) = repaint { ctx.request_repaint_of(id); }
+                    }
+                    Reply::AppParked(accepted) if owner_desktop && p.lock().unwrap().app_handoff
+                        && parking.load(std::sync::atomic::Ordering::Acquire) =>
+                    {
+                        if accepted {
+                            let writes = p.lock().unwrap().clipboard_writes.clone();
+                            writes.close().await?;
+                        }
+                        let repaint = {
+                            let mut panel = p.lock().unwrap();
+                            panel.app_park_denied = !accepted;
+                            if accepted {
+                                panel.app_parked = true;
+                                panel.video.paused = true;
+                                panel.frame = None;
+                                panel.motion = None;
+                                panel.clipboard = 0;
+                            } else {
+                                panel.app_park_requested = false;
+                                parking.store(false, std::sync::atomic::Ordering::Release);
+                            }
+                            panel.repaint.clone()
+                        };
+                        if accepted { parked.send_replace(true); }
+                        if let Some((ctx, id)) = repaint { ctx.request_repaint_of(id); }
+                        if accepted {
+                            return Ok::<(), anyhow::Error>(());
+                        }
+                    }
+                    Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) => {}
                 }
             }
         };
-        tokio::select! {_=crate::clipboard::run(c,p,true)=>unreachable!(),res=render(c,p)=>res,res=controls=>res,res=replies=>res}
+        let media = async {
+            tokio::select! {
+                biased;
+                _ = media_parked.wait_for(|parked| *parked) => {},
+                _ = crate::clipboard::run(c, p, true) => unreachable!(),
+                res = render(c, p) => return res,
+            }
+            std::future::pending::<Result<()>>().await
+        };
+        tokio::select! { biased; res=replies=>res,res=controls=>res,res=media=>res }?;
+        {
+            let mut panel = p.lock().unwrap();
+            if !panel.app_parked { return Ok(()); }
+            let intent = panel.app_switch_intent.take().ok_or_else(|| anyhow::anyhow!("远程应用：切换请求已失效。"))?;
+            panel.app_window = true;
+            panel.app_intent = Some(intent);
+            panel.app_park_requested = false;
+            panel.video.paused = false;
+            panel.video.blocked = true;
+            panel.app_presented_epoch = None;
+            panel.frame = None;
+        }
+        while rx.try_recv().is_ok() {}
+        let scan = {
+            let panel = p.lock().unwrap();
+            (panel.app_intent == Some(AppIntent::Scan)).then_some(panel.profile.mode.unwrap_or_default())
+        };
+        if let Some(mode) = scan {
+            let catalog = app::scan_app_catalog(c, mode).await?;
+            let mut model = state.lock().unwrap();
+            if let Some(peer) = model.session_peers.get(sid).cloned() {
+                model.app_catalogs.insert(peer, AppCatalogState::Ready {
+                    apps: catalog.apps.into(), truncated: catalog.truncated,
+                });
+            }
+            return Ok(());
+        }
+        app::view(c, p, rx).await
     } else {
         let (mut tx, mut b) = c.accept_bi().await?;
         let hello = read::<serde_json::Value>(&mut b).await?;
-        if hello.get("single_app").is_some() || hello.get("size").and_then(serde_json::Value::as_str) == Some(protocol::app_window::MARKER) {
-            return app::host(c, p, tx, b, serde_json::from_value(hello)?, owner_desktop).await;
-        }
-        let hello: VideoHello = serde_json::from_value(hello)?;
-        let mut mode = hello.mode.checked()?;
+        let hello: VideoHello = if hello.get("single_app").is_some()
+            || hello.get("size").and_then(serde_json::Value::as_str) == Some(protocol::app_window::MARKER)
+        {
+            use protocol::app_window::{Hello, UnlockChoice};
+            let request: Hello<Settings> = serde_json::from_value(hello)?;
+            anyhow::ensure!(owner_desktop && request.supported(), "远程应用仅支持同账号设备");
+            request.settings.checked()?;
+            // A foreground Windows client cannot control Winlogon. Keep its
+            // existing service-endpoint flow. The Mac and updated service
+            // can keep this authenticated session while the user unlocks.
+            let wait = request.wait_for_unlock && (cfg!(target_os = "macos") || crate::service::is_host())
+                && app::supports_same_connection() && app_desktop_state() == DesktopState::Locked;
+            if !wait || app::wait_for_unlock(&mut tx, &mut b, app::handoff_desktop_state).await?
+                != UnlockChoice::RemoteDesktop
+            {
+                return app::host(c, p, tx, b, request, owner_desktop, None).await;
+            }
+            tx.finish()?;
+            (tx, b) = timeout(Duration::from_secs(8), c.accept_bi()).await??;
+            let desktop: VideoHello = timeout(Duration::from_secs(8), read(&mut b)).await??;
+            anyhow::ensure!(desktop.enhanced && desktop.desktop_state && desktop.app_handoff,
+                "远程应用：解锁会话不支持返回应用");
+            desktop
+        } else {
+            serde_json::from_value(hello)?
+        };
+        let handoff = owner_desktop && hello.enhanced && hello.app_handoff
+            && app::supports_same_connection();
+        let mut mode = hello.mode.desktop_request()?;
         let display_power = crate::power::Awake::request(true);
         if display_power.is_none() {
             eprintln!("无法请求显示器保持唤醒");
@@ -1950,6 +2170,7 @@ pub async fn run(
                     privacy_screen_supported: owner_desktop,
                     privacy_screen_allowed: owner_desktop,
                     lock_on_disconnect_supported: owner_desktop && hello.lock_on_disconnect_ack,
+                    app_handoff: handoff,
                 },
             )
             .await?;
@@ -1968,6 +2189,10 @@ pub async fn run(
         cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut paused = false;
         let mut reported = None;
+        let mut last_desktop_state = None;
+        let mut ready_sample = false;
+        let mut desktop_state_tick = tokio::time::interval(Duration::from_millis(500));
+        desktop_state_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         #[cfg(target_os = "macos")]
         let (audio_tx, audio_rx) = watch::channel(None);
         // Retain partial control packets across a capture restart, including a lock transition.
@@ -1976,7 +2201,7 @@ pub async fn run(
             std::pin::pin!(futures_util::stream::unfold(b, |mut stream| async move {
                 Some((read::<Action>(&mut stream).await, stream))
             }));
-        let mut clips = std::pin::pin!(crate::clipboard::run(c, p, false));
+        let mut clips = Box::pin(crate::clipboard::run(c, p, false));
         let mut retry = tokio::time::Instant::now();
         let mut display_match = display_mode::Session::default();
         let (frame_tap_tx, frame_tap_rx) = watch::channel((0usize, 0usize, Arc::new(Vec::new())));
@@ -2000,7 +2225,9 @@ pub async fn run(
             state: state.clone(),
             requested: lock_requested.clone(),
         };
-        let mut privacy_guard: Option<crate::privacy_screen::Guard> = None;
+        let switched_privacy_lock = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut privacy = ParkPrivacy { guard: None, lock: switched_privacy_lock.clone(), state: state.clone() };
+        let mut privacy_failed = false;
         let mut privacy_loss_rx: Option<watch::Receiver<Option<String>>> = None;
         let (privacy_exit, mut local_exit) = mpsc::channel::<()>(1);
         loop {
@@ -2107,7 +2334,8 @@ pub async fn run(
                                     .as_mut()
                                     .and_then(|rx| rx.borrow_and_update().clone());
                                 if let Some(msg) = reason {
-                                    privacy_guard = None;
+                                    privacy.guard = None;
+                                    privacy_failed = true;
                                     privacy_loss_rx = None;
                                     if hello.privacy_screen {
                                         write(
@@ -2129,6 +2357,18 @@ pub async fn run(
                                 paused=false;
                                 reported=None;
                                 write(&mut tx,&Reply::Paused(false)).await?;
+                                continue;
+                            }
+                            _=desktop_state_tick.tick(), if owner_desktop && hello.desktop_state => {
+                                // The login UI can disappear a tick before the user session,
+                                // capture services and the app worker are usable again.
+                                let current = if handoff { app::handoff_desktop_state() } else { app_desktop_state() };
+                                let stable = ready_sample;
+                                ready_sample = current == DesktopState::Ready;
+                                if (!handoff || !ready_sample || stable) && last_desktop_state != Some(current) {
+                                    last_desktop_state = Some(current);
+                                    write(&mut tx, &Reply::DesktopState(current)).await?;
+                                }
                                 continue;
                             }
                             _=tick.tick(),if !paused=>{
@@ -2154,6 +2394,7 @@ pub async fn run(
                                 | Action::Sound(_)
                                 | Action::PrivacyScreen(_)
                                 | Action::LockOnDisconnect(_)
+                                | Action::ParkForApp { .. }
                                 | Action::Screen(_)
                                 | Action::CtrlAltDel
                                 | Action::Refresh
@@ -2221,6 +2462,22 @@ pub async fn run(
                                 }
                             }
                         }
+                        Action::ParkForApp { privacy: require_privacy, lock_after } => {
+                            if !handoff { continue; }
+                            let overlay_active = privacy.guard.is_some();
+                            let overlay_healthy = !overlay_active || privacy_loss_rx.as_ref().is_some_and(|rx| {
+                                rx.has_changed().is_ok() && rx.borrow().is_none()
+                            });
+                            let eligible = can_park_for_app(
+                                app::handoff_desktop_state(), require_privacy, overlay_active,
+                                overlay_healthy && !privacy_failed,
+                                lock_after, lock_requested.load(std::sync::atomic::Ordering::Relaxed),
+                            );
+                            if eligible {
+                                return Ok(None);
+                            }
+                            write(&mut tx, &Reply::AppParked(false)).await?;
+                        }
                         Action::PrivacyScreen(enable) => {
                             let reply = if !owner_desktop {
                                 PrivacyScreenReply {
@@ -2229,14 +2486,15 @@ pub async fn run(
                                     error: Some("隐私屏仅适用于同账号设备的远程桌面".into()),
                                 }
                             } else if !enable {
-                                privacy_guard = None;
+                                privacy.guard = None;
+                                privacy_failed = false;
                                 privacy_loss_rx = None;
                                 PrivacyScreenReply {
                                     allowed: true,
                                     active: false,
                                     error: None,
                                 }
-                            } else if privacy_guard.is_some() {
+                            } else if privacy.guard.is_some() {
                                 PrivacyScreenReply {
                                     allowed: true,
                                     active: true,
@@ -2255,17 +2513,21 @@ pub async fn run(
                                 {
                                     Ok(guard) => {
                                         privacy_loss_rx = Some(guard.loss_receiver());
-                                        privacy_guard = Some(guard);
+                                        privacy.guard = Some(guard);
+                                        privacy_failed = false;
                                         PrivacyScreenReply {
                                             allowed: true,
                                             active: true,
                                             error: None,
                                         }
                                     }
-                                    Err(e) => PrivacyScreenReply {
-                                        allowed: true,
-                                        active: false,
-                                        error: Some(e.to_string()),
+                                    Err(e) => {
+                                        privacy_failed = true;
+                                        PrivacyScreenReply {
+                                            allowed: true,
+                                            active: false,
+                                            error: Some(e.to_string()),
+                                        }
                                     },
                                 }
                             };
@@ -2273,18 +2535,18 @@ pub async fn run(
                                 write(&mut tx, &Reply::PrivacyScreen(reply)).await?;
                             }
                         }
-                        Action::Refresh => return Ok((mode, screen, color)),
+                        Action::Refresh => return Ok(Some((mode, screen, color))),
                         Action::Mode(m) => {
-                            return Ok::<_, anyhow::Error>((m.checked()?, screen, color));
+                            return Ok::<_, anyhow::Error>(Some((m.desktop_request()?, screen, color)));
                         }
-                        Action::Color(new) => return Ok((mode, screen, new)),
+                        Action::Color(new) => return Ok(Some((mode, screen, new))),
                         Action::Screen(i) => {
                             let target = displays()
                                 .ok()
                                 .and_then(|list| list.into_iter().find(|d| d.index == i))
                                 .or_else(|| outputs.iter().copied().find(|d| d.index == i));
                             if let Some(s) = target {
-                                return Ok((mode, s, color));
+                                return Ok(Some((mode, s, color)));
                             }
                         }
                         Action::Clipboard(text) => {
@@ -2318,7 +2580,7 @@ pub async fn run(
                             if hello.privacy_screen {
                                 write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
                                     allowed: true,
-                                    active: privacy_guard.is_some(),
+                                    active: privacy.guard.is_some(),
                                     error: Some("本机未能确认锁屏，隐私屏保持开启".into()),
                                 })).await?;
                             }
@@ -2345,8 +2607,103 @@ pub async fn run(
                         if hello.capture_issues {write(&mut tx,&Reply::CaptureIssue(issue)).await?;}
                     }
                 },
-                res=commands=>(mode,screen,color)=res?,
+                res=commands=>{
+                    match res? {
+                        Some(next) => (mode, screen, color) = next,
+                        None => break,
+                    }
+                },
             }
+        }
+        // The capture future from the loop is now dropped. No desktop input,
+        // audio or clipboard may remain active when we publish the park state.
+        drop(clips);
+        let writes = p.lock().unwrap().clipboard_writes.clone();
+        writes.close().await?;
+        drop(worker);
+        drop(sound.take());
+        let restored = display_match.update(screen.index, None);
+        drop(display_match);
+        if restored.is_some() {
+            settle_display(screen.index, screen, restored).await;
+        }
+        #[cfg(target_os = "macos")]
+        audio_tx.send_replace(None);
+        {
+            let mut panel = p.lock().unwrap();
+            panel.clipboard = 0;
+        }
+        anyhow::ensure!(
+            app::handoff_desktop_state() == DesktopState::Ready
+                && (privacy.guard.is_none() || privacy_loss_rx.as_ref().is_some_and(|rx| {
+                    rx.has_changed().is_ok() && rx.borrow().is_none()
+                })),
+            "远端桌面状态已变化，取消切换远程应用"
+        );
+        if privacy.guard.is_some() {
+            switched_privacy_lock.store(lock_requested.swap(false, std::sync::atomic::Ordering::AcqRel), std::sync::atomic::Ordering::Release);
+        }
+        write(&mut tx, &Reply::AppParked(true)).await?;
+        tx.finish()?;
+        crate::note(state, "远程应用切换：桌面已暂停，等待应用请求");
+        let scoped = async {
+            let (out, incoming, mut request) = timeout(Duration::from_secs(8), async {
+                for _ in 0..8 {
+                    let (out, mut incoming) = c.accept_bi().await?;
+                    let hello = match read::<protocol::app_window::Hello<Settings>>(&mut incoming).await {
+                        Ok(hello) => hello,
+                        Err(_) => continue,
+                    };
+                    if hello.supported() {
+                        return Ok::<_, anyhow::Error>((out, incoming, hello));
+                    }
+                }
+                anyhow::bail!("远程应用：没有收到有效的单应用切换请求")
+            }).await.map_err(|_| anyhow::anyhow!("远程应用：切换后 8 秒内没有收到应用请求。"))??;
+            crate::note(state, "远程应用切换：已收到应用请求");
+            anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "远程应用：远端已锁屏，请重新连接后解锁。");
+            // The first response is control traffic, even while old desktop
+            // streams are being retired. Don't start more capture just for previews.
+            out.set_priority(10)?;
+            request.window_art = false;
+            app::host(c, p, out, incoming, request, owner_desktop, Some(state)).await
+        };
+        tokio::select! {
+            biased;
+            reason = c.closed() => {
+                crate::note(state, format!("远程应用切换：原桌面连接已结束（{reason}）"));
+                Ok(())
+            },
+            _ = local_exit.recv() => {
+                if privacy.guard.is_some() {
+                    switched_privacy_lock.store(true, std::sync::atomic::Ordering::Release);
+                } else {
+                    lock_requested.store(true, std::sync::atomic::Ordering::Release);
+                }
+                Ok(())
+            },
+            _ = async {
+                if let Some(rx) = &mut privacy_loss_rx {
+                    let _ = rx.wait_for(|loss| loss.is_some()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                crate::note(state, "切换远程应用后隐私屏失效，正在结束连接");
+                c.close(1u32.into(), b"privacy-loss");
+                anyhow::bail!("远程应用：隐私屏中断，连接已结束。")
+            },
+            _ = async {
+                let mut tick = tokio::time::interval(Duration::from_millis(200));
+                loop {
+                    tick.tick().await;
+                    if app_desktop_state() != DesktopState::Ready { break; }
+                }
+            } => {
+                c.close(1u32.into(), b"desktop-unavailable");
+                anyhow::bail!("远程应用：用户桌面不可用，会话已结束。")
+            },
+            result = scoped => result,
         }
     }
 }
@@ -2354,6 +2711,85 @@ pub async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_settings_cannot_tag_queued_desktop_frames_as_scoped() -> Result<()> {
+        let requested = Settings { app_media: true, app_epoch: Some(17), ..Default::default() };
+        let desktop = requested.desktop_request()?;
+        assert!(!desktop.app_media);
+        assert_eq!(desktop.app_epoch, None);
+        Ok(())
+    }
+
+    #[test]
+    fn app_handoff_checks_unlock_and_both_protections() {
+        assert!(can_park_for_app(DesktopState::Ready, true, true, true, true, true));
+        assert!(can_park_for_app(DesktopState::Ready, false, false, true, false, false));
+        for desktop in [DesktopState::Locked, DesktopState::Unknown] {
+            assert!(!can_park_for_app(desktop, false, false, true, false, false));
+        }
+        assert!(!can_park_for_app(DesktopState::Ready, true, false, true, true, true));
+        assert!(!can_park_for_app(DesktopState::Ready, true, true, false, true, true));
+        assert!(!can_park_for_app(DesktopState::Ready, false, false, false, true, true));
+        assert!(!can_park_for_app(DesktopState::Ready, true, true, true, true, false));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an unlocked interactive Windows test desktop; loopback only"]
+    async fn native_desktop_switches_on_same_quic_and_ends_without_locking() -> Result<()> {
+        anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "test desktop is not ready");
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let panel = PanelRef::default();
+        {
+            let mut panel = panel.lock().unwrap();
+            panel.owner_desktop = true;
+        }
+        let shared = Shared::default();
+        let (_tx, mut rx) = mpsc::unbounded_channel();
+        let driver = async {
+            let (mut send, mut receive) = viewer.open_bi().await?;
+            write(&mut send, &VideoHello {
+                mode: Settings::default(),
+                capture_issues: false,
+                enhanced: true,
+                clipboard_bulk: false,
+                privacy_screen: false,
+                lock_on_disconnect_ack: false,
+                desktop_state: true,
+                app_handoff: true,
+            }).await?;
+            assert!(matches!(read::<Screens>(&mut receive).await?, Screens::Enhanced { app_handoff: true, .. }));
+            loop {
+                if matches!(read::<Reply>(&mut receive).await?, Reply::DesktopState(DesktopState::Ready)) { break; }
+            }
+            write(&mut send, &Action::ParkForApp { privacy: false, lock_after: false }).await?;
+            loop {
+                if let Reply::AppParked(ok) = read::<Reply>(&mut receive).await? {
+                    assert!(ok);
+                    break;
+                }
+            }
+            let (mut stale, _unused) = viewer.open_bi().await?;
+            write(&mut stale, &serde_json::json!({"size":0,"enhanced":true})).await?;
+            stale.finish()?;
+            let (mut scoped, mut results) = viewer.open_bi().await?;
+            let mut request = protocol::app_window::Hello::new(Settings::default());
+            request.window_art = true;
+            write(&mut scoped, &request).await?;
+            let offer = read::<protocol::app_window::Offer>(&mut results).await?;
+            assert_eq!(offer.single_app, protocol::app_window::VERSION);
+            assert!(offer.art.is_empty(), "handoff must not wait for previews");
+            viewer.close(0_u32.into(), b"test complete");
+            Ok::<_, anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(8), async {
+            tokio::try_join!(run(false, &host, &panel, &mut rx, &shared, "native-park"), driver)
+        }).await??;
+        assert_eq!(app_desktop_state(), DesktopState::Ready);
+        Ok(())
+    }
+
 
     #[test]
     fn display_settle_waits_for_expected_resolution_change() {
@@ -2560,6 +2996,8 @@ mod tests {
                         fit: None,
                         source_size: None,
                         app_epoch: None,
+                        app_dpi: None,
+                        app_media: false,
                         monitor: None,
                         target_cursor: hevc,
                         cursor_updates: true,

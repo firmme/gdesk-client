@@ -9,6 +9,68 @@ use windows_sys::Win32::{
 
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 
+/// Report the host's interactive session, not the supervisor's service session.
+pub(crate) fn app_desktop_state() -> protocol::app_window::DesktopState {
+    use protocol::app_window::DesktopState::{Locked, Ready, Unknown};
+    use windows_sys::Win32::System::{
+        RemoteDesktop::*,
+        Threading::GetCurrentProcessId,
+    };
+
+    unsafe {
+        let mut session = 0;
+        if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
+            return Unknown;
+        }
+        let console_fallback = session == 0 && crate::service::is_host();
+        if console_fallback {
+            session = WTSGetActiveConsoleSessionId();
+        }
+        if session == 0 || session == u32::MAX {
+            return Unknown;
+        }
+        let mut buffer = null_mut();
+        let mut bytes = 0;
+        if WTSQuerySessionInformationW(
+            WTS_CURRENT_SERVER_HANDLE,
+            session,
+            WTSSessionInfoEx,
+            &mut buffer,
+            &mut bytes,
+        ) == 0 || buffer.is_null()
+        {
+            return Unknown;
+        }
+        let state = if bytes as usize >= size_of::<WTSINFOEXW>() {
+            let info = &*buffer.cast::<WTSINFOEXW>();
+            if info.Level == 1 {
+                let detail = &info.Data.WTSInfoExLevel1;
+                if detail.SessionId != session
+                    || detail.SessionState != WTSActive
+                    || detail.UserName[0] == 0
+                {
+                    Unknown
+                } else if detail.SessionFlags == WTS_SESSIONSTATE_LOCK as i32 {
+                    Locked
+                } else if detail.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32
+                    && !console_fallback
+                    && input_name().is_ok_and(|name| name.eq_ignore_ascii_case("Default"))
+                {
+                    Ready
+                } else {
+                    Unknown
+                }
+            } else {
+                Unknown
+            }
+        } else {
+            Unknown
+        };
+        WTSFreeMemory(buffer.cast());
+        state
+    }
+}
+
 /// Observe desktop switches without changing a Tokio worker's thread desktop.
 pub fn input_name() -> std::io::Result<String> {
     unsafe {

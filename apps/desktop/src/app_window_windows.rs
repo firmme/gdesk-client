@@ -3,7 +3,7 @@
 #[path = "app_catalog_windows.rs"]
 mod catalog;
 use anyhow::{Result, anyhow, ensure};
-pub use catalog::{open_app, scan_catalog};
+pub use catalog::{AmbiguousAppWindows, open_app, scan_catalog};
 use std::{
     sync::{
         Arc,
@@ -132,6 +132,7 @@ fn snapshot_window(hwnd: HWND, title: bool, owned: bool, minimized: bool) -> Opt
         if thread == 0 || pid == 0 || pid == std::process::id() {
             return None;
         }
+        if !crate::service::app_worker::accepts_window_process(pid) { return None; }
         let process_start = process_start(pid)?;
         let iconic = IsIconic(hwnd) != 0;
         let mut rect: RECT = std::mem::zeroed();
@@ -371,6 +372,98 @@ pub fn refresh_root(root: &Window) -> Option<Window> {
     }
     let _dpi = PhysicalDpi::enter().ok()?;
     scoped_window(root, root.id as usize as HWND)
+}
+
+pub fn window_dpi(target: &Window) -> u32 {
+    let _dpi = PhysicalDpi::enter().ok();
+    let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(target.id as usize as HWND) };
+    if (96..=768).contains(&dpi) { dpi } else { 96 }
+}
+
+// Keep the original normal bounds and maximized state for the lifetime of one
+// session. A local move or resize relinquishes ownership of the placement.
+#[derive(Default)]
+pub struct AppLayout {
+    saved: Option<(WINDOWPLACEMENT, Window)>,
+    detached: bool,
+}
+
+impl AppLayout {
+    pub fn fit(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
+        use windows_sys::Win32::{
+            Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
+            UI::WindowsAndMessaging::*,
+        };
+        if self.detached || !viewport.valid() { return; }
+        let Ok(_dpi) = PhysicalDpi::enter() else { return };
+        let Some(current) = refresh_root(root) else { return };
+        if self.saved.as_ref().is_some_and(|(_, last)| !last.same_target(&current)) {
+            self.saved = None;
+            self.detached = true;
+            return;
+        }
+        let hwnd = root.id as usize as HWND;
+        unsafe {
+            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0
+                || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 { return; }
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            let mut original: WINDOWPLACEMENT = std::mem::zeroed();
+            original.length = size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut original) == 0
+                || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+                return;
+            }
+            if IsZoomed(hwnd) != 0 {
+                if ShowWindowAsync(hwnd, SW_RESTORE) == 0 { return; }
+                for _ in 0..30 {
+                    if IsZoomed(hwnd) == 0 { break; }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if IsZoomed(hwnd) != 0 { return; }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            let Some(before) = refresh_root(root) else { return };
+            let (saved, _) = self.saved.get_or_insert((original, before.clone()));
+            saved.flags |= WPF_ASYNCWINDOWPLACEMENT;
+            let mut outer: RECT = std::mem::zeroed();
+            if GetWindowRect(hwnd, &mut outer) == 0 { return; }
+            let area = info.rcWork;
+            // WGC uses the visible DWM frame. SetWindowPos includes invisible resize borders.
+            let dpi = window_dpi(root) as i32;
+            let width = ((i32::from(viewport.width) * dpi + 48) / 96).min(area.right - area.left);
+            let height = ((i32::from(viewport.height) * dpi + 48) / 96).min(area.bottom - area.top);
+            if width < 64 || height < 64 || !default_desktop() || !root_is_live(root) { return; }
+            let x = before.x.clamp(area.left, area.right - width);
+            let y = before.y.clamp(area.top, area.bottom - height);
+            if SetWindowPos(hwnd, std::ptr::null_mut(),
+                x + outer.left - before.x, y + outer.top - before.y,
+                width + outer.right - outer.left - before.width as i32,
+                height + outer.bottom - outer.top - before.height as i32,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS) == 0 { return; }
+            // The application may enforce a larger minimum size.
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(15));
+                let Some(next) = refresh_root(root) else { return };
+                let changed = !before.same_target(&next);
+                self.saved.as_mut().unwrap().1 = next;
+                if changed { break; }
+            }
+        }
+    }
+}
+
+impl Drop for AppLayout {
+    fn drop(&mut self) {
+        let Some((saved, last)) = self.saved.take() else { return };
+        let Ok(_dpi) = PhysicalDpi::enter() else { return };
+        if refresh_root(&last).is_some_and(|current| last.same_target(&current)) {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPlacement(
+                    last.id as usize as HWND, &saved);
+            }
+        }
+    }
 }
 
 /// Best-effort focus for an explicitly selected window; respect Windows foreground policy.
@@ -644,33 +737,48 @@ pub fn capture_scoped(
 
 pub async fn picker_art(list: Vec<Window>) -> Vec<protocol::app_window::WindowArt> {
     use protocol::app_window::{MAX_PREVIEW_BYTES, MAX_WINDOW_ART, WindowArt};
+    const PICKER_BUDGET: Duration = Duration::from_millis(2500);
+    let deadline = tokio::time::Instant::now() + PICKER_BUDGET;
+    let (items_tx, mut items_rx) = tokio::sync::mpsc::channel(MAX_WINDOW_ART);
+    // Optional preview work must never hold up the window selection.
+    let previews = tokio::spawn(async move {
+        for window in list.into_iter().take(MAX_WINDOW_ART) {
+            if items_tx.is_closed() || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let (id, pid) = (window.id, window.pid);
+            let (w, h) = if window.width * 80 >= window.height * 128 {
+                (128, ((window.height * 128 / window.width) as usize & !1).max(2))
+            } else {
+                (((window.width * 80 / window.height) as usize & !1).max(2), 80)
+            };
+            let (tx, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+            let worker = std::thread::Builder::new().name("gdesk-window-preview".into())
+                .spawn(move || capture(window, w, h, 30, tx));
+            let preview_png = if worker.is_ok()
+                && tokio::time::timeout(Duration::from_millis(450), rx.changed()).await.is_ok_and(|r| r.is_ok())
+            {
+                let nv = rx.borrow().1.clone();
+                let mut png = Vec::new();
+                use image::{ImageEncoder, codecs::png::PngEncoder};
+                if nv.len() == w*h*3/2 &&
+                    PngEncoder::new(&mut png).write_image(&preview_rgb(&nv,w,h),w as u32,h as u32,image::ExtendedColorType::Rgb8).is_ok()
+                    && png.len() <= MAX_PREVIEW_BYTES { Some(hex::encode(png)) } else { None }
+            } else { None };
+            drop(rx);
+            let icon_png = tokio::time::timeout(Duration::from_millis(200),
+                tokio::task::spawn_blocking(move || catalog::process_icon(pid)))
+                .await.ok().and_then(Result::ok).flatten();
+            if items_tx.try_send(WindowArt { id, pid, icon_png, preview_png }).is_err() {
+                break;
+            }
+        }
+    });
     let mut items = Vec::new();
-    for window in list.into_iter().take(MAX_WINDOW_ART) {
-        let (id, pid) = (window.id, window.pid);
-        let (w, h) = if window.width * 80 >= window.height * 128 {
-            (128, ((window.height * 128 / window.width) as usize & !1).max(2))
-        } else {
-            (((window.width * 80 / window.height) as usize & !1).max(2), 80)
-        };
-        let (tx, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
-        let worker = std::thread::Builder::new().name("gdesk-window-preview".into())
-            .spawn(move || capture(window, w, h, 30, tx));
-        let preview_png = if worker.is_ok()
-            && tokio::time::timeout(Duration::from_millis(450), rx.changed()).await.is_ok_and(|r| r.is_ok())
-        {
-            let nv = rx.borrow().1.clone();
-            let mut png = Vec::new();
-            use image::{ImageEncoder, codecs::png::PngEncoder};
-            if nv.len() == w*h*3/2 &&
-                PngEncoder::new(&mut png).write_image(&preview_rgb(&nv,w,h),w as u32,h as u32,image::ExtendedColorType::Rgb8).is_ok()
-                && png.len() <= MAX_PREVIEW_BYTES { Some(hex::encode(png)) } else { None }
-        } else { None };
-        drop(rx);
-        let icon_png = tokio::time::timeout(Duration::from_millis(200),
-            tokio::task::spawn_blocking(move || catalog::process_icon(pid)))
-            .await.ok().and_then(Result::ok).flatten();
-        items.push(WindowArt { id, pid, icon_png, preview_png });
+    while let Ok(Some(item)) = tokio::time::timeout_at(deadline, items_rx.recv()).await {
+        items.push(item);
     }
+    previews.abort();
     items
 }
 
@@ -793,6 +901,30 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         anyhow::bail!("synthetic window is not visible to this interactive session")
+    }
+
+    #[test]
+    #[ignore = "opens a synthetic resizable window on an interactive Windows desktop"]
+    fn native_phone_layout_restores_and_respects_fixed_windows() -> Result<()> {
+        use protocol::app_window::Viewport;
+        let (_owner, root) = spawn_test_window("layout")?;
+        let (_other, fixed) = spawn_test_window("fixed")?;
+        let portrait = Viewport { width: 360, height: 590 };
+        let mut layout = AppLayout::default();
+        layout.fit(&fixed, portrait);
+        assert!(fixed.same_target(&refresh_root(&fixed).unwrap()));
+        layout.fit(&root, portrait);
+        let resized = refresh_root(&root).unwrap();
+        assert!(resized.height > root.height && resized.height > resized.width);
+        layout.fit(&root, Viewport { width: 560, height: 310 });
+        let landscape = refresh_root(&root).unwrap();
+        assert!(landscape.width > landscape.height);
+        drop(layout);
+        for _ in 0..50 {
+            if refresh_root(&root).is_some_and(|w| w.same_target(&root)) { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("original bounds not restored")
     }
 
     #[test]
@@ -924,7 +1056,7 @@ mod tests {
                 WS_EX_NOACTIVATE | WS_EX_TOPMOST,
                 class.as_ptr(),
                 title.as_ptr(),
-                WS_POPUP | WS_VISIBLE,
+                if role == "layout" { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_POPUP | WS_VISIBLE },
                 90,
                 130,
                 320,

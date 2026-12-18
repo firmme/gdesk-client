@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(windows)]
+mod background_tray;
 mod home;
 use eframe::egui::{self, Color32, Key};
 use tools::{Action, Panel};
@@ -166,6 +168,8 @@ pub fn show(
             );
             Ok(Box::new(App {
                 app_icon,
+                #[cfg(windows)]
+                background: background_tray::Background::new(cc),
                 #[cfg(target_os = "macos")]
                 checks: Default::default(),
                 unattended_error: None,
@@ -217,6 +221,7 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
         online,
         last_seen: None,
         last_ip: None,
+        app_version: None,
         permissions: None,
     };
     let mut peers = [device("ui", true), device("svc", true), device("old", true)];
@@ -234,6 +239,8 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
 }
 struct App {
     app_icon: egui::TextureHandle,
+    #[cfg(windows)]
+    background: background_tray::Background,
     #[cfg(target_os = "macos")]
     checks: service::Checks,
     unattended_error: Option<String>,
@@ -362,6 +369,7 @@ struct View {
     app_window_choice_sent: bool,
     picker_textures: HashMap<(u64, u32, bool), Option<egui::TextureHandle>>,
     app_window_title_set: bool,
+    app_switch_bar_active: bool,
     show_stats: bool,
     advanced_open: bool,
     hidden: bool,
@@ -593,7 +601,12 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         recover_window(ctx, HOME_WINDOW_MIN, [1020., 700.]);
         if ctx.input(|i| i.viewport().close_requested()) {
-            // Disconnect before waiting for native windows and the renderer to shut down.
+            #[cfg(windows)]
+            if !self.state.lock().unwrap().updates.restart && self.background.keep_on_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                return;
+            }
             self.connection.abort();
             return;
         }
@@ -754,6 +767,12 @@ impl eframe::App for App {
                     // A skipped viewport pass presents an empty frame during decode contention.
                     let mut p = panel.lock().unwrap();
                     let kind = p.kind.unwrap();
+                    view.app_switch_bar_active = false;
+                    if kind == Kind::Desktop && !p.app_window && !p.app_park_requested
+                        && p.app_switch_intent.is_some()
+                    {
+                        view.app_switch_bar(ctx, &mut p);
+                    }
                     ctx.request_repaint_after(Duration::from_millis(if kind == Kind::Desktop {
                         250
                     } else {
@@ -767,6 +786,13 @@ impl eframe::App for App {
                         Kind::Desktop => {
                             if p.app_window {
                                 view.app_window(ui, &gpu, &mut p);
+                                return;
+                            }
+                            if p.app_park_requested || p.app_parked {
+                                view.release_input(ui, &mut p);
+                                ui.centered_and_justified(|ui| {
+                                    ui.colored_label(Color32::WHITE, "正在切换到远程应用…");
+                                });
                                 return;
                             }
                             view.follow_viewport(ui, &mut p);
@@ -880,7 +906,7 @@ impl View {
         }
     }
     fn follow_viewport(&mut self, ui: &egui::Ui, p: &mut Panel) {
-        if !p.profile.match_remote_display || p.video.started.is_none() {
+        if p.app_switch_intent.is_some() || !p.profile.match_remote_display || p.video.started.is_none() {
             self.viewport_candidate = None;
             return;
         }
@@ -1445,6 +1471,85 @@ impl View {
                     .inner
             })
     }
+    fn staged_app_action(p: &Panel) -> Option<(bool, bool)> {
+        let privacy = p.profile.privacy_screen || p.privacy_screen_active;
+        let lock_after = p.profile.lock_on_disconnect || p.lock_on_disconnect;
+        (p.app_switch_intent.is_some() && p.video.started.is_some() && p.app_handoff && p.owner_desktop && !p.view_only
+            && p.remote_desktop_state == Some(protocol::app_window::DesktopState::Ready)
+            && (!privacy || (p.privacy_screen_active && !p.privacy_screen_pending
+                && p.privacy_screen_error.is_none()))
+            && (!lock_after || p.lock_on_disconnect_confirmed == Some(true))).then_some((privacy, lock_after))
+    }
+
+    fn app_switch_bar(&mut self, ctx: &egui::Context, p: &mut Panel) {
+        let started = p.video.started.is_some();
+        let action = Self::staged_app_action(p);
+        // The user already chose this app. Retry a rejected park only on request.
+        let mut send_switch = action.is_some() && !p.app_park_denied;
+        let mut local_focus = false;
+        let bar = egui::TopBottomPanel::top("staged-app-switch").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                let status = if p.app_park_denied {
+                    "无法保留当前保护设置，已留在远程桌面"
+                } else if started && !p.app_handoff {
+                    "这台设备当前不支持在此连接内切换"
+                } else if p.view_only {
+                    "仅观看模式不能切换到远程应用"
+                } else if p.remote_desktop_state == Some(protocol::app_window::DesktopState::Locked) {
+                    "解锁远端系统后将自动进入远程应用"
+                } else if !started || p.remote_desktop_state != Some(protocol::app_window::DesktopState::Ready) {
+                    "等待远端桌面就绪"
+                } else if action.is_none() {
+                    "等待确认隐私屏和自动锁屏设置"
+                } else {
+                    "正在打开远程应用…"
+                };
+                ui.label(status);
+                if action.is_some() && p.app_park_denied {
+                    let open = ui.button("重试切换");
+                    local_focus |= open.has_focus();
+                    send_switch = open.clicked();
+                }
+                if p.remote_desktop_state == Some(protocol::app_window::DesktopState::Ready)
+                    && !p.app_park_requested && !p.view_only && p.owner_desktop
+                    && p.profile.privacy_screen && p.privacy_screen_supported
+                    && p.privacy_screen_allowed && !p.privacy_screen_active
+                    && !p.privacy_screen_pending && p.privacy_screen_error.is_some()
+                {
+                    ui.label("隐私屏尚未恢复，已暂停切换。");
+                    let retry = ui.button("重试隐私屏");
+                    local_focus |= retry.has_focus();
+                    if retry.clicked() {
+                        p.privacy_screen_pending = true;
+                        p.privacy_screen_error = None;
+                        send(p, Action::PrivacyScreen(true));
+                    }
+                }
+                let cancel = ui.button("取消");
+                local_focus |= cancel.has_focus();
+                if cancel.clicked() {
+                    send_switch = false;
+                    p.app_switch_intent = None;
+                }
+                if send_switch && let Some((privacy, lock_after)) = action {
+                    self.release_input(ui, p);
+                    p.app_park_denied = false;
+                    if let Some(tx) = p.controls.as_ref()
+                        && tx.send(Action::ParkForApp { privacy, lock_after }).is_ok()
+                    {
+                        p.app_park_requested = true;
+                        self.initialized = false;
+                        self.advanced_open = false;
+                        self.surface = Default::default();
+                        self.sample = None;
+                    }
+                }
+            });
+        });
+        self.app_switch_bar_active = local_focus || send_switch
+            || ctx.input(|i| i.pointer.hover_pos().is_some_and(|point| bar.response.rect.contains(point)));
+    }
+
     fn app_window(
         &mut self,
         ui: &mut egui::Ui,
@@ -1474,6 +1579,13 @@ impl View {
                 ui.add_space(12.);
                 let list_height = (ui.available_height() - 64.).max(80.);
                 match p.app_windows.as_ref() {
+                    _ if p.app_waiting_unlock => {
+                        ui.colored_label(Color32::LIGHT_GRAY, "远端已锁屏。在电脑上解锁后将自动继续。");
+                        if !p.profile.watch && ui.button("临时显示桌面并解锁").clicked() {
+                            send(p, Action::UnlockAppDesktop);
+                            p.app_waiting_unlock = false;
+                        }
+                    }
                     Some(offer) if offer.windows.is_empty() => {
                         ui.colored_label(Color32::LIGHT_GRAY,
                             "没有可共享的窗口。请在被控端打开应用，再重新连接。");
@@ -1554,10 +1666,10 @@ impl View {
                     _ => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.colored_label(Color32::LIGHT_GRAY, if launch {
-                                "正在查找应用窗口，未运行时会在对端启动…"
-                            } else if self.app_window_choice_sent {
+                            ui.colored_label(Color32::LIGHT_GRAY, if self.app_window_choice_sent {
                                 "正在打开所选窗口…"
+                            } else if launch {
+                                "正在查找应用窗口，未运行时会在对端启动…"
                             } else {
                                 "正在读取被控端已打开的窗口…"
                             });
@@ -1596,12 +1708,16 @@ impl View {
             self.toolbar_until = ui.input(|i| i.time) + 2.5;
             self.prefs = shortcuts::Preferences::load();
             p.view_only = self.view_only;
-            if !p.app_window && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
+            if !p.app_window && p.app_switch_intent.is_none() && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
                 self.audio = true;
                 send(p, Action::Sound(true));
             }
         }
-        if !self.privacy_initialized && p.video.started.is_some() {
+        if !self.privacy_initialized
+            && p.video.started.is_some()
+            && (p.app_switch_intent.is_none()
+                || p.remote_desktop_state == Some(protocol::app_window::DesktopState::Ready))
+        {
             self.privacy_initialized = true;
             if !p.app_window && p.owner_desktop && !self.view_only && p.privacy_screen_supported {
                 if p.profile.privacy_screen && p.privacy_screen_allowed && !p.privacy_screen_active {
@@ -1625,7 +1741,7 @@ impl View {
         self.was_full = full;
         let binding = |idx: usize| {
             let n = self.prefs.bindings[idx];
-            n != 0
+            n != 0 && !self.app_switch_bar_active
                 && ui.input(|i| {
                     i.events.iter().any(|event| {
                         let egui::Event::Key {
@@ -1689,6 +1805,7 @@ impl View {
         });
         let active = focus
             && !over_button
+            && !self.app_switch_bar_active
             && !menu_open
             && !p.video.paused
             && !(p.app_window && p.video.blocked)
@@ -1726,14 +1843,21 @@ impl View {
                 ui.add_space(ui.available_height() * 0.22);
                 let title = if p.video.pause_reason==Some(video::CaptureIssue::DesktopAccess){
                     "被控端无权采集屏幕"
-                }else{"画面采集中断，正在重试"};
+                }else if p.app_window {"所选窗口无法采集"}else{"画面采集中断，正在重试"};
                 ui.heading(egui::RichText::new(title).color(Color32::WHITE));
                 ui.colored_label(Color32::LIGHT_GRAY,match p.video.pause_reason {
                     Some(video::CaptureIssue::DesktopAccess)=>"无权采集桌面。Mac 请检查屏幕录制权限，Windows 登录或 UAC 界面请改连服务。",
                     Some(video::CaptureIssue::DesktopChanged)=>"被控端正在切换桌面，收到新画面后自动恢复。",
+                    Some(video::CaptureIssue::Video) if p.app_window => "无法采集所选窗口。可以点「恢复控制」重试；若窗口已关闭，请重新选择。",
                     Some(video::CaptureIssue::Video)=>"采集或编码失败，请检查被控端的 FFmpeg 和显示器，或重新安装 Windows 服务。",
                     None=>"请检查被控端采集权限和 FFmpeg。登录或 UAC 界面请连接 Windows 服务。",
                 });
+                if p.app_window && p.app_focus_recovery && !p.view_only
+                    && p.remote_desktop_state != Some(protocol::app_window::DesktopState::Locked)
+                    && ui.button("恢复控制").clicked()
+                {
+                    send(p, Action::AppRecoverFocus);
+                }
             });
             return;
         }
@@ -2454,6 +2578,32 @@ fn vk(k: Key) -> Option<u16> {
 #[cfg(test)]
 mod game_tests {
     use super::*;
+
+    #[test]
+    fn staged_app_requires_confirmed_unlock_and_protections() {
+        use protocol::app_window::DesktopState;
+        let mut p = Panel {
+            app_handoff: true,
+            owner_desktop: true,
+            app_switch_intent: Some(AppIntent::Picker),
+            ..Default::default()
+        };
+        p.video.started = Some(Instant::now());
+        p.profile.privacy_screen = true;
+        p.profile.lock_on_disconnect = true;
+        assert!(View::staged_app_action(&p).is_none());
+        p.remote_desktop_state = Some(DesktopState::Locked);
+        assert!(View::staged_app_action(&p).is_none());
+        p.remote_desktop_state = Some(DesktopState::Ready);
+        assert!(View::staged_app_action(&p).is_none());
+        p.privacy_screen_active = true;
+        assert!(View::staged_app_action(&p).is_none());
+        p.lock_on_disconnect_confirmed = Some(true);
+        assert_eq!(View::staged_app_action(&p), Some((true, true)));
+        p.view_only = true;
+        assert!(View::staged_app_action(&p).is_none());
+    }
+
     #[test]
     fn auto_game_releases_on_menu_focus_loss_and_visible_cursor() {
         use video::CursorShape::{Default as Arrow, Hidden};

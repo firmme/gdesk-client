@@ -84,6 +84,7 @@ fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
             role: Some(role.into()),
             last_seen: None,
             last_ip: None,
+            app_version: None,
             permissions: None,
         });
     }
@@ -1455,6 +1456,10 @@ impl App {
         }
     }
     fn connection_settings(&mut self, ui: &mut egui::Ui) {
+        #[cfg(windows)]
+        if let Err(error) = self.background.settings(ui) {
+            self.state.lock().unwrap().failure = Some(format!("保存后台运行设置失败：{error}"));
+        }
         let mut m = self.state.lock().unwrap();
         let mut p = m.preferences.defaults;
         let mut route = m.preferences.default_route;
@@ -1749,6 +1754,65 @@ impl App {
         true
     }
 
+    fn stage_app_switch(&self, ctx: &egui::Context, peer: &str, intent: AppIntent) -> bool {
+        {
+            let mut m = self.state.lock().unwrap();
+            if m.user.is_none() || !m.account_ready || !m.online || m.revoked {
+                return false;
+            }
+            m.failure = None;
+            m.pending_app_switch = Some((peer.to_owned(), intent, Instant::now() + Duration::from_secs(120)));
+            if let Some(sid) = existing_session(&m, peer, Kind::Desktop)
+                && m.outbound_sessions.get(&sid).is_some_and(|(id, _)| id == peer)
+            {
+                m.focus_requests.insert(sid);
+            }
+        }
+        self.refresh_app_switch(ctx);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        true
+    }
+
+    fn refresh_app_switch(&self, ctx: &egui::Context) {
+        let (panels, pending) = {
+            let mut m = self.state.lock().unwrap();
+            if m.pending_app_switch.as_ref().is_some_and(|(_, _, expiry)| *expiry <= Instant::now())
+                || m.user.is_none() || !m.online || m.revoked
+            {
+                m.pending_app_switch = None;
+            }
+            let pending = m.pending_app_switch.clone();
+            let panels = m.panels.iter().filter_map(|(sid, panel)| {
+                m.outbound_sessions.get(sid).map(|(peer, _)| (sid.clone(), peer.clone(), panel.clone()))
+            }).collect::<Vec<_>>();
+            (panels, pending)
+        };
+        if pending.is_some() { ctx.request_repaint_after(Duration::from_millis(125)); }
+        for (sid, peer, panel) in panels {
+            let mut p = panel.lock().unwrap();
+            if p.app_window {
+                let intent = p.app_intent.clone();
+                drop(p);
+                let mut m = self.state.lock().unwrap();
+                if m.outbound_sessions.contains_key(&sid) && m.app_window_sessions.insert(sid.clone()) {
+                    if let Some(intent) = intent { m.app_window_requests.insert(sid, intent); }
+                }
+            } else if let Some((target, intent, expiry)) = pending.as_ref()
+                && target == &peer && p.kind == Some(Kind::Desktop) && p.owner_desktop
+                && !p.app_park_requested && !p.app_parked
+            {
+                p.app_switch_intent = Some(intent.clone());
+                p.app_park_denied = false;
+                drop(p);
+                let mut m = self.state.lock().unwrap();
+                if m.pending_app_switch.as_ref().is_some_and(|next| next.0 == *target && next.2 == *expiry) {
+                    m.pending_app_switch = None;
+                }
+                ctx.request_repaint_of(egui::ViewportId::from_hash_of(&sid));
+            }
+        }
+    }
+
     pub(super) fn connect(
         &self,
         ctx: &egui::Context,
@@ -1768,6 +1832,17 @@ impl App {
         app_intent: Option<AppIntent>,
     ) -> bool {
         let app_window = app_intent.is_some();
+        if let Some(intent) = app_intent.as_ref().filter(|intent| **intent != AppIntent::Scan) {
+            let existing = {
+                let m = self.state.lock().unwrap();
+                existing_session(&m, peer, Kind::Desktop)
+                    .filter(|sid| !m.app_window_sessions.contains(sid))
+                    .and_then(|sid| m.outbound_sessions.get(&sid).map(|(id, _)| id.clone()))
+            };
+            if let Some(existing) = existing {
+                return self.stage_app_switch(ctx, &existing, intent.clone());
+            }
+        }
         let mut m = self.state.lock().unwrap();
         if app_window
             && (kind != Kind::Desktop || m.user.is_none() || !m.account_ready
@@ -1859,6 +1934,7 @@ impl App {
         online_local: bool,
         revoked: bool,
     ) {
+        self.refresh_app_switch(ctx);
         let mut install_update = false;
         let login = {
             let mut m = self.state.lock().unwrap();
@@ -2169,6 +2245,7 @@ impl App {
             role: Some(if cfg!(windows) { "win" } else { "mac" }.into()),
             last_seen: None,
             last_ip: None,
+            app_version: Some(env!("CARGO_PKG_VERSION").into()),
             permissions: Some(self.state.lock().unwrap().self_permissions),
         };
         let mut groups = machine_groups(peers);
@@ -2498,7 +2575,16 @@ impl App {
                                 ui.label(format!("设备 ID  {machine}"));
                             }
                             for x in group {
-                                ui.label(format!("{} · {}", role(x), online(x)));
+                                ui.label(format!(
+                                    "{} · {} · 版本 {}",
+                                    role(x),
+                                    online(x),
+                                    if x.id == self.id {
+                                        env!("CARGO_PKG_VERSION")
+                                    } else {
+                                        x.app_version.as_deref().unwrap_or("未知")
+                                    }
+                                ));
                                 if x.id != self.id
                                     && let Some(presence) = crate::audit::presence(x)
                                 {
@@ -2624,7 +2710,7 @@ impl App {
                         if !app_target.controller_only() {
                             self.app_shelf(
                                 ui, key(group[0]), app_target,
-                                online_local && !pending.contains_key(&app_target.id),
+                                online_local, pending.contains_key(&app_target.id),
                             );
                         }
                         let mut model = self.state.lock().unwrap();
@@ -2660,18 +2746,28 @@ impl App {
                             peer.permissions.unwrap_or_default(),
                         );
                         ui.separator();
-                        ui.collapsing("设备标识与注册记录", |ui| {
+                        ui.collapsing("设备信息", |ui| {
                             if let Some(machine) = &d.machine {
                                 ui.label(format!("设备 ID  {machine}"));
                             }
                             for x in group {
-                                ui.label(format!("{} · {}", role(x), online(x)));
+                                ui.label(format!(
+                                    "{} · {} · 版本 {}",
+                                    role(x),
+                                    online(x),
+                                    x.app_version.as_deref().unwrap_or("未知")
+                                ));
                                 ui.monospace(&x.id);
                             }
                         });
                     });
             });
-        self.app_catalog_dialog(ctx);
+        let show_unlock = self.state.lock().unwrap().app_unlock_peer.is_some();
+        if show_unlock {
+            self.app_unlock_prompt(ctx);
+        } else {
+            self.app_catalog_dialog(ctx);
+        }
         if self.home.diagnostics {
             let mut open = true;
             egui::Window::new("诊断")

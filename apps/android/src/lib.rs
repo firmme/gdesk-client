@@ -181,7 +181,7 @@ async fn coordinate(
                     requested_confirm_only = kind == Kind::Assist && peer.len() == 12
                         && peer.bytes().all(|x| x.is_ascii_hexdigit());
                     ensure!(peer.len() == 64 || requested_confirm_only);
-                    if settings["single_app"] == true {
+                    if settings["single_app"] == true || settings.get("unlock_app").is_some() {
                         ensure!(kind == Kind::Desktop && app_account.is_some()
                             && own_hosts.contains(&peer), "远程应用仅支持自己的在线设备");
                     }
@@ -226,7 +226,7 @@ async fn coordinate(
                         if perms_supported {event("permsSupported",&[])?;}
                         cross_supported=supports_cross_assist(&nonce);
                         if cross_supported {event("crossAssistSupported",&[])?;}
-                        Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,assistance:true,cross_assist:true}
+                        Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),assistance:true,cross_assist:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
                         if audit_supported {event(&format!("connection-audit {}",json!({"records":records,"feishu":feishu_configured})),&[])?;}
@@ -267,7 +267,6 @@ async fn coordinate(
                     Msg::Revoked=>{event("revoked",&[])?;return Ok(())},
                     Msg::Peers(p)=>{
                         own_hosts = p.iter().filter(|d| d.online && !d.controller_only())
-                            .filter(|d| d.role.as_deref() != Some("svc"))
                             .map(|d| d.id.clone()).collect();
                         let mut devices = serde_json::to_value(&p)?;
                         for (i, d) in p.iter().enumerate() {
@@ -512,16 +511,63 @@ async fn control(
     event: &Event<'_>,
     owner_desktop: bool,
 ) -> Result<()> {
+    let mut mode = mode;
+    let mut resume = mode.as_object_mut().and_then(|o| o.remove("unlock_app"));
+    let unlock = resume.is_some();
+    ensure!(!unlock || (owner_desktop && mode["single_app"] != true), "无效的解锁请求");
+    let mut generation = 0;
+    let mut result = control_phase(c, &mut actions, mode.clone(), event, owner_desktop,
+        unlock, false, &mut generation).await;
+    if !unlock && owner_desktop && result.as_ref().is_err_and(|e| e.is::<RemoteUnlock>()) {
+        let mut options = json!({});
+        let fields = mode.as_object_mut().unwrap();
+        fields.remove("single_app");
+        for key in ["app_launch", "viewport"] {
+            if let Some(value) = fields.remove(key) { options[key] = value; }
+        }
+        resume = Some(options);
+        event("app-unlock-desktop", &[])?;
+        result = control_phase(c, &mut actions, mode.clone(), event, true,
+            true, false, &mut generation).await;
+    }
+    match result {
+        Err(e) if e.is::<AppLocked>() && owner_desktop && !unlock => {
+            event("app-locked", &[])?;
+            Ok(())
+        }
+        Ok(true) => {
+            let options = resume.ok_or_else(|| anyhow::anyhow!("没有待打开的应用"))?;
+            while actions.try_recv().is_ok() {}
+            event("app-parked", &[])?;
+            mode["single_app"] = json!(true);
+            for key in ["app_launch", "app_catalog", "viewport"] {
+                if let Some(value) = options.get(key) { mode[key] = value.clone(); }
+            }
+            control_phase(c, &mut actions, mode, event, true, false, true, &mut generation).await?;
+            Ok(())
+        }
+        other => other.map(|_| ()),
+    }
+}
+
+async fn control_phase(
+    c: &quinn::Connection,
+    actions: &mut mpsc::Receiver<String>,
+    mut hello: Value,
+    event: &Event<'_>,
+    owner_desktop: bool,
+    unlock: bool,
+    parked: bool,
+    generation: &mut u64,
+) -> Result<bool> {
     let (mut tx, mut rx) = c.open_bi().await?;
-    let mut hello = mode;
     let single_app = hello.get("single_app").and_then(Value::as_bool) == Some(true);
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
-    let (screens, interactive, app_size, text_input, focus_recovery) = if single_app {
-        use protocol::app_window::{Catalog, Hello, Ready, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
+    let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates) = if single_app {
+        use protocol::app_window::{Catalog, Hello, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
         let options = hello.as_object_mut().unwrap();
         options.remove("single_app");
         let scan = options.remove("app_catalog").is_some_and(|v| v == true);
-        let launch = options.remove("app_launch").and_then(|v| v.as_str().map(str::to_owned));
         if scan {
             let mut request = Hello::scan(hello);
             request.full_catalog = true;
@@ -537,31 +583,26 @@ async fn control(
                 }
             }
             event(&format!("app-catalog {}", serde_json::to_string(&catalog)?), &[])?;
-            return Ok(());
+            return Ok(false);
         }
-        if let Some(id) = launch {
-            ensure!(valid_catalog_id(&id), "应用快捷入口已失效，请重新扫描添加");
-            let mut request = Hello::open(hello, id);
-            request.focus_recovery = true;
-            let packet = app_catalog_request(&mut tx, &mut rx, request).await?;
-            let ready: Ready = serde_json::from_value(packet)?;
-            ensure!(ready.single_app == VERSION, "远端未确认单应用模式");
-            event(&format!("app-ready {}", serde_json::to_string(&ready)?), &[])?;
-            (Value::Null, ready.interactive, None, ready.text_input, ready.focus_recovery)
-        } else {
-            let (app_size, interactive, text_input, focus_recovery) = negotiate_app(&mut tx, &mut rx, &mut actions, hello, event).await?;
-            (Value::Null, interactive, Some(app_size), text_input, focus_recovery)
-        }
+        let (size, interactive, text_input, focus_recovery, viewport_updates) =
+            negotiate_app(&mut tx, &mut rx, actions, hello, event, !parked).await?;
+        (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates)
     } else {
+        if unlock {
+            hello["desktop_state"] = json!(true);
+            hello["app_handoff"] = json!(true);
+        }
         hello["privacy_screen"] = json!(owner_desktop);
         hello["lock_on_disconnect_ack"] = json!(owner_desktop);
-        hello["clipboard_bulk"] = json!(owner_desktop);
+        hello["clipboard_bulk"] = json!(owner_desktop && !unlock);
         hello["enhanced"] = json!(true);
         hello["capture_issues"] = json!(true);
         write(&mut tx, &hello.to_string()).await?;
         let screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
+        ensure!(!unlock || screens["app_handoff"] == true, "远端不支持解锁后切换应用，请更新被控端");
         event(&format!("screens {screens}"), &[])?;
-        (screens, true, None, false, false)
+        (screens, true, None, false, false, false)
     };
     let (acks, mut decoded) = mpsc::channel::<String>(16);
     let media_enabled = screens["clip_files"] == true;
@@ -581,8 +622,27 @@ async fn control(
     };
     let selected = Cell::new(None);
     let app_epoch = Cell::new(0u64);
+    let parking = Cell::new(false);
+    let unlocked = Cell::new(false);
     let controls = async {
         while let Some(s) = actions.recv().await {
+            if s == "app-continue" {
+                if unlock && unlocked.get() && !parking.replace(true) {
+                    write(&mut tx, r#""Release""#).await?;
+                    write(&mut tx, r#"{"ParkForApp":{"privacy":false,"lock_after":false}}"#).await?;
+                }
+                continue;
+            }
+            if parking.get() && !s.starts_with("ack ") { continue; }
+            if let Some(raw) = s.strip_prefix("app-viewport ") {
+                if single_app && viewport_updates
+                    && let Ok(size) = serde_json::from_str::<protocol::app_window::Viewport>(raw)
+                    && size.valid()
+                {
+                    write(&mut tx, &json!({"AppViewport":size}).to_string()).await?;
+                }
+                continue;
+            }
             if let Some(raw) = s.strip_prefix("repeat-key ") {
                 if (!single_app || interactive) && let Some((code, epoch)) = repeat_code(raw, wall_ms())
                     && epoch == app_epoch.get()
@@ -655,6 +715,13 @@ async fn control(
     let replies = async {
         loop {
             let v = read(&mut rx).await?;
+            if unlock && v.get("DesktopState").is_some() {
+                unlocked.set(v["DesktopState"] == "ready");
+            }
+            if unlock && parking.get() && v.get("AppParked").is_some() {
+                ensure!(v["AppParked"] == true, "远端桌面状态已变化，请重新打开应用");
+                return Ok::<_, anyhow::Error>(true);
+            }
             if v.is_object()
                 && (!single_app
                     || ["Delay", "Blocked", "Paused", "CaptureIssue"]
@@ -684,9 +751,16 @@ async fn control(
         }
     };
     let video = async {
-        for generation in 1u64.. {
+        loop {
             let (mut ack, mut stream) = c.accept_bi().await?;
-            let header = read(&mut stream).await?;
+            let header = match read(&mut stream).await {
+                Ok(header) if !parked || header["app_media"] == true => header,
+                _ if parked || parking.get() => continue,
+                Err(e) => return Err::<(), anyhow::Error>(e),
+                _ => unreachable!(),
+            };
+            *generation += 1;
+            let generation = *generation;
             let epoch = if single_app && focus_recovery {
                 header["app_epoch"].as_u64().unwrap_or(0)
             } else {
@@ -709,7 +783,8 @@ async fn control(
                         let [sw, sh] = source_size.unwrap_or([d.width as u32, d.height as u32]);
                         let mut ready = format!("video {generation} {} {} {sw} {sh}", d.width, d.height);
                         if epoch != 0 {
-                            ready.push_str(&format!(" {epoch}"));
+                            let dpi = header["app_dpi"].as_u64().filter(|v| (96..=768).contains(v)).unwrap_or(96);
+                            ready.push_str(&format!(" {epoch} {dpi}"));
                         }
                         event(&ready, &d.config)?;
                         first = false;
@@ -727,15 +802,15 @@ async fn control(
             };
             tokio::select! {res=frames=>res?,_=feedback=>{}}
         }
-        Ok(())
     };
     tokio::select! {
-        res=controls=>res,
+        biased;
         res=replies=>res,
-        res=video=>res,
-        res=audio, if !single_app =>res,
-        _=clipboard, if !single_app =>unreachable!(),
-        _=bulk, if !single_app =>unreachable!()
+        res=controls=>res.map(|_| false),
+        res=video=>res.map(|_| false),
+        res=audio, if !single_app && !unlock =>res.map(|_| false),
+        _=clipboard, if !single_app && !unlock =>unreachable!(),
+        _=bulk, if !single_app && !unlock =>unreachable!()
     }
 }
 
@@ -794,45 +869,105 @@ fn app_input_action(value: &Value, text_input: bool) -> bool {
     })
 }
 
-async fn app_catalog_request(
-    tx: &mut quinn::SendStream,
-    rx: &mut quinn::RecvStream,
-    hello: protocol::app_window::Hello<Value>,
-) -> Result<Value> {
-    write(tx, &serde_json::to_string(&hello)?).await?;
-    let response = timeout(Duration::from_secs(30), read(rx)).await
-        .ok().and_then(Result::ok)
-        .ok_or_else(|| anyhow::anyhow!("远端未能打开应用库，请更新并运行远端桌面客户端。"))?;
+#[derive(Debug)]
+struct RemoteUnlock;
+
+impl std::fmt::Display for RemoteUnlock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("正在进入解锁界面")
+    }
+}
+impl std::error::Error for RemoteUnlock {}
+
+#[derive(Debug)]
+struct AppLocked;
+impl std::fmt::Display for AppLocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("远端已锁屏，请解锁后重试")
+    }
+}
+impl std::error::Error for AppLocked {}
+
+fn check_app_response(response: Value) -> Result<Value> {
     if let Some(error) = response.get("error").and_then(Value::as_str) {
+        if response["desktop_state"] == "locked" { return Err(AppLocked.into()); }
         let clean: String = error.chars().filter(|c| !c.is_control()).take(120).collect();
         anyhow::bail!("远端应用暂不可用：{clean}");
     }
     Ok(response)
 }
 
+async fn app_catalog_request(
+    tx: &mut quinn::SendStream,
+    rx: &mut quinn::RecvStream,
+    hello: protocol::app_window::Hello<Value>,
+) -> Result<Value> {
+    write(tx, &serde_json::to_string(&hello)?).await?;
+    let response = timeout(Duration::from_secs(70), read(rx)).await
+        .ok().and_then(Result::ok)
+        .ok_or_else(|| anyhow::anyhow!("远端未能打开远程应用，请检查被控端版本和权限。"))?;
+    check_app_response(response)
+}
+
 async fn negotiate_app(
     tx: &mut quinn::SendStream,
     rx: &mut quinn::RecvStream,
     actions: &mut mpsc::Receiver<String>,
-    settings: Value,
+    mut settings: Value,
     event: &Event<'_>,
-) -> Result<([u32; 2], bool, bool, bool)> {
-    use protocol::app_window::{Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION};
-    // A legacy host attempts to deserialize size as a u8 and rejects this
-    // request before starting a desktop video stream. Never retry as desktop.
-    let mut hello = Hello::new(settings);
-    hello.window_art = true;
+    allow_unlock: bool,
+) -> Result<(Option<[u32; 2]>, bool, bool, bool, bool)> {
+    use protocol::app_window::{Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION, Viewport, valid_catalog_id};
+    let options = settings.as_object_mut().ok_or_else(|| anyhow::anyhow!("应用参数无效"))?;
+    let viewport = options.remove("viewport")
+        .and_then(|v| serde_json::from_value::<Viewport>(v).ok()).filter(Viewport::valid);
+    let mut hello = if let Some(id) = options.remove("app_launch") {
+        let id = id.as_str().filter(|s| valid_catalog_id(s))
+            .ok_or_else(|| anyhow::anyhow!("应用快捷入口已失效，请重新扫描添加"))?;
+        let mut request = Hello::open(settings, id.to_owned());
+        request.choose_on_open = true;
+        request
+    } else {
+        let mut request = Hello::new(settings);
+        request.window_art = true;
+        request
+    };
+    let opening = hello.choose_on_open;
+    hello.viewport = viewport;
     hello.focus_recovery = true;
-    write(tx, &serde_json::to_string(&hello)?).await?;
-    let offer = timeout(Duration::from_secs(70), read(rx))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .and_then(|packet| serde_json::from_value::<Offer>(packet).ok())
+    hello.wait_for_unlock = allow_unlock;
+    let mut packet = app_catalog_request(tx, rx, hello).await?;
+    if packet["awaiting_unlock"] == true {
+        use protocol::app_window::{UnlockChoice, UnlockStatus};
+        ensure!(allow_unlock, "不能重复解锁");
+        event("app-wait-unlock", &[])?;
+        while serde_json::from_value::<UnlockStatus>(packet)?.awaiting_unlock {
+            let choice = tokio::select! {
+                command = actions.recv() => match command.as_deref() {
+                    Some("app-unlock") => UnlockChoice::RemoteDesktop,
+                    Some(_) => UnlockChoice::Wait,
+                    None => bail!("已取消解锁"),
+                },
+                _ = tokio::time::sleep(Duration::from_millis(350)) => UnlockChoice::Wait,
+            };
+            write(tx, &serde_json::to_string(&choice)?).await?;
+            if choice == UnlockChoice::RemoteDesktop {
+                tx.finish()?;
+                return Err(RemoteUnlock.into());
+            }
+            packet = timeout(Duration::from_secs(8), read(rx)).await??;
+        }
+        event("app-unlocked", &[])?;
+        packet = check_app_response(timeout(Duration::from_secs(70), read(rx)).await??)?;
+    }
+    if opening && let Ok(ready) = serde_json::from_value::<Ready>(packet.clone()) {
+        ensure!(ready.single_app == VERSION, "远端未确认单应用模式");
+        event(&format!("app-ready {}", serde_json::to_string(&ready)?), &[])?;
+        return Ok((None, ready.interactive, ready.text_input, ready.focus_recovery, ready.viewport_updates));
+    }
+    let offer = serde_json::from_value::<Offer>(packet).ok()
         .filter(|offer| offer.single_app == VERSION)
-        .ok_or_else(|| {
-            anyhow::anyhow!("远端未能打开远程应用。请确认已更新，且远端前台客户端正常运行。")
-        })?;
+        .ok_or_else(|| anyhow::anyhow!("远端未能打开远程应用，请更新被控端。"))?;
     ensure!(!offer.windows.is_empty(), "远端没有可共享的已打开窗口");
     ensure!(offer.windows.len() <= MAX_WINDOWS, "远端返回的窗口列表无效");
     let mut windows = serde_json::to_value(&offer.windows)?;
@@ -870,13 +1005,14 @@ async fn negotiate_app(
         .map_err(|_| anyhow::anyhow!("选择远程窗口超时"))??;
     write(tx, &serde_json::to_string(&selected)?).await?;
     let packet = timeout(Duration::from_secs(15), read(rx)).await??;
-    let ready: Ready = serde_json::from_value(packet)?;
+    let ready: Ready = serde_json::from_value(check_app_response(packet)?)?;
     ensure!(ready.single_app == VERSION, "远端未确认单应用模式");
     event(
         &format!("app-ready {}", serde_json::to_string(&ready)?),
         &[],
     )?;
-    Ok(([window.width, window.height], ready.interactive, ready.text_input, ready.focus_recovery))
+    Ok((Some([window.width, window.height]), ready.interactive, ready.text_input,
+        ready.focus_recovery, ready.viewport_updates))
 }
 
 #[cfg(test)]

@@ -1,4 +1,8 @@
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
+#include <libproc.h>
+#import <CoreGraphics/CGSession.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
 #include <stdbool.h>
@@ -18,6 +22,25 @@ uint32_t uh_awake(bool display) {
                                : kIOPMAssertionTypePreventUserIdleSystemSleep;
     return IOPMAssertionCreateWithName(type, kIOPMAssertionLevelOn, reason, &id)
         == kIOReturnSuccess ? id : kIOPMNullAssertionID;
+}
+
+uint8_t uh_app_desktop_state(void) {
+    @autoreleasepool {
+        NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+        NSNumber *login = session[(__bridge NSString *)kCGSessionLoginDoneKey];
+        NSNumber *uid = session[(__bridge NSString *)kCGSessionUserIDKey];
+        if (![uid isKindOfClass:[NSNumber class]] || uid.unsignedIntValue != getuid() ||
+            uid.unsignedIntValue == 0) {
+            return 0;
+        }
+        // WindowServer includes this property when the user session is locked.
+        NSNumber *locked = session[@"CGSSessionScreenIsLocked"];
+        if (locked && ![locked isKindOfClass:[NSNumber class]]) return 0;
+        if (locked.boolValue) return 2;
+        if (![login isKindOfClass:[NSNumber class]] || !login.boolValue) return 0;
+        NSNumber *console = session[(__bridge NSString *)kCGSessionOnConsoleKey];
+        return [console isKindOfClass:[NSNumber class]] && console.boolValue ? 1 : 0;
+    }
 }
 
 void uh_release_power(uint32_t id) {
@@ -67,6 +90,11 @@ static NSMutableSet<NSNumber *> *uh_privacy_window_ids(void) {
 static NSMutableArray<NSWindow *> *g_privacy_windows = nil;
 static void (*g_privacy_disconnect_cb)(void *) = NULL;
 static void *g_privacy_disconnect_ctx = NULL;
+static void (*g_privacy_loss_cb)(void *) = NULL;
+// Timer and generation are main-queue-only, as are the overlay windows.
+static dispatch_source_t g_privacy_watch = nil;
+static uint64_t g_privacy_watch_generation = 0;
+static NSSet<NSNumber *> *g_privacy_display_ids = nil;
 static int64_t g_privacy_remote_tag = 0;
 
 static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSSet<NSNumber *> *ids) {
@@ -214,10 +242,6 @@ void uh_stop(void *handle) {
     }
 }
 
-#import <AppKit/AppKit.h>
-#import <ApplicationServices/ApplicationServices.h>
-#include <libproc.h>
-
 static BOOL uh_app_window_eligible(SCWindow *w) {
     SCRunningApplication *app = w.owningApplication;
     CGRect r = w.frame;
@@ -314,6 +338,127 @@ static id uh_input_ax(AXUIElementRef el, CFStringRef key) {
 
 static bool uh_input_ax_type(id v) {
     return v && CFGetTypeID((__bridge CFTypeRef)v) == AXUIElementGetTypeID();
+}
+
+// Bind AX changes to one unambiguous on-screen WindowServer rectangle. An
+// application can expose multiple document windows with identical bounds.
+static bool uh_layout_rect(CGWindowID wid, pid_t pid, CGRect *rect) {
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    BOOL found = NO;
+    for (NSDictionary *w in windows) {
+        if ([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == wid &&
+            [w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid &&
+            [w[(__bridge NSString *)kCGWindowLayer] intValue] == 0 &&
+            [w[(__bridge NSString *)kCGWindowSharingState] intValue] != kCGWindowSharingNone &&
+            uh_input_rect(w, rect)) { found = YES; break; }
+    }
+    if (!found) return false;
+    for (NSDictionary *w in windows) {
+        CGRect other;
+        if ([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != wid &&
+            [w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid &&
+            uh_input_rect(w, &other) && uh_input_same_rect(*rect, other)) return false;
+    }
+    return true;
+}
+
+static id uh_layout_match(AXUIElementRef app, CGRect frame) {
+    NSArray *windows = uh_input_ax(app, kAXWindowsAttribute);
+    if (![windows isKindOfClass:NSArray.class]) return nil;
+    id match = nil;
+    for (id item in windows) {
+        if (!uh_input_ax_type(item)) continue;
+        AXUIElementRef window = (__bridge AXUIElementRef)item;
+        id pos = uh_input_ax(window, kAXPositionAttribute);
+        id size = uh_input_ax(window, kAXSizeAttribute);
+        CGRect r;
+        if (!pos || !size || CFGetTypeID((__bridge CFTypeRef)pos) != AXValueGetTypeID() ||
+            CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID() ||
+            !AXValueGetValue((__bridge AXValueRef)pos, kAXValueCGPointType, &r.origin) ||
+            !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &r.size) ||
+            !uh_input_same_rect(frame, r)) continue;
+        if (match) return nil;
+        match = item;
+    }
+    return match;
+}
+
+typedef struct {
+    CGRect original, applied;
+    bool changed, detached;
+} UHAppLayout;
+
+void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
+                      bool activate, bool restore, uint32_t width, uint32_t height) {
+    @autoreleasepool {
+        CGRect frame;
+        if (!started || uh_app_process_start(pid) != started || uh_app_desktop_state() != 1 ||
+            !uh_layout_rect(wid, pid, &frame)) return;
+        if (activate) {
+            NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+            [running activateWithOptions:0];
+        }
+        if (!AXIsProcessTrusted()) return;
+        id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
+        if (!application) return;
+        AXUIElementRef app = (__bridge AXUIElementRef)application;
+        AXUIElementSetMessagingTimeout(app, 0.25f);
+        id match = uh_layout_match(app, frame);
+        if (!match || uh_app_process_start(pid) != started) return;
+        AXUIElementRef window = (__bridge AXUIElementRef)match;
+        if (activate) {
+            AXUIElementSetAttributeValue(app, kAXFrontmostAttribute, kCFBooleanTrue);
+            AXUIElementSetAttributeValue(window, kAXMainAttribute, kCFBooleanTrue);
+            AXUIElementPerformAction(window, kAXRaiseAction);
+        }
+        if (layout->detached || (restore ? !layout->changed : (!width || !height))) return;
+        if (layout->changed && !uh_input_same_rect(frame, layout->applied)) {
+            layout->detached = true;
+            return;
+        }
+        Boolean writable = false;
+        if (![uh_input_ax(window, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXStandardWindowSubrole] ||
+            [uh_input_ax(window, CFSTR("AXFullScreen")) boolValue] ||
+            [uh_input_ax(window, kAXModalAttribute) boolValue] ||
+            AXUIElementIsAttributeSettable(window, kAXSizeAttribute, &writable) != kAXErrorSuccess ||
+            !writable) return;
+        CGRect wanted = layout->original;
+        if (!restore) {
+            CGDirectDisplayID display;
+            uint32_t count = 0;
+            if (CGGetDisplaysWithRect(frame, 1, &display, &count) != kCGErrorSuccess || !count) return;
+            CGRect area = CGDisplayBounds(display);
+            wanted.size = CGSizeMake(MIN(width, area.size.width), MIN(height, area.size.height));
+            wanted.origin.x = MAX(CGRectGetMinX(area), MIN(frame.origin.x, CGRectGetMaxX(area)-wanted.size.width));
+            wanted.origin.y = MAX(CGRectGetMinY(area), MIN(frame.origin.y, CGRectGetMaxY(area)-wanted.size.height));
+        }
+        if (uh_input_same_rect(wanted, frame) || uh_app_desktop_state() != 1 ||
+            uh_app_process_start(pid) != started) return;
+        AXValueRef size = AXValueCreate(kAXValueCGSizeType, &wanted.size);
+        if (!size) return;
+        AXError result = AXUIElementSetAttributeValue(window, kAXSizeAttribute, size);
+        CFRelease(size);
+        if (result != kAXErrorSuccess) return;
+        if (!CGPointEqualToPoint(frame.origin, wanted.origin)) {
+            AXValueRef pos = AXValueCreate(kAXValueCGPointType, &wanted.origin);
+            if (pos) {
+                AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos);
+                CFRelease(pos);
+            }
+        }
+        if (restore) return;
+        if (!layout->changed) layout->original = frame;
+        for (int i = 0; i < 12; i++) {
+            usleep(20000);
+            CGRect actual;
+            if (uh_layout_rect(wid, pid, &actual) && !uh_input_same_rect(frame, actual)) {
+                layout->applied = actual;
+                layout->changed = true;
+                break;
+            }
+        }
+    }
 }
 
 // Retained accessibility element and a single supported action. Holding a
@@ -841,11 +986,17 @@ int32_t uh_app_launch(const char *path, const char *identifier) {
         cfg.promptsUserIfNeeded = NO;
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
         __block int32_t pid = 0;
-        [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg
-            completionHandler:^(NSRunningApplication *running, NSError *error) {
-                if (!error && uh_app_matches(running, url, bundleID)) pid = running.processIdentifier;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (uh_app_desktop_state() != 1) {
                 dispatch_semaphore_signal(done);
-            }];
+                return;
+            }
+            [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg
+                completionHandler:^(NSRunningApplication *running, NSError *error) {
+                    if (!error && uh_app_matches(running, url, bundleID)) pid = running.processIdentifier;
+                    dispatch_semaphore_signal(done);
+                }];
+        });
         if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) return 0;
         return pid;
     }
@@ -1050,8 +1201,88 @@ static bool uh_refresh_stream_filters(NSSet<NSNumber *> *excludedIds, bool requi
     return true;
 }
 
+static NSSet<NSNumber *> *uh_privacy_display_ids_on_main(NSArray<NSScreen *> *screens) {
+    NSMutableSet<NSNumber *> *ids = [NSMutableSet new];
+    for (NSScreen *screen in screens) {
+        NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
+        if (![display isKindOfClass:[NSNumber class]]) return nil;
+        [ids addObject:display];
+    }
+    return ids;
+}
+
+static bool uh_privacy_cover_verified_on_main(void) {
+    if (uh_app_desktop_state() != 1 || !g_privacy_key_tap ||
+        !CGEventTapIsEnabled(g_privacy_key_tap)) return false;
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSSet<NSNumber *> *displayIds = uh_privacy_display_ids_on_main(screens);
+    if (screens.count == 0 || screens.count != g_privacy_windows.count ||
+        displayIds.count != screens.count ||
+        ![displayIds isEqualToSet:g_privacy_display_ids]) return false;
+
+    // AppKit visibility alone does not prove the WindowServer still lists the window.
+    NSArray<NSDictionary *> *entries = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    if (!entries) return false;
+    NSMutableDictionary<NSNumber *, NSDictionary *> *ownWindows = [NSMutableDictionary new];
+    for (NSDictionary *entry in entries) {
+        NSNumber *number = entry[(__bridge NSString *)kCGWindowNumber];
+        NSNumber *owner = entry[(__bridge NSString *)kCGWindowOwnerPID];
+        if (number && owner.intValue == getpid()) ownWindows[number] = entry;
+    }
+    NSMutableSet<NSNumber *> *covered = [NSMutableSet new];
+    for (NSWindow *win in g_privacy_windows) {
+        NSScreen *screen = win.screen;
+        NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
+        if (!win.isVisible || !win.isOpaque || win.alphaValue != 1.0 ||
+            win.level != NSScreenSaverWindowLevel ||
+            !(win.occlusionState & NSWindowOcclusionStateVisible) ||
+            !display || ![displayIds containsObject:display] || [covered containsObject:display] ||
+            !NSEqualRects(win.frame, screen.frame)) return false;
+        NSDictionary *entry = ownWindows[@(win.windowNumber)];
+        NSDictionary *bounds = entry[(__bridge NSString *)kCGWindowBounds];
+        CGRect rect;
+        if (!bounds || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)bounds, &rect) ||
+            !CGRectEqualToRect(rect, CGDisplayBounds(display.unsignedIntValue))) return false;
+        [covered addObject:display];
+    }
+    return [covered isEqualToSet:displayIds];
+}
+
+static void uh_privacy_stop_watch_on_main(void) {
+    ++g_privacy_watch_generation;
+    if (g_privacy_watch) {
+        dispatch_source_cancel(g_privacy_watch);
+        g_privacy_watch = nil;
+    }
+    g_privacy_display_ids = nil;
+}
+
+static void uh_privacy_start_watch_on_main(void) {
+    uint64_t generation = g_privacy_watch_generation;
+    g_privacy_watch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!g_privacy_watch) {
+        @synchronized(uh_privacy_lock()) {
+            if (g_privacy_loss_cb) g_privacy_loss_cb(g_privacy_disconnect_ctx);
+        }
+        return;
+    }
+    dispatch_source_set_timer(g_privacy_watch, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                              250 * NSEC_PER_MSEC, 30 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(g_privacy_watch, ^{
+        if (generation != g_privacy_watch_generation || uh_privacy_cover_verified_on_main()) return;
+        // Report once, leaving the cover and local escape observer in place.
+        @synchronized(uh_privacy_lock()) {
+            if (g_privacy_loss_cb) g_privacy_loss_cb(g_privacy_disconnect_ctx);
+        }
+        uh_privacy_stop_watch_on_main();
+    });
+    dispatch_resume(g_privacy_watch);
+}
+
 static void uh_close_privacy_windows_on_main(void) {
     void (^cleanup)(void) = ^{
+        uh_privacy_stop_watch_on_main();
         uh_privacy_remove_stop_observer();
         if (g_privacy_windows) {
             for (NSWindow *win in g_privacy_windows) {
@@ -1068,7 +1299,8 @@ static void uh_close_privacy_windows_on_main(void) {
     }
 }
 
-bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_tag,
+bool uh_privacy_enable(void (*on_disconnect)(void *), void (*on_loss)(void *),
+                       void *ctx, int64_t remote_tag,
                        char *err_buf, size_t err_len) {
     @autoreleasepool {
         __block NSMutableArray<NSWindow *> *created = [NSMutableArray new];
@@ -1077,6 +1309,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
         __block BOOL stop_ok = NO;
 
         void (^createBlock)(void) = ^{
+            uh_privacy_stop_watch_on_main();
             if (g_privacy_windows) {
                 for (NSWindow *win in g_privacy_windows) {
                     [win orderOut:nil];
@@ -1088,7 +1321,8 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
             }
 
             NSArray<NSScreen *> *screens = [NSScreen screens];
-            if (screens.count == 0) {
+            g_privacy_display_ids = uh_privacy_display_ids_on_main(screens);
+            if (screens.count == 0 || g_privacy_display_ids.count != screens.count) {
                 screens_ok = NO;
                 return;
             }
@@ -1184,6 +1418,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
 
         @synchronized(uh_privacy_lock()) {
             g_privacy_disconnect_cb = on_disconnect;
+            g_privacy_loss_cb = on_loss;
             g_privacy_disconnect_ctx = ctx;
             g_privacy_remote_tag = remote_tag;
             [uh_privacy_window_ids() setSet:ids];
@@ -1193,6 +1428,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
             @synchronized(uh_privacy_lock()) {
                 [uh_privacy_window_ids() removeAllObjects];
                 g_privacy_disconnect_cb = NULL;
+                g_privacy_loss_cb = NULL;
                 g_privacy_disconnect_ctx = NULL;
             }
             uh_close_privacy_windows_on_main();
@@ -1203,6 +1439,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void *ctx, int64_t remote_
             for (NSWindow *win in created) {
                 win.alphaValue = 1.0;
             }
+            uh_privacy_start_watch_on_main();
         };
         if ([NSThread isMainThread]) {
             revealBlock();
@@ -1218,6 +1455,7 @@ void uh_privacy_disable(void) {
         @synchronized(uh_privacy_lock()) {
             [uh_privacy_window_ids() removeAllObjects];
             g_privacy_disconnect_cb = NULL;
+            g_privacy_loss_cb = NULL;
             g_privacy_disconnect_ctx = NULL;
         }
         uh_close_privacy_windows_on_main();

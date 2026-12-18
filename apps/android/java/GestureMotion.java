@@ -33,6 +33,23 @@ final class GestureMotion {
         return Math.max(1,(float)Math.hypot(x-u,y-v));
     }
 
+    static int logicalSize(int pixels,float density,int minimum) {
+        return Math.min(2048,Math.max(minimum,Math.round(pixels/Math.max(.5f,density))));
+    }
+
+    static float maxZoom(int w,int h,int sw,int sh) {
+        float fit=Math.min(sw/(float)w,sh/(float)h);
+        return Math.max(1,Math.min(12,8192f/(Math.max(w,h)*fit)));
+    }
+
+    // A Windows source pixel occupies 96/dpi logical units. Mac frames report
+    // points. Keep roughly one phone dp per unit even for fixed-width windows.
+    static float readableZoom(int w,int h,int sw,int sh,float density,int dpi) {
+        float fit=Math.min(sw/(float)w,sh/(float)h);
+        float natural=density*96f/Math.max(96,dpi);
+        return Math.min(maxZoom(w,h,sw,sh),Math.max(1,natural/fit));
+    }
+
     static float edgeVelocity(float cursor,float viewport,float edge,float maxSpeed) {
         if (viewport<=0 || edge<=0) return 0;
         edge=Math.min(edge,viewport/3);

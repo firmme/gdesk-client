@@ -144,6 +144,7 @@ pub fn startup_notice() -> Result<Option<String>> {
 }
 
 mod ffmpeg;
+pub(crate) mod app_worker;
 pub use ffmpeg::find_ffmpeg;
 
 pub fn pairing_ticket() -> Option<String> {
@@ -155,6 +156,7 @@ pub fn pairing_ticket() -> Option<String> {
 pub fn request_install(source: Result<PathBuf>, ticket: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
     let source = source.or_else(|e| ffmpeg::choose(&e))?;
+    let owner = app_worker::current_user_sid()?;
 
     let result = unsafe {
         ShellExecuteW(
@@ -166,7 +168,7 @@ pub fn request_install(source: Result<PathBuf>, ticket: &str) -> Result<()> {
             )
             .as_ptr(),
             wide(&format!(
-                r#"--install-service --feedback --pair={ticket} --ffmpeg "{}""#,
+                r#"--install-service --feedback --pair={ticket} --app-owner={owner} --ffmpeg "{}""#,
                 source.display()
             ))
             .as_ptr(),
@@ -280,6 +282,9 @@ fn stage(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
     {
         anyhow::ensure!(ticket.len() == 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit()));
         std::fs::write(build.join("pairing"), ticket)?;
+        if let Some(owner) = std::env::args().find_map(|a| a.strip_prefix("--app-owner=").map(str::to_owned)) {
+            app_worker::stage(build, &target, &media, &owner)?;
+        }
     }
     Ok(target)
 }

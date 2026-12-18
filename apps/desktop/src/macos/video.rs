@@ -53,6 +53,11 @@ unsafe extern "C" {
         cursor: bool,
         audio: bool,
     ) -> *mut std::ffi::c_void;
+    fn uh_app_process_start(pid: i32) -> u64;
+    fn uh_layout_window(
+        id: u32, pid: i32, started: u64, state: *mut LayoutState,
+        activate: bool, restore: bool, width: u32, height: u32,
+    );
     fn uh_app_catalog(with_icons: bool) -> *const std::ffi::c_void;
     fn uh_app_running(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
     fn uh_app_launch(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
@@ -263,6 +268,66 @@ pub(super) async fn picker_art(windows: &[protocol::app_window::AppWindow]) -> V
     }).await.unwrap_or_default()
 }
 
+// Mirrors UHAppLayout on both supported 64-bit macOS architectures.
+#[repr(C)]
+#[derive(Default)]
+struct LayoutState {
+    original: [f64; 4],
+    applied: [f64; 4],
+    changed: bool,
+    detached: bool,
+}
+
+pub(super) struct AppLayout {
+    id: u32,
+    pid: i32,
+    started: u64,
+    state: LayoutState,
+}
+
+impl AppLayout {
+    pub(super) fn new(target: &protocol::app_window::AppWindow) -> Self {
+        let pid = target.pid as i32;
+        Self {
+            id: target.id as u32, pid, started: unsafe { uh_app_process_start(pid) },
+            state: LayoutState::default(),
+        }
+    }
+
+    pub(super) async fn prepare(
+        &mut self, activate: bool, viewport: Option<protocol::app_window::Viewport>,
+    ) -> Result<protocol::app_window::AppWindow> {
+        let (w, h) = viewport.filter(|v| v.valid()).map_or((0, 0), |v| (v.width, v.height));
+        tokio::task::block_in_place(|| unsafe {
+            uh_layout_window(self.id, self.pid, self.started, &mut self.state,
+                activate, false, w.into(), h.into());
+        });
+        // WindowServer and ScreenCaptureKit may lag activation or an unlock
+        // animation. Re-read actual dimensions and never substitute another ID.
+        for _ in 0..8 {
+            if app_desktop_state() != DesktopState::Ready { break; }
+            if let Ok(windows) = app_windows().await
+                && let Some(window) = windows.into_iter().find(|window|
+                    window.id == u64::from(self.id) && window.pid == self.pid as u32)
+                && self.started != 0 && unsafe { uh_app_process_start(self.pid) } == self.started
+            {
+                return Ok(window);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        anyhow::bail!("远程应用：所选 Mac 窗口已不可用，请重新选择。")
+    }
+}
+
+impl Drop for AppLayout {
+    fn drop(&mut self) {
+        if self.state.changed && !self.state.detached {
+            unsafe { uh_layout_window(self.id, self.pid, self.started, &mut self.state,
+                false, true, 0, 0) };
+        }
+    }
+}
+
 pub(super) async fn capture_window(
     c: &Connection,
     mode: Settings,
@@ -272,6 +337,7 @@ pub(super) async fn capture_window(
     rate: u32,
     delay: &watch::Sender<u64>,
     captured: &std::sync::atomic::AtomicBool,
+    decoded: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     let id = u32::try_from(id)?;
     let pid = i32::try_from(pid)?;
@@ -305,7 +371,7 @@ pub(super) async fn capture_window(
             } else {
                 vec!["libx264".into()]
             };
-            encode(c, mode, rate, &encoders, rx, delay).await
+            encode_observed(c, mode, rate, &encoders, rx, delay, decoded).await
         } => result
     }
 }
@@ -380,17 +446,25 @@ pub(super) async fn list_apps(limit: usize) -> Result<Vec<protocol::app_window::
     .await?
 }
 
+#[derive(Debug)]
+pub(super) struct AmbiguousAppWindows(pub Vec<protocol::app_window::AppWindow>);
+
+impl std::fmt::Display for AmbiguousAppWindows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("该应用有多个窗口，请使用窗口列表选择。")
+    }
+}
+impl std::error::Error for AmbiguousAppWindows {}
+
 fn unique_window_for_app(
     windows: Vec<protocol::app_window::AppWindow>,
     pid: u32,
 ) -> Result<Option<protocol::app_window::AppWindow>> {
-    let mut matching = windows.into_iter().filter(|window| window.pid == pid);
-    let first = matching.next();
-    anyhow::ensure!(
-        matching.next().is_none(),
-        "该应用有多个窗口，请使用远程应用的窗口列表选择"
-    );
-    Ok(first)
+    let mut matching: Vec<_> = windows.into_iter().filter(|window| window.pid == pid).collect();
+    if matching.len() > 1 {
+        return Err(AmbiguousAppWindows(matching).into());
+    }
+    Ok(matching.pop())
 }
 
 pub(super) async fn open_app(id: &str) -> Result<protocol::app_window::AppWindow> {
@@ -418,11 +492,20 @@ pub(super) async fn open_app(id: &str) -> Result<protocol::app_window::AppWindow
         running >= 0,
         "该应用有多个进程，请使用远程应用的窗口列表选择"
     );
-    if running > 0
-        && let Some(window) = unique_window_for_app(app_windows().await?, running as u32)?
-    {
-        return Ok(window);
+    if running > 0 {
+        // A failed SCK enumeration just after unlocking is transient. Avoid
+        // reopening an already running app based on that failure alone.
+        for _ in 0..4 {
+            anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
+            if let Ok(windows) = app_windows().await
+                && let Some(window) = unique_window_for_app(windows, running as u32)?
+            {
+                return Ok(window);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
+    anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
     let pid = tokio::task::spawn_blocking(move || unsafe {
         uh_app_launch(path.as_ptr(), bundle.as_ptr())
     })
@@ -430,7 +513,10 @@ pub(super) async fn open_app(id: &str) -> Result<protocol::app_window::AppWindow
     anyhow::ensure!(pid > 0, "无法打开选中的应用，请检查被控 Mac");
     timeout(Duration::from_secs(11), async {
         loop {
-            if let Some(window) = unique_window_for_app(app_windows().await?, pid as u32)? {
+            anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
+            if let Ok(windows) = app_windows().await
+                && let Some(window) = unique_window_for_app(windows, pid as u32)?
+            {
                 return Ok(window);
             }
             tokio::time::sleep(Duration::from_millis(450)).await;

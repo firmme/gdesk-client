@@ -99,6 +99,8 @@ struct Model {
     connecting_viewport: Option<[u32; 3]>,
     app_window_pending: HashMap<String, AppIntent>,
     app_window_requests: HashMap<String, AppIntent>,
+    app_unlock_peer: Option<(String, AppIntent)>,
+    pending_app_switch: Option<(String, AppIntent, Instant)>,
     app_catalogs: HashMap<String, AppCatalogState>,
     desktop_request_pending: std::collections::HashSet<String>,
     app_window_sessions: std::collections::HashSet<String>,
@@ -179,6 +181,10 @@ fn main() -> Result<()> {
             DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
         };
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+    #[cfg(windows)]
+    if let Some(pipe) = service::app_worker::mode() {
+        return service::app_worker::run(&pipe);
     }
     if updates::helper_mode() {
         return Ok(());
@@ -264,6 +270,8 @@ fn main() -> Result<()> {
                 v.app_window_pending.clear();
                 v.app_window_requests.clear();
                 v.app_catalogs.clear();
+                v.app_unlock_peer = None;
+                v.pending_app_switch = None;
                 v.desktop_request_pending.clear();
                 v.app_window_sessions.clear();
                 v.outbound_sessions.clear();
@@ -497,7 +505,7 @@ async fn run(
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
             v.cross_assist_supported = supports_cross_assist(&nonce);
-            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,assistance:true,cross_assist:!service::is_host() && !interactive_admin() && !diag}
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),assistance:true,cross_assist:!service::is_host() && !interactive_admin() && !diag}
         },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
@@ -641,8 +649,23 @@ async fn run(
         };
         // Drop the session before acknowledging Stop. The coordinator remains responsive
         // while Windows releases capture, decoder and input resources.
+        let app_peer = {
+            let model = v.lock().unwrap();
+            model.app_window_requests.get(&id)
+                .zip(model.session_peers.get(&id))
+                .map(|(intent, peer)| (peer.clone(), intent.clone()))
+        };
         let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code,audit_supported,confirm_only)=>result};
         let removed=remove_session(&v,&id);
+        let locked = removed.is_some() && res.as_ref().err()
+            .and_then(|e| e.downcast_ref::<video::AppDesktopUnavailable>())
+            .is_some_and(|e| e.state == protocol::app_window::DesktopState::Locked);
+        if locked && let Some(peer) = app_peer {
+            let mut model = v.lock().unwrap();
+            if model.user.is_some() && !model.revoked {
+                model.app_unlock_peer = Some(peer);
+            }
+        }
         if let Some(peer) = &scan_peer {
             let mut model = v.lock().unwrap();
             if matches!(model.app_catalogs.get(peer), Some(AppCatalogState::Loading)) {
@@ -656,7 +679,7 @@ async fn run(
             }
         }
         if let Err(e)=res{
-            if caller && removed.is_some() && scan_peer.is_none(){
+            if caller && removed.is_some() && scan_peer.is_none() && !locked {
                 let reason = e.to_string();
                 let hint = if reason.starts_with("远程应用：") {
                     reason
@@ -767,8 +790,7 @@ async fn session(
     audit_supported: bool,
     confirm_only: bool,
 ) -> Result<()> {
-    let needs_consent =
-        !service::is_host() && !r.caller && r.kind != Kind::Benchmark && r.kind != Kind::Tcp;
+    let needs_consent = !service::is_host() && !r.caller && r.kind != Kind::Benchmark && r.kind != Kind::Tcp;
     let mut consent_guard = if needs_consent && r.kind.is_desktop() {
         Some(
             admin::DESKTOP

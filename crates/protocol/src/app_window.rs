@@ -31,6 +31,25 @@ pub struct Hello<T> {
     pub full_catalog: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub focus_recovery: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub choose_on_open: bool,
+    /// Usable controller area in logical units. Absent on desktop and legacy clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewport: Option<Viewport>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_for_unlock: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Viewport {
+    pub width: u16,
+    pub height: u16,
+}
+
+impl Viewport {
+    pub fn valid(&self) -> bool {
+        (160..=2048).contains(&self.width) && (120..=2048).contains(&self.height)
+    }
 }
 
 impl<T> Hello<T> {
@@ -43,6 +62,9 @@ impl<T> Hello<T> {
             window_art: false,
             full_catalog: false,
             focus_recovery: false,
+            choose_on_open: false,
+            viewport: None,
+            wait_for_unlock: false,
         }
     }
 
@@ -69,6 +91,21 @@ impl<T> Hello<T> {
                 Some(_) => self.size == CATALOG_MARKER,
             }
     }
+}
+
+/// The single-app stream remains scoped unless the viewer explicitly requests
+/// a temporary desktop. Polling also keeps an idle QUIC connection alive.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnlockChoice {
+    Wait,
+    RemoteDesktop,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnlockStatus {
+    pub awaiting_unlock: bool,
 }
 
 pub fn valid_catalog_id(id: &str) -> bool {
@@ -109,9 +146,20 @@ pub struct Catalog {
     pub truncated: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopState {
+    Ready,
+    Locked,
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CatalogError {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_state: Option<DesktopState>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +217,8 @@ pub struct Ready {
     pub text_input: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub focus_recovery: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub viewport_updates: bool,
 }
 
 pub fn valid_app_text(text: &str) -> bool {
@@ -188,6 +238,19 @@ impl Offer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn desktop_state_errors_are_backward_compatible() {
+        let legacy: CatalogError = serde_json::from_str(r#"{"error":"unavailable"}"#).unwrap();
+        assert_eq!(legacy.desktop_state, None);
+        let locked: CatalogError =
+            serde_json::from_str(r#"{"error":"locked","desktop_state":"locked"}"#).unwrap();
+        assert_eq!(locked.desktop_state, Some(DesktopState::Locked));
+        let future: CatalogError =
+            serde_json::from_str(r#"{"error":"busy","desktop_state":"new_state"}"#).unwrap();
+        assert_eq!(future.desktop_state, Some(DesktopState::Unknown));
+        assert_eq!(serde_json::to_value(legacy).unwrap(), serde_json::json!({"error":"unavailable"}));
+    }
+
     use super::*;
 
     #[test]

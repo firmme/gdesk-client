@@ -761,10 +761,10 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
     };
     let client = async {
         let (mut tx, mut rx) = viewer.open_bi().await?;
-        let (source_size, interactive, text_input, focus_recovery) =
-            negotiate_app(&mut tx, &mut rx, &mut actions, json!({"size":2}), &event).await?;
+        let (source_size, interactive, text_input, focus_recovery, _) =
+            negotiate_app(&mut tx, &mut rx, &mut actions, json!({"size":2}), &event, true).await?;
         ensure!(!interactive && !text_input && !focus_recovery && ready.get());
-        ensure!(source_size == [600, 900]);
+        ensure!(source_size == Some([600, 900]));
         Ok::<_, anyhow::Error>(())
     };
     let server = async {
@@ -792,6 +792,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
                 interactive: false,
                 text_input: false,
                 focus_recovery: false,
+                viewport_updates: false,
             })?,
         )
         .await?;
@@ -802,6 +803,57 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
         tokio::try_join!(client, server)
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlock_reuses_connection_and_resumes_only_the_requested_app() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (tx, actions) = mpsc::channel(16);
+    let app = "c".repeat(64);
+    let viewport = json!({"width":360,"height":740});
+    let events = RefCell::new(Vec::new());
+    let on_event = |name: &str, _: &[u8]| -> Result<()> {
+        events.borrow_mut().push(name.to_owned());
+        if name == "app-wait-unlock" { tx.try_send("app-unlock".into())?; }
+        if name.contains(r#""DesktopState":"ready""#) { tx.try_send("app-continue".into())?; }
+        if name.starts_with("app-ready ") {
+            tx.try_send(r#"app-viewport {"width":740,"height":360}"#.into())?;
+        }
+        Ok(())
+    };
+    let client = control(&viewer, actions, json!({
+        "size":2,"single_app":true,"app_launch":app,"viewport":viewport
+    }), &on_event, true);
+    let serve = async {
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        let first = read(&mut rx).await?;
+        ensure!(first["wait_for_unlock"] == true && first["catalog"]["id"] == app);
+        write(&mut tx, r#"{"awaiting_unlock":true}"#).await?;
+        ensure!(read(&mut rx).await? == "remote_desktop");
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        let desktop = read(&mut rx).await?;
+        ensure!(desktop["desktop_state"] == true && desktop["app_handoff"] == true);
+        ensure!(desktop["clipboard_bulk"] == false && desktop.get("app_launch").is_none());
+        write(&mut tx, r#"{"mac":true,"app_handoff":true,"screens":[[0,"Mac"]]}"#).await?;
+        write(&mut tx, r#"{"DesktopState":"locked"}"#).await?;
+        write(&mut tx, r#"{"DesktopState":"ready"}"#).await?;
+        ensure!(read(&mut rx).await? == "Release");
+        ensure!(read(&mut rx).await?["ParkForApp"]["lock_after"] == false);
+        write(&mut tx, r#"{"AppParked":true}"#).await?;
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        let next = read(&mut rx).await?;
+        ensure!(next["catalog"] == first["catalog"] && next["viewport"] == viewport);
+        ensure!(next.get("wait_for_unlock").is_none() && next["choose_on_open"] == true);
+        write(&mut tx, r#"{"single_app":1,"title":"Notes","interactive":true,"viewport_updates":true}"#).await?;
+        ensure!(read(&mut rx).await? == json!({"AppViewport":{"width":740,"height":360}}));
+        ensure!(events.borrow().iter().filter(|e| e.as_str()=="app-parked").count()==1);
+        Ok::<_,anyhow::Error>(())
+    };
+    tokio::select! {
+        res=client=>{res?;bail!("unexpected disconnect")},
+        res=timeout(Duration::from_secs(5),serve)=>res??,
+    }
     Ok(())
 }
 

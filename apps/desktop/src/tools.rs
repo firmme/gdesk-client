@@ -34,6 +34,8 @@ pub enum Action {
     #[serde(skip)]
     ChooseAppWindow(protocol::app_window::Selection),
     #[serde(skip)]
+    UnlockAppDesktop,
+    #[serde(skip)]
     Upload(Vec<PathBuf>, String),
     FileRoot,
     List(String),
@@ -45,6 +47,8 @@ pub enum Action {
     Text(String),
     AppText(String),
     AppRecoverFocus,
+    AppViewport(protocol::app_window::Viewport),
+    ParkForApp { privacy: bool, lock_after: bool },
     AppScoped { epoch: u64, action: Box<Action> },
     Key(u16, bool),
     Move(Position),
@@ -80,6 +84,13 @@ pub struct Position {
 #[derive(Default)]
 pub struct Panel {
     pub app_window: bool,
+    pub app_handoff: bool,
+    pub app_waiting_unlock: bool,
+    pub app_parked: bool,
+    pub app_park_denied: bool,
+    pub app_park_requested: bool,
+    pub app_switch_intent: Option<crate::AppIntent>,
+    pub lock_on_disconnect_confirmed: Option<bool>,
     pub(crate) app_intent: Option<AppIntent>,
     pub app_windows: Option<protocol::app_window::Offer>,
     pub app_window_title: Option<String>,
@@ -90,6 +101,7 @@ pub struct Panel {
     pub profile: preferences::Profile,
     pub monitor_target: Option<[u32; 3]>,
     pub clipboard: u8,
+    pub(crate) clipboard_writes: crate::clipboard::WriteGate,
     pub clip_baseline: Option<u32>,
     pub clip_closed: bool,
     pub clip_files: bool,
@@ -134,6 +146,7 @@ pub struct Panel {
     pub privacy_screen_pending: bool,
     pub privacy_screen_error: Option<String>,
     pub lock_on_disconnect: bool,
+    pub remote_desktop_state: Option<protocol::app_window::DesktopState>,
 }
 impl Panel {
     fn remembered_clipboard(&self) -> (u8, bool) {
@@ -203,6 +216,7 @@ fn privacy_features_require_signed_in_own_desktop_and_not_assistance() {
             role: None,
             last_seen: None,
             last_ip: None,
+            app_version: None,
             permissions: None,
         }],
         ..Default::default()
@@ -306,7 +320,11 @@ pub async fn run(
             _ => unreachable!(),
         }
     };
-    let result = tokio::select! {biased;reason=c.closed()=>Err(reason.into()),res=work=>res};
+    let result = if !r.caller && r.kind.is_desktop() {
+        work.await
+    } else {
+        tokio::select! {biased;reason=c.closed()=>Err(reason.into()),res=work=>res}
+    };
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = c.close_reason() {
         match (close.error_code.into_inner(), close.reason.as_ref()) {
             (0, b"stop") => return Ok(()),

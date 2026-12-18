@@ -198,12 +198,22 @@ impl App {
         device: &str,
         peer: &Device,
         online: bool,
+        pending: bool,
     ) {
-        let enabled = online
-            && peer.online
-            && peer.role.as_deref() != Some("svc")
-            && self.state.lock().unwrap().user.is_some();
+        let signed_in = self.state.lock().unwrap().user.is_some();
         ui.add_space(9.);
+        if !online || !signed_in || !peer.online {
+            ui.strong("远程应用");
+            ui.weak(if !signed_in {
+                "登录后可使用远程应用。"
+            } else if !online {
+                "本机未连接 GDesk 服务。"
+            } else {
+                "被控设备不在线。"
+            });
+            return;
+        }
+        let enabled = !pending;
         ui.horizontal_wrapped(|ui| {
             ui.strong("远程应用");
             if ui
@@ -306,6 +316,62 @@ impl App {
                 }
             }
             None => {}
+        }
+    }
+
+    pub(super) fn app_unlock_prompt(&mut self, ctx: &egui::Context) {
+        let (prompt, desktop) = {
+            let m = self.state.lock().unwrap();
+            let Some((peer, intent)) = m.app_unlock_peer.as_ref() else { return };
+            let target = m.peers.iter().find(|d| d.id == *peer);
+            let desktop = target
+                .and_then(|target| {
+                    m.peers.iter().find(|d| {
+                        d.online && d.role.as_deref() == Some("svc")
+                            && same_connect_target(&m, &target.id, &d.id, Kind::Desktop)
+                    }).or(Some(target).filter(|d| d.online))
+                })
+                .filter(|_| m.online && m.user.is_some() && !m.revoked)
+                .map(|d| d.id.clone());
+            ((peer.clone(), intent.clone()), desktop)
+        };
+        let mut unlock = false;
+        let modal = egui::Modal::new("remote-app-unlock".into()).show(ctx, |ui| {
+            ui.set_width(340.);
+            ui.heading("被控设备已锁屏");
+            ui.label("临时显示远程桌面，解锁后自动返回远程应用。");
+            if desktop.is_none() {
+                ui.weak("没有在线的桌面连接入口。请先在被控设备上解锁。");
+            }
+            ui.horizontal(|ui| {
+                if ui.button("取消").clicked() {
+                    ui.close();
+                }
+                if ui.add_enabled(desktop.is_some(), egui::Button::new("去解锁")).clicked() {
+                    unlock = true;
+                    ui.close();
+                }
+            });
+        });
+        if modal.should_close() {
+            let mut m = self.state.lock().unwrap();
+            if m.app_unlock_peer.as_ref() == Some(&prompt) {
+                m.app_unlock_peer = None;
+            }
+            drop(m);
+            if unlock && let Some(peer) = desktop {
+                if self.connect_mode(ctx, &peer, Kind::Desktop, vec![], None) {
+                    if prompt.1 == AppIntent::Scan {
+                        if let Some(chooser) = &mut self.home.apps.chooser {
+                            chooser.peer = peer.clone();
+                            self.state.lock().unwrap().app_catalogs.insert(peer.clone(), AppCatalogState::Loading);
+                        }
+                    } else {
+                        self.home.apps.chooser = None;
+                    }
+                    self.stage_app_switch(ctx, &peer, prompt.1);
+                }
+            }
         }
     }
 

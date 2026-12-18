@@ -127,7 +127,11 @@ public final class Main extends Activity {
     private boolean freshPeers, returnWatch;
     private long appAccount, selectedWindow, selectedPid, nextRecoveryAt, appFrameEpoch, videoGeneration;
     private AppReturn desktopApp, switchingApp;
-    private boolean switchingBack, switchingWatch;
+    private boolean switchingBack, switchingWatch, unlockReady, parkingApp;
+    private View unlockCover;
+    private boolean appViewportUpdates, autoRead;
+    private String sentAppViewport="";
+    private int appDpi=96;
     private final Runnable handoffTimeout=()->{
         if(switchingApp==null)return;
         clearAppHandoff();
@@ -137,6 +141,8 @@ public final class Main extends Activity {
     private static final class AppReturn {
         final String peer, catalog, title;
         final long account, window, pid;
+        boolean unlock, scan;
+        String origin;
         AppReturn(String peer,String catalog,String title,long account,long window,long pid) {
             this.peer=peer;this.catalog=catalog;this.title=title;this.account=account;
             this.window=window;this.pid=pid;
@@ -222,7 +228,13 @@ public final class Main extends Activity {
     }
 
     private final Runnable updateViewportMode = () -> {
-        if(matchRemoteDisplay) applyVideoMode();
+        if(singleApp && appOpened && appViewportUpdates && peer!=null) {
+            String viewport=appViewport();
+            if(!viewport.equals(sentAppViewport)) {
+                sentAppViewport=viewport;
+                command(session,"app-viewport "+viewport);
+            }
+        } else if(matchRemoteDisplay) applyVideoMode();
     };
 
 
@@ -873,11 +885,17 @@ public final class Main extends Activity {
                 label(guidePanel,name+"  ·  "+(online?"在线":"离线"),17,TEXT);
                 label(guidePanel,"移动端仅可发起连接",14,SUB);
                 showOfflinePresence(guidePanel,d);
+                label(guidePanel,"客户端版本："+d.optString("app_version","未知"),14,SUB);
                 label(guidePanel,"设备公钥",14,SUB);
                 label(guidePanel,key,14,TEXT).setTextIsSelectable(true);
             });
             box.setOnClickListener(v->more.performClick());
             return;
+        }
+        JSONObject appHost=frontAppHost(d,members);
+        if(accountReady && user!=0 && appHost!=null) {
+            String appKey=appHost.optString("id");
+            appLibrary.shortcuts(devices,appKey,id->connectApp(appKey,id),()->openAppLibrary(appKey));
         }
         more.setOnClickListener(v->openExternalDeviceSheet(machine,members,d,pinned,platform));
         box.setOnClickListener(v->more.performClick());
@@ -890,6 +908,8 @@ public final class Main extends Activity {
     private JSONObject frontAppHost(JSONObject selected,java.util.List<JSONObject> members){
         if(isAppHost(selected))return selected;
         for(JSONObject item:members)if(isAppHost(item))return item;
+        for(JSONObject item:members)if(item.optBoolean("online") && !item.optBoolean("controllerOnly")
+                && "svc".equals(item.optString("role")))return item;
         return null;
     }
 
@@ -994,12 +1014,15 @@ public final class Main extends Activity {
 
         if(accountReady && user!=0) {
             JSONObject appHost=frontAppHost(device,members);
-            profileAction(body,Symbol.Kind.WINDOWS,"远程应用",
-                    appHost==null?"需要电脑端的前台 GDesk 在线":"打开已添加的应用，或选择运行中的窗口",()->{
-                if(appHost==null){toast("请在远端电脑打开 GDesk 前台客户端");return;}
-                sheet.dismiss();
-                openAppLibrary(appHost.optString("id"));
-            });
+            if(appHost==null){
+                label(body,"远程应用：被控设备不在线",13,SUB);
+            }else{
+                profileAction(body,Symbol.Kind.WINDOWS,"远程应用",
+                        "打开已添加的应用，或选择运行中的窗口",()->{
+                    sheet.dismiss();
+                    openAppLibrary(appHost.optString("id"));
+                });
+            }
         }
 
         if(online){
@@ -1067,14 +1090,18 @@ public final class Main extends Activity {
             renderPeers();
             renderExternalDeviceSheet(sheet,body,machine,members,device,!pinned,platform,advanced);
         });
-        profileAction(body,Symbol.Kind.USER,"设备详情","",()->{
+        profileAction(body,Symbol.Kind.USER,"设备信息","",()->{
             sheet.dismiss();
             guidePanel.removeAllViews();
-            detail("设备详情",guidePanel);
+            detail("设备信息",guidePanel);
             label(guidePanel,name,17,TEXT);
             label(guidePanel,platform+" · "+(service?"后台服务":"前台客户端")+" · "+(online?"在线":"离线"),14,SUB);
             showOfflinePresence(guidePanel,device);
             if(device.has("number")) label(guidePanel,"设备 ID："+device.optString("number"),14,TEXT);
+            for(JSONObject item:members) {
+                String prefix=members.size()>1?("svc".equals(item.optString("role"))?"后台服务版本：":"前台客户端版本："):"客户端版本：";
+                label(guidePanel,prefix+item.optString("app_version","未知"),14,SUB);
+            }
             label(guidePanel,"设备公钥",14,SUB);
             label(guidePanel,key,14,TEXT).setTextIsSelectable(true);
             profileAction(guidePanel,Symbol.Kind.CLIP,"复制公钥","",()->{copy(key);toast("已复制设备公钥");});
@@ -1331,7 +1358,7 @@ public final class Main extends Activity {
     private static final int ONLINE_DEVICES=0, LOCAL_DEVICE=1, OFFLINE_DEVICES=2;
     private static final String[] DEVICE_SECTIONS={"在线设备","本机","离线设备"};
 
-    private void renderPeers() {
+    void renderPeers() {
         devices.removeAllViews();
         if(tab==1) {findTarget();return;}
         if(tab==2 || inDetail) return;
@@ -1459,6 +1486,55 @@ public final class Main extends Activity {
                 }).show();
     }
 
+    private String unlockEndpoint(String key) {
+        String machine="";
+        for(int i=0;i<peers.length();i++){
+            JSONObject d=peers.optJSONObject(i);
+            if(d!=null && key.equals(d.optString("id")) && "win".equals(d.optString("role"))
+                    && !d.isNull("machine")) machine=d.optString("machine");
+        }
+        if(!machine.isEmpty())for(int i=0;i<peers.length();i++){
+            JSONObject d=peers.optJSONObject(i);
+            if(d!=null && d.optBoolean("online") && !d.optBoolean("controllerOnly")
+                    && "svc".equals(d.optString("role")) && machine.equals(d.optString("machine")))
+                return d.optString("id");
+        }
+        return key;
+    }
+
+    private void promptAppUnlock() {
+        if(!singleApp || peer==null || !accountReady || user==0 || !foreground)return;
+        AppReturn target=new AppReturn(unlockEndpoint(peer),appCatalogScan?"":appLaunch,"",
+                user,selectedWindow,selectedPid);
+        target.unlock=true;
+        target.scan=appCatalogScan;
+        target.origin=peer;
+        restart(true);
+        long current=session;
+        dialog=new android.app.AlertDialog.Builder(this)
+                .setTitle("远端已锁屏")
+                .setMessage("临时显示远程桌面，解锁后自动返回远程应用。")
+                .setNegativeButton("取消",null)
+                .setPositiveButton("去解锁",(d,n)->{
+                    if(session!=current || !foreground || !resumed || peer!=null)return;
+                    switchingApp=target;
+                    switchingBack=switchingWatch=false;
+                    sessionTimer.postDelayed(handoffTimeout,10000);
+                    continueAppHandoff();
+                }).show();
+    }
+
+    private void resumeUnlockedApp() {
+        if(!unlockReady || parkingApp || desktopApp==null || !desktopApp.unlock ||
+                !foreground || !resumed || !accountReady || viewOnly || !appHandoffAllowed())return;
+        pad.release();
+        keyboard.close();
+        panel.setVisibility(View.GONE);
+        parkingApp=true;
+        unlockCover.setVisibility(View.VISIBLE);
+        command(session,"app-continue");
+    }
+
     private void clearAppHandoff() {
         switchingApp=null;
         sessionTimer.removeCallbacks(handoffTimeout);
@@ -1471,6 +1547,10 @@ public final class Main extends Activity {
         clearAppHandoff();
         if(user!=target.account || peer!=null){
             toast("账号或连接已变化，未切换会话");
+            return;
+        }
+        if(target.unlock && !target.peer.equals(unlockEndpoint(target.origin))){
+            toast("设备状态已变化，请重新打开应用");
             return;
         }
         if(!available(target.peer))return;
@@ -1491,6 +1571,7 @@ public final class Main extends Activity {
         ownerDesktop=false;
         singleApp=true;
         appCatalogScan=true;
+        appAccount=user;
         peer=key;
         requested=true;
         quality=connectionChoice(key,"quality",QUALITY,1);
@@ -1523,6 +1604,10 @@ public final class Main extends Activity {
         selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=videoGeneration=0;
         returnWatch=false;
         desktopApp=temporaryDesktop;
+        parkingApp=unlockReady=appViewportUpdates=false;
+        autoRead=singleApp;
+        sentAppViewport="";
+        appDpi=96;
         appTitle="";
         crossAssistRequest=byAssistId;
         ownerDesktop=!oneApp && !byAssistId && assistCode==null;
@@ -1542,15 +1627,16 @@ public final class Main extends Activity {
         matchRemoteDisplay = !singleApp && desktopApp==null && savedDisplayMatch(key);
         sentVideoMode = "";
         color = connectionChoice(key,"color",COLORS,0);
-        pad.pointer.direct = connectionToggle(key,"direct",false);
+        pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",false);
         listening = !singleApp && desktopApp==null && connectionToggle(null,"sound",false);
         pad.pointer.x = pad.pointer.y = .5f;
         panel.setVisibility(View.GONE);
         handle.setVisibility(View.GONE);
         rail.setVisibility(View.VISIBLE);
-        setRequestedOrientation(singleApp?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
+        setRequestedOrientation(singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         setWatch(only);
+        if(singleApp) foldRail();
         resetZoom();
         path.setText("正在连接…");
         waiting.setText(singleApp?"正在获取远端窗口…":"正在连接远程桌面…");
@@ -1562,6 +1648,14 @@ public final class Main extends Activity {
         requestDesktop();
     }
 
+    private String appViewport() {
+        android.util.DisplayMetrics m=getResources().getDisplayMetrics();
+        int w=stage.getWidth()>0?stage.getWidth():m.widthPixels;
+        int h=stage.getHeight()>0?stage.getHeight():m.heightPixels;
+        return "{\"width\":"+GestureMotion.logicalSize(w,m.density,160)
+                +",\"height\":"+GestureMotion.logicalSize(h,m.density,120)+"}";
+    }
+
     // A SurfaceView can already have a live surface while its parent is hidden.
     private boolean requested;
     private void requestDesktop() {
@@ -1569,9 +1663,14 @@ public final class Main extends Activity {
         requested=true;
         String options=settings();
         sentVideoMode=options;
-        if(singleApp) {
-            String app=appLaunch.isEmpty()?"":",\"app_launch\":"+JSONObject.quote(appLaunch);
-            startRequest("Desktop",options.substring(0,options.length()-1)+",\"single_app\":true"+app+"}");
+        if(singleApp || (desktopApp!=null && desktopApp.unlock)) {
+            String launch=singleApp?appLaunch:desktopApp.catalog;
+            sentAppViewport=appViewport();
+            String app="\"viewport\":"+sentAppViewport
+                    +(launch.isEmpty()?"":",\"app_launch\":"+JSONObject.quote(launch));
+            if(!singleApp && desktopApp.scan)app+=",\"app_catalog\":true";
+            String request=singleApp?"\"single_app\":true,"+app:"\"unlock_app\":{"+app+"}";
+            startRequest("Desktop",options.substring(0,options.length()-1)+","+request+"}");
         }
         else if (crossAssistRequest) startRequest("Assist",options);
         else if (assistCode==null) startRequest("Desktop",options);
@@ -1595,6 +1694,7 @@ public final class Main extends Activity {
     private void showStatus() {
         ready = hasFrame && !paused;
         waiting.setVisibility(ready?View.GONE:View.VISIBLE);
+        if(ready && singleApp && appOpened) unlockCover.setVisibility(View.GONE);
         if(singleApp && appOpened && !ready){
             if(blocked && appFocusRecovery && !viewOnly)
                 waiting.setText("输入暂停 · 可在「更多」中恢复窗口控制");
@@ -1603,6 +1703,7 @@ public final class Main extends Activity {
         } else if (paused) waiting.setText(issue.isEmpty()?"画面暂停":issue);
         String state = paused ? (issue.isEmpty() ? "画面暂停" : issue) :
                 !hasFrame ? "等待画面" : width+"×"+height+delay;
+        if(desktopApp!=null && desktopApp.unlock)state="解锁后自动打开应用";
         path.setText((appTitle.isEmpty()?"":appTitle+" · ")+route+"  "+state
                 +(viewOnly ? " · 观看" : blocked ? " · 输入受限" : ""));
         updateAppActions();
@@ -1669,13 +1770,13 @@ public final class Main extends Activity {
         style(sessionWatch,viewOnly?ACTIVE:TILE,10);
         style(sessionSound,listening?ACTIVE:TILE,10);
         sessionInputActions.setVisibility(viewOnly || singleApp?View.GONE:View.VISIBLE);
-        sessionSound.setVisibility(singleApp?View.GONE:View.VISIBLE);
+        sessionSound.setVisibility(singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
         sessionWatch.setVisibility(singleApp && !appInteractive?View.GONE:View.VISIBLE);
         for(View option:new View[]{sessionQuality,sessionResolution,sessionRemoteDisplay,
                 sessionColor,refreshScreen,blackScreenHelp})
             option.setVisibility(singleApp?View.GONE:View.VISIBLE);
         sessionRemoteDisplay.setVisibility(singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
-        clipAction.setVisibility(desktopApp==null?View.VISIBLE:View.GONE);
+        clipAction.setVisibility(!singleApp && desktopApp==null?View.VISIBLE:View.GONE);
         appReading.setVisibility(singleApp?View.VISIBLE:View.GONE);
         updateAppActions();
         updatePrivacyActions();
@@ -1696,13 +1797,13 @@ public final class Main extends Activity {
         recoverControl.setVisibility(recover && appFocusRecovery?View.VISIBLE:View.GONE);
         openFullDesktop.setVisibility(available && singleApp?View.VISIBLE:View.GONE);
         returnToApp.setText(desktopApp==null || desktopApp.title.isEmpty()?"返回远程应用":"返回 · "+desktopApp.title);
-        returnToApp.setVisibility(available && !singleApp?View.VISIBLE:View.GONE);
+        returnToApp.setVisibility(available && !singleApp && !desktopApp.unlock?View.VISIBLE:View.GONE);
     }
 
     private void toggleInput() {
         pad.release();
         pad.pointer.direct=!pad.pointer.direct;
-        if(peer!=null) prefs.edit().putBoolean("direct"+peer,pad.pointer.direct).apply();
+        if(peer!=null) prefs.edit().putBoolean((singleApp?"appDirect":"direct")+peer,pad.pointer.direct).apply();
         updateControls();
         pad.invalidate();
     }
@@ -1827,11 +1928,13 @@ public final class Main extends Activity {
                 command(session,"{\"Screen\":"+choices.optJSONArray(n).optLong(0)+"}");
             });
         });
-        appReading=sessionRow(bar,"放大阅读",Symbol.Kind.IMAGE,()->{
-            positionViewport(0,0,1.75f,true,true);
+        appReading=sessionRow(bar,"自动排版与阅读",Symbol.Kind.IMAGE,()->{
+            autoRead=true;
+            centerX=centerY=0;
+            fit();
         });
         appReading.setVisibility(View.GONE);
-        sessionRow(bar,"复原本地缩放",Symbol.Kind.FIT,this::resetZoom);
+        sessionRow(bar,"显示完整画面",Symbol.Kind.FIT,()->{autoRead=false;resetZoom();});
         sessionQuality=sessionRow(bar,"画质",Symbol.Kind.IMAGE,()->choose("画质",QUALITY,n->{
             quality=n;
             prefs.edit().putInt("quality"+peer,n).apply();
@@ -1889,7 +1992,7 @@ public final class Main extends Activity {
     }
     void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
     private boolean canInput() {
-        if (!foreground) return false;
+        if (!foreground || parkingApp) return false;
         if (viewOnly || !ready || blocked) {
             toast(viewOnly ? "仅观看模式下无法输入" : blocked ? "远端限制了输入" : "请等待画面恢复");
             return false;
@@ -2154,6 +2257,15 @@ public final class Main extends Activity {
         waiting.setTextColor(MUTED);
         waiting.setTextSize(15);
         stage.addView(waiting,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER));
+        TextView cover=new TextView(this);
+        cover.setText("正在打开远程应用…");
+        cover.setTextColor(Color.WHITE);
+        cover.setGravity(Gravity.CENTER);
+        cover.setBackgroundColor(Color.BLACK);
+        cover.setClickable(true);
+        cover.setVisibility(View.GONE);
+        unlockCover=cover;
+        stage.addView(cover,new FrameLayout.LayoutParams(-1,-1));
         sessionMenu();
         keyboard=new RemoteKeyboard(this);
         remote.addView(keyboard,new LinearLayout.LayoutParams(-1,-2));
@@ -2198,6 +2310,10 @@ public final class Main extends Activity {
         }
         float scale = Math.min(sw/(float)displayWidth, sh/(float)displayHeight);
         if (scale <= 0) return;
+        if(singleApp && autoRead) {
+            zoom=GestureMotion.readableZoom(displayWidth,displayHeight,sw,sh,
+                    getResources().getDisplayMetrics().density,appDpi);
+        }
         int w=Math.round(displayWidth*scale*zoom), h=Math.round(displayHeight*scale*zoom);
         offsetX=GestureMotion.offset(centerX,w,sw);
         offsetY=GestureMotion.offset(centerY,h,sh);
@@ -2211,6 +2327,7 @@ public final class Main extends Activity {
     }
 
     private void positionViewport(float x,float y,float nextZoom,boolean changeX,boolean changeY) {
+        if(Math.abs(zoom-nextZoom)>.001f)autoRead=false;
         zoom=nextZoom;
         float scale=Math.min(stage.getWidth()/(float)displayWidth,stage.getHeight()/(float)displayHeight);
         if(scale<=0) return;
@@ -2242,6 +2359,7 @@ public final class Main extends Activity {
         super.onResume();
         resumed=true;
         continueAppHandoff();
+        resumeUnlockedApp();
         showSessionNotice();
     }
 
@@ -2336,6 +2454,8 @@ public final class Main extends Activity {
         appAccount=selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=videoGeneration=0;
         freshPeers=returnWatch=false;
         desktopApp=null;
+        parkingApp=unlockReady=appViewportUpdates=autoRead=false;
+        unlockCover.setVisibility(View.GONE);
         appTitle=appLaunch="";
         ownerDesktop=privacyAllowed=privacyActive=privacyPending=lockSupported=lockActive=lockPending=false;
         crossAssistSupported=false;
@@ -2487,6 +2607,10 @@ public final class Main extends Activity {
     private void event(long id, String message, byte[] data) {
         if (session != id) { command(id, "stop"); return; }
         try {
+            if(message.equals("app-parked") && decoder!=null){
+                decoder.close();
+                decoder=null;
+            }
             if(message.startsWith("clip-progress ")){
                 long completed=Long.parseLong(message.substring(14));
                 runOnUiThread(()->{
@@ -2541,6 +2665,9 @@ public final class Main extends Activity {
                     keyboard.stopRepeat();
                     width = w;
                     height = h;
+                    if(singleApp && autoRead)
+                        centerX=centerY=0;
+                    appDpi=parts.length>=8?Integer.parseInt(parts[7]):96;
                     displayWidth = sw;
                     displayHeight = sh;
                     fit();
@@ -2700,6 +2827,72 @@ public final class Main extends Activity {
                     .setPositiveButton("断开并连接",(d,i)->{if (session==id) command(id,"confirm");})
                     .setNegativeButton("取消",(d,i)->restart()).setOnCancelListener(d->restart()).show();
         }
+        if(s.equals("app-wait-unlock")) {
+            if(!singleApp || peer==null || appAccount!=user || !accountReady || !foreground){
+                restart(true);
+                return;
+            }
+            waiting.setText("等待远端解锁…");
+            dialog=new android.app.AlertDialog.Builder(this)
+                    .setTitle("远端已锁屏")
+                    .setMessage("在电脑上解锁后将自动继续。也可以临时显示远程桌面解锁。")
+                    .setNegativeButton("取消",(d,n)->restart(true))
+                    .setOnCancelListener(d->restart(true))
+                    .setPositiveButton("远程解锁",(d,n)->{
+                        if(session==id && foreground && resumed && singleApp && user==appAccount && accountReady)
+                            command(id,"app-unlock");
+                    }).show();
+            return;
+        }
+        if(s.equals("app-unlocked") || s.equals("app-unlock-desktop")){
+            if(dialog!=null){dialog.dismiss();dialog=null;}
+            if(!singleApp || peer==null || user!=appAccount || !accountReady || !foreground){
+                restart(true);
+                return;
+            }
+            if(s.equals("app-unlock-desktop")){
+                desktopApp=new AppReturn(peer,appLaunch,"",user,selectedWindow,selectedPid);
+                desktopApp.origin=peer;
+                desktopApp.unlock=true;
+                singleApp=autoRead=false;
+                ownerDesktop=true;
+                setWatch(false);
+                resetZoom();
+                rail.setVisibility(View.VISIBLE);
+                handle.setVisibility(View.GONE);
+                waiting.setText("正在进入解锁界面…");
+            }else waiting.setText("已解锁，正在打开应用…");
+            return;
+        }
+        if(s.equals("app-locked")) {
+            promptAppUnlock();
+            return;
+        }
+        if(s.equals("app-parked")) {
+            if(!parkingApp || !appHandoffAllowed() || desktopApp==null || !desktopApp.unlock){
+                restart(true);
+                return;
+            }
+            AppReturn target=desktopApp;
+            desktopApp=null;
+            singleApp=autoRead=true;
+            appCatalogScan=target.scan;
+            appAccount=target.account;
+            appLaunch=target.catalog;
+            selectedWindow=target.window;
+            selectedPid=target.pid;
+            if(target.scan)peer=target.origin;
+            appFrameEpoch=0;
+            videoGeneration=-1;
+            ownerDesktop=hasFrame=ready=paused=parkingApp=unlockReady=false;
+            mediaEnabled=mediaBulk=privacyAllowed=lockSupported=false;
+            screens=new JSONArray();
+            blocked=true;
+            pad.pointer.direct=prefs.getBoolean("appDirect"+target.origin,true);
+            setWatch(true);
+            foldRail();
+            return;
+        }
         if(s.startsWith("app-catalog ")) {
             if(!appCatalogScan || peer==null)return;
             String appPeer=peer;
@@ -2734,6 +2927,8 @@ public final class Main extends Activity {
             appTextInput=appInteractive && info.optBoolean("text_input");
             appFocusRecovery=appInteractive && info.optBoolean("focus_recovery");
             appOpened=true;
+            appViewportUpdates=info.optBoolean("viewport_updates");
+            stage.post(updateViewportMode);
             setWatch(!appInteractive || returnWatch);
             waiting.setText("正在接收应用画面…");
             tools.setVisibility(View.VISIBLE);
@@ -2760,6 +2955,10 @@ public final class Main extends Activity {
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));
+            if(desktopApp!=null && desktopApp.unlock && v.has("DesktopState")){
+                unlockReady="ready".equals(v.optString("DesktopState"));
+                resumeUnlockedApp();
+            }
             JSONObject privacy=v.optJSONObject("PrivacyScreen");
             if (ownerDesktop && privacy!=null) {
                 privacyAllowed=privacy.optBoolean("allowed");
@@ -2863,7 +3062,7 @@ public final class Main extends Activity {
         private float videoLeft() { return video.getLeft()+video.getTranslationX(); }
         private float videoTop() { return video.getTop()+video.getTranslationY(); }
         private boolean acceptsInput() {
-            return foreground && resumed && ready && !viewOnly && !blocked && !paused;
+            return foreground && resumed && ready && !viewOnly && !blocked && !paused && !parkingApp;
         }
         private void stopPan() {
             panTime=0;
@@ -2940,11 +3139,15 @@ public final class Main extends Activity {
                             case TRANSLATE:
                                 if(zoom>1) {
                                     positionViewport(offsetX+cx-midX,offsetY+cy-midY,zoom,cx!=midX,cy!=midY);
+                                    if(singleApp && remoteInput && video.getHeight()<=stage.getHeight()
+                                            && Math.abs(cy-midY)>Math.abs(cx-midX))pointer.wheel(cy);
                                 } else if(remoteInput) pointer.wheel(cy);
                                 break;
                             case PINCH:
                                 float nextSpan=GestureMotion.span(px,py,bx,by);
-                                float next=Math.max(1,Math.min(4,zoom*nextSpan/span));
+                                float limit=singleApp?GestureMotion.maxZoom(displayWidth,displayHeight,
+                                        stage.getWidth(),stage.getHeight()):4;
+                                float next=Math.max(1,Math.min(limit,zoom*nextSpan/span));
                                 float nx=offsetX+cx-midX+(midX-stage.getWidth()/2f-offsetX)*(1-next/zoom);
                                 float ny=offsetY+cy-midY+(midY-stage.getHeight()/2f-offsetY)*(1-next/zoom);
                                 positionViewport(nx,ny,next,true,true);

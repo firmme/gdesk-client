@@ -545,17 +545,27 @@ fn matching_windows(target: &Launch) -> Result<Vec<Window>> {
         .collect())
 }
 
+#[derive(Debug)]
+pub struct AmbiguousAppWindows(pub Vec<Window>);
+
+impl std::fmt::Display for AmbiguousAppWindows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("该应用有多个窗口，请使用窗口列表选择。")
+    }
+}
+impl std::error::Error for AmbiguousAppWindows {}
+
 fn choose(windows: Vec<Window>) -> Result<Option<Window>> {
     match windows.len() {
         0 => Ok(None),
         1 => Ok(windows.into_iter().next()),
         _ => {
             let foreground = unsafe { GetForegroundWindow() } as usize as u64;
-            windows
-                .into_iter()
-                .find(|w| w.id == foreground)
-                .map(Some)
-                .ok_or_else(|| anyhow!("该应用有多个窗口，请把需要的窗口置于前台或使用窗口列表。"))
+            if let Some(index) = windows.iter().position(|w| w.id == foreground) {
+                Ok(Some(windows[index].clone()))
+            } else {
+                Err(AmbiguousAppWindows(windows).into())
+            }
         }
     }
 }
