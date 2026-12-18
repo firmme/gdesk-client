@@ -2835,6 +2835,11 @@ impl App {
             self.checks.button(ui);
         }
         ui.separator();
+        #[cfg(windows)]
+        crate::virtual_driver::diagnostics(ui);
+        #[cfg(target_os = "macos")]
+        ui.weak("远程应用优先使用临时虚拟屏，需要屏幕录制和辅助功能权限。系统不支持时使用原窗口。");
+        ui.separator();
         ui.strong(format!("当前会话 · {}", sessions.len()));
         for (sid, label) in sessions {
             ui.push_id(sid, |ui| {

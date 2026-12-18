@@ -1,7 +1,10 @@
-//! Windows single-window capture. WGC is bound to the selected HWND; there is
-//! deliberately no DXGI desktop / GDI fallback.
+//! WGC captures the selected HWND, or its exact crop on an extended VDD output.
+//! An unavailable VDD source can only fall back to the selected HWND.
 #[path = "app_catalog_windows.rs"]
 mod catalog;
+#[path = "virtual_monitor.rs"]
+mod monitor;
+pub use monitor::virtual_monitor;
 use anyhow::{Result, anyhow, ensure};
 pub use catalog::{AmbiguousAppWindows, open_app, scan_catalog};
 use std::{
@@ -374,6 +377,13 @@ pub fn refresh_root(root: &Window) -> Option<Window> {
     scoped_window(root, root.id as usize as HWND)
 }
 
+pub fn on_virtual_monitor(target: &Window) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    virtual_monitor().is_some_and(|monitor| unsafe {
+        MonitorFromWindow(target.id as usize as HWND, MONITOR_DEFAULTTONULL) == monitor
+    })
+}
+
 pub fn window_dpi(target: &Window) -> u32 {
     let _dpi = PhysicalDpi::enter().ok();
     let dpi = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForWindow(target.id as usize as HWND) };
@@ -386,9 +396,28 @@ pub fn window_dpi(target: &Window) -> u32 {
 pub struct AppLayout {
     saved: Option<(WINDOWPLACEMENT, Window)>,
     detached: bool,
+    virtual_screen: bool,
 }
 
 impl AppLayout {
+    pub fn start(&mut self, root: &Window, viewport: Option<protocol::app_window::Viewport>) {
+        self.virtual_screen = virtual_monitor().is_some();
+        if let Some(size) = viewport {
+            let before = window_dpi(root);
+            self.fit(root, size);
+            // A WM_DPICHANGED on the destination can resize the window again.
+            if self.virtual_screen && before != window_dpi(root) {
+                self.fit(root, size);
+            }
+        } else if self.virtual_screen {
+            let dpi = window_dpi(root).max(96);
+            self.fit(root, protocol::app_window::Viewport {
+                width: (root.width * 96 / dpi).clamp(160, 2048) as _,
+                height: (root.height * 96 / dpi).clamp(120, 2048) as _,
+            });
+        }
+    }
+
     pub fn fit(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
@@ -404,14 +433,16 @@ impl AppLayout {
         }
         let hwnd = root.id as usize as HWND;
         unsafe {
-            if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME == 0
+            let resizable = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0;
+            let destination = self.virtual_screen.then(virtual_monitor).flatten();
+            if (!resizable && destination.is_none()) || (self.virtual_screen && destination.is_none())
                 || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 { return; }
             let mut info: MONITORINFO = std::mem::zeroed();
             info.cbSize = size_of::<MONITORINFO>() as u32;
             let mut original: WINDOWPLACEMENT = std::mem::zeroed();
             original.length = size_of::<WINDOWPLACEMENT>() as u32;
             if GetWindowPlacement(hwnd, &mut original) == 0
-                || GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+                || GetMonitorInfoW(destination.unwrap_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)), &mut info) == 0 {
                 return;
             }
             if IsZoomed(hwnd) != 0 {
@@ -434,20 +465,22 @@ impl AppLayout {
             let width = ((i32::from(viewport.width) * dpi + 48) / 96).min(area.right - area.left);
             let height = ((i32::from(viewport.height) * dpi + 48) / 96).min(area.bottom - area.top);
             if width < 64 || height < 64 || !default_desktop() || !root_is_live(root) { return; }
-            let x = before.x.clamp(area.left, area.right - width);
-            let y = before.y.clamp(area.top, area.bottom - height);
+            let (x, y) = if destination.is_some() { (area.left, area.top) } else {
+                (before.x.clamp(area.left, area.right - width), before.y.clamp(area.top, area.bottom - height))
+            };
             if SetWindowPos(hwnd, std::ptr::null_mut(),
                 x + outer.left - before.x, y + outer.top - before.y,
                 width + outer.right - outer.left - before.width as i32,
                 height + outer.bottom - outer.top - before.height as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS) == 0 { return; }
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
+                    | if resizable { 0 } else { SWP_NOSIZE }) == 0 { return; }
             // The application may enforce a larger minimum size.
             for _ in 0..20 {
                 std::thread::sleep(Duration::from_millis(15));
                 let Some(next) = refresh_root(root) else { return };
-                let changed = !before.same_target(&next);
+                let stable = !before.same_target(&next) && self.saved.as_ref().unwrap().1.same_target(&next);
                 self.saved.as_mut().unwrap().1 = next;
-                if changed { break; }
+                if stable { break; }
             }
         }
     }
@@ -499,6 +532,18 @@ pub fn allows_scoped_input(root: &Window, target: &Window, at: Option<(i32, i32)
 
 pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
     allows_scoped_input(target, target, at)
+}
+
+pub fn text_focused(root: &Window, target: &Window) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    let mut info = GUITHREADINFO::default();
+    info.cbSize = size_of_val(&info) as _;
+    let hwnd = target.id as usize as HWND;
+    allows_scoped_input(root, target, None) && unsafe {
+        GetGUIThreadInfo(target.thread, &mut info) != 0 && info.hwndActive == hwnd
+            && !info.hwndCaret.is_null() && !info.hwndFocus.is_null()
+            && GetAncestor(info.hwndFocus, GA_ROOT) == hwnd && GetAncestor(info.hwndCaret, GA_ROOT) == hwnd
+    }
 }
 
 pub fn post_text(target: &Window, text: &str) -> bool {
@@ -562,7 +607,7 @@ pub fn capture(
     fps: u32,
     tx: watch::Sender<(Instant, Arc<Vec<u8>>)>,
 ) -> Result<()> {
-    capture_scoped(target.clone(), target, width, height, fps, tx)
+    capture_source(&target, &target, width, height, fps, &tx, None)
 }
 
 pub fn capture_scoped(
@@ -572,6 +617,23 @@ pub fn capture_scoped(
     height: usize,
     fps: u32,
     tx: watch::Sender<(Instant, Arc<Vec<u8>>)>,
+) -> Result<()> {
+    {
+        let _dpi = PhysicalDpi::enter()?;
+        if let Some(crop) = monitor::Crop::for_window(&target) {
+            match capture_source(&root, &target, width, height, fps, &tx, Some(crop)) {
+                Ok(()) => return Ok(()),
+                Err(_) if tx.is_closed() => return Ok(()),
+                Err(e) => eprintln!("虚拟屏采集结束，改用窗口采集：{e}"),
+            }
+        }
+    }
+    capture_source(&root, &target, width, height, fps, &tx, None)
+}
+
+fn capture_source(
+    root: &Window, target: &Window, width: usize, height: usize, fps: u32,
+    tx: &watch::Sender<(Instant, Arc<Vec<u8>>)>, crop: Option<monitor::Crop>,
 ) -> Result<()> {
     ensure!(
         width > 0
@@ -588,7 +650,7 @@ pub fn capture_scoped(
     );
     let _dpi = PhysicalDpi::enter()?;
     ensure!(
-        scoped_window(&root, target.id as usize as HWND).is_some_and(|w| target.same_target(&w)),
+        scoped_window(root, target.id as usize as HWND).is_some_and(|w| target.same_target(&w)),
         "selected window changed"
     );
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
@@ -618,11 +680,16 @@ pub fn capture_scoped(
     let wgc_device: IDirect3DDevice =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
     let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
-    let item: GraphicsCaptureItem =
-        unsafe { interop.CreateForWindow(CaptureHwnd(target.id as isize))? };
+    let item: GraphicsCaptureItem = if let Some(region) = crop {
+        use windows::Win32::Graphics::Gdi::HMONITOR;
+        unsafe { interop.CreateForMonitor(HMONITOR(region.monitor))? }
+    } else {
+        unsafe { interop.CreateForWindow(CaptureHwnd(target.id as isize))? }
+    };
+    let (sw, sh) = crop.map_or((target.width, target.height), |r| (r.width, r.height));
     let size = item.Size()?;
     ensure!(
-        size.Width == target.width as i32 && size.Height == target.height as i32,
+        size.Width == sw as i32 && size.Height == sh as i32,
         "capture coordinates do not match window bounds"
     );
     let invalid = Arc::new(AtomicBool::new(false));
@@ -646,12 +713,15 @@ pub fn capture_scoped(
         let mut stage = None;
         let mut next = vec![0; width * height * 3 / 2];
         let mut first = false;
+        let started = Instant::now();
         while !tx.is_closed() {
             let tick = Instant::now();
+            ensure!(crop.is_none() || first || started.elapsed() < Duration::from_secs(2),
+                "虚拟屏未返回首帧");
             ensure!(
                 !invalid.load(Ordering::Acquire)
                     && default_desktop()
-                    && scoped_window(&root, target.id as usize as HWND)
+                    && scoped_window(root, target.id as usize as HWND)
                         .is_some_and(|w| target.same_target(&w)),
                 "selected window was closed, moved, resized, minimized, or left the normal desktop"
             );
@@ -669,11 +739,13 @@ pub fn capture_scoped(
                             let mut desc = D3D11_TEXTURE2D_DESC::default();
                             texture.GetDesc(&mut desc);
                             ensure!(
-                                desc.Width == target.width
-                                    && desc.Height == target.height
+                                desc.Width == sw
+                                    && desc.Height == sh
                                     && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
                                 "capture texture geometry does not match selected window"
                             );
+                            desc.Width = target.width;
+                            desc.Height = target.height;
                             desc.Usage = D3D11_USAGE_STAGING;
                             desc.BindFlags = 0;
                             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -683,7 +755,17 @@ pub fn capture_scoped(
                         let stage = stage
                             .as_ref()
                             .ok_or_else(|| anyhow!("staging texture unavailable"))?;
-                        context.CopyResource(stage, &texture);
+                        if let Some(region) = crop {
+                            ensure!(monitor::unobstructed(target), "窗口被遮挡");
+                            let area = D3D11_BOX {
+                                left: region.left, right: region.left + target.width,
+                                top: region.top, bottom: region.top + target.height,
+                                front: 0, back: 1,
+                            };
+                            context.CopySubresourceRegion(stage, 0, 0, 0, 0, &texture, 0, Some(&area));
+                        } else {
+                            context.CopyResource(stage, &texture);
+                        }
                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                         context.Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                         let pitch = mapped.RowPitch as usize;
@@ -710,10 +792,13 @@ pub fn capture_scoped(
                     ensure!(
                         !invalid.load(Ordering::Acquire)
                             && default_desktop()
-                            && scoped_window(&root, target.id as usize as HWND)
+                            && scoped_window(root, target.id as usize as HWND)
                         .is_some_and(|w| target.same_target(&w)),
                         "selected window changed"
                     );
+                    if crop.is_some() {
+                        ensure!(monitor::Crop::for_window(target) == crop, "虚拟屏或前台窗口已变化");
+                    }
                     if !first || tx.borrow().1.as_ref() != &next {
                         first = true;
                         let old = tx.send_replace((tick, Arc::new(next))).1;
@@ -925,6 +1010,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         anyhow::bail!("original bounds not restored")
+    }
+
+    #[test]
+    #[ignore = "requires an extended MttVDD output and an unlocked Windows desktop"]
+    fn virtual_app_moves_and_restores() -> Result<()> {
+        let (_owner, root) = spawn_test_window("layout")?;
+        ensure!(!on_virtual_monitor(&root), "fixture must start on a physical screen");
+        let mut layout = AppLayout::default();
+        layout.start(&root, Some(protocol::app_window::Viewport { width: 390, height: 780 }));
+        assert!(on_virtual_monitor(&root));
+        drop(layout);
+        for _ in 0..60 {
+            if refresh_root(&root).is_some_and(|w| w.same_target(&root)) { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        anyhow::bail!("fixture did not return to its original position")
     }
 
     #[test]

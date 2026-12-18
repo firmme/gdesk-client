@@ -31,6 +31,17 @@ final class RemoteKeyboard extends LinearLayout {
     };
     private boolean mac, wide;
     private int page=1;
+    private boolean awaitingIme;
+
+    private void requestIme() {
+        if(!awaitingIme || !field.isShown() || !field.hasWindowFocus()) return;
+        field.requestFocus();
+        if(!field.hasFocus()) return;
+        InputMethodManager manager=host.getSystemService(InputMethodManager.class);
+        if(android.os.Build.VERSION.SDK_INT>=30 && field.getWindowInsetsController()!=null)
+            field.getWindowInsetsController().show(WindowInsets.Type.ime());
+        if(manager.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)) awaitingIme=false;
+    }
 
     RemoteKeyboard(Main host) {
         super(host);
@@ -59,6 +70,7 @@ final class RemoteKeyboard extends LinearLayout {
         scroll.addView(body);
         field=new EditText(host);
         field.setSingleLine();
+        field.setFocusableInTouchMode(true);
         field.setTextSize(15);
         field.setTextColor(Color.WHITE);
         field.setHintTextColor(DIM);
@@ -103,6 +115,7 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     private void hideIme() {
+        awaitingIme=false;
         field.clearFocus();
         host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
     }
@@ -134,10 +147,12 @@ final class RemoteKeyboard extends LinearLayout {
             if(field.getParent()!=null) ((ViewGroup)field.getParent()).removeView(field);
             line.addView(field,new LayoutParams(0,dp(44),3));
             key(line,host.inSingleApp()?"发送":"粘贴",1,44,ACCENT,this::paste);
+            awaitingIme=true;
             field.requestFocus();
-            field.post(()->{
-                if(field.isShown()) host.getSystemService(InputMethodManager.class).showSoftInput(field,0);
-            });
+            field.post(this::requestIme);
+            // SurfaceView re-layout or dismissal of the window picker can
+            // delay the IME connection beyond the first posted callback.
+            field.postDelayed(this::requestIme,180);
         } else if(page==1) shortcuts();
         else computer();
     }
@@ -275,6 +290,7 @@ final class RemoteKeyboard extends LinearLayout {
     @Override public void onWindowFocusChanged(boolean focused){
         super.onWindowFocusChanged(focused);
         if(!focused)stopRepeat();
+        else if(awaitingIme) field.post(this::requestIme);
     }
 
     @Override protected void onDetachedFromWindow(){

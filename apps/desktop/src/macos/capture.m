@@ -108,6 +108,8 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
     return excluded;
 }
 
+#include "virtual_display.h"
+
 @implementation UHOutput
 - (void)dealloc { uh_release(_context); }
 
@@ -398,7 +400,7 @@ typedef struct {
 } UHAppLayout;
 
 void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
-                      bool activate, bool restore, uint32_t width, uint32_t height) {
+                      bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination) {
     @autoreleasepool {
         CGRect frame;
         if (!started || uh_app_process_start(pid) != started || uh_app_desktop_state() != 1 ||
@@ -433,13 +435,20 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
             !writable) return;
         CGRect wanted = layout->original;
         if (!restore) {
-            CGDirectDisplayID display;
+            CGDirectDisplayID display = destination;
             uint32_t count = 0;
-            if (CGGetDisplaysWithRect(frame, 1, &display, &count) != kCGErrorSuccess || !count) return;
+            if (destination) {
+                if (!gd_extended(destination)) return;
+            } else if (CGGetDisplaysWithRect(frame, 1, &display, &count) != kCGErrorSuccess || !count) return;
             CGRect area = CGDisplayBounds(display);
             wanted.size = CGSizeMake(MIN(width, area.size.width), MIN(height, area.size.height));
             wanted.origin.x = MAX(CGRectGetMinX(area), MIN(frame.origin.x, CGRectGetMaxX(area)-wanted.size.width));
             wanted.origin.y = MAX(CGRectGetMinY(area), MIN(frame.origin.y, CGRectGetMaxY(area)-wanted.size.height));
+            if (destination) {
+                wanted.origin = CGPointMake(area.origin.x + 8, area.origin.y + 40);
+                wanted.size.width = MIN(width, area.size.width - 16);
+                wanted.size.height = MIN(height, area.size.height - 56);
+            }
         }
         if (uh_input_same_rect(wanted, frame) || uh_app_desktop_state() != 1 ||
             uh_app_process_start(pid) != started) return;
@@ -453,6 +462,15 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
             if (pos) {
                 AXUIElementSetAttributeValue(window, kAXPositionAttribute, pos);
                 CFRelease(pos);
+                // AppKit clamps an initial resize to the available space on
+                // the old display. Reapply after crossing to the new screen.
+                if ((destination || restore) && uh_app_process_start(pid) == started) {
+                    AXValueRef finalSize = AXValueCreate(kAXValueCGSizeType, &wanted.size);
+                    if (finalSize) {
+                        AXUIElementSetAttributeValue(window, kAXSizeAttribute, finalSize);
+                        CFRelease(finalSize);
+                    }
+                }
             }
         }
         if (restore) return;
@@ -461,9 +479,10 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
             usleep(20000);
             CGRect actual;
             if (uh_layout_rect(wid, pid, &actual) && !uh_input_same_rect(frame, actual)) {
+                bool stable = layout->changed && uh_input_same_rect(layout->applied, actual);
                 layout->applied = actual;
                 layout->changed = true;
-                break;
+                if (stable) break;
             }
         }
     }
@@ -666,7 +685,23 @@ static bool uh_input_focus_matches(pid_t pid, CGRect expected, const CGPoint *po
     return true;
 }
 
+bool gd_text_focused(pid_t pid, uint64_t started) {
+    @autoreleasepool {
+        if (!started || uh_app_process_start(pid) != started || !AXIsProcessTrusted()) return false;
+        id app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+        if (!app) return false;
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.08f);
+        id focus = uh_input_ax((__bridge AXUIElementRef)app, kAXFocusedUIElementAttribute);
+        if (!uh_input_ax_type(focus)) return false;
+        AXUIElementRef field = (__bridge AXUIElementRef)focus;
+        id role = uh_input_ax(field, kAXRoleAttribute);
+        return [role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"] ||
+            [role isEqual:@"AXComboBox"] || [uh_input_ax(field, CFSTR("AXEditable")) boolValue];
+    }
+}
+
 bool uh_app_input_point(uint32_t id, int32_t pid, uint64_t started, uint32_t width, uint32_t height,
+                        CGDirectDisplayID display,
                         bool hasPoint, bool keyboard, uint16_t x, uint16_t y, double point[2],
                         uint8_t clickMode, const void **target) {
     @autoreleasepool {
@@ -699,10 +734,53 @@ bool uh_app_input_point(uint32_t id, int32_t pid, uint64_t started, uint32_t wid
             CGRect other;
             if (uh_input_rect(w, &other) && uh_input_same_rect(r, other)) return false;
         }
-        if (!uh_input_focus_matches(pid, r, hasPoint ? &at : NULL, keyboard, clickMode, target)) return false;
+        if (display) {
+            if (!gd_extended(display) || !CGRectContainsRect(CGDisplayBounds(display), r) ||
+                uh_app_desktop_state() != 1 ||
+                NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return false;
+            // A custom-drawn view need not implement AX hit testing. Validate
+            // the topmost WindowServer surface instead, then post to this PID.
+            for (NSDictionary *w in windows) {
+                if ([w[number] unsignedIntValue] == id) break;
+                CGRect other;
+                if ([w[alpha] doubleValue] <= 0.01 || !uh_input_rect(w, &other)) continue;
+                if (hasPoint && CGRectContainsPoint(other, at)) return false;
+                // Newer AppKit versions draw the title-bar controls on a
+                // separate layer-zero surface. They cannot receive document
+                // input, but must not block the whole window when idle.
+                if ([w[owner] intValue] == pid && [w[layer] intValue] == 0 &&
+                    other.size.width >= 32 && other.size.height >= 32) return false;
+            }
+            // Keep the secure text and focused-window checks on key events.
+            if (keyboard && !uh_input_focus_matches(pid, r, NULL, true, 0, NULL)) return false;
+        } else if (!uh_input_focus_matches(pid, r, hasPoint ? &at : NULL, keyboard, clickMode, target)) return false;
         point[0] = at.x;
         point[1] = at.y;
         return uh_app_process_start(pid) == started;
+    }
+}
+
+// AppKit uses NSEvent.windowNumber to route events posted directly to a
+// process. WindowServer does not fill it in on the PID delivery path.
+void gd_virtual_mouse(CGWindowID wid, int32_t pid, uint64_t started, uint32_t kind,
+                      double x, double y, int64_t count, bool shift, int64_t tag) {
+    @autoreleasepool {
+        if (!started || uh_app_process_start(pid) != started) return;
+        NSEvent *mouse = [NSEvent mouseEventWithType:(NSEventType)kind
+            location:NSMakePoint(x, CGDisplayBounds(CGMainDisplayID()).size.height - y)
+            modifierFlags:shift ? NSEventModifierFlagShift : 0
+            timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:wid
+            context:nil eventNumber:0 clickCount:count pressure:1.0];
+        CGRect frame;
+        if (!uh_layout_rect(wid, pid, &frame) || !gd_window_location()) return;
+        CGEventRef event = mouse.CGEvent;
+        if (!event) return;
+        CGEventSetLocation(event, CGPointMake(x, y));
+        gd_window_location()(event, CGPointMake(x - frame.origin.x, y - frame.origin.y));
+        CGEventSetIntegerValueField(event, kCGEventSourceUserData, tag);
+        CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, wid);
+        CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, wid);
+        CGEventPostToPid(pid, event);
     }
 }
 
@@ -727,7 +805,7 @@ void uh_app_input_text(int32_t pid, uint64_t started, const uint16_t *text, size
     CFRelease(source);
 }
 
-void uh_app_input_scroll(int32_t pid, uint64_t started, double x, double y,
+void uh_app_input_scroll(int32_t pid, uint64_t started, CGWindowID wid, double x, double y,
                          int32_t dx, int32_t dy, int64_t tag) {
     if (!started || uh_app_process_start(pid) != started) return;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
@@ -736,6 +814,20 @@ void uh_app_input_scroll(int32_t pid, uint64_t started, double x, double y,
     CFRelease(source);
     if (!event) return;
     CGEventSetLocation(event, CGPointMake(x, y));
+    if (wid) {
+        @autoreleasepool {
+            CGRect frame;
+            if (!gd_window_location() || !uh_layout_rect(wid, pid, &frame)) {
+                CFRelease(event);
+                return;
+            }
+            gd_window_location()(event, CGPointMake(x - frame.origin.x, y - frame.origin.y));
+            // NSEvent.windowNumber for scroll events has no public setter.
+            CGEventSetIntegerValueField(event, (CGEventField)51, wid);
+            CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointer, wid);
+            CGEventSetIntegerValueField(event, kCGMouseEventWindowUnderMousePointerThatCanHandleThisEvent, wid);
+        }
+    }
     CGEventSetFlags(event, 0);
     CGEventSetIntegerValueField(event, kCGEventSourceUserData, tag);
     CGEventPostToPid(pid, event);
@@ -744,7 +836,16 @@ void uh_app_input_scroll(int32_t pid, uint64_t started, double x, double y,
 
 // Keep window capture entirely separate from display capture, which can change its
 // filter to support privacy-screen exclusions.
-void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, size_t height, int fps) {
+bool gd_virtual_contains(CGDirectDisplayID display, CGWindowID wid, pid_t pid) {
+    @autoreleasepool {
+        CGRect frame;
+        return gd_extended(display) && uh_layout_rect(wid, pid, &frame)
+            && CGRectContainsRect(CGDisplayBounds(display), frame);
+    }
+}
+
+void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, size_t height, int fps,
+                      CGDirectDisplayID display) {
     @autoreleasepool {
         UHOutput *output = [UHOutput new];
         output.context = context;
@@ -769,8 +870,30 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                     return;
                 }
                 CGSize initial = target.frame.size;
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+                SCContentFilter *filter = nil;
                 SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                CGRect frame = target.frame;
+                if (display) {
+                    SCDisplay *screen = nil;
+                    for (SCDisplay *d in content.displays) if (d.displayID == display) screen = d;
+                    if (!screen || !gd_extended(display) || !CGRectContainsRect(screen.frame, frame)) {
+                        uh_failure(output.context);
+                        return;
+                    }
+                    // Crop to the document, include its menus and system IME panels,
+                    // never use an unfiltered display stream for a single app.
+                    NSMutableArray *apps = [NSMutableArray arrayWithObject:target.owningApplication];
+                    for (SCRunningApplication *app in content.applications) {
+                        if ([app.bundleIdentifier hasPrefix:@"com.apple.inputmethod."] ||
+                            [app.bundleIdentifier isEqual:@"com.apple.TextInputMenuAgent"] ||
+                            [app.bundleIdentifier isEqual:@"com.apple.inputmethodkit.UserDictionary"])
+                            [apps addObject:app];
+                    }
+                    filter = [[SCContentFilter alloc] initWithDisplay:screen includingApplications:apps exceptingWindows:@[]];
+                    cfg.sourceRect = CGRectOffset(frame, -screen.frame.origin.x, -screen.frame.origin.y);
+                } else {
+                    filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+                }
                 cfg.width = width;
                 cfg.height = height;
                 cfg.scalesToFit = YES;
@@ -799,7 +922,10 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                 dispatch_source_set_event_handler(timer, ^{
                     @autoreleasepool {
                         UHOutput *out = weakOutput;
-                        if (out && !out.windowInvalid && !uh_window_still_valid(id, pid, initial)) {
+                        CGRect current;
+                        if (out && !out.windowInvalid && (!uh_window_still_valid(id, pid, initial) ||
+                            (display && (!gd_extended(display) || !uh_layout_rect(id, pid, &current) ||
+                                !uh_input_same_rect(frame, current) || !CGRectContainsRect(CGDisplayBounds(display), current))))) {
                             [out invalidateWindow];
                         }
                     }
@@ -1098,7 +1224,7 @@ void uh_install_reopen_handler(void) {
 }
 
 bool uh_accessibility(bool prompt) {
-    if (!prompt) return AXIsProcessTrusted();
+    if (!prompt) return AXIsProcessTrusted() && CGPreflightPostEventAccess();
     return AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)@{
         (__bridge NSString *)kAXTrustedCheckOptionPrompt: @YES
     });

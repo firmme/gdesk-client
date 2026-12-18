@@ -770,7 +770,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
     let server = async {
         let (mut tx, mut rx) = host.accept_bi().await?;
         let hello: Hello<Value> = serde_json::from_value(read(&mut rx).await?)?;
-        ensure!(hello.supported() && hello.focus_recovery && hello.settings["size"] == 2);
+        ensure!(hello.supported() && hello.focus_recovery && hello.keyboard_hints && hello.settings["size"] == 2);
         write(
             &mut tx,
             &json!({
@@ -792,7 +792,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
                 interactive: false,
                 text_input: false,
                 focus_recovery: false,
-                viewport_updates: false,
+                viewport_updates: false, virtual_display: false,
             })?,
         )
         .await?;

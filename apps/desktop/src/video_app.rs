@@ -297,8 +297,11 @@ pub(super) async fn view(
     );
     let interactive = {
         let mut panel = p.lock().unwrap();
-        panel.app_window_title = Some(ready.title);
+        panel.app_window_title = Some(if ready.virtual_display {
+            format!("{} · 虚拟屏", ready.title)
+        } else { ready.title });
         panel.app_window_interactive = ready.interactive;
+        panel.app_text_input = ready.text_input;
         panel.app_focus_recovery = ready.focus_recovery;
         panel.video.blocked = ready.focus_recovery;
         panel.view_only = !ready.interactive || panel.profile.watch;
@@ -572,6 +575,13 @@ pub(crate) async fn host_inner(
         return Ok(());
     }
 
+    #[cfg(target_os = "macos")]
+    if !crate::service::screen_access() {
+        return reply_error(tx, CatalogError {
+            error: "请在被控 Mac 的「诊断」中授予屏幕录制权限，并重新打开 GDesk。".into(),
+            desktop_state: None,
+        }).await;
+    }
     let (target, selected) = if let Some(CatalogRequest::Open { id }) = request {
         #[cfg(windows)]
         let result = if valid_catalog_id(&id) {
@@ -706,13 +716,13 @@ pub(crate) async fn host_inner(
     }
     #[cfg(windows)]
     if focus_recovery {
-        return host_scoped_windows(c, p, tx, input, selected, mode, viewport).await;
+        return host_scoped_windows(c, p, tx, input, selected, mode, viewport, hello.keyboard_hints).await;
     }
     #[cfg(target_os = "macos")]
     let _ = selected;
     #[cfg(target_os = "macos")]
     if focus_recovery {
-        return host_scoped_mac(c, p, tx, input, target, mode, viewport).await;
+        return host_scoped_mac(c, p, tx, input, target, mode, viewport, hello.keyboard_hints).await;
     }
     #[cfg(target_os = "macos")]
     let captured = std::sync::atomic::AtomicBool::new(false);
@@ -776,6 +786,7 @@ pub(crate) async fn host_inner(
         &delay,
         &captured,
         None,
+        0,
     );
 
     write(
@@ -786,7 +797,7 @@ pub(crate) async fn host_inner(
             interactive: cfg!(any(windows, target_os = "macos")),
             text_input: cfg!(any(windows, target_os = "macos")),
             focus_recovery: false,
-            viewport_updates: false,
+            viewport_updates: false, virtual_display: false,
         },
     )
     .await?;
@@ -858,6 +869,16 @@ pub(crate) async fn host_inner(
     tokio::select! { biased; res = video => res, res = control => res }
 }
 
+// Let the app finish processing mouse-up. One probe per tap, never on
+// idle focus changes, focus loss, or replay of an earlier stream generation.
+fn keyboard_probe(clicked: &mut Option<Instant>, denied: bool) -> bool {
+    if denied { *clicked = None; }
+    let Some(time) = *clicked else { return false; };
+    if time.elapsed() < Duration::from_millis(90) { return false; }
+    *clicked = None;
+    time.elapsed() < Duration::from_millis(700)
+}
+
 struct ViewportChanges {
     applied: Option<Viewport>,
     pending: Option<Viewport>,
@@ -887,11 +908,11 @@ impl ViewportChanges {
 #[cfg(target_os = "macos")]
 async fn host_scoped_mac(
     c: &Connection, p: &PanelRef, mut tx: quinn::SendStream, input: quinn::RecvStream,
-    root: AppWindow, original: Settings, viewport: Option<Viewport>,
+    root: AppWindow, original: Settings, viewport: Option<Viewport>, keyboard_hints: bool,
 ) -> Result<()> {
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-    let mut layout = mac::AppLayout::new(&root);
+    let mut layout = mac::AppLayout::new(&root, viewport);
     let mut sizes = ViewportChanges::new(viewport);
     let mut active = match layout.prepare(true, viewport).await {
         Ok(window) => window,
@@ -902,6 +923,7 @@ async fn host_scoped_mac(
     write(&mut tx, &Ready {
         single_app: VERSION, title: active.title.clone(),
         interactive: crate::service::accessibility(), text_input: true,
+        virtual_display: layout.display() != 0,
         focus_recovery: true, viewport_updates: viewport.is_some(),
     }).await?;
     crate::audit::opened(p).await;
@@ -912,8 +934,12 @@ async fn host_scoped_mac(
     focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_recovery = None::<Instant>;
     let mut failures = 0;
+    let mut window_capture = false;
     for epoch in 1u64.. {
         let mut scoped = WindowInput::new(&active);
+        let display = if window_capture { 0 } else { layout.display() };
+        scoped.set_display(layout.display());
+        let mut clicked = None::<Instant>;
         let mut blocked = true;
         write(&mut tx, &Reply::Blocked(true)).await?;
         let mut mode = Settings { app_epoch: Some(epoch), ..mode_for_window(original, &active) };
@@ -930,12 +956,15 @@ async fn host_scoped_mac(
         // this generation can reach the new one before its first decode ACK.
         let (activate, size) = {
             let video = mac::capture_window(c, mode, active.id, active.pid,
-                ColorMode::True, mode.rate, &delay, &captured, Some(&decoded));
+                ColorMode::True, mode.rate, &delay, &captured, Some(&decoded), display);
             tokio::pin!(video);
             loop {
                 tokio::select! {
                     result = &mut video => {
                         if failures >= 2 { return result; }
+                        if display != 0 && !captured.load(Ordering::Acquire) {
+                            window_capture = true;
+                        }
                         failures += 1;
                         tokio::time::sleep(Duration::from_millis(180)).await;
                         break (false, None);
@@ -948,6 +977,9 @@ async fn host_scoped_mac(
                         }
                         Action::AppScoped { epoch: received, action }
                             if scoped_action(epoch, decoded.load(Ordering::Acquire), blocked, received, &action) => {
+                            if keyboard_hints && matches!(*action, Action::Button(0, false, _)) {
+                                clicked = Some(Instant::now());
+                            }
                             tokio::task::block_in_place(|| scoped.apply(*action));
                         }
                         _ => {}
@@ -959,6 +991,10 @@ async fn host_scoped_mac(
                         if presented { failures = 0; }
                         let denied = !presented || !tokio::task::block_in_place(|| scoped.foreground());
                         if denied && scoped.held() { scoped.release(); }
+                        if keyboard_probe(&mut clicked, denied)
+                            && tokio::task::block_in_place(|| scoped.text_focused()) {
+                            write(&mut tx, &Reply::AppKeyboard(epoch)).await?;
+                        }
                         if denied != blocked {
                             blocked = denied;
                             write(&mut tx, &Reply::Blocked(denied)).await?;
@@ -986,6 +1022,7 @@ async fn host_scoped_windows(
     root: crate::app_window_windows::Window,
     original: Settings,
     viewport: Option<Viewport>,
+    keyboard_hints: bool,
 ) -> Result<()> {
     use crate::app_window_windows as windows;
     use futures_util::StreamExt;
@@ -994,8 +1031,8 @@ async fn host_scoped_windows(
     let (first, mut layout) = tokio::task::spawn_blocking(move || {
         let mut layout = windows::AppLayout::default();
         let active = windows::restore_and_activate(&activation);
-        if let Some(viewport) = viewport && active.as_ref().is_none_or(|w| w.id == activation.id) {
-            layout.fit(&activation, viewport);
+        if active.as_ref().is_none_or(|w| w.id == activation.id) {
+            layout.start(&activation, viewport);
         }
         (windows::scoped_foreground(&activation).or_else(|| windows::refresh_root(&activation)), layout)
     }).await?;
@@ -1005,6 +1042,7 @@ async fn host_scoped_windows(
         interactive: true,
         text_input: true,
         focus_recovery: true,
+        virtual_display: first.as_ref().is_some_and(windows::on_virtual_monitor),
         viewport_updates: viewport.is_some(),
     }).await?;
     write(&mut tx, &Reply::Blocked(true)).await?;
@@ -1062,6 +1100,7 @@ async fn host_scoped_windows(
     };
     let control = async {
         let mut scoped = first.map(WindowInput::new);
+        let mut clicked = None::<Instant>;
         let mut blocked = true;
         let mut sizes = ViewportChanges::new(viewport);
         if scoped.as_ref().is_some_and(|current| current.target.id != root.id) {
@@ -1089,7 +1128,10 @@ async fn host_scoped_windows(
                     Action::AppScoped { epoch: received, action }
                         if scoped_action(epoch, decoded.load(Ordering::Acquire), blocked, received, &action) => {
                         if let Some(current) = scoped.as_mut() {
-                            current.apply_scoped(&root, *action);
+                            let tap = keyboard_hints && matches!(*action, Action::Button(0, false, _));
+                            if current.apply_scoped(&root, *action) && tap {
+                                clicked = Some(Instant::now());
+                            }
                         }
                         continue;
                     }
@@ -1126,6 +1168,7 @@ async fn host_scoped_windows(
             {
                 if let Some(old) = scoped.as_mut() { old.release(); }
                 epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
+                clicked = None;
                 scoped = Some(WindowInput::new(active.clone()));
                 target.send_replace(Some((epoch, active.clone())));
             }
@@ -1133,6 +1176,10 @@ async fn host_scoped_windows(
                 || scoped.as_ref().zip(foreground.as_ref())
                     .is_none_or(|(current, active)| !current.target.same_target(active));
             if denied && let Some(current) = scoped.as_mut() && current.held() { current.release(); }
+            if keyboard_probe(&mut clicked, denied)
+                && scoped.as_ref().is_some_and(|w| windows::text_focused(&root, &w.target)) {
+                write(&mut tx, &Reply::AppKeyboard(epoch)).await?;
+            }
             if denied != blocked {
                 blocked = denied;
                 write(&mut tx, &Reply::Blocked(denied)).await?;
@@ -1358,6 +1405,20 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_hint_is_one_shot_and_requires_continuous_focus() {
+        let mut click = Some(Instant::now());
+        assert!(!keyboard_probe(&mut click, false));
+        click = Some(Instant::now() - Duration::from_millis(120));
+        assert!(keyboard_probe(&mut click, false));
+        assert!(!keyboard_probe(&mut click, false));
+        click = Some(Instant::now() - Duration::from_millis(120));
+        assert!(!keyboard_probe(&mut click, true));
+        assert!(click.is_none());
+        click = Some(Instant::now() - Duration::from_secs(1));
+        assert!(!keyboard_probe(&mut click, false));
+    }
+
+    #[test]
     fn viewport_changes_are_negotiated_bounded_and_coalesced() {
         let portrait = Viewport { width: 360, height: 740 };
         let landscape = Viewport { width: 740, height: 360 };
@@ -1503,7 +1564,7 @@ mod tests {
             assert!(!resumed.wait_for_unlock);
             write(&mut tx, &Ready {
                 single_app: VERSION, title: "Notes".into(), interactive: true, text_input: true,
-                focus_recovery: true, viewport_updates: false,
+                focus_recovery: true, viewport_updates: false, virtual_display: false,
             }).await?;
             while panel.lock().unwrap().app_window_title.is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1537,7 +1598,7 @@ mod tests {
             assert_eq!(wait_for_unlock(&mut tx, &mut recv, || DesktopState::Ready).await?, UnlockChoice::Wait);
             write(&mut tx, &Ready {
                 single_app: VERSION, title: "Notes".into(), interactive: false, text_input: false,
-                focus_recovery: false, viewport_updates: false,
+                focus_recovery: false, viewport_updates: false, virtual_display: false,
             }).await?;
             while panel.lock().unwrap().app_window_title.is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

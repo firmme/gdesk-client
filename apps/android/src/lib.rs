@@ -724,7 +724,7 @@ async fn control_phase(
             }
             if v.is_object()
                 && (!single_app
-                    || ["Delay", "Blocked", "Paused", "CaptureIssue"]
+                    || ["Delay", "Blocked", "Paused", "CaptureIssue", "AppKeyboard"]
                         .iter()
                         .any(|key| v.get(*key).is_some()))
             {
@@ -934,6 +934,7 @@ async fn negotiate_app(
     };
     let opening = hello.choose_on_open;
     hello.viewport = viewport;
+    hello.keyboard_hints = true;
     hello.focus_recovery = true;
     hello.wait_for_unlock = allow_unlock;
     let mut packet = app_catalog_request(tx, rx, hello).await?;

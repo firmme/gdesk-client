@@ -55,6 +55,7 @@ enum Reply {
     LockOnDisconnect(bool),
     DesktopState(DesktopState),
     AppParked(bool),
+    AppKeyboard(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -2069,7 +2070,7 @@ pub async fn run(
                             return Ok::<(), anyhow::Error>(());
                         }
                     }
-                    Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) => {}
+                    Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) => {}
                 }
             }
         };

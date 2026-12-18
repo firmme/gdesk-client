@@ -38,6 +38,9 @@ pub struct Hello<T> {
     pub viewport: Option<Viewport>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wait_for_unlock: bool,
+    /// Viewer understands epoch-bound soft keyboard hints after a click.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keyboard_hints: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +68,7 @@ impl<T> Hello<T> {
             choose_on_open: false,
             viewport: None,
             wait_for_unlock: false,
+            keyboard_hints: false,
         }
     }
 
@@ -219,6 +223,9 @@ pub struct Ready {
     pub focus_recovery: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewport_updates: bool,
+    /// The selected document was placed on an extended virtual display.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub virtual_display: bool,
 }
 
 pub fn valid_app_text(text: &str) -> bool {
@@ -264,6 +271,8 @@ mod tests {
         }))
         .unwrap();
         assert!(old_request.supported());
+        assert!(!old_request.keyboard_hints);
+        assert!(serde_json::to_value(&old_request).unwrap().get("keyboard_hints").is_none());
         assert!(old_request.catalog.is_none());
         let mut mixed = request;
         mixed.size = MARKER.into();

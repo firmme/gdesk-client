@@ -683,7 +683,7 @@ mod tests {
                     interactive: true,
                     text_input: true,
                     focus_recovery: true,
-                    viewport_updates: false,
+                    viewport_updates: false, virtual_display: false,
                 },
             )
             .await?;

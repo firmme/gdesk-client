@@ -13,6 +13,8 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 mod admin;
 #[cfg(windows)]
 mod app_window_windows;
+#[cfg(windows)]
+mod virtual_driver;
 mod assist;
 mod audio;
 mod audit;
@@ -168,6 +170,8 @@ fn interactive_admin() -> bool {
     }
 }
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    virtual_driver::helper();
     if std::env::args().any(|arg| arg == "--version") {
         println!("GDesk {}", env!("CARGO_PKG_VERSION"));
         return Ok(());

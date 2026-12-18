@@ -54,9 +54,12 @@ unsafe extern "C" {
         audio: bool,
     ) -> *mut std::ffi::c_void;
     fn uh_app_process_start(pid: i32) -> u64;
+    fn gd_virtual_create(width: u32, height: u32, display: *mut u32) -> *mut std::ffi::c_void;
+    fn gd_virtual_release(handle: *mut std::ffi::c_void);
+    fn gd_virtual_contains(display: u32, id: u32, pid: i32) -> bool;
     fn uh_layout_window(
         id: u32, pid: i32, started: u64, state: *mut LayoutState,
-        activate: bool, restore: bool, width: u32, height: u32,
+        activate: bool, restore: bool, width: u32, height: u32, display: u32,
     );
     fn uh_app_catalog(with_icons: bool) -> *const std::ffi::c_void;
     fn uh_app_running(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
@@ -72,6 +75,7 @@ unsafe extern "C" {
         w: usize,
         h: usize,
         fps: i32,
+        display: u32,
     ) -> *mut std::ffi::c_void;
     fn uh_stop(handle: *mut std::ffi::c_void);
 }
@@ -278,7 +282,22 @@ struct LayoutState {
     detached: bool,
 }
 
+struct VirtualDisplay {
+    handle: *mut std::ffi::c_void,
+    id: u32,
+}
+
+// An opaque retained reference, never messaged by Rust. One session owns it.
+unsafe impl Send for VirtualDisplay {}
+impl Drop for VirtualDisplay {
+    fn drop(&mut self) {
+        unsafe { gd_virtual_release(self.handle) };
+    }
+}
+
 pub(super) struct AppLayout {
+    screen: Option<VirtualDisplay>,
+    initial: (u32, u32),
     id: u32,
     pid: i32,
     started: u64,
@@ -286,21 +305,38 @@ pub(super) struct AppLayout {
 }
 
 impl AppLayout {
-    pub(super) fn new(target: &protocol::app_window::AppWindow) -> Self {
+    pub(super) fn new(target: &protocol::app_window::AppWindow, viewport: Option<protocol::app_window::Viewport>) -> Self {
         let pid = target.pid as i32;
+        let started = unsafe { uh_app_process_start(pid) };
+        let initial = viewport.map_or((target.width.min(1920), target.height.min(1440)),
+            |v| (u32::from(v.width), u32::from(v.height)));
+        // Allow rotation and keyboard reflow without a display topology change.
+        let side = initial.0.max(initial.1).clamp(1024, 2048);
+        let mut id = 0;
+        let handle = if started != 0 {
+            tokio::task::block_in_place(|| unsafe { gd_virtual_create(side.max(1280) + 64, side + 96, &mut id) })
+        } else { std::ptr::null_mut() };
         Self {
-            id: target.id as u32, pid, started: unsafe { uh_app_process_start(pid) },
+            screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id }),
+            initial,
+            id: target.id as u32, pid, started,
             state: LayoutState::default(),
         }
+    }
+
+    pub(super) fn display(&self) -> u32 {
+        self.screen.as_ref().map_or(0, |s| s.id)
     }
 
     pub(super) async fn prepare(
         &mut self, activate: bool, viewport: Option<protocol::app_window::Viewport>,
     ) -> Result<protocol::app_window::AppWindow> {
-        let (w, h) = viewport.filter(|v| v.valid()).map_or((0, 0), |v| (v.width, v.height));
+        let display = self.display();
+        let fallback = if display != 0 && !self.state.changed { self.initial } else { (0, 0) };
+        let (w, h) = viewport.filter(|v| v.valid()).map_or(fallback, |v| (u32::from(v.width), u32::from(v.height)));
         tokio::task::block_in_place(|| unsafe {
             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                activate, false, w.into(), h.into());
+                activate, false, w, h, display);
         });
         // WindowServer and ScreenCaptureKit may lag activation or an unlock
         // animation. Re-read actual dimensions and never substitute another ID.
@@ -311,6 +347,20 @@ impl AppLayout {
                     window.id == u64::from(self.id) && window.pid == self.pid as u32)
                 && self.started != 0 && unsafe { uh_app_process_start(self.pid) } == self.started
             {
+                if self.screen.is_some() && !unsafe { gd_virtual_contains(display, self.id, self.pid) } {
+                    // The app may be fixed-size, or AX may have resized it but
+                    // refused the move. Restore our partial change before retrying.
+                    if self.state.changed && !self.state.detached {
+                        tokio::task::block_in_place(|| unsafe {
+                            uh_layout_window(self.id, self.pid, self.started, &mut self.state,
+                                false, true, 0, 0, 0);
+                        });
+                    }
+                    self.screen = None;
+                    self.state = LayoutState::default();
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    continue;
+                }
                 return Ok(window);
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
@@ -323,7 +373,7 @@ impl Drop for AppLayout {
     fn drop(&mut self) {
         if self.state.changed && !self.state.detached {
             unsafe { uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                false, true, 0, 0) };
+                false, true, 0, 0, 0) };
         }
     }
 }
@@ -338,6 +388,7 @@ pub(super) async fn capture_window(
     delay: &watch::Sender<u64>,
     captured: &std::sync::atomic::AtomicBool,
     decoded: Option<&std::sync::atomic::AtomicU64>,
+    display: u32,
 ) -> Result<()> {
     let id = u32::try_from(id)?;
     let pid = i32::try_from(pid)?;
@@ -359,7 +410,7 @@ pub(super) async fn capture_window(
         audio: None,
     });
     let _stream =
-        Stream(unsafe { uh_start_window(Box::into_raw(ctx).cast(), id, pid, w, h, fps as _) });
+        Stream(unsafe { uh_start_window(Box::into_raw(ctx).cast(), id, pid, w, h, fps as _, display) });
     tokio::select! {
         biased;
         _ = errors.changed() => anyhow::bail!("Selected window is no longer available; select it again"),
@@ -563,6 +614,25 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "temporarily attaches an extended display on an unlocked, authorized Mac"]
+    fn virtual_screen_lifetime() {
+        let main = CGDisplay::main().id;
+        let mut id = 0;
+        let handle = unsafe { gd_virtual_create(1344, 1120, &mut id) };
+        assert!(!handle.is_null(), "macOS did not provide an extended display");
+        let screen = VirtualDisplay { handle, id };
+        assert_ne!(id, main);
+        assert!(CGDisplay::active_displays().unwrap().contains(&id));
+        assert_eq!(main, CGDisplay::main().id);
+        drop(screen);
+        for _ in 0..60 {
+            if !CGDisplay::active_displays().unwrap().contains(&id) { return; }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("display still online after session drop");
+    }
+
+    #[test]
     fn catalog_identity_uses_bundle_and_canonical_installation_not_display_name() {
         let app = |bundle: &str, path: &str, name: &str| NativeCatalogApp {
             bundle: bundle.into(),
@@ -677,3 +747,7 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "virtual_test.rs"]
+mod virtual_test;

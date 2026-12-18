@@ -370,6 +370,7 @@ struct View {
     app_window_choice_sent: bool,
     picker_textures: HashMap<(u64, u32, bool), Option<egui::TextureHandle>>,
     app_window_title_set: bool,
+    app_composing: bool,
     app_switch_bar_active: bool,
     show_stats: bool,
     advanced_open: bool,
@@ -880,6 +881,7 @@ impl View {
         }
         self.game.capture(ui, p, &mut self.seq, false);
         self.finger = None;
+        self.app_composing = false;
         self.scroll = Default::default();
         self.pasted = false;
         self.focused = false;
@@ -2109,6 +2111,13 @@ impl View {
                 y: xy.y.round() as u16,
             }
         };
+        let app_ime = p.app_window && p.app_text_input;
+        if app_ime {
+            let anchor = pointer.filter(|pt| rect.contains(*pt)).unwrap_or(rect.center());
+            ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput {
+                rect, cursor_rect: egui::Rect::from_min_size(anchor, egui::vec2(2., 18.)),
+            }));
+        }
         let ready = p.paste_ready.take();
         let mut deferred = None;
         ui.input(|i| {
@@ -2179,6 +2188,15 @@ impl View {
                             self.pinch = 0.;
                         }
                     }
+                    Ime(egui::ImeEvent::Preedit(text)) if app_ime => self.app_composing = !text.is_empty(),
+                    Ime(egui::ImeEvent::Disabled) if app_ime => self.app_composing = false,
+                    Ime(egui::ImeEvent::Commit(text)) if app_ime => {
+                        self.app_composing = false;
+                        if protocol::app_window::valid_app_text(text) {
+                            send(p, Action::AppText(text.clone()));
+                        }
+                    }
+                    Key { pressed: true, .. } if app_ime && self.app_composing => {}
                     Copy => shortcut(67),
                     Cut => shortcut(88),
                     Paste(_) => {

@@ -95,6 +95,7 @@ pub struct Panel {
     pub app_windows: Option<protocol::app_window::Offer>,
     pub app_window_title: Option<String>,
     pub app_window_interactive: bool,
+    pub app_text_input: bool,
     pub app_focus_recovery: bool,
     pub app_presented_epoch: Option<u64>,
     pub app_motion: Option<tokio::sync::watch::Sender<(u64, Position)>>,

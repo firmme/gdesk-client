@@ -20,6 +20,7 @@ fn main() {
 
 fn macos_capture() {
     println!("cargo:rerun-if-changed=src/macos/capture.m");
+    println!("cargo:rerun-if-changed=src/macos/virtual_display.h");
     cc::Build::new()
         .file("src/macos/capture.m")
         .flag("-fobjc-arc")

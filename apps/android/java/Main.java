@@ -2172,7 +2172,11 @@ public final class Main extends Activity {
     }
 
     private void openKeyboard(int page) {
-        if (!canInput()) return;
+        // Drafting locally is safe during viewport renegotiation. sendText
+        // still requires an unblocked, decoded frame before it can send.
+        boolean draft=singleApp && page==0 && appTextInput && !viewOnly && foreground
+                && resumed && appOpened && !parkingApp;
+        if (!draft && !canInput()) return;
         pad.release();
         foldRail();
         handle.setVisibility(View.GONE);
@@ -2219,8 +2223,11 @@ public final class Main extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((v, i) -> {
+            int bottom=i.getSystemWindowInsetBottom();
+            if(android.os.Build.VERSION.SDK_INT>=30)
+                bottom=Math.max(bottom,i.getInsets(WindowInsets.Type.ime()).bottom);
             v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
-                    i.getSystemWindowInsetRight(), i.getSystemWindowInsetBottom());
+                    i.getSystemWindowInsetRight(), bottom);
             if(android.os.Build.VERSION.SDK_INT>=30 && remote.isShown()
                     && !i.isVisible(WindowInsets.Type.ime()) && i.isVisible(WindowInsets.Type.navigationBars()))
                 v.post(this::immersive);
@@ -2923,10 +2930,12 @@ public final class Main extends Activity {
             if(!singleApp || peer==null) return;
             JSONObject info=new JSONObject(s.substring("app-ready ".length()));
             appTitle=info.optString("title").replaceAll("[\\p{Cntrl}\\p{Cf}]"," ").trim();
+            if(info.optBoolean("virtual_display")) appTitle+=" · 虚拟屏";
             appInteractive=info.getBoolean("interactive");
             appTextInput=appInteractive && info.optBoolean("text_input");
             appFocusRecovery=appInteractive && info.optBoolean("focus_recovery");
             appOpened=true;
+            if(!appInteractive) toast("当前仅可观看，请在被控端「诊断」检查辅助功能和输入权限");
             appViewportUpdates=info.optBoolean("viewport_updates");
             stage.post(updateViewportMode);
             setWatch(!appInteractive || returnWatch);
@@ -2990,6 +2999,11 @@ public final class Main extends Activity {
             if (v.has("Blocked")) {
                 blocked=v.getBoolean("Blocked");
                 if(blocked) pad.release();
+            }
+            if (singleApp && appTextInput && !viewOnly && !blocked && ready && !parkingApp
+                    && foreground && resumed && hasWindowFocus() && !keyboard.isShown()
+                    && appFrameEpoch!=0 && v.optLong("AppKeyboard",0)==appFrameEpoch) {
+                openKeyboard(0);
             }
             if (v.has("Delay")) delay=" · "+v.optLong("Delay")+" ms";
             if (v.has("Clipboard") && waitingCopy && !viewOnly) {

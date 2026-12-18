@@ -3,12 +3,16 @@ use protocol::app_window::AppWindow;
 
 unsafe extern "C" {
     fn uh_app_process_start(pid: i32) -> u64;
+    fn gd_virtual_mouse(id: u32, pid: i32, started: u64, kind: u32,
+        x: f64, y: f64, count: i64, shift: bool, tag: i64);
+    fn gd_text_focused(pid: i32, started: u64) -> bool;
     fn uh_app_input_point(
         id: u32,
         pid: i32,
         started: u64,
         width: u32,
         height: u32,
+        display: u32,
         has_point: bool,
         keyboard: bool,
         x: u16,
@@ -25,7 +29,7 @@ unsafe extern "C" {
         released: *const std::ffi::c_void,
     ) -> bool;
     fn uh_app_input_text(pid: i32, started: u64, text: *const u16, len: usize, tag: i64);
-    fn uh_app_input_scroll(pid: i32, started: u64, x: f64, y: f64, dx: i32, dy: i32, tag: i64);
+    fn uh_app_input_scroll(pid: i32, started: u64, id: u32, x: f64, y: f64, dx: i32, dy: i32, tag: i64);
 }
 
 fn app_key(vk: u16) -> Option<u16> {
@@ -78,6 +82,7 @@ pub(in crate::video) struct WindowInput {
     pid: i32,
     started: u64,
     size: [u32; 2],
+    display: u32,
     keys: HashSet<u16>,
     buttons: [Option<Press>; 3],
     pointer: [f64; 2],
@@ -93,12 +98,21 @@ impl WindowInput {
             pid,
             started: unsafe { uh_app_process_start(pid) },
             size: [target.width, target.height],
+            display: 0,
             keys: HashSet::new(),
             buttons: [None, None, None],
             pointer: [0.; 2],
             last_click: None,
             last_seq: 0,
         }
+    }
+
+    pub(in crate::video) fn set_display(&mut self, display: u32) {
+        self.display = display;
+    }
+
+    pub(in crate::video) fn text_focused(&self) -> bool {
+        self.resolve(None, true, 0).is_some() && unsafe { gd_text_focused(self.pid, self.started) }
     }
 
     fn resolve(
@@ -120,6 +134,7 @@ impl WindowInput {
                 self.started,
                 self.size[0],
                 self.size[1],
+                self.display,
                 at.is_some(),
                 keyboard,
                 p.x,
@@ -170,6 +185,14 @@ impl WindowInput {
             (2, None) => (Button::Center, Event::OtherMouseDragged),
             _ => (Button::Left, Event::MouseMoved),
         };
+        if self.display != 0 {
+            unsafe {
+                gd_virtual_mouse(self.id, self.pid, self.started, kind as u32, point[0], point[1],
+                    self.last_click.map_or(1, |x| x.3), self.keys.contains(&16),
+                    crate::privacy_screen::REMOTE_INPUT_TAG as i64);
+            }
+            return;
+        }
         if let Ok(event) =
             CGEvent::new_mouse_event(source, kind, CGPoint::new(point[0], point[1]), button)
         {
@@ -262,6 +285,7 @@ impl WindowInput {
                 uh_app_input_scroll(
                     self.pid,
                     self.started,
+                    if self.display == 0 { 0 } else { self.id },
                     at[0],
                     at[1],
                     dx.clamp(-1200, 1200),
