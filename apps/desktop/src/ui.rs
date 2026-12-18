@@ -1697,11 +1697,20 @@ impl View {
                 };
             ui.ctx().set_cursor_icon(icon);
         }
+        #[cfg(windows)]
+        let native_gestures = touchpad_win::events(
+            ui,
+            rect,
+            focus,
+            allow_pointer && !capture && (active || self.view_only),
+        );
+        #[cfg(not(windows))]
+        let native_gestures: [Option<egui::Event>; 0] = [];
         if focus && !menu_open && !over_button && !capture && (!self.remote_zoom || self.view_only)
         {
             ui.input(|i| {
                 if let Some(pos) = i.pointer.hover_pos().filter(|p| rect.contains(*p)) {
-                    for event in &i.events {
+                    for event in i.events.iter().chain(native_gestures.iter().flatten()) {
                         if let egui::Event::Zoom(factor) = event {
                             self.surface
                                 .crop
@@ -1797,7 +1806,7 @@ impl View {
                     .iter()
                     .any(|e| matches!(e, egui::Event::Touch { .. }));
             let mut motion = None;
-            for e in &i.events {
+            for e in i.events.iter().chain(native_gestures.iter().flatten()) {
                 use egui::Event::*;
                 match e {
                     Zoom(factor)

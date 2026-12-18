@@ -1,6 +1,15 @@
 fn main() {
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok("windows") => windows_resources(),
+        Ok("windows") => {
+            windows_resources();
+            println!("cargo:rerun-if-changed=src/touchpad_win.cpp");
+            cc::Build::new()
+                .cpp(true)
+                .file("src/touchpad_win.cpp")
+                .compile("gdesk_touchpad");
+            println!("cargo:rustc-link-lib=ole32");
+            println!("cargo:rustc-link-lib=comctl32");
+        }
         Ok("macos") => macos_capture(),
         _ => {}
     }

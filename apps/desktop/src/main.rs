@@ -22,6 +22,8 @@ mod dxgi;
 mod files;
 mod files_ui;
 mod gestures;
+#[cfg(windows)]
+mod touchpad_win;
 #[cfg_attr(target_os = "macos", path = "macos/identity.rs")]
 mod identity;
 #[cfg_attr(target_os = "macos", path = "macos/instance.rs")]
