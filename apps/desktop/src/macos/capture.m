@@ -2,6 +2,8 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include <dlfcn.h>
 #include <stdbool.h>
+#include <math.h>
+#include <unistd.h>
 
 uint32_t uh_awake(bool display) {
     IOPMAssertionID id = kIOPMNullAssertionID;
@@ -35,6 +37,10 @@ extern void uh_release(void *);
 @property(nonatomic) size_t width, height;
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic) BOOL stopped;
+@property(nonatomic) BOOL windowOnly;
+@property(atomic) BOOL windowInvalid;
+@property(nonatomic, strong) dispatch_source_t windowWatch;
+- (void)invalidateWindow;
 @end
 
 static NSObject *uh_privacy_lock(void) {
@@ -77,6 +83,11 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
 @implementation UHOutput
 - (void)dealloc { uh_release(_context); }
 
+- (void)invalidateWindow {
+    self.windowInvalid = YES;
+    uh_failure(self.context);
+}
+
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     uh_failure(_context);
 }
@@ -84,6 +95,19 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
     if (!CMSampleBufferDataIsReady(sample)) return;
+    if (_windowOnly) {
+        if (self.windowInvalid || type != SCStreamOutputTypeScreen) return;
+        CFArrayRef array = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+        if (!array || CFArrayGetCount(array) == 0) return;
+        NSDictionary *attachment = (__bridge NSDictionary *)CFArrayGetValueAtIndex(array, 0);
+        NSNumber *status = attachment[SCStreamFrameInfoStatus];
+        if (!status) return;
+        if (status.integerValue == SCFrameStatusStopped || status.integerValue == SCFrameStatusSuspended) {
+            [self invalidateWindow];
+            return;
+        }
+        if (status.integerValue != SCFrameStatusComplete) return;
+    }
     if (type == SCStreamOutputTypeAudio) {
         const AudioStreamBasicDescription *fmt =
             CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
@@ -179,6 +203,11 @@ void uh_stop(void *handle) {
         }
         @synchronized(output) {
             output.stopped = YES;
+            if (output.windowOnly) {
+                output.windowInvalid = YES;
+                if (output.windowWatch) dispatch_source_cancel(output.windowWatch);
+                output.windowWatch = nil;
+            }
             [output.stream stopCaptureWithCompletionHandler:nil];
             output.stream = nil;
         }
@@ -188,9 +217,323 @@ void uh_stop(void *handle) {
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 
+static BOOL uh_app_window_eligible(SCWindow *w) {
+    SCRunningApplication *app = w.owningApplication;
+    CGRect r = w.frame;
+    return w.windowID != kCGNullWindowID && w.onScreen && w.windowLayer == 0 &&
+           app.processID > 0 && app.processID != getpid() && app.bundleIdentifier.length > 0 &&
+           !CGRectIsInfinite(r) && !CGRectIsNull(r) &&
+           r.size.width >= 32 && r.size.width <= 16384 &&
+           r.size.height >= 32 && r.size.height <= 16384;
+}
+
+// Called on a blocking worker. A timed-out caller owns no memory the SCK reply can access.
+CFTypeRef uh_app_windows(void) {
+    @autoreleasepool {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block NSData *json = nil;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent *content, NSError *error) {
+            if (!error && content) {
+                NSMutableArray *windows = [NSMutableArray array];
+                for (SCWindow *w in content.windows) {
+                    if (!uh_app_window_eligible(w)) continue;
+                    NSString *name = w.owningApplication.applicationName;
+                    NSString *title = w.title;
+                    NSString *label = title.length ? title : (name.length ? name : @"Untitled window");
+                    [windows addObject:@{@"id": @(w.windowID), @"pid": @(w.owningApplication.processID),
+                        @"title": label, @"width": @((uint32_t)w.frame.size.width),
+                        @"height": @((uint32_t)w.frame.size.height)}];
+                    if (windows.count >= 128) break;
+                }
+                json = [NSJSONSerialization dataWithJSONObject:windows options:0 error:NULL];
+            }
+            dispatch_semaphore_signal(sem);
+        }];
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) != 0) return NULL;
+        return json ? CFBridgingRetain(json) : NULL;
+    }
+}
+
+const uint8_t *uh_app_window_json(CFTypeRef json, size_t *len) {
+    if (!json) return NULL;
+    NSData *data = (__bridge NSData *)json;
+    *len = data.length;
+    return data.bytes;
+}
+
+void uh_app_window_json_release(CFTypeRef json) {
+    if (json) CFRelease(json);
+}
+
+static BOOL uh_window_still_valid(CGWindowID target, pid_t owner, CGSize initial) {
+    CFArrayRef native = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, target);
+    if (!native) return NO;
+    NSArray *windows = CFBridgingRelease(native);
+    for (NSDictionary *window in windows) {
+        if ([window[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != target) continue;
+        NSDictionary *bounds = window[(__bridge NSString *)kCGWindowBounds];
+        if (![bounds isKindOfClass:[NSDictionary class]]) return NO;
+        CGRect rect;
+        return [window[(__bridge NSString *)kCGWindowOwnerPID] intValue] == owner &&
+               [window[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] &&
+               [window[(__bridge NSString *)kCGWindowSharingState] intValue] != kCGWindowSharingNone &&
+               CGRectMakeWithDictionaryRepresentation(
+                   (__bridge CFDictionaryRef)bounds, &rect) &&
+               fabs(rect.size.width - initial.width) <= 1 && fabs(rect.size.height - initial.height) <= 1;
+    }
+    return NO;
+}
+
+// Keep window capture entirely separate from display capture, which can change its
+// filter to support privacy-screen exclusions.
+void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, size_t height, int fps) {
+    @autoreleasepool {
+        UHOutput *output = [UHOutput new];
+        output.context = context;
+        output.width = width;
+        output.height = height;
+        output.windowOnly = YES;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+            completionHandler:^(SCShareableContent *content, NSError *error) {
+            @synchronized(output) {
+                if (output.stopped) return;
+                SCWindow *target = nil;
+                if (!error) {
+                    for (SCWindow *w in content.windows) {
+                        if (w.windowID == id && w.owningApplication.processID == pid && uh_app_window_eligible(w)) {
+                            target = w;
+                            break;
+                        }
+                    }
+                }
+                if (!target || !uh_window_still_valid(id, pid, target.frame.size)) {
+                    uh_failure(output.context);
+                    return;
+                }
+                CGSize initial = target.frame.size;
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+                SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+                cfg.width = width;
+                cfg.height = height;
+                cfg.scalesToFit = YES;
+                if (@available(macOS 14.0, *)) {
+                    cfg.preservesAspectRatio = YES;
+                    cfg.ignoreShadowsSingleWindow = YES;
+                }
+                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+                cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+                cfg.minimumFrameInterval = CMTimeMake(1, fps);
+                cfg.queueDepth = 3;
+                cfg.showsCursor = NO;
+                cfg.capturesAudio = NO;
+                SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
+                dispatch_queue_t queue = dispatch_queue_create("fun.gblg.gdesk.capture.window", DISPATCH_QUEUE_SERIAL);
+                if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL]) {
+                    uh_failure(output.context);
+                    return;
+                }
+                output.stream = stream;
+                dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, queue);
+                output.windowWatch = timer;
+                __weak UHOutput *weakOutput = output;
+                dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
+                    200 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
+                dispatch_source_set_event_handler(timer, ^{
+                    @autoreleasepool {
+                        UHOutput *out = weakOutput;
+                        if (out && !out.windowInvalid && !uh_window_still_valid(id, pid, initial)) {
+                            [out invalidateWindow];
+                        }
+                    }
+                });
+                dispatch_resume(timer);
+                [stream startCaptureWithCompletionHandler:^(NSError *err) {
+                    if (err) [output invalidateWindow];
+                }];
+            }
+        }];
+        return (__bridge_retained void *)output;
+    }
+}
+
+
 // When a borderless always-on-top notice window is visible, macOS treats the app
 // as already having visible windows and skips auto-deminiaturizing the main window
 // when the user clicks the Dock icon or switches back to GDesk.
+
+static NSString *uh_catalog_icon(NSString *path) {
+    NSImage *icon = [[NSWorkspace sharedWorkspace] iconForFile:path];
+    NSRect bounds = NSMakeRect(0, 0, 20, 20);
+    CGImageRef image = [icon CGImageForProposedRect:&bounds context:nil hints:nil];
+    if (!image) return nil;
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    if (!rgb) return nil;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, 20, 20, 8, 80, rgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(rgb);
+    if (!ctx) return nil;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 20, 20), image);
+    CGImageRef small = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    if (!small) return nil;
+    NSBitmapImageRep *bitmap = [[NSBitmapImageRep alloc] initWithCGImage:small];
+    CGImageRelease(small);
+    NSData *png = [bitmap representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+    if (png.length == 0 || png.length > 2048) return nil;
+    const uint8_t *bytes = png.bytes;
+    const char hex[] = "0123456789abcdef";
+    char buffer[4096];
+    for (NSUInteger i = 0; i < png.length; ++i) {
+        buffer[2 * i] = hex[bytes[i] >> 4];
+        buffer[2 * i + 1] = hex[bytes[i] & 0xf];
+    }
+    return [[NSString alloc] initWithBytes:buffer length:png.length * 2 encoding:NSASCIIStringEncoding];
+}
+
+static NSArray<NSURL *> *uh_catalog_roots(void) {
+    return @[[NSURL fileURLWithPath:@"/System/Applications" isDirectory:YES],
+             [NSURL fileURLWithPath:@"/Applications" isDirectory:YES],
+             [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Applications"] isDirectory:YES]];
+}
+
+static BOOL uh_catalog_contains(NSURL *canonical) {
+    for (NSURL *root in uh_catalog_roots()) {
+        NSString *prefix = [root.URLByResolvingSymlinksInPath.path stringByAppendingString:@"/"];
+        if ([canonical.path hasPrefix:prefix]) return YES;
+    }
+    return NO;
+}
+
+static NSBundle *uh_catalog_bundle(NSURL *url) {
+    if (![url.pathExtension.lowercaseString isEqualToString:@"app"] || !uh_catalog_contains(url)) return nil;
+    NSBundle *bundle = [NSBundle bundleWithURL:url];
+    NSString *identity = bundle.bundleIdentifier;
+    NSString *ownID = [NSBundle mainBundle].bundleIdentifier;
+    NSString *exe = bundle.executableURL.URLByResolvingSymlinksInPath.path;
+    id background = [bundle objectForInfoDictionaryKey:@"LSBackgroundOnly"];
+    id agent = [bundle objectForInfoDictionaryKey:@"LSUIElement"];
+    if (identity.length == 0 || identity.length > 255 || [identity isEqualToString:ownID] ||
+        [identity.lowercaseString isEqualToString:@"fun.gblg.udphole"] ||
+        ![[bundle objectForInfoDictionaryKey:@"CFBundlePackageType"] isEqual:@"APPL"] ||
+        (background && (![background respondsToSelector:@selector(boolValue)] || [background boolValue])) ||
+        (agent && (![agent respondsToSelector:@selector(boolValue)] || [agent boolValue])) ||
+        ![exe hasPrefix:[url.path stringByAppendingString:@"/Contents/MacOS/"]] ||
+        access(exe.fileSystemRepresentation, X_OK) != 0) return nil;
+    return bundle;
+}
+
+CFTypeRef uh_app_catalog(bool withIcons) {
+    @autoreleasepool {
+        NSArray *keys = @[NSURLIsSymbolicLinkKey, NSURLLocalizedNameKey];
+        NSMutableDictionary<NSString *, NSDictionary *> *byID = [NSMutableDictionary new];
+        // Scan only conventional GUI application roots; never descend into packages.
+        NSUInteger rootOrder = 0;
+        for (NSURL *root in uh_catalog_roots()) {
+            ++rootOrder;
+            NSURL *base = root.URLByResolvingSymlinksInPath;
+            NSDirectoryEnumerator<NSURL *> *entries = [[NSFileManager defaultManager] enumeratorAtURL:base
+                includingPropertiesForKeys:keys options:NSDirectoryEnumerationSkipsPackageDescendants |
+                NSDirectoryEnumerationSkipsHiddenFiles errorHandler:nil];
+            NSUInteger visited = 0;
+            for (NSURL *entry in entries) {
+                @autoreleasepool {
+                    if (++visited > 4096) break;
+                    NSNumber *isLink;
+                    if (![entry getResourceValue:&isLink forKey:NSURLIsSymbolicLinkKey error:NULL] ||
+                        isLink.boolValue) {
+                        [entries skipDescendants];
+                        continue;
+                    }
+                    if (entries.level >= 3) [entries skipDescendants];
+                    if (![entry.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+                    [entries skipDescendants];
+                    NSURL *url = entry.URLByResolvingSymlinksInPath;
+                    NSBundle *bundle = uh_catalog_bundle(url);
+                    if (!bundle) continue;
+                    NSString *key = bundle.bundleIdentifier.lowercaseString;
+                    NSDictionary *old = byID[key];
+                    if (old && ([old[@"root"] unsignedIntegerValue] != rootOrder ||
+                        [old[@"path"] compare:url.path options:NSLiteralSearch] != NSOrderedDescending)) continue;
+                    NSString *name = [bundle objectForInfoDictionaryKey:@"CFBundleDisplayName"];
+                    if (![name isKindOfClass:[NSString class]] || name.length == 0) {
+                        if (![entry getResourceValue:&name forKey:NSURLLocalizedNameKey error:NULL]) name = nil;
+                    }
+                    if (name.length == 0) name = entry.lastPathComponent;
+                    if ([name.pathExtension.lowercaseString isEqualToString:@"app"]) name = name.stringByDeletingPathExtension;
+                    byID[key] = @{@"bundle": key, @"path": url.path, @"name": name, @"root": @(rootOrder)};
+                }
+            }
+        }
+        NSArray<NSDictionary *> *ordered = [byID.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSComparisonResult order = [a[@"name"] localizedStandardCompare:b[@"name"]];
+            return order == NSOrderedSame ? [a[@"bundle"] compare:b[@"bundle"]] : order;
+        }];
+        NSMutableArray *result = [NSMutableArray new];
+        for (NSDictionary *app in ordered) {
+            if (result.count >= (withIcons ? 97 : 1024)) break;
+            NSMutableDictionary *item = [app mutableCopy];
+            [item removeObjectForKey:@"root"];
+            if (withIcons && result.count < 96) {
+                NSString *icon = uh_catalog_icon(app[@"path"]);
+                if (icon) item[@"icon_png"] = icon;
+            }
+            [result addObject:item];
+        }
+        NSData *json = [NSJSONSerialization dataWithJSONObject:result options:0 error:NULL];
+        return json ? CFBridgingRetain(json) : NULL;
+    }
+}
+
+static bool uh_app_matches(NSRunningApplication *running, NSURL *expected, NSString *bundle) {
+    return running.processIdentifier > 0 && !running.terminated &&
+           [running.bundleIdentifier.lowercaseString isEqualToString:bundle] &&
+           [running.bundleURL.URLByResolvingSymlinksInPath.path isEqualToString:expected.path];
+}
+
+int32_t uh_app_running(const char *path, const char *identifier) {
+    @autoreleasepool {
+        NSString *appPath = [NSString stringWithUTF8String:path];
+        NSString *bundleID = [NSString stringWithUTF8String:identifier];
+        if (!appPath || !bundleID) return 0;
+        NSURL *url = [NSURL fileURLWithPath:appPath isDirectory:YES].URLByResolvingSymlinksInPath;
+        NSBundle *bundle = uh_catalog_bundle(url);
+        if (![bundle.bundleIdentifier.lowercaseString isEqualToString:bundleID]) return 0;
+        int32_t result = 0;
+        for (NSRunningApplication *running in NSWorkspace.sharedWorkspace.runningApplications) {
+            if (!uh_app_matches(running, url, bundleID)) continue;
+            if (result) return -1;
+            result = running.processIdentifier;
+        }
+        return result;
+    }
+}
+
+int32_t uh_app_launch(const char *path, const char *identifier) {
+    @autoreleasepool {
+        NSString *appPath = [NSString stringWithUTF8String:path];
+        NSString *bundleID = [NSString stringWithUTF8String:identifier];
+        if (!appPath || !bundleID) return 0;
+        NSURL *url = [NSURL fileURLWithPath:appPath isDirectory:YES].URLByResolvingSymlinksInPath;
+        NSBundle *bundle = uh_catalog_bundle(url);
+        if (![url.path isEqualToString:appPath] ||
+            ![bundle.bundleIdentifier.lowercaseString isEqualToString:bundleID]) return 0;
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        cfg.createsNewApplicationInstance = NO;
+        cfg.promptsUserIfNeeded = NO;
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        __block int32_t pid = 0;
+        [[NSWorkspace sharedWorkspace] openApplicationAtURL:url configuration:cfg
+            completionHandler:^(NSRunningApplication *running, NSError *error) {
+                if (!error && uh_app_matches(running, url, bundleID)) pid = running.processIdentifier;
+                dispatch_semaphore_signal(done);
+            }];
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0) return 0;
+        return pid;
+    }
+}
+
 void uh_install_reopen_handler(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{

@@ -8,6 +8,9 @@ use tokio::sync::watch;
 #[cfg(target_os = "macos")]
 #[path = "macos/video.rs"]
 mod mac;
+#[path = "video_app.rs"]
+mod app;
+pub(crate) use app::scan_app_catalog;
 #[cfg(target_os = "macos")]
 pub use mac::test_sound;
 #[cfg(target_os = "macos")]
@@ -1715,6 +1718,11 @@ pub async fn run(
     let mut sound = None;
     let owner_desktop = p.lock().unwrap().owner_desktop;
     if caller {
+        let app_window = p.lock().unwrap().app_window;
+        if app_window {
+            anyhow::ensure!(owner_desktop, "远程应用：仅支持同一账号的设备。");
+            return app::view(c, p, rx).await;
+        }
         let (mut tx, mut b) = c.open_bi().await?;
         tx.set_priority(10)?;
         let (mut mode, monitor) = {
@@ -1882,7 +1890,11 @@ pub async fn run(
         tokio::select! {_=crate::clipboard::run(c,p,true)=>unreachable!(),res=render(c,p)=>res,res=controls=>res,res=replies=>res}
     } else {
         let (mut tx, mut b) = c.accept_bi().await?;
-        let hello = read::<VideoHello>(&mut b).await?;
+        let hello = read::<serde_json::Value>(&mut b).await?;
+        if hello.get("single_app").is_some() || hello.get("size").and_then(serde_json::Value::as_str) == Some(protocol::app_window::MARKER) {
+            return app::host(c, p, tx, b, serde_json::from_value(hello)?, owner_desktop).await;
+        }
+        let hello: VideoHello = serde_json::from_value(hello)?;
         let mut mode = hello.mode.checked()?;
         let display_power = crate::power::Awake::request(true);
         if display_power.is_none() {

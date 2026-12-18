@@ -331,6 +331,8 @@ struct View {
     focus_after_restore: Option<RestoreFocus>,
     viewport_candidate: Option<([u32; 3], Instant)>,
     fitted_window: bool,
+    app_window_choice_sent: bool,
+    app_window_title_set: bool,
     show_stats: bool,
     advanced_open: bool,
     hidden: bool,
@@ -726,6 +728,10 @@ impl eframe::App for App {
                     }
                     central.show(ctx, |ui| match kind {
                         Kind::Desktop => {
+                            if p.app_window {
+                                view.app_window(ui, &gpu, &mut p);
+                                return;
+                            }
                             view.follow_viewport(ui, &mut p);
                             let before = view.profile(&p);
                             let mode = p.video.mode;
@@ -1314,7 +1320,7 @@ impl View {
         ui.spacing_mut().item_spacing.x = if compact { 4. } else { 7. };
         ui.spacing_mut().button_padding = egui::vec2(7., 5.);
         let privacy_badge = p.owner_desktop && p.privacy_screen_active;
-        let fixed_width = if compact { 185. } else { 285. };
+        let fixed_width = if p.app_window { 240. } else if compact { 185. } else { 285. };
         let badge_width = if privacy_badge { 76. } else { 0. };
         let title_width = (width - fixed_width - badge_width).clamp(26., 160.);
         ui.add_sized(
@@ -1325,8 +1331,14 @@ impl View {
         if privacy_badge {
             ui.label(egui::RichText::new("隐私屏已开").small().strong());
         }
-        ui.menu_button("显示", |ui| self.display_menu(ui, p));
-        if !compact {
+        if p.app_window {
+            if ui.button("适合窗口").on_hover_text("取消本地放大，显示完整窗口").clicked() {
+                self.surface.crop = Default::default();
+            }
+        } else {
+            ui.menu_button("显示", |ui| self.display_menu(ui, p));
+        }
+        if !p.app_window && !compact {
             let tip = if self.audio { "关闭远端声音" } else { "开启远端声音" };
             if toolbar_icon(ui, ToolbarIcon::Sound(self.audio), tip, self.audio).clicked() {
                 self.audio = !self.audio;
@@ -1346,7 +1358,14 @@ impl View {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
         }
         let more = toolbar_icon(ui, ToolbarIcon::More, "更多", false);
-        egui::Popup::menu(&more).show(|ui| self.desktop_menu(ui, p, compact));
+        egui::Popup::menu(&more).show(|ui| {
+            if p.app_window {
+                ui.label("远程应用 · Beta");
+                ui.checkbox(&mut self.show_stats, "帧率、延迟与码率");
+            } else {
+                self.desktop_menu(ui, p, compact);
+            }
+        });
         let stop = ui.add(
             egui::Button::new(egui::RichText::new("    断开").color(Color32::WHITE))
                 .fill(Color32::from_rgb(186, 49, 57)),
@@ -1389,6 +1408,85 @@ impl View {
                     .inner
             })
     }
+    fn app_window(
+        &mut self,
+        ui: &mut egui::Ui,
+        gpu: &eframe::egui_wgpu::RenderState,
+        p: &mut Panel,
+    ) {
+        if let Some(title) = p.app_window_title.clone() {
+            if !self.app_window_title_set {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
+                    format!("{title} · GDesk 远程应用"),
+                ));
+                self.app_window_title_set = true;
+            }
+            self.video(ui, gpu, p, &title);
+            return;
+        }
+        self.release_input(ui, p);
+        p.repaint = Some((ui.ctx().clone(), ui.ctx().viewport_id()));
+        egui::Frame::new()
+            .fill(Color32::from_rgb(24, 29, 38))
+            .inner_margin(16.)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let launch = matches!(&p.app_intent, Some(AppIntent::Open(_)));
+                ui.heading(egui::RichText::new(if launch { "打开远程应用" } else { "选择远程应用" }).color(Color32::WHITE));
+                ui.colored_label(Color32::LIGHT_GRAY, "只共享所选窗口，不会切换到完整桌面。");
+                ui.add_space(8.);
+                let list_height = (ui.available_height() - 64.).max(80.);
+                match p.app_windows.as_ref() {
+                    Some(windows) if windows.is_empty() => {
+                        ui.colored_label(Color32::LIGHT_GRAY,
+                            "没有可共享的窗口。请在被控端打开应用，再重新连接。");
+                    }
+                    Some(windows) if !self.app_window_choice_sent => {
+                        egui::ScrollArea::vertical()
+                            .max_height(list_height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for window in windows {
+                                    ui.push_id((window.id, window.pid), |ui| {
+                                        let label = format!("{}   ·   {} × {}",
+                                            window.title, window.width, window.height);
+                                        let row = ui.add(
+                                            egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                                .truncate()
+                                                .min_size(egui::vec2(ui.available_width(), 30.))
+                                                .fill(Color32::from_rgb(39, 47, 59)),
+                                        );
+                                        if row.on_hover_text(&window.title).clicked() && !self.app_window_choice_sent {
+                                            send(p, Action::ChooseAppWindow(protocol::app_window::Selection {
+                                                id: window.id,
+                                                pid: window.pid,
+                                            }));
+                                            self.app_window_choice_sent = true;
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                    _ => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.colored_label(Color32::LIGHT_GRAY, if launch {
+                                "正在查找应用窗口，未运行时会在对端启动…"
+                            } else if self.app_window_choice_sent {
+                                "正在打开所选窗口…"
+                            } else {
+                                "正在读取被控端已打开的窗口…"
+                            });
+                        });
+                    }
+                }
+                ui.add_space(8.);
+                if ui.button("取消连接").clicked() {
+                    self.disconnect = true;
+                }
+            });
+    }
+
     fn video(
         &mut self,
         ui: &mut egui::Ui,
@@ -1399,27 +1497,27 @@ impl View {
         if !self.initialized {
             self.initialized = true;
             let profile = p.profile;
-            self.view_only = profile.watch;
-            self.remote_zoom = profile.zoom;
-            self.local_arrow = profile.arrow;
+            self.view_only = profile.watch || (p.app_window && !p.app_window_interactive);
+            self.remote_zoom = !p.app_window && profile.zoom;
+            self.local_arrow = p.app_window || profile.arrow;
             self.show_stats = profile.stats;
-            self.game.policy = profile.mouse;
+            self.game.policy = if p.app_window { MousePolicy::Desktop } else { profile.mouse };
             self.game.gain = profile.gain;
-            if profile.color != tools::ColorMode::True {
+            if !p.app_window && profile.color != tools::ColorMode::True {
                 p.video.color = profile.color;
                 send(p, Action::Color(profile.color));
             }
             self.toolbar_until = ui.input(|i| i.time) + 2.5;
             self.prefs = shortcuts::Preferences::load();
             p.view_only = self.view_only;
-            if profile.sound || std::env::args().any(|arg| arg == "--preview-audio") {
+            if !p.app_window && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
                 self.audio = true;
                 send(p, Action::Sound(true));
             }
         }
         if !self.privacy_initialized && p.video.started.is_some() {
             self.privacy_initialized = true;
-            if p.owner_desktop && !self.view_only && p.privacy_screen_supported {
+            if !p.app_window && p.owner_desktop && !self.view_only && p.privacy_screen_supported {
                 if p.profile.privacy_screen && p.privacy_screen_allowed && !p.privacy_screen_active {
                     p.privacy_screen_pending = true;
                     p.privacy_screen_error = None;
@@ -1458,7 +1556,7 @@ impl View {
                     })
                 })
         };
-        let hotkey = binding(0) && !self.view_only;
+        let hotkey = !p.app_window && binding(0) && !self.view_only;
         let toggle = binding(1);
         let hide = binding(2);
         if released || exited {
@@ -1524,7 +1622,11 @@ impl View {
             self.release_input(ui, p);
         }
         if self.view_only {
-            ui.colored_label(Color32::LIGHT_GRAY, "仅观看 · 键鼠和剪贴板已停用");
+            ui.colored_label(Color32::LIGHT_GRAY, if p.app_window {
+                "仅观看 · 此窗口的远程输入已停用"
+            } else {
+                "仅观看 · 键鼠和剪贴板已停用"
+            });
         }
         #[cfg(windows)]
         if self.hook_failed && active {
@@ -1551,7 +1653,11 @@ impl View {
         if p.video.blocked {
             ui.colored_label(
                 Color32::from_rgb(184, 60, 20),
-                "被控端拒绝输入。Mac 请检查辅助功能权限，Windows 请检查管理员权限。",
+                if p.app_window {
+                    "所选窗口当前无法接收输入。请在被控端将它置于前台，并确保没有其他窗口遮挡操作位置。"
+                } else {
+                    "被控端拒绝输入。Mac 请检查辅助功能权限，Windows 请检查管理员权限。"
+                },
             );
         }
         p.repaint = Some((ui.ctx().clone(), ui.ctx().viewport_id()));
@@ -1564,7 +1670,9 @@ impl View {
                 ui.spinner();
                 ui.colored_label(
                     Color32::LIGHT_GRAY,
-                    if p.screens.is_empty() {
+                    if p.app_window {
+                        "正在等待所选窗口的首帧…"
+                    } else if p.screens.is_empty() {
                         "等待被控端响应，请在对方设备上确认连接请求…"
                     } else {
                         "已连接，正在等待首帧…"
@@ -1658,7 +1766,7 @@ impl View {
         }
         let capture = self.game.wants_capture(
             p.video.cursor,
-            p.video.actual.relative_input && active && !over_button,
+            !p.app_window && p.video.actual.relative_input && active && !over_button,
             resp.hovered() || hotkey,
         );
         if self.game.grabbed && !capture {
@@ -1967,7 +2075,7 @@ impl View {
             p.clip_status = "正在发送，写入成功后粘贴…".into();
         }
         #[cfg(windows)]
-        {
+        if !p.app_window {
             self.hook_failed = !self.routing.enable(p, self.prefs, full, self.modifiers);
         }
     }

@@ -3,10 +3,13 @@ fn main() {
         Ok("windows") => {
             windows_resources();
             println!("cargo:rerun-if-changed=src/touchpad_win.cpp");
-            cc::Build::new()
-                .cpp(true)
-                .file("src/touchpad_win.cpp")
-                .compile("gdesk_touchpad");
+            let mut touchpad = cc::Build::new();
+            touchpad.cpp(true).file("src/touchpad_win.cpp");
+            if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+                // The shim uses the Win32 heap and C math; don't add a DLL dependency.
+                touchpad.cpp_link_stdlib(None).flag("-fno-exceptions");
+            }
+            touchpad.compile("gdesk_touchpad");
             println!("cargo:rustc-link-lib=ole32");
             println!("cargo:rustc-link-lib=comctl32");
         }
@@ -56,6 +59,11 @@ fn windows_resources() {
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
     </windowsSettings>
   </application>
+  <dependency>
+    <dependentAssembly>
+      <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
+    </dependentAssembly>
+  </dependency>
 </assembly>
 "#,
     )

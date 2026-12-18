@@ -1,3 +1,4 @@
+param([string]$OutputDir = 'dist')
 $ErrorActionPreference='Stop'
 Push-Location "$PSScriptRoot/../.."
 try {
@@ -6,9 +7,27 @@ try {
  $env:CMAKE_POLICY_VERSION_MINIMUM='3.5'
  cargo build -p gdesk-desktop --release --locked
  if($LASTEXITCODE -ne 0){throw 'Build failed'}
- New-Item -Type Directory -Force dist | Out-Null
+ New-Item -Type Directory -Force -Path $OutputDir | Out-Null
  $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { "target" }
- Copy-Item (Join-Path $targetDir "release/gdesk-desktop.exe") dist/GDesk.exe
- Compress-Archive -LiteralPath dist/GDesk.exe -DestinationPath dist/GDesk-Windows-x64.zip -CompressionLevel Optimal -Force
- Get-FileHash dist/GDesk.exe,dist/GDesk-Windows-x64.zip
+ $exe = Join-Path $targetDir "release/gdesk-desktop.exe"
+ # The updater ships one executable. A compiler runtime DLL must not leak in.
+ $imports = & objdump.exe -p $exe
+ if($LASTEXITCODE -ne 0 -or !($imports -match 'DLL Name:')) { throw 'Cannot verify GDesk.exe DLL imports' }
+ $unexpected = $imports | Select-String -Pattern 'DLL Name:\s+(?:lib.*|vcruntime.*|msvcp.*|concrt.*)\.dll\s*$'
+ if($unexpected) { throw "GDesk.exe needs an external runtime: $($unexpected -join ', ')" }
+ $packagedExe = Join-Path $OutputDir 'GDesk.exe'
+ $archive = Join-Path $OutputDir 'GDesk-Windows-x64.zip'
+ Copy-Item -LiteralPath $exe -Destination $packagedExe
+ $buildPath = $env:Path
+ try {
+  $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
+  $smoke = Start-Process -FilePath (Resolve-Path -LiteralPath $packagedExe).Path -ArgumentList '--version' -WindowStyle Hidden -PassThru
+  if(!$smoke.WaitForExit(10000)){
+   $smoke.Kill()
+   throw 'GDesk.exe startup check timed out'
+  }
+  if($smoke.ExitCode -ne 0){ throw "GDesk.exe failed to start without the compiler on PATH: $($smoke.ExitCode)" }
+ } finally { $env:Path = $buildPath }
+ Compress-Archive -LiteralPath $packagedExe -DestinationPath $archive -CompressionLevel Optimal -Force
+ Get-FileHash -LiteralPath $packagedExe,$archive
 } finally {Pop-Location}

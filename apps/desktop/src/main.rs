@@ -11,6 +11,8 @@ use std::{
 use tokio::{sync::mpsc, time::timeout};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 mod admin;
+#[cfg(windows)]
+mod app_window_windows;
 mod assist;
 mod audio;
 mod audit;
@@ -63,6 +65,20 @@ fn kind_name(kind: Kind) -> &'static str {
         Kind::Benchmark => "测速",
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AppIntent {
+    Picker,
+    Scan,
+    Open(String),
+}
+
+#[derive(Clone)]
+enum AppCatalogState {
+    Loading,
+    Ready { apps: Vec<protocol::app_window::CatalogApp>, truncated: bool },
+    Error(String),
+}
+
 #[derive(Default)]
 struct Model {
     updates: updates::Updates,
@@ -81,6 +97,11 @@ struct Model {
     benchmarks: HashMap<String, String>,
     preferences: preferences::Store,
     connecting_viewport: Option<[u32; 3]>,
+    app_window_pending: HashMap<String, AppIntent>,
+    app_window_requests: HashMap<String, AppIntent>,
+    app_catalogs: HashMap<String, AppCatalogState>,
+    desktop_request_pending: std::collections::HashSet<String>,
+    app_window_sessions: std::collections::HashSet<String>,
     controller: Option<(String, String)>,
     switch: Option<Switch>,
     failure: Option<String>,
@@ -145,6 +166,10 @@ fn interactive_admin() -> bool {
     }
 }
 fn main() -> Result<()> {
+    if std::env::args().any(|arg| arg == "--version") {
+        println!("GDesk {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // Set Per-Monitor V2 DPI awareness before any service/headless/network code
     // runs so GetSystemMetrics and DXGI desktop coordinates always share the
     // same physical pixel space (including in --service-host mode without GUI).
@@ -236,6 +261,11 @@ fn main() -> Result<()> {
                 v.controller = None;
                 v.pending.clear();
                 v.pending_kind.clear();
+                v.app_window_pending.clear();
+                v.app_window_requests.clear();
+                v.app_catalogs.clear();
+                v.desktop_request_pending.clear();
+                v.app_window_sessions.clear();
                 v.outbound_sessions.clear();
                 v.focus_requests.clear();
                 v.codes.clear();
@@ -386,6 +416,8 @@ fn remove_session(state: &Shared, sid: &str) -> Option<String> {
     }
     v.panels.remove(sid);
     v.outbound_sessions.remove(sid);
+    v.app_window_sessions.remove(sid);
+    v.app_window_requests.remove(sid);
     v.focus_requests.remove(sid);
     v.session_peers.remove(sid);
     v.sessions.remove(sid)
@@ -575,7 +607,22 @@ async fn run(
                 } else {
                     model.peers.iter().find(|d|d.id==r.peer).map(|d|d.name.clone()).unwrap_or_else(||r.peer.clone())
                 };
-                let label=format!("{name} · {} · 正在连接…",kind_name(kind));
+                let app_intent = if kind == Kind::Desktop {
+                    model.desktop_request_pending.remove(&r.peer);
+                    model.app_window_pending.remove(&r.peer)
+                } else {
+                    None
+                };
+                let feature = match app_intent.as_ref() {
+                    Some(AppIntent::Scan) => "扫描应用",
+                    Some(_) => "远程应用",
+                    None => kind_name(kind),
+                };
+                if let Some(intent) = app_intent {
+                    model.app_window_sessions.insert(sid.clone());
+                    model.app_window_requests.insert(sid.clone(), intent);
+                }
+                let label=format!("{name} · {feature} · 正在连接…");
                 model.pending.remove(&r.peer);
                 model.pending_kind.remove(&r.peer);
                 model.failure=None;
@@ -584,14 +631,41 @@ async fn run(
             }
         }
         tasks.0.spawn(async move{
+        let scan_peer = {
+            let model = v.lock().unwrap();
+            if caller && model.app_window_requests.get(&id) == Some(&AppIntent::Scan) {
+                model.session_peers.get(&id).cloned()
+            } else {
+                None
+            }
+        };
         // Drop the session before acknowledging Stop. The coordinator remains responsive
         // while Windows releases capture, decoder and input resources.
         let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code,audit_supported,confirm_only)=>result};
         let removed=remove_session(&v,&id);
+        if let Some(peer) = &scan_peer {
+            let mut model = v.lock().unwrap();
+            if matches!(model.app_catalogs.get(peer), Some(AppCatalogState::Loading)) {
+                let message = if let Err(e) = &res {
+                    let detail = e.to_string();
+                    if detail.starts_with("远程应用：") { detail } else { "扫描应用失败，请检查连接和被控端版本。".into() }
+                } else {
+                    "扫描应用已结束，未收到应用列表。".into()
+                };
+                model.app_catalogs.insert(peer.clone(), AppCatalogState::Error(message));
+            }
+        }
         if let Err(e)=res{
-            if caller && removed.is_some(){
-                let hint=if kind==Kind::Assist && e.to_string().contains("对端授权") {session_hint("协助")}else{session_hint(&e.to_string())};
-                v.lock().unwrap().failure=Some(hint.into());
+            if caller && removed.is_some() && scan_peer.is_none(){
+                let reason = e.to_string();
+                let hint = if reason.starts_with("远程应用：") {
+                    reason
+                } else if kind==Kind::Assist && reason.contains("对端授权") {
+                    session_hint("协助").into()
+                } else {
+                    session_hint(&reason).into()
+                };
+                v.lock().unwrap().failure=Some(hint);
             }
             note(&v,format!("会话失败 {e:#}"))
         }
@@ -610,7 +684,18 @@ async fn run(
             let mut v=state.lock().unwrap();
             v.pending.remove(&peer);
             v.pending_kind.remove(&peer);
-            v.switch=Some(Switch{peer,affected});continue
+            v.desktop_request_pending.remove(&peer);
+            if let Some(intent) = v.app_window_pending.remove(&peer) {
+                let message = "远程应用与现有会话冲突，请断开后重试。".to_owned();
+                if intent == AppIntent::Scan {
+                    v.app_catalogs.insert(peer.clone(), AppCatalogState::Error(message));
+                } else {
+                    v.failure = Some(message);
+                }
+            } else {
+                v.switch=Some(Switch{peer,affected});
+            }
+            continue
         }
         Msg::Error(e)=>{
             let mut v=state.lock().unwrap();

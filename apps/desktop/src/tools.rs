@@ -32,6 +32,8 @@ impl ColorMode {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Action {
     #[serde(skip)]
+    ChooseAppWindow(protocol::app_window::Selection),
+    #[serde(skip)]
     Upload(Vec<PathBuf>, String),
     FileRoot,
     List(String),
@@ -74,6 +76,11 @@ pub struct Position {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub app_window: bool,
+    pub(crate) app_intent: Option<AppIntent>,
+    pub app_windows: Option<Vec<protocol::app_window::AppWindow>>,
+    pub app_window_title: Option<String>,
+    pub app_window_interactive: bool,
     pub profile: preferences::Profile,
     pub monitor_target: Option<[u32; 3]>,
     pub clipboard: u8,
@@ -246,21 +253,39 @@ pub async fn run(
         });
         if r.caller && r.kind.is_desktop() {
             let model = state.lock().unwrap();
+            panel.app_window = model.app_window_sessions.contains(&r.sid);
+            panel.app_intent = model.app_window_requests.get(&r.sid).cloned();
             panel.profile = model.preferences.profile(&r.peer);
             panel.profile.mode = Some(model.preferences.video_mode(
                 &r.peer,
                 c.remote_address().ip().is_loopback(),
             ));
             panel.monitor_target = model.connecting_viewport.filter(|_| panel.profile.match_remote_display);
-            panel.view_only = panel.profile.watch;
+            panel.view_only = panel.app_window || panel.profile.watch;
         }
     }
-    if r.caller {
+    let scan = p.lock().unwrap().app_intent == Some(AppIntent::Scan);
+    if r.caller && !scan {
         state
             .lock()
             .unwrap()
             .panels
             .insert(r.sid.clone(), p.clone());
+    }
+    if scan {
+        let mode = {
+            let panel = p.lock().unwrap();
+            anyhow::ensure!(r.caller && panel.owner_desktop, "远程应用：只能扫描同账号设备上的应用。");
+            panel.profile.mode.unwrap_or_default()
+        };
+        let result = crate::video::scan_app_catalog(c, mode).await;
+        match result {
+            Ok(catalog) => {
+                state.lock().unwrap().app_catalogs.insert(r.peer.clone(), AppCatalogState::Ready { apps: catalog.apps, truncated: catalog.truncated });
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
     }
     let work = async {
         match r.kind {

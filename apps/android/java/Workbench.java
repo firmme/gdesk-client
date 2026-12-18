@@ -305,15 +305,13 @@ final class Workbench {
             @Override
             public void onLongPressMenu(String visibleText, String tappedLine) {
                 String[] opts = {"复制当前行", "复制当前屏", "粘贴", "发送 Ctrl+C", "清屏 (Ctrl+L)"};
-                app.dialog = new AlertDialog.Builder(app)
-                        .setTitle("终端操作")
-                        .setItems(opts, (d, which) -> {
+                app.dialog=AppLibrary.choices(app,"终端操作","复制、粘贴与终端快捷键",opts,-1,false,which->{
                             if (which == 0) copyTextToClipboard(tappedLine, "已复制当前行");
                             else if (which == 1) copyTextToClipboard(visibleText, "已复制当前屏内容");
                             else if (which == 2) pasteClipboardToTerminal();
                             else if (which == 3) sendTermInput(new byte[]{0x03});
                             else if (which == 4) sendTermInput(new byte[]{0x0C});
-                        }).show();
+                        },null);
             }
         });
         page.addView(termView, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -476,10 +474,8 @@ final class Workbench {
         for (int i = 0; i < termShells.size(); i++) {
             labels[i] = termShells.get(i).optString("label", termShells.get(i).optString("id"));
         }
-        app.dialog = new AlertDialog.Builder(app)
-                .setTitle("选择远端 Shell")
-                .setItems(labels, (d, which) -> openTermTab(termShells.get(which).optString("id")))
-                .show();
+        app.dialog=AppLibrary.choices(app,"新建终端","选择远端 Shell",labels,-1,false,
+                which->openTermTab(termShells.get(which).optString("id")),null);
     }
 
     private void openTermTab(String shellId) {
@@ -586,7 +582,7 @@ final class Workbench {
     }
 
     private void showFileMenu(String[] labels, Runnable[] actions) {
-        app.dialog = new AlertDialog.Builder(app).setItems(labels, (d, i) -> actions[i].run()).show();
+        app.dialog=AppLibrary.choices(app,"文件操作","",labels,-1,false,i->actions[i].run(),null);
     }
 
     private void sendFileCmd(JSONObject obj, String op) {
@@ -674,12 +670,10 @@ final class Workbench {
         List<String> items = new ArrayList<>();
         items.add("主目录 (" + fileHome + ")");
         for (String r : fileRoots) items.add(r);
-        app.dialog = new AlertDialog.Builder(app)
-                .setTitle("快捷位置")
-                .setItems(items.toArray(new String[0]), (d, which) -> {
-                    String target = which == 0 ? fileHome : fileRoots.get(which - 1);
-                    navigateFileDir(target, true);
-                }).show();
+        app.dialog=AppLibrary.choices(app,"快捷位置","跳到远端设备的常用目录",items.toArray(new String[0]),-1,false,which->{
+            String target=which==0?fileHome:fileRoots.get(which-1);
+            navigateFileDir(target,true);
+        },null);
     }
 
     private void promptGoToDir() {
@@ -726,9 +720,8 @@ final class Workbench {
             String arrow = cols[i].equals(fileSortCol) ? (fileSortAsc ? " ▲" : " ▼") : "";
             display[i] = labels[i] + arrow;
         }
-        app.dialog = new AlertDialog.Builder(app)
-                .setTitle("整目录排序（点击同列切换升降序）")
-                .setItems(display, (d, which) -> {
+        app.dialog=AppLibrary.choices(app,"整目录排序","再次选择当前字段可切换升降序",display,
+                Arrays.asList(cols).indexOf(fileSortCol),false,which->{
                     if (cols[which].equals(fileSortCol)) fileSortAsc = !fileSortAsc;
                     else {
                         fileSortCol = cols[which];
@@ -739,26 +732,21 @@ final class Workbench {
                             .putBoolean("file_sort_asc", fileSortAsc)
                             .apply();
                     requestFilePage(fileDir, 0, false);
-                }).show();
+                },null);
     }
 
     private void showFieldToggleDialog() {
         String[] opts = {"显示扩展名", "显示创建时间"};
         boolean[] checked = {fileShowExt, fileShowCreated};
-        app.dialog = new AlertDialog.Builder(app)
-                .setTitle("可选显示字段")
-                .setMultiChoiceItems(opts, checked, (d, which, isChecked) -> checked[which] = isChecked)
-                .setPositiveButton("确定", (d, i) -> {
-                    fileShowExt = checked[0];
-                    fileShowCreated = checked[1];
-                    toolPrefs.edit()
-                            .putBoolean("file_show_ext", fileShowExt)
-                            .putBoolean("file_show_created", fileShowCreated)
-                            .apply();
-                    if (fileAdapter != null) fileAdapter.notifyDataSetChanged();
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        app.dialog=AppLibrary.checklist(app,"可选显示字段",opts,checked,values->{
+            fileShowExt=values[0];
+            fileShowCreated=values[1];
+            toolPrefs.edit()
+                    .putBoolean("file_show_ext",fileShowExt)
+                    .putBoolean("file_show_created",fileShowCreated)
+                    .apply();
+            if(fileAdapter!=null)fileAdapter.notifyDataSetChanged();
+        });
     }
 
     private void updateFileMultiBar() {
@@ -826,9 +814,8 @@ final class Workbench {
         opts.add("删除");
         opts.add("复制路径");
 
-        app.dialog = new AlertDialog.Builder(app)
-                .setTitle(name)
-                .setItems(opts.toArray(new String[0]), (d, which) -> {
+        app.dialog=AppLibrary.choices(app,name,isDir?"远端文件夹":"远端文件",
+                opts.toArray(new String[0]),-1,false,which->{
                     String chosen = opts.get(which);
                     if ("进入目录".equals(chosen)) {
                         navigateFileDir(fullPath, true);
@@ -841,7 +828,7 @@ final class Workbench {
                     } else if ("复制路径".equals(chosen)) {
                         copyTextToClipboard(fullPath, "已复制路径");
                     }
-                }).show();
+                },null);
     }
 
     private void promptRenameFile(String oldName) {

@@ -82,8 +82,10 @@ final class RemoteKeyboard extends LinearLayout {
     void open(boolean isMac,int index) {
         mac=isMac;
         wide=((View)getParent()).getWidth()>=dp(560);
+        boolean oneApp=host.inSingleApp();
+        tabs.getChildAt(0).setVisibility(oneApp?GONE:VISIBLE);
         setVisibility(VISIBLE);
-        select(index);
+        select(oneApp?2:index);
     }
 
     private void hideIme() {
@@ -155,7 +157,7 @@ final class RemoteKeyboard extends LinearLayout {
                 "切换应用",mac?"所有窗口":"显示桌面",mac?"搜索":"开始菜单"};
         int cols=wide?6:3;
         LinearLayout line=null;
-        for(int i=0;i<captions.length;i++) {
+        for(int i=0;i<(host.inSingleApp()?names.length:captions.length);i++) {
             if(i%cols==0) line=host.row(body);
             String title;
             int[] codes;

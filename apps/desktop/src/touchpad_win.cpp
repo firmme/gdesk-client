@@ -146,6 +146,11 @@ struct Touchpad {
     }
 };
 
+void destroy_touchpad(Touchpad* touchpad) {
+    touchpad->~Touchpad();
+    HeapFree(GetProcessHeap(), 0, touchpad);
+}
+
 LRESULT CALLBACK route(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
                        UINT_PTR id, DWORD_PTR data) {
     auto* touchpad = reinterpret_cast<Touchpad*>(data);
@@ -164,7 +169,7 @@ LRESULT CALLBACK route(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
         break;
     case WM_NCDESTROY:
         RemoveWindowSubclass(hwnd, route, id);
-        delete touchpad;
+        destroy_touchpad(touchpad);
         break;
     }
     return DefSubclassProc(hwnd, message, wparam, lparam);
@@ -176,12 +181,13 @@ extern "C" bool gdesk_touchpad_take(HWND hwnd, const RECT* area, bool allowed,
     DWORD_PTR data = 0;
     if (!GetWindowSubclass(hwnd, route, kSubclass, &data)) {
         if (!allowed) return false;
-        auto* p = new (std::nothrow) Touchpad(hwnd);
-        if (!p) return false;
+        void* storage = HeapAlloc(GetProcessHeap(), 0, sizeof(Touchpad));
+        if (!storage) return false;
+        auto* p = new (storage) Touchpad(hwnd);
         p->ready = p->init();
         if (!SetWindowSubclass(hwnd, route, kSubclass,
                                              reinterpret_cast<DWORD_PTR>(p))) {
-            delete p;
+            destroy_touchpad(p);
             return false;
         }
         data = reinterpret_cast<DWORD_PTR>(p);

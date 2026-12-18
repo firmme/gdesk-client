@@ -52,6 +52,20 @@ unsafe extern "C" {
         cursor: bool,
         audio: bool,
     ) -> *mut std::ffi::c_void;
+    fn uh_app_catalog(with_icons: bool) -> *const std::ffi::c_void;
+    fn uh_app_running(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
+    fn uh_app_launch(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
+    fn uh_app_windows() -> *const std::ffi::c_void;
+    fn uh_app_window_json(json: *const std::ffi::c_void, len: *mut usize) -> *const u8;
+    fn uh_app_window_json_release(json: *const std::ffi::c_void);
+    fn uh_start_window(
+        context: *mut std::ffi::c_void,
+        id: u32,
+        pid: i32,
+        w: usize,
+        h: usize,
+        fps: i32,
+    ) -> *mut std::ffi::c_void;
     fn uh_stop(handle: *mut std::ffi::c_void);
 }
 struct Stream(*mut std::ffi::c_void);
@@ -191,6 +205,219 @@ pub(super) async fn capture(
     }
 }
 
+pub(super) async fn app_windows() -> Result<Vec<protocol::app_window::AppWindow>> {
+    tokio::task::spawn_blocking(|| {
+        anyhow::ensure!(
+            crate::service::screen_access(),
+            "Screen recording permission is required"
+        );
+        struct Json(*const std::ffi::c_void);
+        impl Drop for Json {
+            fn drop(&mut self) {
+                unsafe { uh_app_window_json_release(self.0) };
+            }
+        }
+        let json = Json(unsafe { uh_app_windows() });
+        anyhow::ensure!(
+            !json.0.is_null(),
+            "ScreenCaptureKit did not return a window list"
+        );
+        let mut len = 0;
+        let bytes = unsafe { uh_app_window_json(json.0, &mut len) };
+        anyhow::ensure!(
+            !bytes.is_null() && len <= 1024 * 1024,
+            "Invalid ScreenCaptureKit window list"
+        );
+        let mut windows: Vec<protocol::app_window::AppWindow> =
+            serde_json::from_slice(unsafe { std::slice::from_raw_parts(bytes, len) })?;
+        for window in &mut windows {
+            window.title = window
+                .title
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(192)
+                .collect();
+        }
+        Ok(windows)
+    })
+    .await?
+}
+
+pub(super) async fn capture_window(
+    c: &Connection,
+    mode: Settings,
+    id: u64,
+    pid: u32,
+    color: ColorMode,
+    rate: u32,
+    delay: &watch::Sender<u64>,
+) -> Result<()> {
+    let id = u32::try_from(id)?;
+    let pid = i32::try_from(pid)?;
+    anyhow::ensure!(id != 0 && pid > 0, "Invalid window identity");
+    anyhow::ensure!(
+        crate::service::screen_access(),
+        "Screen recording permission is required"
+    );
+
+    let (w, h, fps, _) = profile(mode);
+    let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+    let (failed, mut errors) = watch::channel(false);
+    let ctx = Box::new(Output {
+        probe: None,
+        size: (w, h),
+        color,
+        frames,
+        failed,
+        audio: None,
+    });
+    let _stream =
+        Stream(unsafe { uh_start_window(Box::into_raw(ctx).cast(), id, pid, w, h, fps as _) });
+    tokio::select! {
+        biased;
+        _ = errors.changed() => anyhow::bail!("Selected window is no longer available; select it again"),
+        result = async {
+            timeout(Duration::from_secs(6), rx.changed()).await??;
+            let encoders = if mode.hevc {
+                vec!["libx265".into(), "libx264".into()]
+            } else {
+                vec!["libx264".into()]
+            };
+            encode(c, mode, rate, &encoders, rx, delay).await
+        } => result
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct NativeCatalogApp {
+    bundle: String,
+    path: String,
+    name: String,
+    icon_png: Option<String>,
+}
+
+impl NativeCatalogApp {
+    fn opaque_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"gdesk-macos-catalog-v1\0");
+        digest.update(self.bundle.as_bytes());
+        digest.update(b"\0");
+        digest.update(self.path.as_bytes());
+        hex::encode(digest.finalize())
+    }
+}
+
+fn native_app_catalog(with_icons: bool) -> Result<Vec<NativeCatalogApp>> {
+    struct Json(*const std::ffi::c_void);
+    impl Drop for Json {
+        fn drop(&mut self) {
+            unsafe { uh_app_window_json_release(self.0) };
+        }
+    }
+    let json = Json(unsafe { uh_app_catalog(with_icons) });
+    anyhow::ensure!(
+        !json.0.is_null(),
+        "macOS did not return an application catalog"
+    );
+    let mut len = 0;
+    let bytes = unsafe { uh_app_window_json(json.0, &mut len) };
+    anyhow::ensure!(
+        !bytes.is_null() && len <= 1024 * 1024,
+        "Invalid macOS application catalog"
+    );
+    Ok(serde_json::from_slice(unsafe {
+        std::slice::from_raw_parts(bytes, len)
+    })?)
+}
+
+pub(super) async fn list_apps() -> Result<Vec<protocol::app_window::CatalogApp>> {
+    use protocol::app_window::{CatalogApp, MAX_APPS, MAX_ICON_BYTES};
+    tokio::task::spawn_blocking(|| {
+        Ok(native_app_catalog(true)?
+            .into_iter()
+            .take(MAX_APPS + 1)
+            .filter_map(|app| {
+                let name: String = app
+                    .name
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(96)
+                    .collect();
+                if name.trim().is_empty() {
+                    return None;
+                }
+                Some(CatalogApp {
+                    id: app.opaque_id(),
+                    name,
+                    icon_png: app.icon_png.filter(|png| png.len() <= MAX_ICON_BYTES * 2),
+                })
+            })
+            .collect())
+    })
+    .await?
+}
+
+fn unique_window_for_app(
+    windows: Vec<protocol::app_window::AppWindow>,
+    pid: u32,
+) -> Result<Option<protocol::app_window::AppWindow>> {
+    let mut matching = windows.into_iter().filter(|window| window.pid == pid);
+    let first = matching.next();
+    anyhow::ensure!(
+        matching.next().is_none(),
+        "该应用有多个窗口，请使用远程应用的窗口列表选择"
+    );
+    Ok(first)
+}
+
+pub(super) async fn open_app(id: &str) -> Result<protocol::app_window::AppWindow> {
+    use protocol::app_window::valid_catalog_id;
+    use std::ffi::CString;
+    anyhow::ensure!(valid_catalog_id(id), "无效的应用标识");
+    // Reject before NSWorkspace is allowed to launch anything. Never request OS permission here.
+    anyhow::ensure!(
+        crate::service::screen_access(),
+        "被控 Mac 未授权 GDesk 屏幕录制"
+    );
+    let id = id.to_owned();
+    let (path, bundle, running) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let app = native_app_catalog(false)?
+            .into_iter()
+            .find(|app| app.opaque_id() == id)
+            .ok_or_else(|| anyhow::anyhow!("找不到该应用，请刷新远程应用列表"))?;
+        let path = CString::new(app.path)?;
+        let bundle = CString::new(app.bundle)?;
+        let pid = unsafe { uh_app_running(path.as_ptr(), bundle.as_ptr()) };
+        Ok((path, bundle, pid))
+    })
+    .await??;
+    anyhow::ensure!(
+        running >= 0,
+        "该应用有多个进程，请使用远程应用的窗口列表选择"
+    );
+    if running > 0
+        && let Some(window) = unique_window_for_app(app_windows().await?, running as u32)?
+    {
+        return Ok(window);
+    }
+    let pid = tokio::task::spawn_blocking(move || unsafe {
+        uh_app_launch(path.as_ptr(), bundle.as_ptr())
+    })
+    .await?;
+    anyhow::ensure!(pid > 0, "无法打开选中的应用，请检查被控 Mac");
+    timeout(Duration::from_secs(11), async {
+        loop {
+            if let Some(window) = unique_window_for_app(app_windows().await?, pid as u32)? {
+                return Ok(window);
+            }
+            tokio::time::sleep(Duration::from_millis(450)).await;
+        }
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("应用已打开，但没有出现可共享窗口"))?
+}
+
 pub fn test_sound() -> &'static str {
     let (probe, heard) = watch::channel(false);
     let (failed, errors) = watch::channel(false);
@@ -226,6 +453,66 @@ pub fn test_sound() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_identity_uses_bundle_and_canonical_installation_not_display_name() {
+        let app = |bundle: &str, path: &str, name: &str| NativeCatalogApp {
+            bundle: bundle.into(),
+            path: path.into(),
+            name: name.into(),
+            icon_png: None,
+        };
+        let original = app(
+            "com.apple.TextEdit",
+            "/System/Applications/TextEdit.app",
+            "TextEdit",
+        );
+        let renamed = app(
+            "com.apple.TextEdit",
+            "/System/Applications/TextEdit.app",
+            "文本编辑",
+        );
+        let moved = app(
+            "com.apple.TextEdit",
+            "/Applications/TextEdit.app",
+            "TextEdit",
+        );
+        let other = app(
+            "example.TextEdit",
+            "/System/Applications/TextEdit.app",
+            "TextEdit",
+        );
+        assert!(protocol::app_window::valid_catalog_id(
+            &original.opaque_id()
+        ));
+        assert_eq!(original.opaque_id(), renamed.opaque_id());
+        assert_ne!(original.opaque_id(), moved.opaque_id());
+        assert_ne!(original.opaque_id(), other.opaque_id());
+    }
+
+    #[test]
+    fn hosted_app_window_must_match_one_process_and_be_unique() {
+        let window = |id, pid| protocol::app_window::AppWindow {
+            id,
+            pid,
+            title: "Synthetic".into(),
+            width: 320,
+            height: 240,
+        };
+        assert_eq!(
+            unique_window_for_app(vec![window(5, 56)], 42)
+                .unwrap()
+                .map(|w| w.id),
+            None
+        );
+        assert_eq!(
+            unique_window_for_app(vec![window(5, 56), window(2, 42)], 42)
+                .unwrap()
+                .map(|w| w.id),
+            Some(2)
+        );
+        assert!(unique_window_for_app(vec![window(2, 42), window(3, 42)], 42).is_err());
+    }
 
     #[test]
     fn nv12_strides_and_duplicate_frames() {

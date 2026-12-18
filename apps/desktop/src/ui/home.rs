@@ -1,6 +1,8 @@
 use super::*;
 use egui::{Frame, RichText, Stroke, vec2};
 use std::collections::HashSet;
+#[path = "app_shelf.rs"]
+mod app_shelf;
 
 const BLUE: Color32 = Color32::from_rgb(14, 100, 201);
 const GREEN: Color32 = Color32::from_rgb(13, 126, 87);
@@ -137,6 +139,7 @@ pub(super) struct Home {
     confirm: Option<(String, Msg)>,
     query: String,
     selected: String,
+    apps: app_shelf::Shelf,
     pins: HashSet<String>,
     endpoint: HashMap<String, String>,
     diagnostics: bool,
@@ -168,6 +171,7 @@ impl Home {
             .unwrap_or_default();
         Self {
             pins,
+            apps: app_shelf::Shelf::load(),
             #[cfg(windows)]
             local_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
             #[cfg(target_os = "macos")]
@@ -404,7 +408,11 @@ enum ActionState {
 fn device_action_state(model: &Model, peer: &str, kind: Kind) -> ActionState {
     if is_connecting(model, peer, kind) {
         ActionState::Busy
-    } else if kind != Kind::Benchmark && existing_session(model, peer, kind).is_some() {
+    } else if kind != Kind::Benchmark
+        && existing_session(model, peer, kind).is_some_and(|sid| {
+            kind != Kind::Desktop || !model.app_window_sessions.contains(&sid)
+        })
+    {
         ActionState::Open
     } else {
         ActionState::Idle
@@ -612,6 +620,25 @@ fn tool_buttons_only_show_open_for_an_existing_ready_window() {
         model.panels.clear();
         assert_eq!(device_action_state(&model, "peer", kind), ActionState::Idle);
     }
+}
+
+#[test]
+fn desktop_and_app_window_never_reuse_each_others_session() {
+    let ctx = egui::Context::default();
+    let mut model = Model::default();
+    model.outbound_sessions.insert("sid".into(), ("peer".into(), Kind::Desktop));
+    model.panels.insert("sid".into(), tools::PanelRef::default());
+
+    assert!(App::focus_matching_session(&ctx, &mut model, "peer", Kind::Desktop, true));
+    assert!(model.failure.take().is_some());
+    assert!(model.focus_requests.is_empty());
+    model.app_window_sessions.insert("sid".into());
+    assert_eq!(device_action_state(&model, "peer", Kind::Desktop), ActionState::Idle);
+    assert!(App::focus_matching_session(&ctx, &mut model, "peer", Kind::Desktop, false));
+    assert!(model.failure.take().is_some());
+    assert!(model.focus_requests.is_empty());
+    assert!(App::focus_matching_session(&ctx, &mut model, "peer", Kind::Desktop, true));
+    assert!(model.focus_requests.contains("sid"));
 }
 
 fn connection_profile_controls(ui: &mut egui::Ui, p: &mut preferences::Profile) {
@@ -1693,17 +1720,33 @@ impl App {
             }
         }
     }
-    fn request_focus(ctx: &egui::Context, model: &mut Model, peer: &str, kind: Kind) -> bool {
-        if let Some(sid) = existing_session(model, peer, kind) {
-            model.focus_requests.insert(sid);
-            ctx.request_repaint_of(egui::ViewportId::ROOT);
-            return true;
-        }
-        false
+    fn focus_existing(&self, ctx: &egui::Context, peer: &str, kind: Kind) -> bool {
+        let mut model = self.state.lock().unwrap();
+        Self::focus_matching_session(ctx, &mut model, peer, kind, false)
     }
 
-    fn focus_existing(&self, ctx: &egui::Context, peer: &str, kind: Kind) -> bool {
-        Self::request_focus(ctx, &mut self.state.lock().unwrap(), peer, kind)
+    fn focus_matching_session(
+        ctx: &egui::Context,
+        model: &mut Model,
+        peer: &str,
+        kind: Kind,
+        app_window: bool,
+    ) -> bool {
+        let Some(sid) = existing_session(model, peer, kind) else {
+            return false;
+        };
+        let actual = model.app_window_sessions.contains(&sid);
+        if kind == Kind::Desktop && actual != app_window {
+            model.failure = Some(if actual {
+                "请先断开远程应用，再连接桌面。"
+            } else {
+                "请先断开远程桌面，再连接单个应用。"
+            }.into());
+            return true;
+        }
+        model.focus_requests.insert(sid);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+        true
     }
 
     pub(super) fn connect(
@@ -1713,13 +1756,40 @@ impl App {
         kind: Kind,
         replace: Vec<String>,
     ) {
+        self.connect_mode(ctx, peer, kind, replace, None);
+    }
+
+    fn connect_mode(
+        &self,
+        ctx: &egui::Context,
+        peer: &str,
+        kind: Kind,
+        replace: Vec<String>,
+        app_intent: Option<AppIntent>,
+    ) -> bool {
+        let app_window = app_intent.is_some();
         let mut m = self.state.lock().unwrap();
-        if Self::request_focus(ctx, &mut m, peer, kind) {
+        if app_window
+            && (kind != Kind::Desktop || m.user.is_none() || !m.account_ready
+                || !m.online || m.revoked || !m.peers.iter().any(|d| d.id == peer && d.online))
+        {
+            m.failure = Some("远程应用仅支持同账号的在线设备。".into());
+            return false;
+        }
+        if let (Some(intent), Some(sid)) = (&app_intent, existing_session(&m, peer, kind)) {
+            if intent == &AppIntent::Scan
+                || m.app_window_requests.get(&sid).is_some_and(|active| active != intent)
+            {
+                m.failure = Some("请先断开现有会话，再扫描或打开另一个远程应用。".into());
+                return false;
+            }
+        }
+        if Self::focus_matching_session(ctx, &mut m, peer, kind, app_window) {
             m.codes.remove(peer);
-            return;
+            return false;
         }
         if connect_pending(&m, peer, kind) {
-            return;
+            return false;
         }
         if peer == self.id
             || m.peers
@@ -1727,11 +1797,11 @@ impl App {
                 .any(|d| d.id == peer && self.machine.is_some() && d.machine == self.machine)
         {
             m.failure = Some("无法连接本机".into());
-            return;
+            return false;
         }
         if m.peers.iter().any(|d| d.id == peer && d.controller_only()) {
             m.failure = Some("移动端仅可发起连接".into());
-            return;
+            return false;
         }
         let msg = if kind == Kind::Desktop {
             Msg::Connect {
@@ -1744,17 +1814,40 @@ impl App {
                 kind,
             }
         };
+        let matches_target = |id: &str| same_connect_target(&m, peer, id, Kind::Desktop);
+        let app_awaiting_reply = m.app_window_pending.keys().any(|id| matches_target(id));
+        let desktop_awaiting_reply = m.desktop_request_pending.iter().any(|id| matches_target(id));
+        if kind == Kind::Desktop && (app_awaiting_reply || desktop_awaiting_reply) {
+            m.failure = Some(
+                "之前的连接请求尚未收到回复。请重新连接 GDesk 账号后重试。".into(),
+            );
+            return false;
+        }
+        let scan = app_intent == Some(AppIntent::Scan);
+        if let Some(intent) = app_intent {
+            m.app_window_pending.insert(peer.to_owned(), intent);
+        }
         if self.tx.try_send(msg).is_err() {
+            if app_window {
+                m.app_window_pending.remove(peer);
+            }
             m.codes.remove(peer);
             m.failure = Some("发送请求失败，请检查网络后重试。".into());
-            return;
+            return false;
         }
         m.failure = None;
-        if kind.is_desktop() {
+        if kind.is_desktop() && !app_window {
             m.connecting_viewport = monitor_pixels(ctx);
+        }
+        if kind == Kind::Desktop && !app_window {
+            m.desktop_request_pending.insert(peer.to_owned());
         }
         m.pending.insert(peer.to_owned(), Instant::now());
         m.pending_kind.insert(peer.to_owned(), kind);
+        if scan {
+            m.app_catalogs.insert(peer.to_owned(), AppCatalogState::Loading);
+        }
+        true
     }
 
     pub(super) fn home(
@@ -2521,6 +2614,19 @@ impl App {
                                 }
                             }
                         });
+                        let app_target = if peer.role.as_deref() == Some("svc") {
+                            group.iter().copied()
+                                .find(|d| d.role.as_deref() == Some("win") && d.online)
+                                .unwrap_or(peer)
+                        } else {
+                            peer
+                        };
+                        if !app_target.controller_only() {
+                            self.app_shelf(
+                                ui, key(group[0]), app_target,
+                                online_local && !pending.contains_key(&app_target.id),
+                            );
+                        }
                         let mut model = self.state.lock().unwrap();
                         if let Some(result) = model.benchmarks.get(&peer.id) {
                             Frame::new()
@@ -2565,6 +2671,7 @@ impl App {
                         });
                     });
             });
+        self.app_catalog_dialog(ctx);
         if self.home.diagnostics {
             let mut open = true;
             egui::Window::new("诊断")

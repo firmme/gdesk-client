@@ -739,3 +739,175 @@ async fn port_forward_v2_http_conflict_refused_and_disconnect_release() -> Resul
     http_srv.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn single_app_chooses_offered_window_before_video() -> Result<()> {
+    use protocol::app_window::{Hello, Ready, Selection, VERSION};
+    let (_server, _client, host, viewer) = pair().await?;
+    let (action, mut actions) = mpsc::channel(2);
+    let ready = Cell::new(false);
+    let event = |name: &str, _: &[u8]| -> Result<()> {
+        if let Some(list) = name.strip_prefix("app-windows ") {
+            let windows: Vec<protocol::app_window::AppWindow> = serde_json::from_str(list)?;
+            ensure!(windows.len() == 1 && windows[0].title == "Report");
+            action.try_send("app-select {\"id\":123,\"pid\":7}".into())?;
+        }
+        if let Some(payload) = name.strip_prefix("app-ready ") {
+            let r: Ready = serde_json::from_str(payload)?;
+            ensure!(!r.interactive && r.title == "Report");
+            ready.set(true);
+        }
+        Ok(())
+    };
+    let client = async {
+        let (mut tx, mut rx) = viewer.open_bi().await?;
+        let (source_size, interactive) =
+            negotiate_app(&mut tx, &mut rx, &mut actions, json!({"size":2}), &event).await?;
+        ensure!(!interactive && ready.get());
+        ensure!(source_size == [600, 900]);
+        Ok::<_, anyhow::Error>(())
+    };
+    let server = async {
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        let hello: Hello<Value> = serde_json::from_value(read(&mut rx).await?)?;
+        ensure!(hello.supported() && hello.settings["size"] == 2);
+        write(
+            &mut tx,
+            &json!({
+                "single_app": VERSION,
+                "windows":[{"id":123,"pid":7,"title":"Report","width":600,"height":900}]
+            })
+            .to_string(),
+        )
+        .await?;
+        ensure!(
+            serde_json::from_value::<Selection>(read(&mut rx).await?)?
+                == (Selection { id: 123, pid: 7 })
+        );
+        write(
+            &mut tx,
+            &serde_json::to_string(&Ready {
+                single_app: VERSION,
+                title: "Report".into(),
+                interactive: false,
+            })?,
+        )
+        .await?;
+        tx.finish()?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(client, server)
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn single_app_rejects_old_desktop_without_rendering_or_fallback() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (_action, actions) = mpsc::channel(2);
+    let event = |_name: &str, _: &[u8]| -> Result<()> { bail!("unexpected viewer event") };
+    let client = control(
+        &viewer,
+        actions,
+        json!({"size":2,"single_app":true}),
+        &event,
+        true,
+    );
+    let server = async {
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        ensure!(read(&mut rx).await?["size"] == "single-app");
+        write(&mut tx, r#"{"screens":[[0,"full desktop"]],"mac":false}"#).await?;
+        tx.finish()?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, host_result) = timeout(Duration::from_secs(5), async {
+        tokio::join!(client, server)
+    })
+    .await?;
+    host_result?;
+    let error = result.unwrap_err().to_string();
+    ensure!(error.contains("远端未能打开远程应用"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn single_app_only_forwards_absolute_input() {
+    for action in [
+        r#""Release""#,
+        r#"{"Key":[13,true]}"#,
+        r#"{"Move":{"seq":123,"x":200,"y":400}}"#,
+        r#"{"Button":[0,true,{"seq":124,"x":200,"y":400,"relative":false}]}"#,
+    ] {
+        assert!(app_input(action), "{action}");
+    }
+    for action in [
+        r#"{"Sound":true}"#,
+        r#"{"Screen":0}"#,
+        r#"{"Clipboard":"not shared"}"#,
+        r#"{"LockOnDisconnect":true}"#,
+        r#"{"PrivacyScreen":true}"#,
+        r#"{"Move":{"seq":123,"x":200,"y":400,"relative":true}}"#,
+        r#"{"Button":[0,true,{"seq":124,"x":200,"y":400,"relative":true}]}"#,
+    ] {
+        assert!(!app_input(action), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn android_app_catalog_scan_returns_entries_without_video() -> Result<()> {
+    use protocol::app_window::{CatalogRequest, Hello, VERSION};
+    let (_server, _client, host, viewer) = pair().await?;
+    let (_action, actions) = mpsc::channel(2);
+    let app_id = "a".repeat(64);
+    let event = |name: &str, _: &[u8]| -> Result<()> {
+        let payload = name.strip_prefix("app-catalog ")
+            .ok_or_else(|| anyhow::anyhow!("unexpected viewer event: {name}"))?;
+        let catalog: protocol::app_window::Catalog = serde_json::from_str(payload)?;
+        ensure!(catalog.truncated);
+        ensure!(catalog.apps.len() == 1 && catalog.apps[0].name == "Notepad"
+            && catalog.apps[0].id == app_id);
+        Ok(())
+    };
+    let client = control(
+        &viewer, actions, json!({"size":2,"single_app":true,"app_catalog":true}), &event, true,
+    );
+    let server = async {
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        let hello: Hello<Value> = serde_json::from_value(read(&mut rx).await?)?;
+        ensure!(hello.supported() && hello.catalog == Some(CatalogRequest::Scan));
+        ensure!(hello.settings == json!({"size":2}));
+        write(&mut tx, &json!({"single_app":VERSION,"truncated":true,"apps":[
+            {"id":app_id,"name":"Notepad"},{"id":"bad","name":"Do not show"}
+        ]}).to_string()).await?;
+        tx.finish()?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async { tokio::try_join!(client,server) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn android_catalog_open_never_falls_back_to_legacy_windows() -> Result<()> {
+    use protocol::app_window::{CatalogRequest, Hello, VERSION};
+    let (_server, _client, host, viewer) = pair().await?;
+    let (_action, actions) = mpsc::channel(2);
+    let app_id="a".repeat(64);
+    let event=|name: &str, _: &[u8]| -> Result<()> { bail!("unexpected viewer event: {name}") };
+    let client=control(
+        &viewer,actions,json!({"size":2,"single_app":true,"app_launch":app_id}),&event,true,
+    );
+    let server=async {
+        let (mut tx,mut rx)=host.accept_bi().await?;
+        let hello: Hello<Value>=serde_json::from_value(read(&mut rx).await?)?;
+        ensure!(hello.supported() && hello.catalog==Some(CatalogRequest::Open { id:app_id.clone() }));
+        write(&mut tx,&json!({"single_app":VERSION,"windows":[]}).to_string()).await?;
+        tx.finish()?;
+        Ok::<_,anyhow::Error>(())
+    };
+    let (rejected,served)=timeout(Duration::from_secs(5),async {tokio::join!(client,server)}).await?;
+    served?;
+    ensure!(rejected.is_err() && !rejected.unwrap_err().to_string().contains("unexpected viewer event"));
+    Ok(())
+}

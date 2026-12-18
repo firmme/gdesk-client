@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "gdesk-android"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1148,7 +1148,7 @@ dependencies = [
 
 [[package]]
 name = "gdesk-desktop"
-version = "0.5.4"
+version = "0.5.5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2598,6 +2598,7 @@ dependencies = [
  "hex",
  "rand 0.8.8",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
