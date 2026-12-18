@@ -1244,41 +1244,31 @@ impl View {
             ui.label(&p.clip_status);
             return;
         }
-        for (bit, label) in [
-            (clipboard::TEXT, "自动双向同步文本"),
-            (clipboard::IMAGE, "自动双向同步图像"),
-        ] {
-            let mut enabled = p.clipboard & bit != 0;
-            if ui.checkbox(&mut enabled, label).changed() {
-                p.clipboard ^= bit;
-                if bit == clipboard::IMAGE {
-                    p.clip_lazy = false;
-                }
-                p.clip_baseline = Some(clipboard::sequence());
-                if p.requested_kind == Some(Kind::Desktop) {
-                    p.profile.clipboard_flags = p.clipboard;
-                    if bit == clipboard::IMAGE {
-                        p.profile.clipboard_files_on_paste = false;
-                    }
-                }
+        let mut enabled = p.clipboard & clipboard::TEXT != 0;
+        if ui.checkbox(&mut enabled, "同步剪贴板").changed() {
+            p.clipboard = if enabled { clipboard::TEXT } else { 0 };
+            p.clip_lazy = enabled && p.clip_files;
+            p.clip_baseline = Some(clipboard::sequence());
+            p.clip_request = None;
+            clipboard::cancel_bulk(p);
+            if p.requested_kind == Some(Kind::Desktop) {
+                p.profile.clipboard_flags = p.clipboard;
+                p.profile.clipboard_files_on_paste = p.clip_lazy;
             }
         }
-        if p.clip_files {
-            if ui.checkbox(&mut p.clip_lazy, "粘贴时发送本机图片和文件").changed() {
-                if p.clip_lazy {
-                    p.clipboard &= !clipboard::IMAGE;
-                    p.clip_baseline = Some(clipboard::sequence());
-                }
-                if p.requested_kind == Some(Kind::Desktop) {
-                    p.profile.clipboard_files_on_paste = p.clip_lazy;
-                    p.profile.clipboard_flags = p.clipboard;
-                }
-            }
-            ui.weak("Ctrl/⌘+V 发送，反向用“获取剪贴板”。最多 128 个普通文件，临时文件保留至下次接收文件或断开。");
+        ui.weak("文本自动同步。图片和文件只在粘贴或手动发送、获取时传输。");
+        if enabled && p.clip_files && !p.clip_lazy {
+            ui.weak("保留了这台设备原先的纯文本设置。重新开启即可启用按需图片和文件。");
         }
-        ui.weak("自动同步仅限启用后复制的内容。双方需更新，最大 32 MiB / 2400 万像素。");
         if cfg!(target_os = "macos") || p.mac_host {
             ui.weak("Mac 自动同步需要允许 GDesk 从其他应用粘贴。请在复制内容的 Mac 上检查系统设置。");
+        }
+        if p.clip_bulk_busy {
+            ui.label(format!("已传输 {:.1} MiB", p.clip_bulk_bytes as f64 / 1_048_576.0));
+            if ui.button("取消传输").clicked() {
+                clipboard::cancel_bulk(p);
+                p.clip_status = "已取消传输".into();
+            }
         }
         if !p.clip_status.is_empty() {
             ui.label(&p.clip_status);
@@ -1291,8 +1281,10 @@ impl View {
                 ("获取剪贴板", Request::Fetch),
                 ("测试剪贴板", Request::Test),
             ] {
-                if ui.button(label).clicked() {
-                    p.clip_request = Some(request);
+                if ui.add_enabled(!p.clip_bulk_busy && (request == Request::Test || enabled), egui::Button::new(label)).clicked() {
+                    if !clipboard::queue_bulk(p, request) {
+                        p.clip_request = Some(request);
+                    }
                     p.clip_status = "正在处理…".into();
                 }
             }
@@ -1342,11 +1334,9 @@ impl View {
                 send(p, Action::Sound(self.audio));
             }
             ui.add_enabled_ui(!self.view_only, |ui| {
-                let count = u32::from(p.clipboard & clipboard::TEXT != 0)
-                    + u32::from(p.clipboard & clipboard::IMAGE != 0) + u32::from(p.clip_lazy);
-                let active = !p.clip_closed && count != 0;
+                let active = !p.clip_closed && p.clipboard & clipboard::TEXT != 0;
                 let tip = if p.clip_closed { "剪贴板不可用".to_owned() }
-                    else if active { format!("剪贴板：已开启 {count} 项") }
+                    else if active { "剪贴板：已开启".to_owned() }
                     else { "剪贴板：未开启自动同步或粘贴发送".to_owned() };
                 let button = toolbar_icon(ui, ToolbarIcon::Clipboard, &tip, active);
                 egui::Popup::menu(&button).show(|ui| self.clipboard_menu(ui, p));
@@ -1626,7 +1616,11 @@ impl View {
             ui.painter().text(
                 rect.center_top() + egui::vec2(0., 54.),
                 egui::Align2::CENTER_TOP,
-                "正在发送剪贴板 · Esc 取消自动粘贴",
+                if p.clip_bulk_busy {
+                    format!("正在发送剪贴板 {:.1} MiB · Esc 取消", p.clip_bulk_bytes as f64 / 1_048_576.0)
+                } else {
+                    "正在发送剪贴板 · Esc 取消自动粘贴".into()
+                },
                 egui::FontId::proportional(15.),
                 Color32::WHITE,
             );
@@ -1789,7 +1783,10 @@ impl View {
             if ready.is_some_and(|seq| seq == clipboard::sequence()) {
                 shortcut(86);
             }
+            let mut pasted_this_frame = false;
             let mut paste = || {
+                if pasted_this_frame { return; }
+                pasted_this_frame = true;
                 if p.clip_lazy && !p.clip_closed && clipboard::has_media() {
                     deferred = Some(clipboard::sequence());
                 } else {
@@ -1819,17 +1816,26 @@ impl View {
                         self.pasted = true;
                         paste();
                     }
-                    // With an image-only local clipboard egui omits Paste.
+                    // Media-only clipboard owners may not produce an egui Paste event.
                     Key {
                         key: egui::Key::V,
-                        pressed: false,
+                        pressed,
+                        repeat,
                         modifiers,
                         ..
-                    } if !self.held.contains(&86) => {
-                        if !self.pasted && modifiers.command {
-                            paste();
+                    } if !self.held.contains(&86)
+                        && (modifiers.command || (!*pressed && self.pasted)) => {
+                        if *pressed {
+                            if !*repeat && !self.pasted {
+                                self.pasted = true;
+                                paste();
+                            }
+                        } else {
+                            if !self.pasted && modifiers.command {
+                                paste();
+                            }
+                            self.pasted = false;
                         }
-                        self.pasted = false;
                     }
                     Touch { id, phase, pos, .. } if !capture => {
                         if *phase == egui::TouchPhase::Start
@@ -1942,10 +1948,14 @@ impl View {
         });
         if let Some(seq) = deferred
             && p.clip_request.is_none()
+            && !p.clip_bulk_busy
             && p.paste_wait != Some(seq)
         {
             p.paste_wait = Some(seq);
-            p.clip_request = Some(clipboard::Request::Paste(seq));
+            let request = clipboard::Request::Paste(seq);
+            if !clipboard::queue_bulk(p, request) {
+                p.clip_request = Some(request);
+            }
             p.clip_status = "正在发送，写入成功后粘贴…".into();
         }
         #[cfg(windows)]

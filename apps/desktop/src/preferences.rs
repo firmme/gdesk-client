@@ -71,10 +71,14 @@ impl Store {
             .unwrap_or_default();
         for p in s.devices.values_mut().chain([&mut s.defaults]) {
             p.mode = p.mode.map(|m| m.with_monitor(None)).filter(|m| m.checked().is_ok());
-            p.clipboard_flags &= clipboard::TEXT | clipboard::IMAGE;
-            if p.clipboard_files_on_paste {
-                p.clipboard_flags &= !clipboard::IMAGE;
-            }
+            // Retain opt-in, never resume automatic image uploads.
+            p.clipboard_flags = if p.clipboard_flags & (clipboard::TEXT | clipboard::IMAGE) != 0
+                || p.clipboard_files_on_paste
+            {
+                clipboard::TEXT
+            } else {
+                0
+            };
             p.gain = p.gain.filter(|g| (0.25..=4.).contains(g));
         }
         s

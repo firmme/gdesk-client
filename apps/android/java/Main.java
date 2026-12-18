@@ -17,9 +17,14 @@ public final class Main extends Activity {
     static { System.loadLibrary("gdesk_android"); }
     private native void runClient(long session, byte[] seed);
     private native boolean sendMedia(long id,int kind,byte[] data);
+    private native boolean queueClipboardBulk(long id,int kind,byte[] data);
     private static final ExecutorService CLIPS = Executors.newSingleThreadExecutor();
-    private boolean mediaEnabled;
-    private volatile boolean mediaBusy;
+    private boolean mediaEnabled, mediaBulk;
+    private volatile boolean mediaBusy, mediaDiscard, mediaPreparing;
+    private long clipFetchStamp, clipBytes;
+    private Button clipAction;
+    private final java.util.concurrent.atomic.AtomicReference<java.util.List<java.io.File>> stagedClipboard
+            = new java.util.concurrent.atomic.AtomicReference<>();
     private native void command(long session, String message);
     private static final ExecutorService NETWORK = Executors.newSingleThreadExecutor();
     private static final AtomicLong NEXT = new AtomicLong();
@@ -39,6 +44,25 @@ public final class Main extends Activity {
     private byte[] seed;
     private String peer, route;
     private boolean foreground, ready;
+    private static final long BACKGROUND_GRACE_MS = 12_000;
+    private static final long RETRY_WINDOW_MS = 12_000;
+    private static final long RETRY_COOLDOWN_MS = 45_000;
+    private final android.os.Handler sessionTimer = new android.os.Handler(android.os.Looper.getMainLooper());
+    private final Runnable backgroundExpiry = () -> { if (!foreground) restart(); };
+    private boolean backgroundSound;
+    private String retryPeer;
+    private long retryAccount, retryUntil, nextRetryAllowed;
+    private boolean retryViewOnly;
+    private volatile SessionMetrics metrics = new SessionMetrics();
+    private TextView statistics;
+    private final Runnable refreshStats = new Runnable() {
+        @Override public void run() {
+            if (!foreground || peer == null || statistics == null || !statistics.isShown()) return;
+            String sample = metrics.sample(android.os.SystemClock.elapsedRealtime());
+            statistics.setText(sample.isEmpty() ? "正在统计视频…" : sample);
+            sessionTimer.postDelayed(this, 1000);
+        }
+    };
     boolean isForeground(){return foreground;}
     private int width = 16, height = 9;
     private int displayWidth = 16, displayHeight = 9;
@@ -1088,6 +1112,36 @@ public final class Main extends Activity {
     }
     private String assistCode;
     private boolean crossAssistRequest;
+    private boolean ownerDesktop, privacyAllowed, privacyActive, lockSupported, lockActive;
+    private boolean privacyPending, lockPending;
+    private TextView privacyAction, lockAction;
+    private LinearLayout securityActions;
+
+    private void updatePrivacyActions() {
+        if (privacyAction == null || lockAction == null) return;
+        privacyAction.setVisibility(ownerDesktop && !viewOnly && (privacyAllowed || privacyActive || privacyPending)?View.VISIBLE:View.GONE);
+        lockAction.setVisibility(ownerDesktop && !viewOnly && lockSupported?View.VISIBLE:View.GONE);
+        privacyAction.setEnabled(!privacyPending);
+        lockAction.setEnabled(!lockPending);
+        securityActions.setVisibility(privacyAction.getVisibility()==View.VISIBLE || lockAction.getVisibility()==View.VISIBLE
+                ? View.VISIBLE : View.GONE);
+        privacyAction.setText(privacyPending?"正在等待隐私屏确认…":privacyActive?"退出隐私屏":"开启隐私屏");
+        lockAction.setText(lockPending?"正在等待锁屏设置确认…":lockActive?"断开时锁屏 · 已开启":"断开时锁屏 · 未开启");
+    }
+
+    private void requestPrivacySetting(boolean privacy) {
+        if (!ownerDesktop || !canInput()) return;
+        if (privacy) {
+            if ((!privacyAllowed && !privacyActive) || privacyPending) return;
+            privacyPending=true;
+            command(session,"{\"PrivacyScreen\":" + !privacyActive + "}");
+        } else {
+            if (!lockSupported || lockPending) return;
+            lockPending=true;
+            command(session,"{\"LockOnDisconnect\":" + !lockActive + "}");
+        }
+        updatePrivacyActions();
+    }
     private Workbench work;
     private LinearLayout menuCard() {
         LinearLayout box=lightCard(guidePanel);
@@ -1216,11 +1270,16 @@ public final class Main extends Activity {
     private void connect(String key, boolean only, boolean byAssistId) {
         if(!byAssistId && !available(key)) {assistCode=null;return;}
         crossAssistRequest=byAssistId;
+        ownerDesktop=!byAssistId && assistCode==null;
+        privacyAllowed=privacyActive=privacyPending=lockSupported=lockActive=lockPending=false;
         if(inDetail) showTab(0);
         getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
+        clearRetry();
         peer = key;
+        metrics = new SessionMetrics();
         route = delay = issue = "";
-        mediaEnabled = mediaBusy = paused = blocked = hasFrame = mac = waitingCopy = false;
+        mediaEnabled = mediaBulk = mediaBusy = mediaDiscard = mediaPreparing = paused = blocked = hasFrame = mac = waitingCopy = false;
+        updateClipAction();
         tools.setVisibility(View.GONE);
         screens = new JSONArray();
         quality = Math.max(0, Math.min(QUALITY.length-1,prefs.getInt("quality"+key,1)));
@@ -1265,7 +1324,7 @@ public final class Main extends Activity {
     private void setWatch(boolean only) {
         if (only) { pad.release(); keyboard.close(); }
         viewOnly = only;
-        if(only)mediaBusy=false;
+        if(only)cancelClipboard();
         waitingCopy = false;
         updateControls();
         pad.invalidate();
@@ -1336,6 +1395,7 @@ public final class Main extends Activity {
         style(sessionWatch,viewOnly?ACTIVE:TILE,10);
         style(sessionSound,listening?ACTIVE:TILE,10);
         sessionInputActions.setVisibility(viewOnly?View.GONE:View.VISIBLE);
+        updatePrivacyActions();
         sessionDisplays.setVisibility(screens.length()>1?View.VISIBLE:View.GONE);
         sessionQuality.setText("画质 · "+QUALITY[Math.max(0,Math.min(QUALITY.length-1,quality))]);
         sessionResolution.setText("传输分辨率 · "+RESOLUTIONS[resolution]);
@@ -1361,6 +1421,8 @@ public final class Main extends Activity {
             boolean open=!panel.isShown();
             if(open) { pad.release(); sessionScroll.scrollTo(0,0); }
             panel.setVisibility(open?View.VISIBLE:View.GONE);
+            sessionTimer.removeCallbacks(refreshStats);
+            if (open) refreshStats.run();
         });
         tile(rail,"收起",Symbol.Kind.FIT,this::foldRail);
         handle=new TextView(this);
@@ -1463,14 +1525,21 @@ public final class Main extends Activity {
         sessionInputActions=column();
         bar.addView(sessionInputActions,new LinearLayout.LayoutParams(-1,-2));
         sessionHeading(sessionInputActions,"操作");
-        sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,this::clipboard);
+        clipAction=sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,this::clipboard);
         sessionRow(sessionInputActions,"显示桌面",Symbol.Kind.DESKTOP,()->{
             if(mac) chord(122); else chord(91,68);
         });
         sessionRow(sessionInputActions,"所有窗口",Symbol.Kind.WINDOWS,()->{
             if(mac) chord(17,38); else chord(91,9);
         });
+        securityActions=column();
+        bar.addView(securityActions,new LinearLayout.LayoutParams(-1,-2));
+        sessionHeading(securityActions,"安全");
+        privacyAction=sessionRow(securityActions,"开启隐私屏",Symbol.Kind.DESKTOP,()->requestPrivacySetting(true));
+        lockAction=sessionRow(securityActions,"断开时锁屏",Symbol.Kind.SETTINGS,()->requestPrivacySetting(false));
+        updatePrivacyActions();
         sessionHeading(bar,"排障");
+        statistics=label(bar,"正在统计视频…",12,MUTED);
         sessionRow(bar,"刷新画面",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
         sessionRow(bar,"黑屏帮助",Symbol.Kind.HELP,()->dialog=new android.app.AlertDialog.Builder(this)
             .setTitle("已连接但画面全黑？")
@@ -1484,6 +1553,7 @@ public final class Main extends Activity {
     }
     void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
     private boolean canInput() {
+        if (!foreground) return false;
         if (viewOnly || !ready || blocked) {
             toast(viewOnly ? "仅观看模式下无法输入" : blocked ? "远端限制了输入" : "请等待画面恢复");
             return false;
@@ -1497,39 +1567,136 @@ public final class Main extends Activity {
         if (paste) chord(mac ? 91 : 17,86);
         return true;
     }
+    private boolean clipboardEnabled() {
+        return peer!=null && prefs.getBoolean("syncClipboard"+peer,true);
+    }
+
+    private long clipboardStamp() {
+        ClipDescription d=getSystemService(ClipboardManager.class).getPrimaryClipDescription();
+        return d==null?0:d.getTimestamp();
+    }
+
+    private void clearStagedClipboard() {
+        java.util.List<java.io.File> files=stagedClipboard.getAndSet(null);
+        if(files!=null) CLIPS.execute(()->{for(java.io.File f:files) f.delete();});
+    }
+
+    private void cancelClipboard() {
+        waitingCopy=false;
+        if (!mediaBusy) return;
+        mediaDiscard=true;
+        if (mediaBulk && !mediaPreparing) command(session,"clip-cancel");
+        updateClipAction();
+    }
+
+    private void updateClipAction() {
+        if (clipAction==null) return;
+        clipAction.setText(!mediaBusy?"剪贴板":mediaDiscard?"正在结束传输…":
+                mediaPreparing?"正在准备文件…":String.format(java.util.Locale.ROOT,
+                        "剪贴板传输 · %.1f MiB",clipBytes/(1024.0*1024.0)));
+    }
+
+    private void finishClipboard(long id,String result,ClipData value) {
+        if (id!=session || !mediaBusy) return;
+        boolean valid=foreground && hasWindowFocus() && !viewOnly && !mediaDiscard && clipboardEnabled();
+        mediaBusy=mediaPreparing=mediaDiscard=false;
+        clearStagedClipboard();
+        updateClipAction();
+        if (!valid) return;
+        if (value==null) {if(result!=null) toast(result);return;}
+        if (clipboardStamp()!=clipFetchStamp) {toast("手机剪贴板已改变，没有覆盖");return;}
+        try {
+            getSystemService(ClipboardManager.class).setPrimaryClip(value);
+            toast("已写入手机剪贴板");
+        } catch(Exception ex) {toast("剪贴板写入失败");}
+    }
+
+    private void beginClipboard(boolean prepare) {
+        clipBytes=0;
+        mediaDiscard=false;
+        mediaPreparing=prepare;
+        mediaBusy=true;
+        updateClipAction();
+    }
+
     private void clipboard() {
+        if (mediaBusy) {
+            if (!mediaDiscard) choose("剪贴板传输",new String[]{mediaBulk?"取消传输":"忽略本次结果"},n->cancelClipboard());
+            return;
+        }
         if (!canInput()) return;
-        choose("剪贴板",new String[]{mediaEnabled?"发送手机文本、图片或文件":"发送手机文本","从电脑读取到手机","输入文字并粘贴"},i->{
-            if(mediaBusy){toast("剪贴板传输中");return;}
-            if (!canInput()) return;
-            if (i==0) {
-                ClipData data=getSystemService(ClipboardManager.class).getPrimaryClip();
-                CharSequence text=data==null || data.getItemCount()==0 ? null : data.getItemAt(0).getText();
-                if(mediaEnabled && data!=null && data.getItemCount()>0 && data.getItemAt(0).getUri()!=null){
-                    if(data.getItemCount()!=1){toast("请一次发送一个文件");return;}
-                    android.net.Uri uri=data.getItemAt(0).getUri();
-                    if(!"content".equals(uri.getScheme())){toast("不支持此链接");return;}
-                    long id=session;
-                    mediaBusy=true;
-                    CLIPS.execute(()->{
-                        try{
-                            boolean image=ClipFiles.image(this,uri);
-                            byte[] payload=ClipFiles.read(this,uri,image);
-                            if(id==session && mediaBusy && sendMedia(id,image?2:32,payload))return;
-                        }catch(Exception ignored){}
-                        runOnUiThread(()->{if(id==session){mediaBusy=false;toast("发送失败，请检查访问权限和大小（8 MiB 以内）");}});
-                    });
-                } else if (text==null) toast("手机剪贴板没有文本");
-                else sendText(text.toString(),false);
-            } else if (i==1) {
-                if(mediaEnabled){mediaBusy=true;command(session,"clip-fetch");return;}
+        if (!clipboardEnabled()) {
+            choose("剪贴板",new String[]{"开启同步剪贴板"},n->prefs.edit().putBoolean("syncClipboard"+peer,true).apply());
+            return;
+        }
+        long id=session;
+        choose("剪贴板",new String[]{mediaEnabled?"发送手机文本、图片或文件":"发送手机文本",
+                "从电脑读取到手机","输入文字并粘贴","关闭同步剪贴板"},i->
+                sessionTimer.postDelayed(()->{if(id==session) clipboardChoice(id,i);},120));
+    }
+
+    private void clipboardChoice(long id,int choice) {
+        if(mediaBusy || !canInput()) return;
+        if(choice==3) {
+            prefs.edit().putBoolean("syncClipboard"+peer,false).apply();
+            cancelClipboard();
+            return;
+        }
+        if(choice==2){openKeyboard(0);return;}
+        if(!hasWindowFocus()){toast("请在前台操作剪贴板");return;}
+        if(choice==1){
+            clipFetchStamp=clipboardStamp();
+            if(mediaEnabled){
+                beginClipboard(false);
+                if(mediaBulk){
+                    byte[] root=ClipFiles.bulkRoot(this).getAbsolutePath().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    if(!queueClipboardBulk(id,0,root))finishClipboard(id,"剪贴板暂不可用",null);
+                }else command(id,"clip-fetch");
+            }else{
                 waitingCopy=true;
-                command(session,"\"Copy\"");
-                long id=session;
+                command(id,"\"Copy\"");
                 pad.postDelayed(()->{
-                    if (session==id && waitingCopy) {waitingCopy=false; toast("未收到远端文本");}
+                    if(session==id && waitingCopy){waitingCopy=false;toast("未收到远端文本");}
                 },5000);
-            } else openKeyboard(0);
+            }
+            return;
+        }
+        ClipData data=getSystemService(ClipboardManager.class).getPrimaryClip();
+        if(data==null || data.getItemCount()==0){toast("手机剪贴板为空");return;}
+        CharSequence text=data.getItemAt(0).getText();
+        android.net.Uri uri=data.getItemAt(0).getUri();
+        if(!mediaEnabled || uri==null){
+            if(text==null)toast("没有可发送的文本");
+            else sendText(text.toString(),false);
+            return;
+        }
+        if(!"content".equals(uri.getScheme())){toast("不支持此文件来源");return;}
+        boolean bulk=mediaBulk;
+        if(!bulk && data.getItemCount()!=1){toast("对方版本仅支持一次发送一个文件");return;}
+        beginClipboard(true);
+        CLIPS.execute(()->{
+            java.util.List<java.io.File> files=new java.util.ArrayList<>();
+            try {
+                boolean image=data.getItemCount()==1 && ClipFiles.image(this,uri);
+                byte[] payload=bulk && !image?ClipFiles.stageBulk(this,data,files,
+                        ()->id!=session || mediaDiscard):ClipFiles.read(this,uri,image);
+                runOnUiThread(()->{
+                    if(id!=session || mediaDiscard || !mediaBusy){
+                        CLIPS.execute(()->{for(java.io.File f:files) f.delete();});
+                        finishClipboard(id,null,null);
+                        return;
+                    }
+                    stagedClipboard.set(files);
+                    mediaPreparing=false;
+                    boolean queued=bulk?queueClipboardBulk(id,image?2:32,payload):sendMedia(id,image?2:32,payload);
+                    if(!queued)finishClipboard(id,"剪贴板暂不可用",null);
+                    else updateClipAction();
+                });
+            }catch(Exception ignored){
+                for(java.io.File f:files) f.delete();
+                runOnUiThread(()->finishClipboard(id,bulk?"发送失败：检查文件权限、大小或剩余空间":
+                        "发送失败：旧版对端的上限为 8 MiB",null));
+            }
         });
     }
     void chord(int... keys) {
@@ -1617,6 +1784,9 @@ public final class Main extends Activity {
         stage.setBackgroundColor(Color.BLACK);
         remote.addView(stage, new LinearLayout.LayoutParams(-1,0,1));
         video = new SurfaceView(this);
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            video.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
+        }
         stage.addView(video);
         stage.addView(pad);
         waiting=new TextView(this);
@@ -1680,15 +1850,58 @@ public final class Main extends Activity {
         }
     }
 
+    private boolean protectedDesktop() {
+        return privacyActive || privacyPending || lockActive || lockPending;
+    }
+
     @Override protected void onStart() {
         super.onStart();
         foreground = true;
+        sessionTimer.removeCallbacks(backgroundExpiry);
         if (session==0) restart();
+        else if (peer!=null && backgroundSound) {
+            backgroundSound=false;
+            listening=true;
+            command(session,"{\"Sound\":true}");
+            updateControls();
+        }
+        sessionTimer.removeCallbacks(refreshStats);
+        refreshStats.run();
     }
+
     @Override protected void onStop() {
         foreground = false;
-        if (!work.keepAliveInBackground() || isFinishing()) restart();
+        sessionTimer.removeCallbacks(refreshStats);
+        clearRetry();
+        android.os.PowerManager power=getSystemService(android.os.PowerManager.class);
+        android.app.KeyguardManager keyguard=getSystemService(android.app.KeyguardManager.class);
+        boolean canKeep = android.os.Build.VERSION.SDK_INT>=34
+                && !isFinishing() && !isChangingConfigurations()
+                && power!=null && power.isInteractive() && keyguard!=null && !keyguard.isKeyguardLocked()
+                && !mediaBusy && ownerDesktop && hasFrame && peer!=null && !protectedDesktop()
+                && surface!=null && surface.isValid();
+        if (canKeep) {
+            pad.release();
+            keyboard.close();
+            command(session,"\"Release\"");
+            waitingCopy=mediaBusy=false;
+            backgroundSound=listening;
+            listening=false;
+            if (backgroundSound) command(session,"{\"Sound\":false}");
+            sessionTimer.postDelayed(backgroundExpiry,BACKGROUND_GRACE_MS);
+        } else if (!work.keepAliveInBackground() || isFinishing()) restart();
         super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        sessionTimer.removeCallbacksAndMessages(null);
+        if (session!=0) {
+            command(session,"stop");
+            session=0;
+        }
+        mediaBusy=mediaPreparing=mediaDiscard=false;
+        clearStagedClipboard();
+        super.onDestroy();
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
@@ -1718,12 +1931,17 @@ public final class Main extends Activity {
     }
 
     private void reset() {
+        sessionTimer.removeCallbacks(backgroundExpiry);
+        sessionTimer.removeCallbacks(refreshStats);
+        backgroundSound=false;
+        clearRetry();
         keyboard.close();
         pad.release();
         if (dialog!=null) {dialog.dismiss(); dialog=null;}
         listening=false;
         assistCode=null;
         crossAssistRequest=false;
+        ownerDesktop=privacyAllowed=privacyActive=privacyPending=lockSupported=lockActive=lockPending=false;
         crossAssistSupported=false;
         work.close();
         accountReady=false;
@@ -1737,6 +1955,8 @@ public final class Main extends Activity {
         peers=new JSONArray();
         command(session, "stop");
         session = 0;
+        mediaBusy=mediaPreparing=mediaDiscard=false;
+        clearStagedClipboard();
         ready = false;
         peer = null;
         requested=false;
@@ -1765,10 +1985,50 @@ public final class Main extends Activity {
             }
         });
     }
+    private void clearRetry() { retryPeer=null; }
+
+    private void resumeRetriedDesktop() {
+        if (retryPeer==null) return;
+        long now=android.os.SystemClock.elapsedRealtime();
+        if (!foreground || now>=retryUntil || (accountReady && user!=retryAccount)) {
+            clearRetry();
+            return;
+        }
+        if (!accountReady || connState!=1) return;
+        for (int i=0;i<peers.length();i++) {
+            JSONObject d=peers.optJSONObject(i);
+            if (d==null || !retryPeer.equals(d.optString("id")) || !d.optBoolean("online")
+                    || d.optBoolean("controllerOnly")) continue;
+            String key=retryPeer;
+            clearRetry();
+            connect(key,retryViewOnly);
+            toast("网络恢复，正在重连");
+            return;
+        }
+    }
+
     private void fail(long id, String reason) {
         runOnUiThread(() -> {
             if (session != id) return;
             if (work != null && work.active() && work.retainedNotice) return;
+            long now=android.os.SystemClock.elapsedRealtime();
+            boolean transientNetwork="网络中断，远程连接超时".equals(reason)
+                    || "当前网络不可用，请检查 Wi-Fi 或移动数据".equals(reason)
+                    || "与服务器的连接已中断".equals(reason);
+            if (transientNetwork && foreground && ownerDesktop && hasFrame && !protectedDesktop()
+                    && peer!=null && user!=0 && now>=nextRetryAllowed) {
+                String destination=peer;
+                long account=user;
+                boolean only=viewOnly;
+                nextRetryAllowed=now+RETRY_COOLDOWN_MS;
+                restart();
+                retryPeer=destination;
+                retryAccount=account;
+                retryViewOnly=only;
+                retryUntil=now+RETRY_WINDOW_MS;
+                toast("网络中断，正在尝试恢复");
+                return;
+            }
             reset();
             connState = 2;
             connError = reason == null ? "连接已断开" : reason.trim();
@@ -1782,24 +2042,29 @@ public final class Main extends Activity {
     private void event(long id, String message, byte[] data) {
         if (session != id) { command(id, "stop"); return; }
         try {
-            if(message.startsWith("media ")){
-                if(!mediaBusy)return;
+            if(message.startsWith("clip-progress ")){
+                long completed=Long.parseLong(message.substring(14));
+                runOnUiThread(()->{
+                    if(id==session && mediaBusy && !mediaDiscard){
+                        clipBytes=completed;
+                        updateClipAction();
+                    }
+                });
+            } else if(message.startsWith("media ")){
                 int kind=Integer.parseInt(message.substring(6));
+                if(!mediaBusy && kind!=41) return;
                 CLIPS.execute(()->{
                     try{
-                        ClipData clip=kind==6?null:ClipFiles.receive(this,kind,data);
+                        ClipData clip=kind==6?null:kind==41?ClipFiles.receiveBulk(this,data):ClipFiles.receive(this,kind,data);
                         runOnUiThread(()->{
-                            if(id!=session || !mediaBusy)return;
-                            mediaBusy=false;
-                            if(viewOnly || !foreground)return;
-                            if(clip==null)toast(new String(data,java.nio.charset.StandardCharsets.UTF_8));
-                            else try{
-                                getSystemService(ClipboardManager.class).setPrimaryClip(clip);
-                                toast("已写入手机剪贴板");
-                            }catch(Exception ex){toast("剪贴板写入失败");}
+                            if(kind==41 && (id!=session || !mediaBusy || mediaDiscard || !foreground
+                                    || !hasWindowFocus() || clipboardStamp()!=clipFetchStamp))
+                                CLIPS.execute(()->ClipFiles.discardBulk(this,data));
+                            finishClipboard(id,clip==null?new String(data,java.nio.charset.StandardCharsets.UTF_8):null,clip);
                         });
                     }catch(Exception ex){
-                        runOnUiThread(()->{if(id==session){mediaBusy=false;toast("剪贴板读取失败");}});
+                        if(kind==41)ClipFiles.discardBulk(this,data);
+                        runOnUiThread(()->finishClipboard(id,"剪贴板读取失败",null));
                     }
                 });
             } else if (message.equals("audio")) {
@@ -1831,9 +2096,12 @@ public final class Main extends Activity {
                     displayHeight = sh;
                     fit();
                 });
+                SessionMetrics current = metrics;
+                current.streamChanged();
                 decoder = new Decoder(surface, w, h, data, new Runnable() {
                     boolean first = true;
                     public void run() {
+                        current.decoded();
                         command(id, "ack " + parts[1]);
                         if (first) {
                             first = false;
@@ -1845,8 +2113,10 @@ public final class Main extends Activity {
                         }
                     }
                 }, ex -> fail(id, "解码失败 " + ex));
-            } else if (message.equals("frame")) decoder.push(data);
-            else if (message.startsWith("termScreen ")) {
+            } else if (message.equals("frame")) {
+                metrics.receive(data.length);
+                decoder.push(data);
+            } else if (message.startsWith("termScreen ")) {
                 byte[] copy = data == null ? new byte[0] : data;
                 String tabStr = message.substring(11);
                 runOnUiThread(() -> {
@@ -1936,6 +2206,7 @@ public final class Main extends Activity {
             }
             refreshAccount();
             renderPeers();
+            resumeRetriedDesktop();
             return;
         }
         if(s.startsWith("authError ")){
@@ -1984,7 +2255,10 @@ public final class Main extends Activity {
                 JSONObject obj = (JSONObject)info;
                 screens=obj.getJSONArray("screens");
                 mac=obj.optBoolean("mac");
-                mediaEnabled=obj.optBoolean("clip_files");
+                mediaBulk=ownerDesktop && obj.optBoolean("clipboard_bulk");
+                mediaEnabled=mediaBulk || obj.optBoolean("clip_files");
+                privacyAllowed=ownerDesktop && obj.optBoolean("privacy_screen_supported") && obj.optBoolean("privacy_screen_allowed");
+                lockSupported=ownerDesktop && obj.optBoolean("lock_on_disconnect_supported");
             } else screens=new JSONArray(s.substring(8));
             tools.setVisibility(View.VISIBLE);
             updateControls();
@@ -1992,6 +2266,22 @@ public final class Main extends Activity {
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));
+            JSONObject privacy=v.optJSONObject("PrivacyScreen");
+            if (ownerDesktop && privacy!=null) {
+                privacyAllowed=privacy.optBoolean("allowed");
+                privacyActive=privacy.optBoolean("active");
+                privacyPending=false;
+                String error=privacy.isNull("error")?"":privacy.optString("error","");
+                if (!error.isEmpty()) toast(error);
+                else toast(privacyActive?"隐私屏已开启":"隐私屏已关闭");
+                updatePrivacyActions();
+            }
+            if (ownerDesktop && lockSupported && v.opt("LockOnDisconnect") instanceof Boolean) {
+                lockActive=v.getBoolean("LockOnDisconnect");
+                lockPending=false;
+                toast(lockActive?"已开启本次会话断开时锁屏":"已关闭本次会话断开时锁屏");
+                updatePrivacyActions();
+            }
             if (v.has("Paused")) {
                 paused=v.getBoolean("Paused");
                 if (paused) pad.release();
@@ -2008,6 +2298,7 @@ public final class Main extends Activity {
             if (v.has("Delay")) delay=" · "+v.optLong("Delay")+" ms";
             if (v.has("Clipboard") && waitingCopy && !viewOnly) {
                 waitingCopy=false;
+                if(!foreground || !hasWindowFocus() || !clipboardEnabled() || clipboardStamp()!=clipFetchStamp) return;
                 String text=v.getString("Clipboard");
                 if (text.isEmpty() || text.length()>100000) toast("远端剪贴板为空或超过 10 万字符");
                 else { copy(text); toast("已复制远端文本"); }
@@ -2021,6 +2312,7 @@ public final class Main extends Activity {
             updateConnBanner();
             if(accountReady && prefs.getLong("authorizationUntil",0)<=System.currentTimeMillis()) refreshAccount();
             renderPeers();
+            resumeRetriedDesktop();
         }
     }
 
@@ -2072,7 +2364,7 @@ public final class Main extends Activity {
             c.restore();
         }
         @Override public boolean onTouchEvent(MotionEvent e) {
-            if (!ready || viewOnly) return true;
+            if (!foreground || !ready || viewOnly) return true;
             float x=e.getX(), y=e.getY();
             switch(e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:

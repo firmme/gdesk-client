@@ -69,6 +69,7 @@ async fn desktop_loopback() -> Result<()> {
         let hello = read(&mut input).await?;
         ensure!(hello["hevc"] == false && hello["size"] == 2);
         ensure!(hello["enhanced"] == true && hello["capture_issues"] == true);
+        ensure!(hello["privacy_screen"] == true && hello["lock_on_disconnect_ack"] == true);
         write(&mut replies, r#"{"mac":true,"screens":[[0,"screen"]]}"#).await?;
         write(&mut replies, r#"{"Clipboard":"中文"}"#).await?;
         host.send_datagram(vec![0, 0, 0, 1, 42].into())?;
@@ -84,13 +85,89 @@ async fn desktop_loopback() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
-        res=control(&viewer,rx,json!({"size":2,"fps":30,"rate":3,"hevc":false}),&on_event)=>{res?;bail!("unexpected disconnect")},
+        res=control(&viewer,rx,json!({"size":2,"fps":30,"rate":3,"hevc":false}),&on_event,true)=>{res?;bail!("unexpected disconnect")},
         res=timeout(Duration::from_secs(5),serve)=>res??,
     }
     ensure!(seen.borrow().iter().any(|m| m.contains("screen")));
     ensure!(seen.borrow().iter().any(|m| m.contains("中文")));
     ensure!(seen.borrow().iter().any(|m| m == "audio"));
     ensure!(*generation.borrow() == "2");
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_bulk_starts_only_on_request_and_does_not_block_control() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (jobs, rx) = mpsc::channel(1);
+    let (cancel, stop_bulk) = tokio::sync::watch::channel(0);
+    let received = RefCell::new(Vec::new());
+    let event = |name: &str, bytes: &[u8]| {
+        received.borrow_mut().push((name.to_owned(), bytes.to_vec()));
+        Ok(())
+    };
+    let serve = async {
+        let (mut input, mut key) = viewer.open_bi().await?;
+        input.write_u8(5).await?;
+        let (mut control, mut input_read) = host.accept_bi().await?;
+        ensure!(input_read.read_u8().await? == 5);
+        ensure!(timeout(Duration::from_millis(100), host.accept_bi()).await.is_err());
+        let root = std::env::temp_dir().join(format!("gdesk-clip-{}", token()));
+        jobs.send((0, clipboard_bulk::Job::Fetch(root.clone()))).await?;
+        let (mut greeting, mut flags) = host.accept_bi().await?;
+        let mut magic = [0; 4];
+        flags.read_exact(&mut magic).await?;
+        ensure!(&magic == b"CLP1");
+        greeting.write_all(b"CLP1").await?;
+        let mut opt_in = [0;6];
+        flags.read_exact(&mut opt_in).await?;
+        ensure!(opt_in == [0,0,0,0,1,32]);
+        let (mut result, mut fetch) = host.accept_bi().await?;
+        ensure!(fetch.read_u8().await? == 2);
+        result.write_u8(1).await?;
+        result.write_u8(2).await?;
+        result.write_u32(15).await?;
+        result.write_all(b"partial").await?;
+        control.write_u8(9).await?;
+        ensure!(timeout(Duration::from_millis(500),key.read_u8()).await?? == 9);
+        cancel.send_replace(1);
+        ensure!(timeout(Duration::from_secs(1),result.stopped()).await?.is_ok());
+        jobs.send((1, clipboard_bulk::Job::Fetch(root))).await?;
+        let (mut result, mut fetch) = host.accept_bi().await?;
+        ensure!(fetch.read_u8().await? == 2);
+        result.write_u8(1).await?;
+        result.write_u8(1).await?;
+        result.write_u32(2).await?;
+        result.write_all(b"ok").await?;
+        result.finish()?;
+        let _ = result.stopped().await;
+        drop(jobs);
+        Ok::<_,anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async {
+        tokio::join!(serve,clipboard_bulk::run(&viewer,rx,stop_bulk,&event)).0
+    }).await??;
+    let received=received.borrow();
+    ensure!(received.iter().any(|(name, bytes)| name == "media 9" && bytes == b"ok"));
+    ensure!(!received.iter().any(|(name, _)| name == "media 10"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn assistance_never_advertises_privacy_or_clipboard_bulk() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (_tx, rx) = mpsc::channel(1);
+    let serve = async {
+        let (_reply, mut input)=host.accept_bi().await?;
+        let hello=read(&mut input).await?;
+        for key in ["privacy_screen", "lock_on_disconnect_ack", "clipboard_bulk"] {
+            ensure!(hello[key]==false);
+        }
+        Ok::<_,anyhow::Error>(())
+    };
+    tokio::select! {
+        result=timeout(Duration::from_secs(2),serve)=>result??,
+        _=control(&viewer,rx,json!({}),&|_,_| Ok(()),false)=>bail!("control stopped before hello"),
+    }
     Ok(())
 }
 

@@ -6,7 +6,7 @@ use std::{
     path::PathBuf,
 };
 
-fn valid(name: &str) -> bool {
+pub(super) fn valid(name: &str) -> bool {
     let stem = name
         .split('.')
         .next()

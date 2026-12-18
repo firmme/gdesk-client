@@ -47,6 +47,7 @@ enum Reply {
     CaptureIssue(CaptureIssue),
     Cursor(CursorShape),
     PrivacyScreen(PrivacyScreenReply),
+    LockOnDisconnect(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -66,7 +67,11 @@ struct VideoHello {
     #[serde(default)]
     enhanced: bool,
     #[serde(default)]
+    clipboard_bulk: bool,
+    #[serde(default)]
     privacy_screen: bool,
+    #[serde(default)]
+    lock_on_disconnect_ack: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -79,9 +84,13 @@ enum Screens {
         #[serde(default)]
         clip_files: bool,
         #[serde(default)]
+        clipboard_bulk: bool,
+        #[serde(default)]
         privacy_screen_supported: bool,
         #[serde(default)]
         privacy_screen_allowed: bool,
+        #[serde(default)]
+        lock_on_disconnect_supported: bool,
     },
 }
 
@@ -1729,7 +1738,9 @@ pub async fn run(
                 mode,
                 capture_issues: true,
                 enhanced: true,
+                clipboard_bulk: owner_desktop,
                 privacy_screen: owner_desktop,
+                lock_on_disconnect_ack: false,
             },
         )
         .await?;
@@ -1745,10 +1756,13 @@ pub async fn run(
                     screens,
                     mac,
                     clip_files,
+                    clipboard_bulk,
                     privacy_screen_supported,
                     privacy_screen_allowed,
+                    lock_on_disconnect_supported: _,
                 } => {
                     panel.clip_files = clip_files;
+                    panel.clip_bulk = owner_desktop && clipboard_bulk;
                     panel.enhanced = true;
                     panel.mac_host = mac;
                     panel.privacy_screen_supported = owner_desktop && privacy_screen_supported;
@@ -1861,7 +1875,7 @@ pub async fn run(
                             ctx.request_repaint_of(id);
                         }
                     }
-                    Reply::PrivacyScreen(_) => {}
+                    Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) => {}
                 }
             }
         };
@@ -1903,12 +1917,16 @@ pub async fn run(
                     screens: names,
                     mac: cfg!(target_os = "macos"),
                     clip_files: true,
+                    clipboard_bulk: owner_desktop && hello.clipboard_bulk,
                     privacy_screen_supported: owner_desktop,
                     privacy_screen_allowed: owner_desktop,
+                    lock_on_disconnect_supported: owner_desktop && hello.lock_on_disconnect_ack,
                 },
             )
             .await?;
-            p.lock().unwrap().enhanced = true;
+            let mut panel = p.lock().unwrap();
+            panel.enhanced = true;
+            panel.clip_bulk = owner_desktop && hello.clipboard_bulk;
         } else {
             write(&mut tx, &names).await?;
         }
@@ -2169,6 +2187,9 @@ pub async fn run(
                         Action::LockOnDisconnect(enable) => {
                             if owner_desktop {
                                 lock_requested.store(enable, std::sync::atomic::Ordering::Relaxed);
+                                if hello.lock_on_disconnect_ack {
+                                    write(&mut tx, &Reply::LockOnDisconnect(enable)).await?;
+                                }
                             }
                         }
                         Action::PrivacyScreen(enable) => {

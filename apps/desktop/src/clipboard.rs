@@ -8,7 +8,10 @@ use std::{io::Cursor, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MAX: usize = 32 * 1024 * 1024;
 const PIXELS: u64 = 24_000_000;
+mod bulk;
 mod files;
+mod stream_files;
+pub use bulk::{cancel_bulk, queue_bulk};
 const FILES: u8 = 32;
 const PASTE: u8 = 64;
 const PASTED: u8 = 65;
@@ -172,10 +175,42 @@ trait Board: Clone + Send + Sync + 'static {
     fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)>;
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32>;
     fn test(&self) -> String;
+    fn last_write(&self) -> u32 {
+        0
+    }
+    fn paths(&self) -> Result<Vec<std::path::PathBuf>> {
+        Ok(Vec::new())
+    }
+    fn publish_files(&self, _dir: tempfile::TempDir, _paths: &[std::path::PathBuf]) -> Result<u32> {
+        anyhow::bail!("不支持文件剪贴板")
+    }
 }
 #[derive(Clone, Default)]
-struct SystemBoard(std::sync::Arc<std::sync::Mutex<Option<tempfile::TempDir>>>);
+struct SystemBoard {
+    staged: std::sync::Arc<std::sync::Mutex<Option<tempfile::TempDir>>>,
+    last_write: std::sync::Arc<std::sync::atomic::AtomicU32>,
+}
+impl SystemBoard {
+    fn mark_write(&self, seq: u32) -> u32 {
+        self.last_write
+            .store(seq, std::sync::atomic::Ordering::Relaxed);
+        seq
+    }
+}
 impl Board for SystemBoard {
+    fn paths(&self) -> Result<Vec<std::path::PathBuf>> {
+        match arboard::Clipboard::new()?.get().file_list() {
+            Ok(paths) => Ok(paths),
+            Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn publish_files(&self, dir: tempfile::TempDir, paths: &[std::path::PathBuf]) -> Result<u32> {
+        arboard::Clipboard::new()?.set().file_list(paths)?;
+        *self.staged.lock().unwrap() = Some(dir);
+        Ok(self.mark_write(sequence()))
+    }
     fn count(&self) -> u32 {
         sequence()
     }
@@ -191,11 +226,12 @@ impl Board for SystemBoard {
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32> {
         if kind == FILES {
             let (dir, paths) = files::unpack(&data)?;
-            arboard::Clipboard::new()?.set().file_list(&paths)?;
-            *self.0.lock().unwrap() = Some(dir);
-            return Ok(sequence());
+            return self.publish_files(dir, &paths);
         }
-        apply(kind, data)
+        apply(kind, data).map(|seq| self.mark_write(seq))
+    }
+    fn last_write(&self) -> u32 {
+        self.last_write.load(std::sync::atomic::Ordering::Relaxed)
     }
     fn test(&self) -> String {
         probe()
@@ -239,7 +275,13 @@ async fn receive(rx: &mut quinn::RecvStream) -> Result<(u8, Vec<u8>)> {
     rx.read_exact(&mut bytes).await?;
     Ok((kind, bytes))
 }
-async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bool) -> Result<()> {
+async fn sync(
+    board: impl Board,
+    c: &quinn::Connection,
+    p: &PanelRef,
+    caller: bool,
+    enable_bulk: bool,
+) -> Result<()> {
     let mut tick = tokio::time::interval(Duration::from_millis(120));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (mut tx, mut rx) = if caller {
@@ -269,6 +311,24 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
     if !caller {
         tx.write_all(HELLO).await?;
     }
+    if enable_bulk && p.lock().unwrap().clip_bulk {
+        let bulk_board = board.clone();
+        tokio::select! {
+            result = control(board, p, caller, tx, rx, tick) => result,
+            result = bulk::run(bulk_board, c, p, caller) => result,
+        }
+    } else {
+        control(board, p, caller, tx, rx, tick).await
+    }
+}
+async fn control(
+    board: impl Board,
+    p: &PanelRef,
+    caller: bool,
+    mut tx: quinn::SendStream,
+    rx: quinn::RecvStream,
+    mut tick: tokio::time::Interval,
+) -> Result<()> {
     let mut incoming = std::pin::pin!(futures_util::stream::unfold(rx, |mut rx| async move {
         Some((receive(&mut rx).await, rx))
     }));
@@ -291,6 +351,8 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                 (kind == (MANUAL | format) || paste) && matches!(format, TEXT | IMAGE | FILES);
             if !caller && kind == 0 && data.len() == 1 {
                 flags = data[0] & 3;
+                let mut panel = p.lock().unwrap();
+                panel.clip_bulk_remote = panel.clip_bulk && data[0] & FILES != 0;
                 last = board.count();
             } else if enhanced && !caller && kind == FETCH {
                 if let Some(error) = manual(
@@ -391,7 +453,11 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                 if requested != flags || baseline.is_some() {
                     flags = requested;
                     last = baseline.unwrap_or_else(|| board.count());
-                    packet(&mut tx, 0, &[flags]).await?;
+                    let bulk = {
+                        let panel = p.lock().unwrap();
+                        panel.clip_bulk && panel.clip_lazy
+                    };
+                    packet(&mut tx, 0, &[flags | if bulk { FILES } else { 0 }]).await?;
                 }
                 if let Some((_, start)) = pending
                     && std::time::Instant::now().duration_since(start) > Duration::from_secs(60)
@@ -485,7 +551,7 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
                 continue;
             }
             let current = board.count();
-            if current == last || current == 0 {
+            if current == last || current == 0 || current == board.last_write() {
                 continue;
             }
             let result = tokio::task::spawn_blocking({
@@ -523,9 +589,11 @@ async fn sync(board: impl Board, c: &quinn::Connection, p: &PanelRef, caller: bo
     }
 }
 pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool) {
-    if let Err(e) = sync(SystemBoard::default(), c, p, caller).await {
+    let board = SystemBoard::default();
+    if let Err(e) = sync(board, c, p, caller, true).await {
         let mut panel = p.lock().unwrap();
         panel.clip_closed = true;
+        cancel_bulk(&mut panel);
         panel.clipboard = 0;
         panel.clip_status = format!("剪贴板连接中断 {e}，请重新连接");
     }
@@ -536,7 +604,8 @@ async fn automatic_stream_requires_opt_in_and_can_be_disabled() -> Result<()> {
     let (_a, _b, c, d) = crate::tests::pair().await?;
     let panel = PanelRef::default();
     let copy = panel.clone();
-    let task = tokio::spawn(async move { sync(SystemBoard::default(), &c, &copy, true).await });
+    let task =
+        tokio::spawn(async move { sync(SystemBoard::default(), &c, &copy, true, false).await });
     // Simulated peer verifies the handshake and immediately disables sync.
     // Never send anything to the system clipboard during this test.
     assert!(
@@ -675,8 +744,8 @@ mod transfer_tests {
             Ok(())
         };
         tokio::select! {
-            res=sync(viewer.clone(),&c,&p,true)=>res,
-            res=sync(host.clone(),&d,&h,false)=>res,
+            res=sync(viewer.clone(),&c,&p,true,false)=>res,
+            res=sync(host.clone(),&d,&h,false,false)=>res,
             res=check=>res,
         }
     }
@@ -745,8 +814,8 @@ mod transfer_tests {
             Ok(())
         };
         tokio::select! {
-            res=sync(viewer.clone(),&c,&p,true)=>res,
-            res=sync(host.clone(),&d,&h,false)=>res,
+            res=sync(viewer.clone(),&c,&p,true,false)=>res,
+            res=sync(host.clone(),&d,&h,false,false)=>res,
             res=check=>res,
         }
     }

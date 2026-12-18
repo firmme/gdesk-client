@@ -89,9 +89,65 @@ public final class ClipFiles extends ContentProvider {
         if(clip==null)throw new IOException();
         return clip;
     }
+
+    static File bulkRoot(Context ctx) { return new File(ctx.getCacheDir(),"clipboard"); }
+    static byte[] stageBulk(Context ctx,ClipData clip,List<File> cleanup,java.util.function.BooleanSupplier cancelled)throws Exception {
+        if(clip==null || clip.getItemCount()<1 || clip.getItemCount()>128)throw new IOException("无可发送文件");
+        org.json.JSONArray files=new org.json.JSONArray();
+        File root=bulkRoot(ctx);
+        if(!root.isDirectory() && !root.mkdirs())throw new IOException();
+        long left=2L*1024*1024*1024;
+        byte[] buf=new byte[65536];
+        for(int i=0;i<clip.getItemCount();i++){
+            Uri uri=clip.getItemAt(i).getUri();
+            if(uri==null || !"content".equals(uri.getScheme()))throw new IOException("只支持应用提供的文件");
+            String name="clipboard.bin";
+            ContentResolver resolver=ctx.getContentResolver();
+            try(Cursor c=resolver.query(uri,new String[]{OpenableColumns.DISPLAY_NAME},null,null,null)){
+                if(c!=null&&c.moveToFirst()&&!c.isNull(0))name=c.getString(0);
+            }
+            File staged=File.createTempFile("outgoing-",null,root);
+            cleanup.add(staged);
+            try(InputStream in=resolver.openInputStream(uri);FileOutputStream out=new FileOutputStream(staged)){
+                if(in==null)throw new IOException();
+                for(int n;(n=in.read(buf))!=-1;){
+                    if(cancelled.getAsBoolean() || Thread.currentThread().isInterrupted() || (left-=n)<0)throw new IOException("剪贴板文件已取消或超过 2 GiB");
+                    out.write(buf,0,n);
+                }
+            }
+            org.json.JSONArray entry=new org.json.JSONArray();
+            entry.put(name); entry.put(staged.getAbsolutePath()); files.put(entry);
+        }
+        return files.toString().getBytes(StandardCharsets.UTF_8);
+    }
+    static void discardBulk(Context ctx,byte[] bytes) {
+        try {
+            org.json.JSONArray files=new org.json.JSONArray(new String(bytes,StandardCharsets.UTF_8));
+            for(int i=0;i<files.length();i++) {
+                String id=files.getJSONArray(i).getString(0);
+                if(id.matches("[0-9a-f]{32}")) new File(bulkRoot(ctx),id).delete();
+            }
+        } catch(Exception ignored) {}
+    }
+
+    static ClipData receiveBulk(Context ctx,byte[] bytes)throws Exception {
+        org.json.JSONArray files=new org.json.JSONArray(new String(bytes,StandardCharsets.UTF_8));
+        if(files.length()<1||files.length()>128)throw new IOException();
+        ClipData clip=null;
+        for(int i=0;i<files.length();i++){
+            org.json.JSONArray entry=files.getJSONArray(i);
+            String id=entry.getString(0),name=entry.getString(1);
+            if(!id.matches("[0-9a-f]{32}")||!new File(bulkRoot(ctx),id).isFile())throw new IOException();
+            Uri uri=new Uri.Builder().scheme("content").authority(AUTH).appendPath(id).appendPath(name).build();
+            if(clip==null)clip=ClipData.newUri(ctx.getContentResolver(),"GDesk",uri);
+            else clip.addItem(ctx.getContentResolver(),new ClipData.Item(uri));
+        }
+        return clip;
+    }
+
     private File file(Uri uri)throws FileNotFoundException{
         List<String> path=uri.getPathSegments();
-        if(!AUTH.equals(uri.getAuthority()) || path.size()!=2 || !path.get(0).matches("[0-9a-f-]{36}"))throw new FileNotFoundException();
+        if(!AUTH.equals(uri.getAuthority()) || path.size()!=2 || !path.get(0).matches("(?:[0-9a-f-]{36}|[0-9a-f]{32})"))throw new FileNotFoundException();
         File f=new File(new File(getContext().getCacheDir(),"clipboard"),path.get(0));
         if(!f.isFile())throw new FileNotFoundException();
         return f;

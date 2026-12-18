@@ -21,6 +21,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 mod client;
 mod clipboard;
+mod clipboard_bulk;
 mod files;
 #[path = "../../desktop/src/mapping.rs"]
 mod mapping;
@@ -97,6 +98,7 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_runClient(
         let _ = event(&format!("error {}", friendly_error(&e)), &[]);
     }
     clipboard::clear(id);
+    clipboard_bulk::clear(id);
     let mut active = ACTIVE.lock().unwrap();
     if active
         .as_ref()
@@ -311,8 +313,8 @@ async fn outbound(
     )?;
     let work = async {
         match r.kind {
-            Kind::Desktop => control(c, actions, mode, event).await,
-            Kind::Assist if confirm_only => control(c, actions, mode, event).await,
+            Kind::Desktop => control(c, actions, mode, event, true).await,
+            Kind::Assist if confirm_only => control(c, actions, mode, event, false).await,
             Kind::Assist => {
                 let mut options = mode;
                 let code = options["code"].take();
@@ -321,7 +323,7 @@ async fn outbound(
                 let mut stream = c.open_uni().await?;
                 stream.write_all(code.as_bytes()).await?;
                 stream.finish()?;
-                control(c, actions, options, event).await
+                control(c, actions, options, event, false).await
             }
             Kind::Files => files::run(c, actions, event).await,
             Kind::Terminal => terminal::run(c, actions, event).await,
@@ -335,6 +337,9 @@ async fn outbound(
         Kind::Files | Kind::Terminal | Kind::Tcp => work.await,
         _ => tokio::select! { res=work=>res, _=c.closed()=>Err(anyhow::anyhow!("对端已断开")) },
     };
+    if matches!(c.close_reason(), Some(quinn::ConnectionError::TimedOut)) {
+        anyhow::bail!("网络中断，远程连接超时");
+    }
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = c.close_reason() {
         match close.reason.as_ref() {
             b"consent" => bail!("对端未授权或协助验证码无效"),
@@ -475,9 +480,13 @@ async fn control(
     mut actions: mpsc::Receiver<String>,
     mode: Value,
     event: &Event<'_>,
+    owner_desktop: bool,
 ) -> Result<()> {
     let (mut tx, mut rx) = c.open_bi().await?;
     let mut hello = mode;
+    hello["privacy_screen"] = json!(owner_desktop);
+    hello["lock_on_disconnect_ack"] = json!(owner_desktop);
+    hello["clipboard_bulk"] = json!(owner_desktop);
     hello["enhanced"] = json!(true);
     hello["capture_issues"] = json!(true);
     write(&mut tx, &hello.to_string()).await?;
@@ -486,6 +495,13 @@ async fn control(
     let (acks, mut decoded) = mpsc::channel::<String>(16);
     let media_enabled = screens["clip_files"] == true;
     let (jobs, media) = mpsc::channel(1);
+    let bulk_enabled = owner_desktop && screens["clipboard_bulk"] == true;
+    let (bulk_jobs, bulk_rx) = mpsc::channel(1);
+    let (cancel_bulk, cancelled_bulk) = tokio::sync::watch::channel(0u64);
+    let bulk = async {
+        clipboard_bulk::run(c, bulk_rx, cancelled_bulk, event).await;
+        std::future::pending::<()>().await
+    };
     let clipboard = async {
         if clipboard::run(c, media, event).await.is_err() {
             let _ = event("media 6", "剪贴板连接中断，请重新连接".as_bytes());
@@ -495,8 +511,16 @@ async fn control(
     let selected = Cell::new(None);
     let controls = async {
         while let Some(s) = actions.recv().await {
-            if s.starts_with("clip-") {
-                if media_enabled {
+            if let Some(id) = s.strip_prefix("clip-bulk ") {
+                let job = id.parse().ok().and_then(clipboard_bulk::take);
+                let epoch = *cancel_bulk.borrow();
+                if !bulk_enabled || job.is_none_or(|j| bulk_jobs.try_send((epoch, j)).is_err()) {
+                    event("media 6", "当前会话不支持按需剪贴板".as_bytes())?;
+                }
+            } else if s == "clip-cancel" {
+                cancel_bulk.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            } else if s.starts_with("clip-") {
+                if media_enabled && !bulk_enabled {
                     let job = if s == "clip-fetch" {
                         Some((4, vec![32]))
                     } else {
@@ -590,7 +614,7 @@ async fn control(
         }
         Ok(())
     };
-    tokio::select! {res=controls=>res,res=replies=>res,res=video=>res,res=audio=>res,_=clipboard=>unreachable!()}
+    tokio::select! {res=controls=>res,res=replies=>res,res=video=>res,res=audio=>res,_=clipboard=>unreachable!(),_=bulk=>unreachable!()}
 }
 
 #[cfg(test)]
