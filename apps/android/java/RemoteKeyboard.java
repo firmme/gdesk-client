@@ -4,7 +4,6 @@ import android.graphics.*;
 import android.view.*;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.*;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 
@@ -17,8 +16,7 @@ final class RemoteKeyboard extends LinearLayout {
     private final ScrollView scroll;
     private final EditText field;
     private final LinkedHashSet<Integer> modifiers=new LinkedHashSet<>();
-    private final HashMap<Integer,ArrayList<TextView>> modifierKeys=new HashMap<>();
-    private final TextView quickCtrl;
+    private final HashMap<Integer,TextView> modifierKeys=new HashMap<>();
     private boolean mac, wide;
     private int page=1;
 
@@ -41,19 +39,6 @@ final class RemoteKeyboard extends LinearLayout {
                 t.setContentDescription("关闭键盘");
                 t.setLayoutParams(new LayoutParams(dp(44),dp(44)));
             }
-        }
-        LinearLayout quick=host.row(this);
-        quick.setPadding(dp(4),0,dp(4),0);
-        key(quick,"Esc",1.25f,33,KEY,()->press(27)).setContentDescription("Esc 退出键");
-        key(quick,"Tab",1.25f,33,KEY,()->press(9)).setContentDescription("Tab 制表键");
-        quickCtrl=key(quick,"Ctrl",1.25f,33,0xff3c4b63,()->toggleModifier(17));
-        quickCtrl.setContentDescription("Ctrl，仅作用于下一键");
-        String[] arrows={"←","↑","↓","→"};
-        String[] directions={"向左","向上","向下","向右"};
-        int[] codes={37,38,40,39};
-        for(int i=0;i<codes.length;i++) {
-            int code=codes[i];
-            key(quick,arrows[i],1,33,KEY,()->press(code)).setContentDescription(directions[i]+"方向键");
         }
         scroll=new ScrollView(host);
         addView(scroll,new LayoutParams(-1,-2));
@@ -79,6 +64,18 @@ final class RemoteKeyboard extends LinearLayout {
     @Override protected void onMeasure(int w,int h) {
         int available=MeasureSpec.getSize(h);
         int cap=page==0 ? available : Math.min(dp(392),Math.round(available*.52f));
+        if(page==2 && body.getChildCount()>0) {
+            int rows=body.getChildCount();
+            int fixed=dp(44)+2*dp(3)+body.getPaddingTop()+body.getPaddingBottom()+rows*2*dp(1);
+            int comfortable=fixed+rows*dp(28);
+            cap=Math.min(dp(392),Math.min(Math.round(available*.72f),Math.max(cap,comfortable)));
+            int normal=dp(MeasureSpec.getSize(w)>=dp(560)?36:45);
+            int height=Math.max(dp(28),Math.min(normal,(cap-fixed)/rows));
+            for(int i=0;i<rows;i++) {
+                LinearLayout line=(LinearLayout)body.getChildAt(i);
+                for(int j=0;j<line.getChildCount();j++) line.getChildAt(j).getLayoutParams().height=height;
+            }
+        }
         super.onMeasure(w,MeasureSpec.makeMeasureSpec(cap,MeasureSpec.AT_MOST));
     }
 
@@ -108,7 +105,6 @@ final class RemoteKeyboard extends LinearLayout {
         page=index;
         resetModifiers();
         modifierKeys.clear();
-        modifierKeys.computeIfAbsent(17,k->new ArrayList<>()).add(quickCtrl);
         body.removeAllViews();
         scroll.scrollTo(0,0);
         for(int i=0;i<3;i++) {
@@ -189,11 +185,12 @@ final class RemoteKeyboard extends LinearLayout {
         keys("Esc 1 2 3 4 5 6 7 8 9 0 - = ⌫",27,49,50,51,52,53,54,55,56,57,48,189,187,8);
         keys("Tab Q W E R T Y U I O P [ ] \\",9,81,87,69,82,84,89,85,73,79,80,219,221,220);
         // The macOS receiver does not map the Windows Caps Lock code.
-        keys((mac?"Ctrl":"Caps")+" A S D F G H J K L ; ' Enter",mac?17:20,65,83,68,70,71,72,74,75,76,186,222,13);
-        keys("Shift Z X C V B N M , . / ↑ Del",16,90,88,67,86,66,78,77,188,190,191,38,46);
-        if(mac) keys("Opt ⌘ ` 空格 ← ↓ →",18,91,192,32,37,40,39);
-        else keys("Ctrl Win Alt ` 空格 ← ↓ →",17,91,18,192,32,37,40,39);
+        if(mac) keys("A S D F G H J K L ; ' Enter",65,83,68,70,71,72,74,75,76,186,222,13);
+        else keys("Caps A S D F G H J K L ; ' Enter",20,65,83,68,70,71,72,74,75,76,186,222,13);
+        keys("Shift Z X C V B N M , . / Del",16,90,88,67,86,66,78,77,188,190,191,46);
         keys("Home End PgUp PgDn",36,35,33,34);
+        if(mac) keys("Ctrl Opt ⌘ ` 空格 ← ↑ ↓ →",17,18,91,192,32,37,38,40,39);
+        else keys("Ctrl Win Alt ` 空格 ← ↑ ↓ →",17,91,18,192,32,37,38,40,39);
     }
 
     private void keys(String labels,int... codes) {
@@ -209,19 +206,17 @@ final class RemoteKeyboard extends LinearLayout {
             t.setSingleLine();
             t.setHorizontallyScrolling(false);
             if(mod) {
-                modifierKeys.computeIfAbsent(code,k->new ArrayList<>()).add(t);
+                modifierKeys.put(code,t);
                 t.setOnClickListener(v->toggleModifier(code));
             }
         }
     }
 
     private void setModifierStyle(int code,boolean active) {
-        ArrayList<TextView> keys=modifierKeys.get(code);
-        if(keys==null) return;
-        for(TextView key:keys) {
-            key.setSelected(active);
-            host.style(key,active?ACCENT:0xff3c4b63,7);
-        }
+        TextView key=modifierKeys.get(code);
+        if(key==null) return;
+        key.setSelected(active);
+        host.style(key,active?ACCENT:0xff3c4b63,7);
     }
 
     private void toggleModifier(int code) {
