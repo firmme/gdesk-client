@@ -36,6 +36,7 @@ mod mapping;
 mod net;
 mod port_forward;
 mod port_forward_ui;
+mod port_notice;
 mod power;
 mod preferences;
 mod privacy_screen;

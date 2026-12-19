@@ -12,6 +12,18 @@ const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
 /// Report the host's interactive session, not the supervisor's service session.
 pub(crate) fn app_desktop_state() -> protocol::app_window::DesktopState {
     use protocol::app_window::DesktopState::{Locked, Ready, Unknown};
+    match interactive_session() {
+        Some((true, _)) => Locked,
+        Some((false, false)) if input_name().is_ok_and(|name| name.eq_ignore_ascii_case("Default")) => Ready,
+        _ => Unknown,
+    }
+}
+
+pub(crate) fn interactive_user_present() -> bool {
+    interactive_session().is_some_and(|(_, fallback)| !fallback)
+}
+
+fn interactive_session() -> Option<(bool, bool)> {
     use windows_sys::Win32::System::{
         RemoteDesktop::*,
         Threading::GetCurrentProcessId,
@@ -20,14 +32,14 @@ pub(crate) fn app_desktop_state() -> protocol::app_window::DesktopState {
     unsafe {
         let mut session = 0;
         if ProcessIdToSessionId(GetCurrentProcessId(), &mut session) == 0 {
-            return Unknown;
+            return None;
         }
         let console_fallback = session == 0 && crate::service::is_host();
         if console_fallback {
             session = WTSGetActiveConsoleSessionId();
         }
         if session == 0 || session == u32::MAX {
-            return Unknown;
+            return None;
         }
         let mut buffer = null_mut();
         let mut bytes = 0;
@@ -39,7 +51,7 @@ pub(crate) fn app_desktop_state() -> protocol::app_window::DesktopState {
             &mut bytes,
         ) == 0 || buffer.is_null()
         {
-            return Unknown;
+            return None;
         }
         let state = if bytes as usize >= size_of::<WTSINFOEXW>() {
             let info = &*buffer.cast::<WTSINFOEXW>();
@@ -49,22 +61,20 @@ pub(crate) fn app_desktop_state() -> protocol::app_window::DesktopState {
                     || detail.SessionState != WTSActive
                     || detail.UserName[0] == 0
                 {
-                    Unknown
+                    None
                 } else if detail.SessionFlags == WTS_SESSIONSTATE_LOCK as i32 {
-                    Locked
+                    Some((true, console_fallback))
                 } else if detail.SessionFlags == WTS_SESSIONSTATE_UNLOCK as i32
-                    && !console_fallback
-                    && input_name().is_ok_and(|name| name.eq_ignore_ascii_case("Default"))
                 {
-                    Ready
+                    Some((false, console_fallback))
                 } else {
-                    Unknown
+                    None
                 }
             } else {
-                Unknown
+                None
             }
         } else {
-            Unknown
+            None
         };
         WTSFreeMemory(buffer.cast());
         state

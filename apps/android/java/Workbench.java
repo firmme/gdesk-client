@@ -511,6 +511,35 @@ final class Workbench {
         fileShowCreated = toolPrefs.getBoolean("file_show_created", false);
 
         LinearLayout nav = hstrip(page);
+        Button home = toolButton(nav, "", () -> {
+            if (!fileHome.isEmpty() && !fileHome.equals(fileDir)) navigateFileDir(fileHome, true);
+        });
+        android.graphics.drawable.Drawable homeIcon = new android.graphics.drawable.Drawable() {
+            private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            @Override public void draw(android.graphics.Canvas canvas) {
+                int save = canvas.save();
+                canvas.translate(getBounds().left, getBounds().top);
+                canvas.scale(getBounds().width() / 16f, getBounds().height() / 16f);
+                paint.setColor(ACTION_TEXT);
+                paint.setStrokeWidth(1.4f);
+                paint.setStyle(android.graphics.Paint.Style.STROKE);
+                paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
+                android.graphics.Path path = new android.graphics.Path();
+                path.moveTo(1, 8); path.lineTo(8, 2); path.lineTo(15, 8);
+                path.moveTo(3.5f, 6.5f); path.lineTo(3.5f, 14);
+                path.lineTo(12.5f, 14); path.lineTo(12.5f, 6.5f);
+                canvas.drawPath(path, paint);
+                canvas.restoreToCount(save);
+            }
+            @Override public void setAlpha(int alpha) {}
+            @Override public void setColorFilter(android.graphics.ColorFilter filter) {}
+            @Override public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+        };
+        homeIcon.setBounds(0, 0, app.dp(16), app.dp(16));
+        home.setMinWidth(app.dp(38));
+        home.setMinimumWidth(app.dp(38));
+        home.setCompoundDrawables(homeIcon, null, null, null);
+        home.setContentDescription("返回远端用户目录");
         toolButton(nav, "←", this::fileGoBack).setContentDescription("返回上一个目录");
         toolButton(nav, "→", this::fileGoForward).setContentDescription("前往下一个目录");
         toolButton(nav, "↑", this::up).setContentDescription("返回上级目录");
@@ -1441,6 +1470,16 @@ final class Workbench {
             rportEt.setText(String.valueOf(existing.optInt("remote_port")));
         }
         form.addView(rportEt);
+
+        if (existing == null) {
+            LinearLayout presets = hstrip(form);
+            toolButton(presets, "macOS 屏幕共享", () -> {
+                nameEt.setText("macOS 屏幕共享 (VNC)");
+                localEt.setText("15900");
+                hostEt.setText("127.0.0.1");
+                rportEt.setText("5900");
+            });
+        }
 
         app.dialog = new AlertDialog.Builder(app)
                 .setTitle(existing == null ? "新建 TCP 映射预设" : "编辑预设")

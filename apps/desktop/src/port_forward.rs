@@ -300,6 +300,13 @@ pub struct PortSessionState {
     pub cmd_tx: Option<mpsc::UnboundedSender<PortCmd>>,
 }
 
+impl PortSessionState {
+    pub(crate) fn has_running_rules(&self) -> bool {
+        self.disconnected.is_none()
+            && self.rules.iter().any(|r| matches!(r.status, RuleStatus::Running { .. }))
+    }
+}
+
 async fn forward_counted(
     stream: TcpStream,
     mut tx: SendStream,
@@ -348,6 +355,18 @@ async fn forward_counted(
 
 // ---------- Host side (v2 + legacy fallback for old tests/clients) ----------
 
+pub(crate) fn trusted_tool_peer(model: &crate::Model, request: &net::Request) -> bool {
+    matches!(request.kind, Kind::Tcp | Kind::Files)
+        && !request.caller
+        && model.online
+        && model.account_ready
+        && model.user.is_some()
+        && !model.revoked
+        && model.self_permissions.allows(request.kind)
+        && model.cancellations.contains_key(&request.sid)
+        && model.peers.iter().any(|device| device.online && device.id == request.peer)
+}
+
 pub async fn run_host(
     r: &net::Request,
     c: &Connection,
@@ -388,7 +407,7 @@ pub(crate) async fn run_host_with_policy(
             let mut magic = [0u8; 4];
             b.read_exact(&mut magic).await?;
             ensure!(&magic == MAGIC_CONTROL, "未知端口映射协议魔数");
-            serve_v2_host(s, b, c, p, PortAccess::Interactive(state, &r.peer), policy, connect_timeout).await
+            serve_v2_host(s, b, c, p, PortAccess::Interactive(state, r), policy, connect_timeout).await
         }
     }
 }
@@ -441,18 +460,18 @@ async fn serve_legacy_tcp_host(
 }
 
 enum PortAccess<'a> {
-    Interactive(&'a Shared, &'a str),
+    Interactive(&'a Shared, &'a net::Request),
     #[cfg(windows)]
-    Worker(Option<Vec<u16>>),
+    Worker { ports: Option<Vec<u16>>, trusted: bool },
 }
 
 #[cfg(windows)]
-pub(crate) async fn worker_host(c: &Connection, p: &PanelRef, policy: TcpHostPolicy, ports: Option<Vec<u16>>) -> Result<()> {
+pub(crate) async fn worker_host(c: &Connection, p: &PanelRef, policy: TcpHostPolicy, ports: Option<Vec<u16>>, trusted: bool) -> Result<()> {
     let (s, mut b) = c.accept_bi().await?;
     let mut magic = [0; 4];
     b.read_exact(&mut magic).await?;
     ensure!(&magic == MAGIC_CONTROL, "未知端口映射协议");
-    serve_v2_host(s, b, c, p, PortAccess::Worker(ports), policy, REMOTE_CONNECT_TIMEOUT).await
+    serve_v2_host(s, b, c, p, PortAccess::Worker { ports, trusted }, policy, REMOTE_CONNECT_TIMEOUT).await
 }
 
 async fn serve_v2_host(
@@ -521,9 +540,10 @@ async fn serve_v2_host(
                         }
                         match &access {
                             #[cfg(windows)]
-                            PortAccess::Worker(ports) => {
+                            PortAccess::Worker { ports, trusted } => {
                                 let allowed = match ports {
                                     Some(ports) => ports.contains(&target_port),
+                                    None if *trusted => true,
                                     None => crate::service::app_worker::confirm(
                                         format!("允许同账号设备在本次连接中访问 {target_host}:{target_port}？")
                                     ).await,
@@ -535,38 +555,45 @@ async fn serve_v2_host(
                                     continue;
                                 }
                             }
-                            PortAccess::Interactive(state, peer) => {
-                                let label = if name.trim().is_empty() {
-                                    format!("{target_host}:{target_port}")
-                                } else {
-                                    format!("{target_host}:{target_port}（{name}）")
-                                };
-                                let lock = admin::DESKTOP.try_lock();
-                                let auth_res = match lock {
-                                    Ok(_guard) => {
-                                        admin::authorize_port_target(
-                                            state,
-                                            peer,
-                                            Kind::Tcp,
-                                            c,
-                                            Some(target_port),
-                                            Some(label),
-                                        ).await
+                            PortAccess::Interactive(state, request) => {
+                                let trusted = trusted_tool_peer(&state.lock().unwrap(), request);
+                                if !trusted {
+                                    let label = if name.trim().is_empty() {
+                                        format!("{target_host}:{target_port}")
+                                    } else {
+                                        format!("{target_host}:{target_port}（{name}）")
+                                    };
+                                    let lock = admin::DESKTOP.try_lock();
+                                    let auth_res = match lock {
+                                        Ok(_guard) => {
+                                            admin::authorize_port_target(
+                                                state,
+                                                &request.peer,
+                                                Kind::Tcp,
+                                                c,
+                                                Some(target_port),
+                                                Some(label),
+                                            ).await
+                                        }
+                                        Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
+                                    };
+                                    if let Err(e) = auth_res {
+                                        let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
+                                            rule_id,
+                                            reason: e.to_string(),
+                                        }).await;
+                                        continue;
                                     }
-                                    Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
-                                };
-                                if let Err(e) = auth_res {
-                                    let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
-                                        rule_id,
-                                        reason: e.to_string(),
-                                    }).await;
-                                    continue;
                                 }
                             }
                         }
-                        authorized.lock().unwrap().insert(rule_id.clone(), (target_host, target_port));
+                        let entry = (target_host, target_port);
+                        let previous = authorized.lock().unwrap().insert(rule_id.clone(), entry.clone());
                         crate::audit::opened(p).await;
                         tools::write(&mut ctrl_s, &ControlResp::Authorized { rule_id }).await?;
+                        if previous.as_ref() != Some(&entry) {
+                            crate::port_notice::opened(&entry.0, entry.1);
+                        }
                     }
                     ControlReq::RevokeRule { rule_id } => {
                         authorized.lock().unwrap().remove(&rule_id);
@@ -878,7 +905,7 @@ pub(crate) async fn run_controller_with_presets(
                         ).await;
 
                         match auth_reply {
-                            Ok(Ok(ControlResp::Authorized { .. })) => {
+                            Ok(Ok(ControlResp::Authorized { rule_id: authorized_id })) if authorized_id == rule_id => {
                                 {
                                     let mut st = state.lock().unwrap();
                                     if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -909,7 +936,7 @@ pub(crate) async fn run_controller_with_presets(
                                 if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
                                     rule.status = RuleStatus::Error(ForwardError {
                                         kind: ErrorKindTag::RemoteTimeout,
-                                        message: "等待被控端确认端口映射超时".into(),
+                                        message: "等待被控端授权端口映射超时".into(),
                                     });
                                 }
                             }
@@ -1122,19 +1149,6 @@ mod tests {
         let occupied_listener = TcpListener::bind("127.0.0.1:0").await?;
         let occupied_port = occupied_listener.local_addr()?.port();
 
-        let host_state = Shared::default();
-        let hs = host_state.clone();
-        // Auto-approver task simulating user clicking "Allow" on host consent dialog
-        let approver = tokio::spawn(async move {
-            loop {
-                {
-                    let mut m = hs.lock().unwrap();
-                    m.permit.approve_for_test();
-                }
-                tokio::time::sleep(Duration::from_millis(15)).await;
-            }
-        });
-
         let make_req = |caller_flag: bool| net::Request {
             sid: "pf-test".into(),
             peer: "peer-1".into(),
@@ -1147,6 +1161,34 @@ mod tests {
         };
 
         let host_req = make_req(false);
+        let host_state = Shared::default();
+        {
+            let mut model = host_state.lock().unwrap();
+            assert!(!trusted_tool_peer(&model, &host_req));
+            model.online = true;
+            model.account_ready = true;
+            model.user = Some(1);
+            model.peers.push(protocol::Device {
+                id: host_req.peer.clone(),
+                name: "test peer".into(),
+                online: true,
+                machine: None,
+                role: None,
+                last_seen: None,
+                last_ip: None,
+                app_version: None,
+                permissions: None,
+            });
+            model.cancellations.insert(host_req.sid.clone(), tokio::sync::oneshot::channel().0);
+            assert!(trusted_tool_peer(&model, &host_req));
+            assert!(!trusted_tool_peer(&model, &make_req(true)));
+            model.self_permissions.tcp = false;
+            assert!(!trusted_tool_peer(&model, &host_req));
+            model.self_permissions.tcp = true;
+            model.revoked = true;
+            assert!(!trusted_tool_peer(&model, &host_req));
+            model.revoked = false;
+        }
         let host_panel = PanelRef::default();
         let hp = host_panel.clone();
         let hs2 = host_state.clone();
@@ -1366,7 +1408,6 @@ mod tests {
         drop(rebound);
         drop(occupied_listener);
 
-        approver.abort();
         http_server.abort();
         ctrl_task.abort();
         host_task.abort();

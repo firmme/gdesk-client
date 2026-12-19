@@ -1385,7 +1385,18 @@ impl App {
             card(ui, symbol, &title, |ui| match section {
                 SettingsSection::Account => self.account(ui),
                 SettingsSection::Logs => crate::audit::settings(ui, &self.state, &self.tx),
-                SettingsSection::Notifications => self.home.feishu.show(ui, &self.state, &self.tx),
+                SettingsSection::Notifications => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        ui.strong("系统通知");
+                        ui.weak("接收端口映射开启提醒。若之前拒绝过，请在 macOS「系统设置 → 通知」中允许 GDesk。");
+                        if ui.button("授权系统通知").clicked() {
+                            crate::port_notice::request_permission();
+                        }
+                        ui.separator();
+                    }
+                    self.home.feishu.show(ui, &self.state, &self.tx);
+                }
                 SettingsSection::Connection => self.connection_settings(ui),
                 SettingsSection::Assistance => self.access_settings(ui),
                 SettingsSection::Updates => self.update_settings(ui),
@@ -1940,6 +1951,7 @@ impl App {
         session_peers: &HashMap<String, String>,
         online_local: bool,
         revoked: bool,
+        running_ports: &std::collections::HashSet<String>,
     ) {
         self.refresh_app_switch(ctx);
         let mut install_update = false;
@@ -2624,14 +2636,28 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             for spec in DEVICE_ACTIONS {
                                 let target = peer;
-                                let state = device_action_state(&self.state.lock().unwrap(), &target.id, spec.kind);
+                                let (state, port_running) = {
+                                    let model = self.state.lock().unwrap();
+                                    (
+                                        device_action_state(&model, &target.id, spec.kind),
+                                        spec.kind == Kind::Tcp
+                                            && existing_session(&model, &target.id, Kind::Tcp)
+                                                .is_some_and(|sid| running_ports.contains(&sid)),
+                                    )
+                                };
                                 let feature_allowed = spec.kind == Kind::Desktop
                                     || target.permissions.unwrap_or_default().allows(spec.kind);
                                 let can_connect = online_local
                                     && target.online
                                     && feature_allowed
                                     && !pending.contains_key(&target.id);
-                                if device_action(ui, spec, state, can_connect).clicked() {
+                                let response = device_action(ui, spec, state, can_connect);
+                                if port_running {
+                                    ui.painter().circle_filled(
+                                        response.rect.right_top() + vec2(-9., 9.), 3.5, GREEN,
+                                    );
+                                }
+                                if response.clicked() {
                                     if state == ActionState::Open {
                                         self.focus_existing(ui.ctx(), &target.id, spec.kind);
                                     } else {

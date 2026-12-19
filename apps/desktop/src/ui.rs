@@ -365,6 +365,7 @@ struct View {
     lock_initialized: bool,
     privacy_initialized: bool,
     focus_after_restore: Option<RestoreFocus>,
+    ports_hidden: bool,
     viewport_candidate: Option<([u32; 3], Instant)>,
     fitted_window: bool,
     app_window_choice_sent: bool,
@@ -682,7 +683,12 @@ impl eframe::App for App {
         ctx.request_repaint_after(Duration::from_millis(250));
         #[cfg(target_os = "macos")]
         self.checks.show(ctx);
-        self.home(ctx, &peers, &sessions, &session_peers, online, revoked);
+        let running_ports: std::collections::HashSet<_> = panels
+            .iter()
+            .filter(|(_, panel)| has_running_ports(&panel.lock().unwrap()))
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        self.home(ctx, &peers, &sessions, &session_peers, online, revoked, &running_ports);
         paint_window_edge(ctx);
         self.views.retain(|k, view| {
             if panels.contains_key(k) {
@@ -725,8 +731,14 @@ impl eframe::App for App {
             // root after the deferred viewport has been registered, then let
             // the child focus on its first non-minimized frame.
             let focus = self.state.lock().unwrap().focus_requests.remove(&sid);
+            if view.lock().unwrap().ports_hidden && !running_ports.contains(&sid) {
+                remove_session(&state, &sid);
+                continue;
+            }
             if focus {
-                view.lock().unwrap().focus_after_restore = Some(RestoreFocus {
+                let mut view = view.lock().unwrap();
+                view.ports_hidden = false;
+                view.focus_after_restore = Some(RestoreFocus {
                     since: Instant::now(),
                     attempts: 0,
                 });
@@ -746,9 +758,17 @@ impl eframe::App for App {
                     .with_inner_size([1100., 720.]),
                 move |ctx, _| {
                     if ctx.input(|i| i.viewport().close_requested()) {
-                        remove_session(&state, &sid);
+                        if has_running_ports(&panel.lock().unwrap()) {
+                            view.lock().unwrap().ports_hidden = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        } else {
+                            remove_session(&state, &sid);
+                        }
                         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                         ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
+                    }
+                    if view.lock().unwrap().ports_hidden {
                         return;
                     }
                     // Release the frame slot before the viewport draws and swaps.
@@ -836,6 +856,11 @@ impl eframe::App for App {
         }
     }
 }
+fn has_running_ports(panel: &Panel) -> bool {
+    panel.kind == Some(Kind::Tcp)
+        && panel.ports.as_ref().is_some_and(|session| session.lock().unwrap().has_running_rules())
+}
+
 impl View {
     fn terminal(&mut self, ui: &mut egui::Ui, p: &Panel) {
         if let Some(session) = &p.terminal {

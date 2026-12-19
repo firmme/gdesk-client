@@ -105,11 +105,26 @@ pub struct FilesView {
     initialized: bool,
 }
 
+fn home_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
+    let response = ui.add_enabled(enabled, egui::Button::new("").min_size(egui::vec2(24., 18.)))
+        .on_hover_text("返回用户目录");
+    let c = response.rect.center();
+    let point = |x, y| c + egui::vec2(x, y);
+    let stroke = ui.style().interact(&response).fg_stroke;
+    ui.painter().add(egui::Shape::line(
+        vec![point(-6., 0.), point(0., -5.), point(6., 0.)], stroke,
+    ));
+    ui.painter().add(egui::Shape::line(
+        vec![point(-4., -1.), point(-4., 5.), point(4., 5.), point(4., -1.)], stroke,
+    ));
+    response
+}
+
 impl Default for FilesView {
     fn default() -> Self {
         let prefs = FileUiPrefs::load();
         let roots = files::local_roots();
-        let initial_dir = files::initial_browse_directory(files::local_platform(), &roots);
+        let initial_dir = files::initial_browse_directory(&files::local_home(), files::local_platform(), &roots);
         Self {
             prefs,
             local_dir: initial_dir.clone(),
@@ -519,6 +534,10 @@ impl FilesView {
                 if ui.button("⟳").on_hover_text("刷新").clicked() {
                     do_refresh = true;
                 }
+                let home = files::local_home();
+                if home_button(ui, self.local_dir != home).clicked() {
+                    nav_target = Some((home, true));
+                }
                 egui::ComboBox::from_id_salt("local_roots")
                     .selected_text("位置")
                     .width(58.0)
@@ -670,6 +689,9 @@ impl FilesView {
                     }
                     if ui.button("⟳").on_hover_text("刷新").clicked() {
                         do_refresh = true;
+                    }
+                    if home_button(ui, !remote_home.is_empty() && remote_dir != remote_home).clicked() {
+                        nav_target = Some((remote_home.to_owned(), true));
                     }
                     egui::ComboBox::from_id_salt("remote_roots")
                         .selected_text("位置")

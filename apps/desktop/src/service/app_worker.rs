@@ -197,6 +197,10 @@ pub(crate) fn configured() -> bool {
 fn active_user(expected: &str) -> Result<Handle> {
     use protocol::app_window::DesktopState::Ready;
     ensure!(desktop::app_desktop_state() == Ready, "请先解锁 Windows");
+    owner_token(expected)
+}
+
+fn owner_token(expected: &str) -> Result<Handle> {
     let mut session = 0;
     win(unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session) })?;
     ensure!(session != 0, "Windows 桌面尚未就绪");
@@ -209,6 +213,21 @@ fn active_user(expected: &str) -> Result<Handle> {
     );
     ensure!(ordinary(token.0), "远程应用需要普通权限的 Windows 用户会话");
     Ok(token)
+}
+
+fn login_id(token: &Handle) -> Result<(u32, i32)> {
+    let mut stats = TOKEN_STATISTICS::default();
+    let mut size = 0;
+    win(unsafe {
+        Security::GetTokenInformation(
+            token.0,
+            TokenStatistics,
+            (&mut stats as *mut TOKEN_STATISTICS).cast(),
+            size_of::<TOKEN_STATISTICS>() as u32,
+            &mut size,
+        )
+    })?;
+    Ok((stats.AuthenticationId.LowPart, stats.AuthenticationId.HighPart))
 }
 
 pub(crate) fn unlocked_owner() -> bool {
@@ -303,13 +322,24 @@ pub(crate) struct Worker {
 }
 
 pub(crate) async fn connect() -> Result<Worker> {
+    Ok(connect_for(false).await?.0)
+}
+
+async fn connect_for(keep_on_lock: bool) -> Result<(Worker, Option<(String, (u32, i32))>)> {
     let permit = WORKERS
         .try_acquire()
         .context("用户会话助手繁忙，请稍后再试")?;
     let (sid, exe) = configuration()?;
     let name = format!("{PREFIX}{:032x}", rand::random::<u128>());
-    let (mut pipe, child) = {
-        let token = active_user(&sid)?;
+    let (mut pipe, child, login) = {
+        let (token, login) = if keep_on_lock {
+            ensure!(desktop::interactive_user_present(), "Windows 用户会话不可用");
+            let token = owner_token(&sid)?;
+            let login = Some(login_id(&token)?);
+            (token, login)
+        } else {
+            (active_user(&sid)?, None)
+        };
         let sd = Descriptor::new(&format!("O:SYD:P(A;;GA;;;SY)(A;;GRGW;;;{sid})"))?;
         let mut attrs = sd.attrs();
         let pipe = unsafe {
@@ -322,17 +352,17 @@ pub(crate) async fn connect() -> Result<Worker> {
                     (&mut attrs as *mut SECURITY_ATTRIBUTES).cast(),
                 )
         }?;
-        (pipe, spawn(&token, &exe, &name)?)
+        (pipe, spawn(&token, &exe, &name)?, login)
     };
     let (connection, endpoint, proof) = authorize_worker(&mut pipe, child.id).await?;
-    Ok(Worker {
+    Ok((Worker {
         connection,
         _endpoint: endpoint,
         _pipe: pipe,
         _child: Some(child),
         _permit: permit,
         proof,
-    })
+    }, login.map(|id| (sid, id))))
 }
 
 async fn authorize_worker(
@@ -393,9 +423,17 @@ fn end_of_app(reply: &serde_json::Value) -> bool {
 enum Task {
     Application,
     Files,
+    TrustedFiles,
     Terminal,
     Ports(crate::port_forward::TcpHostPolicy, Option<Vec<u16>>),
     Assist(String),
+    TrustedPorts(crate::port_forward::TcpHostPolicy, Option<Vec<u16>>),
+}
+
+impl Task {
+    fn runs_without_input_desktop(&self) -> bool {
+        matches!(self, Self::TrustedPorts(..) | Self::TrustedFiles)
+    }
 }
 
 pub(crate) async fn confirm(message: String) -> bool {
@@ -431,18 +469,32 @@ pub(crate) async fn authorize_assist(remote: &Connection, peer: &str) -> Result<
     Ok(())
 }
 
-pub(crate) async fn tools(remote: &Connection, panel: &PanelRef, kind: protocol::Kind, peer: &str) -> Result<()> {
+pub(crate) async fn tools(remote: &Connection, panel: &PanelRef, kind: protocol::Kind, peer: &str, trusted: bool) -> Result<()> {
     use protocol::Kind;
     let task = match kind {
+        Kind::Files if trusted => Task::TrustedFiles,
         Kind::Files => Task::Files,
         Kind::Terminal => Task::Terminal,
-        Kind::Tcp => Task::Ports(crate::port_forward::TcpHostPolicy::load(), crate::tools::rules().remove(peer)),
+        Kind::Tcp => {
+            let policy = crate::port_forward::TcpHostPolicy::load();
+            let ports = crate::tools::rules().remove(peer);
+            if trusted { Task::TrustedPorts(policy, ports) } else { Task::Ports(policy, ports) }
+        },
         _ => anyhow::bail!("未知用户会话请求"),
     };
-    bridge(connect().await?, remote, panel, task, unlocked_owner).await
+    let (worker, login) = connect_for(task.runs_without_input_desktop()).await?;
+    bridge(worker, remote, panel, task, || match &login {
+        Some((sid, expected)) => {
+            desktop::interactive_user_present()
+                && owner_token(sid)
+                    .and_then(|token| login_id(&token))
+                    .is_ok_and(|current| &current == expected)
+        }
+        None => unlocked_owner(),
+    }).await
 }
 
-async fn bridge(mut worker: Worker, remote: &Connection, panel: &PanelRef, task: Task, owner_available: fn() -> bool) -> Result<()> {
+async fn bridge(mut worker: Worker, remote: &Connection, panel: &PanelRef, task: Task, owner_available: impl Fn() -> bool) -> Result<()> {
     ensure!(owner_available(), "Windows 用户会话不可用");
     let (_tx, mut rx) = start(&worker, task).await?;
     // The authenticated first stream carries only the task and audit signal.
@@ -478,9 +530,10 @@ async fn serve_tools(c: &Connection, panel: &PanelRef, mut tx: SendStream, task:
     panel.lock().unwrap().opened = Some(crate::audit::Opened { sid: String::new(), tx: events });
     let run = async {
         match task {
-            Task::Files => crate::files::run_host(c, panel).await,
+            Task::Files | Task::TrustedFiles => crate::files::run_host(c, panel).await,
             Task::Terminal => crate::terminal::run_host(c, panel).await,
-            Task::Ports(policy, ports) => crate::port_forward::worker_host(c, panel, policy, ports).await,
+            Task::Ports(policy, ports) => crate::port_forward::worker_host(c, panel, policy, ports, false).await,
+            Task::TrustedPorts(policy, ports) => crate::port_forward::worker_host(c, panel, policy, ports, true).await,
             _ => anyhow::bail!("Invalid worker task"),
         }
     };
@@ -652,7 +705,9 @@ pub(crate) fn run(name: &str) -> Result<()> {
             })
             .await??;
             let panel = PanelRef::default();
-            let result = match read::<Task>(&mut rx).await? {
+            let task = timeout(STARTUP, read::<Task>(&mut rx)).await??;
+            let keep_on_lock = task.runs_without_input_desktop();
+            let run = async { match task {
                 Task::Application => {
                     let request = read::<Hello<Settings>>(&mut rx).await?;
                     video::app::host_inner(&connection, &panel, tx, rx, request, true).await
@@ -666,6 +721,21 @@ pub(crate) fn run(name: &str) -> Result<()> {
                     Ok(())
                 }
                 task => serve_tools(&connection, &panel, tx, task).await,
+            }};
+            let result = if keep_on_lock {
+                // The service still validates the original login and owns the worker pipe.
+                // Trusted background tasks never capture or inject input.
+                run.await
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        while desktop::app_desktop_state() == protocol::app_window::DesktopState::Ready {
+                            sleep(Duration::from_millis(100)).await;
+                        }
+                    } => Ok(()),
+                    r = run => r,
+                }
             };
             drop(connection);
             let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
@@ -674,11 +744,6 @@ pub(crate) fn run(name: &str) -> Result<()> {
         tokio::select! {
             r = serve => r,
             _ = pipe.read_u8() => Ok(()),
-            _ = async {
-                while desktop::app_desktop_state() == protocol::app_window::DesktopState::Ready {
-                    sleep(Duration::from_millis(100)).await;
-                }
-            } => Ok(()),
         }
     })
 }
@@ -686,6 +751,16 @@ pub(crate) fn run(name: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_forward_and_files_allow_only_trusted_background_tasks_when_locked() {
+        for task in [Task::Application, Task::Files, Task::Terminal,
+            Task::Ports(Default::default(), Some(vec![5900])), Task::Assist("peer".into())] {
+            assert!(!task.runs_without_input_desktop());
+        }
+        assert!(Task::TrustedPorts(Default::default(), None).runs_without_input_desktop());
+        assert!(Task::TrustedFiles.runs_without_input_desktop());
+    }
 
     #[test]
     #[ignore = "fixture started by native_catalog_crosses_the_worker_bridge"]
@@ -740,11 +815,16 @@ mod tests {
         use serde_json::{Value, json};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();
-        for task in [Task::Files, Task::Terminal, Task::Ports(Default::default(), Some(vec![port]))] {
+        for task in [
+            Task::Files, Task::TrustedFiles, Task::Terminal, Task::Ports(Default::default(), Some(vec![port])),
+            Task::TrustedPorts(crate::port_forward::TcpHostPolicy {
+                denied_ports: vec![80], ..Default::default()
+            }, None),
+        ] {
             let worker = synthetic_worker().await?;
             let (_a, _b, controller, host) = crate::tests::pair().await?;
-            let files = matches!(task, Task::Files);
-            let ports = matches!(task, Task::Ports(..));
+            let files = matches!(task, Task::Files | Task::TrustedFiles);
+            let ports = matches!(task, Task::Ports(..) | Task::TrustedPorts(..));
             let panel = PanelRef::default();
             let viewer = async {
                 for _ in 0..if files { 3 } else { 1 } {

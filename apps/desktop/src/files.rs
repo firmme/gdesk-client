@@ -391,7 +391,10 @@ pub fn local_home() -> String {
         .unwrap_or_else(|| if cfg!(windows) { "C:\\" } else { "/" }.into())
 }
 
-pub fn initial_browse_directory(platform: &str, roots: &[String]) -> String {
+pub fn initial_browse_directory(home: &str, platform: &str, roots: &[String]) -> String {
+    if !home.trim().is_empty() {
+        return home.to_owned();
+    }
     let default_root = if platform == "windows" { "C:\\" } else { "/" };
     roots
         .iter()
@@ -402,14 +405,16 @@ pub fn initial_browse_directory(platform: &str, roots: &[String]) -> String {
 }
 
 #[test]
-fn initial_browse_directory_uses_a_drive_or_filesystem_root() {
+fn initial_browse_directory_prefers_home_and_falls_back_to_roots() {
+    assert_eq!(initial_browse_directory(r"D:\Profiles\g", "windows", &[]), r"D:\Profiles\g");
+    assert_eq!(initial_browse_directory("/Users/g", "macos", &[]), "/Users/g");
     let windows_roots = ["D:\\", "C:\\"].map(String::from);
-    assert_eq!(initial_browse_directory("windows", &windows_roots), "C:\\");
-    assert_eq!(initial_browse_directory("windows", &windows_roots[..1]), "D:\\");
+    assert_eq!(initial_browse_directory("", "windows", &windows_roots), "C:\\");
+    assert_eq!(initial_browse_directory("", "windows", &windows_roots[..1]), "D:\\");
     let mac_roots = ["/Volumes", "/"].map(String::from);
-    assert_eq!(initial_browse_directory("macos", &mac_roots), "/");
-    assert_eq!(initial_browse_directory("windows", &[]), "C:\\");
-    assert_eq!(initial_browse_directory("macos", &[]), "/");
+    assert_eq!(initial_browse_directory("", "macos", &mac_roots), "/");
+    assert_eq!(initial_browse_directory("", "windows", &[]), "C:\\");
+    assert_eq!(initial_browse_directory("", "macos", &[]), "/");
 }
 
 pub fn local_roots() -> Vec<String> {
@@ -1424,7 +1429,7 @@ pub async fn run_controller(
     let remote_platform = match handshake {
         Ok(Ok(info)) => {
             let initial_sort = state.lock().unwrap().remote_sort;
-            let initial_dir = initial_browse_directory(&info.platform, &info.roots);
+            let initial_dir = initial_browse_directory(&info.home, &info.platform, &info.roots);
             {
                 let mut st = state.lock().unwrap();
                 st.ready = true;

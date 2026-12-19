@@ -313,7 +313,8 @@ pub async fn run(
         if !r.caller && crate::service::is_host()
             && matches!(r.kind, Kind::Files | Kind::Terminal | Kind::Tcp)
         {
-            let result = crate::service::app_worker::tools(c, &p, r.kind, &r.peer).await;
+            let trusted = crate::port_forward::trusted_tool_peer(&state.lock().unwrap(), r);
+            let result = crate::service::app_worker::tools(c, &p, r.kind, &r.peer, trusted).await;
             if result.is_err() {
                 c.close(3u32.into(), b"user-session");
             }
