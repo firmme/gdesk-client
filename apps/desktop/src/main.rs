@@ -620,7 +620,9 @@ async fn run(
         });
         let mut v=state.lock().unwrap();v.peers=p;if v.online{continue} v.online=true;
         #[cfg(windows)]
-        if service::is_host() && let Some(ticket)=service::pairing_ticket(){Msg::ClaimService(ticket)}else{Msg::AccountStatus}
+        if service::is_host() && let Some((ticket,transfer))=service::pairing_ticket(){
+            if transfer {Msg::ClaimServiceTransfer(ticket)}else{Msg::ClaimService(ticket)}
+        }else{Msg::AccountStatus}
         #[cfg(target_os="macos")]
         {Msg::AccountStatus}
         },

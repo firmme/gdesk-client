@@ -148,16 +148,22 @@ mod ffmpeg;
 pub(crate) mod app_worker;
 pub use ffmpeg::find_ffmpeg;
 
-pub fn pairing_ticket() -> Option<String> {
+pub fn pairing_ticket() -> Option<(String, bool)> {
     let path = std::env::current_exe().ok()?.with_file_name("pairing");
     let ticket = std::fs::read_to_string(&path).ok()?;
     std::fs::remove_file(path).ok()?;
-    Some(ticket)
+    Some(match ticket.strip_prefix("transfer:") {
+        Some(ticket) => (ticket.to_owned(), true),
+        None => (ticket, false),
+    })
 }
-pub fn request_install(source: Result<PathBuf>, ticket: &str) -> Result<()> {
+const TRANSFER_ACCOUNT: &str = "--transfer-service-account";
+
+pub fn request_install(source: Result<PathBuf>, ticket: &str, transfer: bool) -> Result<()> {
     let exe = std::env::current_exe()?;
     let source = source.or_else(|e| ffmpeg::choose(&e))?;
     let owner = app_worker::current_user_sid()?;
+    let transfer_arg = if transfer { TRANSFER_ACCOUNT } else { "" };
 
     let result = unsafe {
         ShellExecuteW(
@@ -169,7 +175,7 @@ pub fn request_install(source: Result<PathBuf>, ticket: &str) -> Result<()> {
             )
             .as_ptr(),
             wide(&format!(
-                r#"--install-service --feedback --pair={ticket} --app-owner={owner} --ffmpeg "{}""#,
+                r#"--install-service --feedback {transfer_arg} --pair={ticket} --app-owner={owner} --ffmpeg "{}""#,
                 source.display()
             ))
             .as_ptr(),
@@ -285,7 +291,10 @@ fn stage(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
         std::env::args().find_map(|a| a.strip_prefix("--pair=").map(str::to_owned))
     {
         anyhow::ensure!(ticket.len() == 64 && ticket.bytes().all(|b| b.is_ascii_hexdigit()));
-        std::fs::write(build.join("pairing"), ticket)?;
+        let staged = if std::env::args().any(|a| a == TRANSFER_ACCOUNT) {
+            format!("transfer:{ticket}")
+        } else { ticket };
+        std::fs::write(build.join("pairing"), staged)?;
         if let Some(owner) = std::env::args().find_map(|a| a.strip_prefix("--app-owner=").map(str::to_owned)) {
             app_worker::stage(build, &target, &media, &owner)?;
         }
@@ -449,6 +458,13 @@ fn install() -> Result<()> {
         crate::admin::elevated(),
         "安装服务需要管理员权限，请以管理员身份运行后重试"
     );
+    if std::env::args().any(|a| a == TRANSFER_ACCOUNT) {
+        anyhow::ensure!(crate::virtual_driver::maintenance_available(false),
+            "请在 Windows 本机确认切换服务账号");
+        let root = program_files_service_root()?;
+        anyhow::ensure!(service_command()?.is_some_and(|cmd| owns_command(&cmd, &root)),
+            "未找到已安装的 GDesk 服务，无法切换账号");
+    }
     let exe = service_binary()?;
     let bin = format!("\"{}\" --service", exe.display());
     let name = crate::desktop::wide(SERVICE_NAME);

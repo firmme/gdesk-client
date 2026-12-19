@@ -2766,7 +2766,38 @@ impl App {
             );
             service::maintenance_controls(ui, &self.service_state.1, !sessions.is_empty());
             ui.weak("登录、锁屏和 UAC 桌面由 Windows 服务提供。文件、终端、端口映射和远程应用需要绑定用户登录并解锁。");
+            let service_running = self.service_state.1.starts_with("运行中");
+            let (paired, signed_in, auth_error) = {
+                let m = self.state.lock().unwrap();
+                (self.local_host(&m.peers).is_some(), m.user.is_some(), m.auth_error.clone())
+            };
+            if paired && service_running {
+                ui.colored_label(GREEN, "后台服务已绑定当前账号，可被控");
+            } else if !paired && service_running && signed_in && online_local {
+                ui.colored_label(Color32::from_rgb(153, 94, 0),
+                    "服务已启动，但未确认绑定到当前账号");
+            }
+            let wrong_account = auth_error.starts_with("Windows 服务已绑定其他账号");
+            if wrong_account && !paired {
+                ui.colored_label(Color32::DARK_RED, "服务已绑定其他账号。普通重装不会解绑。");
+            } else if let Some(started) = self.service_pairing_started.filter(|_| !paired) {
+                if !auth_error.is_empty() {
+                    ui.colored_label(Color32::DARK_RED, format!("服务配对未完成：{auth_error}"));
+                } else if started.elapsed() < Duration::from_secs(90) {
+                    ui.weak("等待管理员确认及服务配对……");
+                } else {
+                    ui.colored_label(Color32::from_rgb(153, 94, 0), "尚未收到配对成功结果，请检查安装提示后重试。");
+                }
+            }
+            let can_transfer = signed_in && online_local && !paired
+                && (service_running || self.service_state.1 == "已停止")
+                && crate::virtual_driver::maintenance_available(!sessions.is_empty());
+            if can_transfer && ui.button("解绑并切换到当前账号").clicked() {
+                self.service_transfer = true;
+                self.notice = Some("切换将重启本机 GDesk 服务、断开现有远控连接并取消旧账号对本机后台服务的访问。确认后将绑定当前账号，需要管理员授权。".into());
+            }
             if ui.button("安装或更新服务").clicked() {
+                self.service_transfer = false;
                 self.notice = service::startup_notice()
                     .unwrap_or_else(|e| {
                         note(&self.state, format!("检查服务失败：{e}"));

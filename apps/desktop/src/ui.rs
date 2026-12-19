@@ -182,6 +182,10 @@ pub fn show(
                 notice: None,
                 #[cfg(windows)]
                 install_source: None,
+                #[cfg(windows)]
+                service_transfer: false,
+                #[cfg(windows)]
+                service_pairing_started: None,
                 state,
                 tx,
                 id,
@@ -253,6 +257,10 @@ struct App {
     notice: Option<String>,
     #[cfg(windows)]
     install_source: Option<Result<std::path::PathBuf>>,
+    #[cfg(windows)]
+    service_transfer: bool,
+    #[cfg(windows)]
+    service_pairing_started: Option<Instant>,
     gpu: eframe::egui_wgpu::RenderState,
     preview: Option<String>,
     state: Shared,
@@ -660,13 +668,23 @@ impl eframe::App for App {
                     }
                     let logged_in=online && self.state.lock().unwrap().user.is_some();
                     if !logged_in {ui.label("请先登录后安装服务");}
-                    if ui.add_enabled(logged_in,egui::Button::new("安装或更新服务")).clicked() {
+                    let transfer = self.service_transfer;
+                    let allowed = logged_in && (!transfer
+                        || crate::virtual_driver::maintenance_available(!sessions.is_empty()));
+                    let button = if transfer { "确认解绑并切换" } else { "安装或更新服务" };
+                    if ui.add_enabled(allowed, egui::Button::new(button)).clicked() {
                         self.notice = None;
-                        let ticket=token();
-                        if self.tx.try_send(Msg::PairService(ticket.clone())).is_err(){
-                            self.notice=Some("连接不可用，请重试".into());
-                        } else if let Err(e) = service::request_install(self.install_source.take().unwrap(),&ticket) {
-                            self.notice=Some(e.to_string());
+                        let ticket = token();
+                        let message = if transfer { Msg::PairServiceTransfer(ticket.clone()) }
+                            else { Msg::PairService(ticket.clone()) };
+                        self.state.lock().unwrap().auth_error.clear();
+                        if self.tx.try_send(message).is_err() {
+                            self.notice = Some("连接不可用，请重试".into());
+                        } else if let Err(e) = service::request_install(self.install_source.take().unwrap(), &ticket, transfer) {
+                            self.notice = Some(e.to_string());
+                        } else {
+                            self.service_transfer = false;
+                            self.service_pairing_started = Some(Instant::now());
                         }
                     }
                 });

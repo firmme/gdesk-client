@@ -203,6 +203,8 @@ pub enum Msg {
     },
     PairService(String),
     ClaimService(String),
+    PairServiceTransfer(String),
+    ClaimServiceTransfer(String),
     AccountStatus,
     Authorize {
         provider: String,
