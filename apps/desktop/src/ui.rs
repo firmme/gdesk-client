@@ -610,7 +610,7 @@ impl eframe::App for App {
                 .get(&id)
                 .is_some_and(|v| v.close_requested())
             {
-                remove_session(&self.state, sid);
+                close_inactive_session(&self.state, sid);
             }
         }
     }
@@ -790,14 +790,7 @@ impl eframe::App for App {
                     .with_inner_size([1100., 720.]),
                 move |ctx, _| {
                     if ctx.input(|i| i.viewport().close_requested()) {
-                        if has_running_ports(&panel.lock().unwrap()) {
-                            view.lock().unwrap().ports_hidden = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                        } else {
-                            remove_session(&state, &sid);
-                        }
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        close_session_viewport(ctx, &state, &sid, &view);
                         return;
                     }
                     if view.lock().unwrap().ports_hidden {
@@ -888,6 +881,91 @@ impl eframe::App for App {
         }
     }
 }
+// A parent paint may see Close before the native child does. Only the
+// child hides itself, so the native close event is consumed before restore.
+fn close_inactive_session(state: &Shared, sid: &str) -> bool {
+    let panel = state.lock().unwrap().panels.get(sid).cloned();
+    if panel.is_some_and(|panel| has_running_ports(&panel.lock().unwrap())) {
+        return false;
+    }
+    remove_session(state, sid);
+    true
+}
+
+fn close_session_viewport(ctx: &egui::Context, state: &Shared, sid: &str, view: &Mutex<View>) {
+    if !close_inactive_session(state, sid) {
+        let mut view = view.lock().unwrap();
+        view.ports_hidden = true;
+        view.focus_after_restore = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+    }
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
+#[test]
+fn closing_port_viewport_preserves_only_running_mappings() {
+    use crate::port_forward::{ListenScope, PortPreset, PortSessionState, RuleRuntime, RuleStatus};
+    use tokio::sync::oneshot::error::TryRecvError;
+
+    for running in [true, false] {
+        let sid = "port-session";
+        let state: Shared = Default::default();
+        let mut rule = RuleRuntime::new(PortPreset {
+            id: "test-rule".into(),
+            name: "Test".into(),
+            local_port: 0,
+            listen_scope: ListenScope::Loopback,
+            remote_host: "127.0.0.1".into(),
+            remote_port: 8080,
+        });
+        if running {
+            rule.status = RuleStatus::Running { effective_port: 32000 };
+        }
+        let panel = Arc::new(Mutex::new(Panel {
+            kind: Some(Kind::Tcp),
+            ports: Some(Arc::new(Mutex::new(PortSessionState {
+                rules: vec![rule],
+                ..Default::default()
+            }))),
+            ..Default::default()
+        }));
+        let (cancel, mut stop) = tokio::sync::oneshot::channel();
+        {
+            let mut model = state.lock().unwrap();
+            model.sessions.insert(sid.into(), "Port mapping".into());
+            model.panels.insert(sid.into(), panel);
+            model.cancellations.insert(sid.into(), cancel);
+        }
+
+        // The parent can see the close first, but must not cancel a live tunnel.
+        assert_eq!(close_inactive_session(&state, sid), !running);
+        let ctx = egui::Context::default();
+        let view = Mutex::new(View::default());
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            close_session_viewport(ctx, &state, sid, &view);
+        });
+        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+        assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
+        assert_eq!(commands.contains(&egui::ViewportCommand::CancelClose), running);
+        assert_eq!(view.lock().unwrap().ports_hidden, running);
+        {
+            let model = state.lock().unwrap();
+            assert_eq!(model.sessions.contains_key(sid), running);
+            assert_eq!(
+                model.panels.get(sid).is_some_and(|p| has_running_ports(&p.lock().unwrap())),
+                running
+            );
+        }
+        if running {
+            assert_eq!(stop.try_recv(), Err(TryRecvError::Empty));
+            // Explicit disconnection still stops the tunnel.
+            remove_session(&state, sid);
+        }
+        assert_eq!(stop.try_recv(), Ok(()));
+    }
+}
+
 fn has_running_ports(panel: &Panel) -> bool {
     panel.kind == Some(Kind::Tcp)
         && panel.ports.as_ref().is_some_and(|session| session.lock().unwrap().has_running_rules())
