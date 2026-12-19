@@ -1639,6 +1639,13 @@ public final class Main extends Activity {
         metrics = new SessionMetrics();
         route = delay = issue = "";
         mediaEnabled = mediaBulk = mediaBusy = mediaDiscard = mediaPreparing = paused = blocked = hasFrame = mac = waitingCopy = false;
+        for(int i=0;i<peers.length();i++) {
+            JSONObject device=peers.optJSONObject(i);
+            if(device!=null && key.equals(device.optString("id"))) {
+                mac="mac".equals(device.optString("role"));
+                break;
+            }
+        }
         updateClipAction();
         tools.setVisibility(View.GONE);
         screens = new JSONArray();
@@ -3183,6 +3190,7 @@ public final class Main extends Activity {
                 ViewConfiguration.get(Main.this).getScaledTouchSlop(),dp(12));
         final ViewConfiguration touchConfig=ViewConfiguration.get(Main.this);
         float span,midX,midY;
+        GestureMotion.Translation translation=GestureMotion.Translation.UNDECIDED;
         boolean twoFingers;
         long panTime;
         final Runnable edgePan=new Runnable() {
@@ -3289,7 +3297,8 @@ public final class Main extends Activity {
                         midY=(py+by)/2;
                         fingers.begin(px,py,bx,by);
                         twoFingers=true;
-                        if(remoteInput) pointer.second(midY);
+                        translation=GestureMotion.Translation.UNDECIDED;
+                        if(remoteInput) pointer.second(midX,midY);
                     } else release();
                     break;
                 case MotionEvent.ACTION_MOVE:
@@ -3298,11 +3307,16 @@ public final class Main extends Activity {
                         float cx=(px+bx)/2,cy=(py+by)/2;
                         switch(fingers.update(px,py,bx,by)) {
                             case TRANSLATE:
-                                if(zoom>1) {
+                                if(translation==GestureMotion.Translation.UNDECIDED) {
+                                    translation=GestureMotion.translation(cx-midX,cy-midY,
+                                            zoom>1 && video.getWidth()>stage.getWidth(),
+                                            zoom>1 && video.getHeight()>stage.getHeight(),remoteInput);
+                                }
+                                if(translation==GestureMotion.Translation.PAN) {
                                     positionViewport(offsetX+cx-midX,offsetY+cy-midY,zoom,cx!=midX,cy!=midY);
-                                    if(singleApp && remoteInput && video.getHeight()<=stage.getHeight()
-                                            && Math.abs(cy-midY)>Math.abs(cx-midX))pointer.wheel(cy);
-                                } else if(remoteInput) pointer.wheel(cy);
+                                } else if(remoteInput) {
+                                    pointer.wheel(cx,cy,translation==GestureMotion.Translation.SCROLL_X,mac);
+                                }
                                 break;
                             case PINCH:
                                 float nextSpan=GestureMotion.span(px,py,bx,by);

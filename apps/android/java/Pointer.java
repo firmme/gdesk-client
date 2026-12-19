@@ -88,24 +88,32 @@ final class Pointer {
         send.accept("{\"Move\":"+position()+"}");
     }
 
-    void second(float middle) {
+    void second(float middleX, float middleY) {
         lastTap=-1;
         secondTap=false;
         if (!active) return;
         if (dragging) button(0, false);
         dragging = false;
         multi = true;
-        lastY = middle;
+        lastX = middleX;
+        lastY = middleY;
         scroll = 0;
     }
 
-    void wheel(float middle) {
+    void wheel(float middleX, float middleY, boolean horizontal, boolean mac) {
         if (!active || !multi) return;
-        scroll += middle - lastY;
-        lastY = middle;
+        scroll += horizontal ? middleX - lastX : middleY - lastY;
+        lastX = middleX;
+        lastY = middleY;
         int ticks = (int)(scroll / step);
-        if (ticks != 0) {
-            scroll -= ticks * step;
+        if (ticks == 0) return;
+        scroll -= ticks * step;
+        ticks = Math.max(-10, Math.min(10, ticks));
+        if (horizontal) {
+            // Match desktop trackpad direction: Windows HWHEEL is positive right.
+            int delta = ticks * (mac ? 40 : -120);
+            send.accept("{\"Scroll\":[" + delta + ",0," + position() + "]}");
+        } else {
             send.accept("{\"Wheel\":[" + (120 * ticks) + "," + position() + "]}");
         }
     }

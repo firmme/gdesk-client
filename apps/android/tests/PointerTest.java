@@ -45,9 +45,9 @@ public final class PointerTest {
         assert events.get(0).contains("[1,true,") && events.get(1).contains("[1,false,");
         events.clear();
         p.down(40, 80, 100, 100);
-        p.second(80);
-        p.wheel(70);
-        p.wheel(45);
+        p.second(40,80);
+        p.wheel(40,70,false,false);
+        p.wheel(40,45,false,false);
         p.up();
         assert events.size() == 1 && events.get(0).contains("\"Wheel\":[-120,");
         p.direct=false;
@@ -68,7 +68,7 @@ public final class PointerTest {
         assert p.isDragging() && events.get(2).contains("[0,true,");
         p.followPan(10,0,100,100);
         assert events.get(4).contains("Move");
-        p.second(42);
+        p.second(55,42);
         p.up(800);
         assert events.size()==6 && events.get(5).contains("[0,false,");
         assert !p.isDragging();
@@ -98,8 +98,8 @@ public final class PointerTest {
                 && events.get(2).contains("[0,false,");
         assert events.get(1).contains("\"x\":39321,\"y\":45875");
         p.down(120,50,120,50,100,100,4000,300,24);
-        p.second(50);
-        p.wheel(83);
+        p.second(120,50);
+        p.wheel(120,83,false,false);
         p.up(4150);
         assert events.size()==4 && events.get(3).contains("\"Wheel\":[120,");
         p.direct=true;
@@ -117,6 +117,28 @@ public final class PointerTest {
                 assert events.size()==2 && events.get(0).contains(point) && events.get(1).contains(point);
             }
         }
+        events.clear();
+        p.direct=false;
+        p.down(50,50,100,100);
+        p.second(50,50);
+        p.wheel(65,60,true,false);
+        assert events.isEmpty();
+        p.wheel(81,65,true,false);
+        p.up();
+        assert events.size()==1 && events.get(0).contains("\"Scroll\":[-120,0,");
+        events.clear();
+        p.direct=true;
+        p.down(50,50,100,100);
+        p.second(50,50);
+        p.wheel(18,54,true,true);
+        p.up();
+        assert events.size()==1 && events.get(0).contains("\"Scroll\":[-40,0,");
+        events.clear();
+        p.down(50,50,100,100);
+        p.second(50,50);
+        p.wheel(81,50,true,true);
+        p.up();
+        assert events.size()==1 && events.get(0).contains("\"Scroll\":[40,0,");
         System.out.println("Pointer tests passed");
     }
 }

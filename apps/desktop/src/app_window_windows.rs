@@ -649,7 +649,7 @@ impl AppLayout {
                 ((i32::from(viewport.width) * dpi + 48) / 96) as u32,
                 ((i32::from(viewport.height) * dpi + 48) / 96) as u32,
             ];
-            let limits = if destination.is_some() && viewport.physical().is_some() {
+            let limits = if destination.is_some() {
                 bounds
             } else { [bounds[0].min(logical[0]), bounds[1].min(logical[1])] };
             let mut previous = before;
@@ -682,7 +682,13 @@ impl AppLayout {
                     limits[1].min(bounds[1].saturating_sub(margins[1])),
                 ]
             } else { limits };
-            let [width, height] = viewport.fit_window(limits).map(|n| n as i32);
+            // The encoder captures the whole owned display, so the window
+            // follows its work area rather than the controller's aspect ratio.
+            let [width, height] = if destination.is_some() {
+                limits
+            } else {
+                viewport.fit_window(limits)
+            }.map(|n| n as i32);
             if width < 64 || height < 64 { return; }
             let (x, y) = if destination.is_some() {
                 (area.left + current.x - outer.left, area.top + current.y - outer.top)
@@ -1212,6 +1218,28 @@ pub(crate) mod tests {
         assert_eq!(out, [235, 235, 235, 235, 128, 128]);
     }
 
+    pub(crate) fn assert_fills_work_area(window: &Window) -> Result<()> {
+        use windows_sys::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
+        };
+        let _dpi = PhysicalDpi::enter()?;
+        let hwnd = window.id as usize as HWND;
+        let mut bounds = RECT::default();
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            ensure!(windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut bounds) != 0, "no window bounds");
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+            ensure!(!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0, "no work area");
+        }
+        let rect = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        let actual = rect(bounds);
+        let expected = rect(info.rcWork);
+        ensure!(
+            actual.into_iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
+            "window {actual:?} does not fill work area {expected:?}",
+        );
+        Ok(())
+    }
     pub(crate) struct TestWindow(std::process::Child);
     impl Drop for TestWindow {
         fn drop(&mut self) {

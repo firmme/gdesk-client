@@ -29,6 +29,14 @@ final class GestureMotion {
         return intent;
     }
 
+    enum Translation { UNDECIDED, PAN, SCROLL_X, SCROLL_Y }
+
+    static Translation translation(float dx, float dy, boolean canPanX, boolean canPanY, boolean remoteInput) {
+        boolean horizontal=Math.abs(dx)>Math.abs(dy);
+        if(!remoteInput || (horizontal ? canPanX : canPanY)) return Translation.PAN;
+        return horizontal ? Translation.SCROLL_X : Translation.SCROLL_Y;
+    }
+
     static float span(float x,float y,float u,float v) {
         return Math.max(1,(float)Math.hypot(x-u,y-v));
     }

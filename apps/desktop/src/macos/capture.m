@@ -436,6 +436,28 @@ bool gd_layout_virtual_resize(void *display_handle, CGDirectDisplayID display,
     return false;
 }
 
+static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
+    CGRect area = CGDisplayBounds(display);
+    __block CGRect result = area;
+    void (^readScreen)(void) = ^{
+        for (NSScreen *screen in NSScreen.screens) {
+            if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != display) continue;
+            NSRect full = screen.frame;
+            NSRect visible = screen.visibleFrame;
+            // AppKit uses bottom-left origins; AX and CG use top-left.
+            CGRect work = CGRectMake(area.origin.x + NSMinX(visible) - NSMinX(full),
+                                     area.origin.y + NSMaxY(full) - NSMaxY(visible),
+                                     NSWidth(visible), NSHeight(visible));
+            work = CGRectIntersection(area, work);
+            if (!CGRectIsEmpty(work)) result = work;
+            break;
+        }
+    };
+    if (NSThread.isMainThread) readScreen();
+    else dispatch_sync(dispatch_get_main_queue(), readScreen);
+    return result;
+}
+
 void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
                       bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination) {
     @autoreleasepool {
@@ -482,9 +504,7 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
             wanted.origin.x = MAX(CGRectGetMinX(area), MIN(frame.origin.x, CGRectGetMaxX(area)-wanted.size.width));
             wanted.origin.y = MAX(CGRectGetMinY(area), MIN(frame.origin.y, CGRectGetMaxY(area)-wanted.size.height));
             if (destination) {
-                wanted.origin = CGPointMake(area.origin.x + 8, area.origin.y + 40);
-                wanted.size.width = MIN(width, area.size.width - 16);
-                wanted.size.height = MIN(height, area.size.height - 56);
+                wanted = uh_virtual_work_area(display);
             }
         }
         if (uh_input_same_rect(wanted, frame) || uh_app_desktop_state() != 1 ||

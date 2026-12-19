@@ -36,6 +36,14 @@ public final class GestureMotionTest {
 
         fingers.begin(40,50,100,50);
         assert fingers.update(50,50,90,50)==GestureMotion.Intent.PINCH;
+        fingers.begin(40,50,100,50);
+        assert fingers.update(55,52,114,53)==GestureMotion.Intent.TRANSLATE;
+        assert GestureMotion.translation(30,4,false,false,true)==GestureMotion.Translation.SCROLL_X;
+        assert GestureMotion.translation(-30,4,false,true,true)==GestureMotion.Translation.SCROLL_X;
+        assert GestureMotion.translation(4,30,false,false,true)==GestureMotion.Translation.SCROLL_Y;
+        assert GestureMotion.translation(30,4,true,false,true)==GestureMotion.Translation.PAN;
+        assert GestureMotion.translation(4,30,false,true,true)==GestureMotion.Translation.PAN;
+        assert GestureMotion.translation(30,4,false,false,false)==GestureMotion.Translation.PAN;
         assert GestureMotion.edgeVelocity(100,200,40,500)==0;
         assert GestureMotion.edgeVelocity(20,200,40,500)==125;
         assert GestureMotion.edgeVelocity(180,200,40,500)==-125;

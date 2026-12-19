@@ -829,9 +829,9 @@ mod tests {
                     assert_eq!(display[0] > display[1], width > height);
                     assert_eq!(header.source_size, Some(display));
                     assert_eq!(fit.width > fit.height, width > height);
-                    let aspect_error = (window.width * u32::from(height))
-                        .abs_diff(window.height * u32::from(width));
-                    assert!(aspect_error <= u32::from(width.max(height)) * 2);
+                    // The phone controls the display mode; the window itself
+                    // fills the display's work area, even for legacy viewports.
+                    crate::app_window_windows::tests::assert_fills_work_area(&window)?;
                     ack.write_u8(1).await?;
                     streams.push((ack, media));
                     previous = epoch;
