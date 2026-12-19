@@ -130,7 +130,9 @@ public final class DeviceTest extends Instrumentation {
     private void keyboardOption(String title) throws Exception {
         View rail=(View)get(app,"rail");
         if(!rail.isShown()) tap((View)get(app,"handle"));
-        tap((View)get(app,"sessionKeyboard"));
+        View button=(View)get(app,"sessionKeyboard");
+        runOnMainSync(()->{button.performClick();button.performClick();});
+        waitForIdleSync();
         for(int i=0;i<20;i++) {
             if(clickMenuText(getUiAutomation().getRootInActiveWindow(),title)) {
                 waitForIdleSync();
@@ -157,6 +159,16 @@ public final class DeviceTest extends Instrumentation {
             tap(((ViewGroup)body.getChildAt(0)).getChildAt(0));
             if(!keyboard.isShown()) throw new Exception("shortcut dismissed keyboard");
             keyboardOption("电脑键盘");
+            runOnMainSync(()->{try {
+                Object current=get(app,"keyboard");
+                current.getClass().getDeclaredMethod("close").invoke(current);
+            } catch(Exception e) { throw new RuntimeException(e); }});
+            tap((View)get(app,"handle"));
+            tap((View)get(app,"sessionKeyboard"));
+            SystemClock.sleep(ViewConfiguration.getDoubleTapTimeout()+120);
+            waitForIdleSync();
+            if(!keyboard.isShown() || body.getChildCount()!=5)
+                throw new Exception("single tap did not restore last keyboard type");
             ViewGroup bottom=(ViewGroup)body.getChildAt(4);
             for(int i=0;i<3;i++) tap(bottom.getChildAt(i));
             tap(((ViewGroup)body.getChildAt(3)).getChildAt(0)); // Shift

@@ -1914,7 +1914,13 @@ public final class Main extends Activity {
         rail=column();
         rail.setBackgroundColor(0xed101722);
         stage.addView(rail,new FrameLayout.LayoutParams(dp(72),-1,Gravity.END));
-        sessionKeyboard=tile(rail,"键盘",Symbol.Kind.KEYBOARD,this::keyboard);
+        sessionKeyboard=tile(rail,"键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
+        sessionKeyboard.setTooltipText("单击打开键盘，双击选择类型");
+        sessionKeyboard.setOnLongClickListener(v->{
+            cancelKeyboardTap();
+            keyboard();
+            return true;
+        });
         sessionInputMode=tile(rail,"鼠标指针",Symbol.Kind.DESKTOP,this::toggleInput);
         tile(rail,"更多",Symbol.Kind.SETTINGS,()->{
             boolean open=!panel.isShown();
@@ -2237,6 +2243,32 @@ public final class Main extends Activity {
         command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
         return true;
     }
+    private Runnable pendingKeyboardTap;
+    private void cancelKeyboardTap() {
+        if(pendingKeyboardTap==null)return;
+        sessionTimer.removeCallbacks(pendingKeyboardTap);
+        pendingKeyboardTap=null;
+    }
+
+    private void keyboardTap() {
+        if(viewOnly || peer==null || !remote.isShown())return;
+        if(pendingKeyboardTap!=null){
+            cancelKeyboardTap();
+            keyboard();
+            return;
+        }
+        final long current=session;
+        pendingKeyboardTap=()->{
+            pendingKeyboardTap=null;
+            if(current!=session || !resumed || !foreground || !sessionKeyboard.isShown())return;
+            int page=prefs.getInt("sessionKeyboardType",1);
+            if(page<0 || page>2)page=1;
+            if(page==0 && singleApp && !appTextInput)page=2;
+            openKeyboard(page);
+        };
+        sessionTimer.postDelayed(pendingKeyboardTap,ViewConfiguration.getDoubleTapTimeout());
+    }
+
     private void keyboard() {
         if(viewOnly) return;
         pad.release();
@@ -2262,6 +2294,7 @@ public final class Main extends Activity {
                 return true;
             }
             // Apply after the popup leaves the window so the phone IME can focus.
+            prefs.edit().putInt("sessionKeyboardType",id-10).apply();
             stage.post(()->openKeyboard(id-10));
             return true;
         });
@@ -2507,6 +2540,7 @@ public final class Main extends Activity {
     }
 
     @Override protected void onPause() {
+        cancelKeyboardTap();
         resumed=false;
         clearAppHandoff();
         if(pad!=null) pad.release();
