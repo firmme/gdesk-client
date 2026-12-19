@@ -1,6 +1,6 @@
 use super::*;
 use semver::Version;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 mod install;
@@ -16,10 +16,37 @@ const ASSET: &str = if cfg!(windows) {
     "GDesk-macOS-x64.zip"
 };
 const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
+const ROUTE_FILE: &str = "update-route.json";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    #[default]
+    Direct,
+    SystemProxy,
+}
+
+impl Route {
+    pub fn load() -> Self {
+        let value = std::fs::read(identity::home().join(ROUTE_FILE)).ok();
+        Self::parse(value.as_deref())
+    }
+
+    fn parse(value: Option<&[u8]>) -> Self {
+        value
+            .and_then(|bytes| serde_json::from_slice(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(self) -> Result<()> {
+        preferences::save(ROUTE_FILE, &self)
+    }
+}
 
 #[derive(Default)]
 pub struct Updates {
     pub disabled: bool,
+    pub route: Route,
     pub checking: bool,
     pub installing: bool,
     pub restart: bool,
@@ -78,8 +105,13 @@ fn select(r: Release) -> Result<Option<Available>> {
         digest,
     }))
 }
-fn client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
+fn client(route: Route) -> Result<reqwest::Client> {
+    let builder = reqwest::Client::builder();
+    let builder = match route {
+        Route::Direct => builder.no_proxy(),
+        Route::SystemProxy => builder,
+    };
+    Ok(builder
         .user_agent(concat!("GDesk/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(180))
@@ -104,8 +136,8 @@ fn client() -> Result<reqwest::Client> {
         }))
         .build()?)
 }
-async fn latest() -> Result<Option<Available>> {
-    let mut response = client()?
+async fn latest(route: Route) -> Result<Option<Available>> {
+    let mut response = client(route)?
         .get(API)
         .timeout(Duration::from_secs(15))
         .send()
@@ -119,17 +151,18 @@ async fn latest() -> Result<Option<Available>> {
     select(serde_json::from_slice(&body)?)
 }
 pub fn check(state: &Shared) {
-    {
+    let route = {
         let mut m = state.lock().unwrap();
         if m.updates.checking || m.updates.installing || m.updates.restart {
             return;
         }
         m.updates.checking = true;
         m.updates.status = "正在检查…".into();
-    }
+        m.updates.route
+    };
     let state = state.clone();
     tokio::spawn(async move {
-        let result = latest().await;
+        let result = latest(route).await;
         let mut m = state.lock().unwrap();
         let u = &mut m.updates;
         u.checking = false;
@@ -147,9 +180,18 @@ pub fn check(state: &Shared) {
     });
 }
 
-async fn download(a: &Available, stage: &std::path::Path, state: &Shared) -> Result<()> {
+async fn download(
+    a: &Available,
+    stage: &std::path::Path,
+    state: &Shared,
+    route: Route,
+) -> Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut response = client()?.get(&a.url).send().await?.error_for_status()?;
+    let mut response = client(route)?
+        .get(&a.url)
+        .send()
+        .await?
+        .error_for_status()?;
     anyhow::ensure!(
         response.content_length().is_none_or(|n| n == a.size),
         "安装包大小与发布信息不符"
@@ -186,7 +228,7 @@ fn active(m: &Model) -> bool {
 }
 
 pub fn start(state: &Shared) {
-    let a = {
+    let (a, route) = {
         let mut m = state.lock().unwrap();
         if m.updates.installing || m.updates.checking || m.updates.restart {
             return;
@@ -201,13 +243,13 @@ pub fn start(state: &Shared) {
         };
         m.updates.installing = true;
         m.updates.status = format!("准备下载 v{}", a.version);
-        a
+        (a, m.updates.route)
     };
     let state = state.clone();
     tokio::spawn(async move {
         let result = async {
             let stage = install::Stage::new()?;
-            download(&a, stage.dir.path(), &state).await?;
+            download(&a, stage.dir.path(), &state, route).await?;
             state.lock().unwrap().updates.status = "正在验证更新包…".into();
             let stage = tokio::task::spawn_blocking(move || stage.unpack(a)).await??;
             let mut m = state.lock().unwrap();
@@ -255,5 +297,111 @@ fn release_selection() {
             .unwrap()
             .url
             .ends_with(ASSET)
+    );
+}
+
+#[test]
+fn update_route_preference_defaults_and_round_trips() {
+    assert_eq!(Route::parse(None), Route::Direct);
+    assert_eq!(Route::parse(Some(b"not json")), Route::Direct);
+    for route in [Route::Direct, Route::SystemProxy] {
+        let json = serde_json::to_vec(&route).unwrap();
+        assert_eq!(Route::parse(Some(&json)), route);
+    }
+}
+
+#[test]
+fn update_download_routes() {
+    const CHILD: &str = "GDESK_UPDATE_PROXY_TEST_CHILD";
+    const PACKAGE: &[u8] = b"update bytes";
+
+    if let Ok(url) = std::env::var(CHILD) {
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let stage = tempfile::tempdir().unwrap();
+            let state = Shared::default();
+            let available = Available {
+                version: Version::new(99, 0, 0),
+                size: PACKAGE.len() as u64,
+                digest: Sha256::digest(PACKAGE).into(),
+                url,
+            };
+            download(&available, stage.path(), &state, Route::Direct)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(stage.path().join("download.zip")).unwrap(),
+                PACKAGE
+            );
+            download(&available, stage.path(), &state, Route::SystemProxy)
+                .await
+                .unwrap();
+            assert_eq!(
+                std::fs::read(stage.path().join("download.zip")).unwrap(),
+                PACKAGE
+            );
+        });
+        return;
+    }
+
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+    };
+    let serve = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                PACKAGE.len()
+            )
+            .unwrap();
+            stream.write_all(PACKAGE).unwrap();
+            tx.send(request).unwrap();
+        });
+        (addr, rx)
+    };
+    let (origin, direct) = serve();
+    let (proxy, proxied) = serve();
+    let url = format!("http://{origin}/package");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    let proxy = format!("http://{proxy}");
+    let output = child
+        .args(["--exact", "updates::update_download_routes", "--nocapture"])
+        .env(CHILD, &url)
+        .env("http_proxy", &proxy)
+        .env("HTTP_PROXY", &proxy)
+        .env("no_proxy", "unused.invalid")
+        .env("NO_PROXY", "unused.invalid")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        direct.recv_timeout(Duration::from_secs(2)).unwrap(),
+        "GET /package HTTP/1.1\r\n"
+    );
+    assert_eq!(
+        proxied.recv_timeout(Duration::from_secs(2)).unwrap(),
+        format!("GET {url} HTTP/1.1\r\n")
     );
 }

@@ -1402,6 +1402,21 @@ impl App {
             }
         }
         let idle = !m.updates.checking && !m.updates.installing && !m.updates.restart;
+        let mut route = m.updates.route;
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("更新连接");
+                ui.selectable_value(&mut route, updates::Route::Direct, "直连");
+                ui.selectable_value(&mut route, updates::Route::SystemProxy, "系统代理");
+            });
+        });
+        if route != m.updates.route {
+            match route.save() {
+                Ok(()) => m.updates.route = route,
+                Err(e) => m.failure = Some(format!("更新设置保存失败 · {e}")),
+            }
+        }
+        ui.weak("仅用于检查和下载 GDesk 更新。系统代理支持手动配置，暂不支持 PAC。");
         let check = ui
             .add_enabled(
                 idle,

@@ -219,7 +219,11 @@ fn main() -> Result<()> {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or(false);
-        state.lock().unwrap().updates.disabled = disabled;
+        {
+            let mut m = state.lock().unwrap();
+            m.updates.disabled = disabled;
+            m.updates.route = updates::Route::load();
+        }
         let failure = updates::take_failure();
         if let Some(ref message) = failure {
             state.lock().unwrap().updates.status = message.clone();
