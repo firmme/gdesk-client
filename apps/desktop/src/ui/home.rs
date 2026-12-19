@@ -2882,6 +2882,7 @@ impl App {
                 Ok(path) => ui.label(path.display().to_string()),
                 Err(e) => {
                     let response = ui.label(e.to_string());
+                    #[cfg(windows)]
                     self.ffmpeg_setup.controls(ui);
                     response
                 }
