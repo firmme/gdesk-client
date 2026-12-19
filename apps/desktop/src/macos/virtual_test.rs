@@ -35,11 +35,12 @@ async fn virtual_app_round_trip() -> Result<()> {
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
+        NSApp.appearance = [NSAppearance appearanceNamed:NSAppearanceNameAqua];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 100, 1024, 420)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
             backing:NSBackingStoreBuffered defer:NO];
-        // Like Books, the window is wider than both 480 and 960 point modes.
+        // Like Books, the window is wider than the phone in either orientation.
         w.minSize = NSMakeSize(1001, 300);
         w.title = @"GDesk virtual screen test";
         w.backgroundColor = NSColor.whiteColor;
@@ -113,7 +114,8 @@ int main(void) {
     assert_ne!(display, 0);
 
     let [width, height] = layout.screen_size();
-    assert!(height > width && window.width >= 1001 && window.width <= width && window.height <= height);
+    assert_eq!(height, (width * 800 + 195) / 390);
+    assert!(window.width >= 1001 && window.width <= width && window.height <= height);
     assert!(unsafe { gd_virtual_contains(display, window.id as _, pid as _) });
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
     let (failed, mut error) = watch::channel(false);
@@ -138,7 +140,7 @@ int main(void) {
     });
     tokio::select! {
         _ = error.changed() => anyhow::bail!("capture failed"),
-        res = timeout(Duration::from_secs(5), rx.changed()) => res??,
+        res = timeout(Duration::from_secs(5), rx.changed()) => res.expect("no capture frame")?,
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
@@ -156,12 +158,16 @@ int main(void) {
         seq: 1,
         relative: false,
         x: 32000,
-        y: 32000,
+        // Click the document row verified in the captured frame above.
+        y: (400 * 65535 / (height - 1)) as u16,
     };
     input.apply(Action::Button(0, true, point));
     input.apply(Action::Button(0, false, point));
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    assert!(input.text_focused());
+    timeout(Duration::from_secs(2), async {
+        while !input.text_focused() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.expect("click did not focus text field");
     input.apply(Action::AppText("输入成功".into()));
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(find().await?.title, "Success");
@@ -186,7 +192,7 @@ int main(void) {
         }
         Ok::<_, anyhow::Error>(())
     })
-    .await??;
+    .await.expect("popup was not captured")?;
     // This panel sits to the left of the document, outside its old crop.
     let choice = Position {
         seq: 2,
@@ -200,6 +206,8 @@ int main(void) {
     assert_eq!(find().await?.title, "Popup selected");
     drop(input);
     drop(stream);
+    layout.prepare(false, Some(Viewport::logical(390, 822))).await?;
+    assert_eq!(layout.screen_size(), [width, (width * 822 + 195) / 390]);
     let landscape = layout
         .prepare(false, Some(Viewport::logical(740, 350)))
         .await?;

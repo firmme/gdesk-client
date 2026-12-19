@@ -127,29 +127,17 @@ public final class DeviceTest extends Instrumentation {
         }
     }
 
-    private void keyboardButtonTouch(View button,int action,long down) {
-        runOnMainSync(()->{
-            MotionEvent event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,
-                    button.getWidth()/2f,button.getHeight()/2f,0);
-            try {
-                if(!button.isShown() || !button.dispatchTouchEvent(event))
-                    throw new AssertionError("keyboard toolbar did not receive the touch: "+action);
-            } finally { event.recycle(); }
-        });
-        waitForIdleSync();
-    }
-
     private void keyboardOption(String title) throws Exception {
         View rail=(View)get(app,"rail");
         if(!rail.isShown()) tap((View)get(app,"handle"));
         View button=(View)get(app,"sessionKeyboard");
+        if(!((View)get(app,"keyboard")).isShown()) {
+            tap(button);
+            waitForIdleSync();
+            if(!((View)get(app,"keyboard")).isShown()) throw new Exception("keyboard did not open");
+            if(!rail.isShown()) tap((View)get(app,"handle"));
+        }
         tap(button);
-        SystemClock.sleep(ViewConfiguration.getDoubleTapTimeout()+40);
-        long down=SystemClock.uptimeMillis();
-        keyboardButtonTouch(button,MotionEvent.ACTION_DOWN,down);
-        // The second finger goes down in time, but lifts after the single-tap deadline.
-        SystemClock.sleep(190);
-        keyboardButtonTouch(button,MotionEvent.ACTION_UP,down);
         waitForIdleSync();
         for(int i=0;i<20;i++) {
             if(clickMenuText(getUiAutomation().getRootInActiveWindow(),title)) {
@@ -183,7 +171,6 @@ public final class DeviceTest extends Instrumentation {
             } catch(Exception e) { throw new RuntimeException(e); }});
             tap((View)get(app,"handle"));
             tap((View)get(app,"sessionKeyboard"));
-            SystemClock.sleep(Math.max(500,ViewConfiguration.getDoubleTapTimeout())+120);
             waitForIdleSync();
             if(!keyboard.isShown() || body.getChildCount()!=5)
                 throw new Exception("single tap did not restore last keyboard type");

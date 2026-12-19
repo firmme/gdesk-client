@@ -708,7 +708,7 @@ public final class Main extends Activity {
             "触屏","轻点定位，单指滑动拖拽，长按右击。",
             "滚动与缩放","双指上下滚动，捏合缩放。放大后双指平移。"));
         profileAction(helpActions,Symbol.Kind.KEYBOARD,"键盘使用","输入法与快捷键",()->guide("键盘使用",
-            "输入法","点选电脑上的输入位置，再打开手机键盘。粘贴会覆盖电脑剪贴板。",
+            "输入法","点一次打开键盘，再点选择类型。单应用可选「直接输入」，选词上屏即发送。桌面粘贴会覆盖电脑剪贴板。",
             "快捷键","轻点快捷键即可发送完整组合键。",
             "电脑键盘","从工具栏的键盘菜单选类型或开启悬浮。电脑键盘用「功能 / 字母」换页，换页保留修饰键，发送后清除。"));
         profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","查看版本和更新设置",()->detail("软件更新",updatePanel));
@@ -1556,7 +1556,6 @@ public final class Main extends Activity {
         returnWatch=false;
         desktopApp=temporaryDesktop;
         parkingApp=unlockReady=appViewportUpdates=false;
-        autoRead=false;
         sentAppViewport="";
         appViewportOrientation=getResources().getConfiguration().orientation;
         appDpi=96;
@@ -1574,14 +1573,15 @@ public final class Main extends Activity {
         for(int i=0;i<peers.length();i++) {
             JSONObject device=peers.optJSONObject(i);
             if(device!=null && key.equals(device.optString("id"))) {
-                mac="mac".equals(device.optString("role"));
+                mac=Artwork.Platform.from(device.optString("role"),false,false)==Artwork.Platform.MAC;
                 break;
             }
         }
+        autoRead=false;
         updateClipAction();
         tools.setVisibility(View.GONE);
         screens = new JSONArray();
-        quality = connectionChoice(key,"quality",QUALITY,1);
+        quality = connectionChoice(key,"quality",QUALITY,singleApp && mac?4:1);
         resolution = savedResolution(key);
         matchRemoteDisplay = !singleApp && desktopApp==null && savedDisplayMatch(key);
         sentVideoMode = "";
@@ -1821,6 +1821,10 @@ public final class Main extends Activity {
     private void toggleInput() {
         pad.release();
         pad.pointer.direct=!pad.pointer.direct;
+        if(singleApp && mac && autoRead && !pad.pointer.direct) {
+            anchorReading();
+            fit();
+        }
         if(peer!=null) prefs.edit().putBoolean((singleApp?"appDirect":"direct")+peer,pad.pointer.direct).apply();
         updateControls();
         pad.invalidate();
@@ -1859,25 +1863,8 @@ public final class Main extends Activity {
         rail.setBackgroundColor(0xed101722);
         stage.addView(rail,new FrameLayout.LayoutParams(dp(72),-1,Gravity.END));
         sessionKeyboard=tile(rail,"键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
-        sessionKeyboard.setOnTouchListener((v,event)->{
-            if(pendingKeyboardTap==null) return false;
-            switch(event.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN:
-                    sessionTimer.removeCallbacks(pendingKeyboardTap);
-                    break;
-                case MotionEvent.ACTION_UP:
-                    // Let Button deliver its posted click before committing a single tap.
-                    scheduleKeyboardTapFallback();
-                    break;
-                case MotionEvent.ACTION_CANCEL:
-                    finishKeyboardTapIfPending();
-                    break;
-            }
-            return false;
-        });
-        sessionKeyboard.setTooltipText("单击打开键盘，双击选择类型");
+        sessionKeyboard.setTooltipText("点击打开键盘，开启后再点切换类型");
         sessionKeyboard.setOnLongClickListener(v->{
-            cancelKeyboardTap();
             keyboard();
             return true;
         });
@@ -1970,7 +1957,7 @@ public final class Main extends Activity {
         });
         appReading=sessionRow(bar,"自动排版与阅读",Symbol.Kind.IMAGE,()->{
             autoRead=true;
-            centerX=centerY=0;
+            anchorReading();
             fit();
         });
         appReading.setVisibility(View.GONE);
@@ -2203,44 +2190,13 @@ public final class Main extends Activity {
         command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
         return true;
     }
-    private static final int KEYBOARD_DOUBLE_TAP_MS=Math.max(500,ViewConfiguration.getDoubleTapTimeout());
-    private Runnable pendingKeyboardTap;
-    private void finishKeyboardTapIfPending() {
-        Runnable tap=pendingKeyboardTap;
-        if(tap!=null) {
-            cancelKeyboardTap();
-            tap.run();
-        }
-    }
-
-    private void scheduleKeyboardTapFallback() {
-        sessionTimer.removeCallbacks(pendingKeyboardTap);
-        sessionTimer.postDelayed(pendingKeyboardTap,ViewConfiguration.getTapTimeout());
-    }
-
-    private void cancelKeyboardTap() {
-        if(pendingKeyboardTap==null)return;
-        sessionTimer.removeCallbacks(pendingKeyboardTap);
-        pendingKeyboardTap=null;
-    }
-
     private void keyboardTap() {
-        if(viewOnly || peer==null || !remote.isShown())return;
-        if(pendingKeyboardTap!=null){
-            cancelKeyboardTap();
-            keyboard();
-            return;
-        }
-        final long current=session;
-        pendingKeyboardTap=()->{
-            pendingKeyboardTap=null;
-            if(current!=session || !resumed || !foreground || !sessionKeyboard.isShown())return;
-            int page=prefs.getInt("sessionKeyboardType",1);
-            if(page<0 || page>2)page=1;
-            if(page==0 && singleApp && !appTextInput)page=2;
-            openKeyboard(page);
-        };
-        sessionTimer.postDelayed(pendingKeyboardTap,KEYBOARD_DOUBLE_TAP_MS);
+        if(viewOnly || !resumed || !foreground) return;
+        if(keyboard.isShown()) { keyboard(); return; }
+        int page=prefs.getInt("sessionKeyboardType",1);
+        if(page<0 || page>3) page=1;
+        if(page==3 && !singleApp) page=0;
+        openKeyboard(page);
     }
 
     private void keyboard() {
@@ -2254,6 +2210,7 @@ public final class Main extends Activity {
         if(canText) menu.getMenu().add(1,10,0,"手机输入法");
         menu.getMenu().add(1,11,1,"快捷键");
         menu.getMenu().add(1,12,2,"电脑键盘");
+        if(singleApp && canText) menu.getMenu().add(1,13,3,"直接输入");
         menu.getMenu().setGroupCheckable(1,true,true);
         if(active>=0 && menu.getMenu().findItem(10+active)!=null)
             menu.getMenu().findItem(10+active).setChecked(true);
@@ -2264,7 +2221,7 @@ public final class Main extends Activity {
             if(id==21) { keyboard.close(); return true; }
             if(id==20) {
                 prefs.edit().putBoolean("floatingKeyboard",!floating).apply();
-                if(shown && keyboard.type()!=0) placeKeyboard(!floating);
+                if(shown && !keyboard.phoneIme()) placeKeyboard(!floating);
                 return true;
             }
             // Apply after the popup leaves the window so the phone IME can focus.
@@ -2289,7 +2246,6 @@ public final class Main extends Activity {
     }
 
     private void foldRail() {
-        cancelKeyboardTap();
         panel.setVisibility(View.GONE);
         rail.setVisibility(View.GONE);
         handle.setVisibility(View.VISIBLE);
@@ -2303,8 +2259,8 @@ public final class Main extends Activity {
         if (!draft && !canInput()) return;
         pad.release();
         foldRail();
-        if(singleApp && !appTextInput && page==0) page=2;
-        placeKeyboard(page!=0 && prefs.getBoolean("floatingKeyboard",false));
+        if(singleApp && !appTextInput && (page==0 || page==3)) page=2;
+        placeKeyboard(page!=0 && page!=3 && prefs.getBoolean("floatingKeyboard",false));
         keyboard.open(mac,page);
     }
 
@@ -2325,6 +2281,14 @@ public final class Main extends Activity {
             getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN |
                 View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         }
+    }
+
+    private void anchorReading() {
+        // In trackpad mode a tap clicks the pointer, even when it would
+        // otherwise be outside the newly magnified viewport.
+        boolean track=mac && !pad.pointer.direct && !viewOnly;
+        centerX=track?pad.pointer.x:0;
+        centerY=track?pad.pointer.y:0;
     }
 
     private void resetZoom() {
@@ -2505,7 +2469,7 @@ public final class Main extends Activity {
         if(peer!=null && hasAppViewport() && config.orientation!=appViewportOrientation) {
             appViewportOrientation=config.orientation;
             if(singleApp) {
-                autoRead=false;
+                if(!mac) autoRead=false;
                 zoom=1;
                 centerX=centerY=.5f;
             }
@@ -2515,7 +2479,6 @@ public final class Main extends Activity {
     }
 
     @Override protected void onPause() {
-        cancelKeyboardTap();
         resumed=false;
         clearAppHandoff();
         if(pad!=null) pad.release();
@@ -2820,8 +2783,7 @@ public final class Main extends Activity {
                     keyboard.stopRepeat();
                     width = w;
                     height = h;
-                    if(singleApp && autoRead)
-                        centerX=centerY=0;
+                    if(singleApp && autoRead) anchorReading();
                     appDpi=parts.length>=8?Integer.parseInt(parts[7]):96;
                     displayWidth = sw;
                     displayHeight = sh;
@@ -3153,7 +3115,7 @@ public final class Main extends Activity {
             if (singleApp && appTextInput && !viewOnly && !blocked && ready && !parkingApp
                     && foreground && resumed && hasWindowFocus() && !keyboard.isShown()
                     && appFrameEpoch!=0 && v.optLong("AppKeyboard",0)==appFrameEpoch) {
-                openKeyboard(0);
+                openKeyboard(prefs.getInt("sessionKeyboardType",1)==3?3:0);
             }
             if (v.has("Delay")) delay=" · "+v.optLong("Delay")+" ms";
             if (v.has("Clipboard") && waitingCopy && !viewOnly) {

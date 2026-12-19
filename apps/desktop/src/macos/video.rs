@@ -63,7 +63,7 @@ unsafe extern "C" {
     fn gd_virtual_contains(display: u32, id: u32, pid: i32) -> bool;
     fn uh_layout_window(
         id: u32, pid: i32, started: u64, state: *mut LayoutState,
-        activate: bool, restore: bool, width: u32, height: u32, display: u32,
+        activate: bool, restore: bool, width: u32, height: u32, display: u32, initial_screen: *mut std::ffi::c_void,
     );
     fn uh_app_catalog(with_icons: bool) -> *const std::ffi::c_void;
     fn uh_app_running(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
@@ -302,6 +302,7 @@ impl Drop for VirtualDisplay {
 pub(super) struct AppLayout {
     screen: Option<VirtualDisplay>,
     mode: (u32, u32, u32),
+    minimum_width: u32,
     initial: (u32, u32),
     id: u32,
     pid: i32,
@@ -310,12 +311,22 @@ pub(super) struct AppLayout {
 }
 
 fn virtual_mode(width: u32, height: u32, density_dpi: Option<u16>) -> (u32, u32, u32) {
-    // Keep room for the window frame and standard work area in either orientation.
+    // The stream includes the whole screen, including window chrome.
     (
-        width.saturating_add(64).clamp(480, 2304),
-        height.saturating_add(96).clamp(360, 2304),
+        width.clamp(320, 2304),
+        height.clamp(240, 2304),
         density_dpi.filter(|dpi| (72..=1000).contains(dpi)).map_or(0, u32::from),
     )
+}
+
+// Aim for one backing pixel per phone pixel on Retina. When an app
+// requires more width, extend both axes so fit-to-screen keeps its aspect.
+fn phone_size(v: protocol::app_window::Viewport, minimum_width: u32) -> (u32, u32) {
+    let [w, h] = v.physical().map(|p| p.map(|n| n.div_ceil(2)))
+        .unwrap_or([v.width.into(), v.height.into()]);
+    let scale = (2304.0 / w.max(h).max(1) as f64).min(1.0);
+    let width = ((w as f64 * scale).round() as u32).max(minimum_width).max(320);
+    (width, ((width * h + w / 2) / w.max(1)).clamp(240, 2304))
 }
 
 impl AppLayout {
@@ -323,7 +334,7 @@ impl AppLayout {
         let pid = target.pid as i32;
         let started = unsafe { uh_app_process_start(pid) };
         let initial = viewport.map_or((target.width.min(1920), target.height.min(1440)),
-            |v| (u32::from(v.width), u32::from(v.height)));
+            |v| phone_size(v, 0));
         let mode = virtual_mode(initial.0, initial.1, viewport.and_then(|v| v.density_dpi));
         let mut id = 0;
         let handle = if started != 0 {
@@ -332,6 +343,7 @@ impl AppLayout {
         Self {
             screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id }),
             mode,
+            minimum_width: 0,
             initial,
             id: target.id as u32, pid, started,
             state: LayoutState::default(),
@@ -361,10 +373,7 @@ impl AppLayout {
         anyhow::ensure!(display != 0, "无法创建专用虚拟屏；可改用远程桌面");
         let fallback = if display != 0 && !self.state.changed { self.initial } else { (0, 0) };
         let viewport = viewport.filter(|v| v.valid());
-        let (w, h) = viewport.map_or(fallback, |v| {
-            let [w, h] = v.fit_window([u32::from(v.width), u32::from(v.height)]);
-            (w, h)
-        });
+        let (w, h) = viewport.map_or(fallback, |v| phone_size(v, self.minimum_width));
         if let (Some(screen), Some(viewport)) = (&self.screen, viewport) {
             let next = virtual_mode(w, h, viewport.density_dpi);
             if self.state.changed && next != self.mode && tokio::task::block_in_place(|| unsafe {
@@ -374,10 +383,19 @@ impl AppLayout {
                 self.mode = next;
             }
         }
+        let initial = !self.state.changed;
+        let before = self.screen_size();
         tokio::task::block_in_place(|| unsafe {
+            let initial_screen = self.screen.as_ref().filter(|_| initial)
+                .map_or(std::ptr::null_mut(), |screen| screen.handle);
             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                activate, false, w, h, display);
+                activate, false, w, h, display, initial_screen);
         });
+        let [sw, sh] = self.screen_size();
+        if initial && sw > before[0] {
+            self.minimum_width = sw;
+            self.mode = (sw, sh, self.mode.2);
+        }
         // AX may report success while the app enforces a minimum size. Grow
         // the owned screen once, keeping the original placement for teardown.
         if self.state.changed && !self.state.detached
@@ -385,18 +403,22 @@ impl AppLayout {
             && !unsafe { gd_virtual_contains(display, self.id, self.pid) }
         {
             let [sw, sh] = self.screen_size();
-            let [_, _, actual_w, actual_h] = self.state.applied;
+            let [_, y, actual_w, actual_h] = self.state.applied;
             let width = sw.max(actual_w.ceil() as u32);
-            let height = sh.max((actual_h.ceil() as u32).saturating_add(96));
+            // Only reserve the actual top inset. Adding padding for a
+            // width-only overflow would shrink the text again on the phone.
+            let top = (y - CGDisplay::new(display).bounds().origin.y).clamp(0.0, 96.0);
+            let height = sh.max((actual_h + top).ceil() as u32)
+                .max(viewport.map_or(0, |v| phone_size(v, width).1));
             if (width > sw || height > sh) && width <= 2304 && height <= 2304 {
-                // These are already logical bounds, so request a 1x mode.
                 tokio::task::block_in_place(|| unsafe {
                     if gd_layout_virtual_resize(screen.handle, display, self.id, self.pid,
-                        self.started, &mut self.state, width, height, 110)
+                        self.started, &mut self.state, width, height, self.mode.2)
                     {
-                        self.mode = (width, height, 110);
+                        if width > sw { self.minimum_width = width; }
+                        self.mode = (width, height, self.mode.2);
                         uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                            false, false, width, height, display);
+                            false, false, width, height, display, std::ptr::null_mut());
                     }
                 });
             }
@@ -416,12 +438,15 @@ impl AppLayout {
                     if self.state.changed && !self.state.detached {
                         tokio::task::block_in_place(|| unsafe {
                             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                                false, true, 0, 0, 0);
+                                false, true, 0, 0, 0, std::ptr::null_mut());
                         });
                     }
                     anyhow::bail!("所选窗口无法移入专用虚拟屏；可改用远程桌面");
                 }
-                return Ok(window);
+                let [sw, sh] = self.screen_size();
+                if window.width <= sw && window.height <= sh {
+                    return Ok(window);
+                }
             }
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
@@ -433,7 +458,7 @@ impl Drop for AppLayout {
     fn drop(&mut self) {
         if self.state.changed && !self.state.detached {
             unsafe { uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                false, true, 0, 0, 0) };
+                false, true, 0, 0, 0, std::ptr::null_mut()) };
         }
     }
 }
@@ -678,10 +703,12 @@ mod tests {
     fn virtual_screen_lifetime() {
         let main = CGDisplay::main().id;
         let mut id = 0;
-        let handle = unsafe { gd_virtual_create(1344, 1120, 0, &mut id) };
+        let handle = unsafe { gd_virtual_create(390, 800, 440, &mut id) };
         assert!(!handle.is_null(), "macOS did not provide an extended display");
         let screen = VirtualDisplay { handle, id };
         assert_ne!(id, main);
+        let size = CGDisplay::new(id).bounds().size;
+        assert_eq!((size.width, size.height), (390.0, 800.0));
         assert!(CGDisplay::active_displays().unwrap().contains(&id));
         assert_eq!(main, CGDisplay::main().id);
         drop(screen);
@@ -694,8 +721,14 @@ mod tests {
 
     #[test]
     fn virtual_mode_tracks_rotation_and_density_without_unbounded_modes() {
-        assert_eq!(virtual_mode(390, 800, Some(220)), (480, 896, 220));
-        assert_eq!(virtual_mode(800, 390, Some(220)), (864, 486, 220));
+        let phone = protocol::app_window::Viewport {
+            width_px: Some(1260), height_px: Some(2698), density_dpi: Some(525),
+            ..protocol::app_window::Viewport::logical(384, 822)
+        };
+        assert_eq!(phone_size(phone, 0), (630, 1349));
+        assert_eq!(phone_size(phone, 1001), (1001, 2143));
+        assert_eq!(virtual_mode(390, 800, Some(220)), (390, 800, 220));
+        assert_eq!(virtual_mode(800, 390, Some(220)), (800, 390, 220));
         assert_eq!(virtual_mode(u32::MAX, u32::MAX, Some(1001)), (2304, 2304, 0));
     }
 

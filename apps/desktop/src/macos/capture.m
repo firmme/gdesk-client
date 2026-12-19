@@ -426,6 +426,19 @@ bool gd_layout_virtual_resize(void *display_handle, CGDirectDisplayID display,
         !uh_layout_rect(wid, pid, &before) || !uh_input_same_rect(before, layout->applied) ||
         !CGRectIntersectsRect(CGDisplayBounds(display), before)) return false;
     bool resized = gd_virtual_resize(display_handle, display, width, height, dpi);
+    // A display mode becomes visible before AppKit finishes clamping the
+    // window. Wait for the new frame before checking for manual moves.
+    if (resized) {
+        CGRect last = before;
+        int stable = 0;
+        for (int i = 0; i < 15; i++) {
+            usleep(20000);
+            if (!uh_layout_rect(wid, pid, &after)) break;
+            stable = uh_input_same_rect(last, after) ? stable + 1 : 0;
+            last = after;
+            if (stable >= 3 && i >= 5) break;
+        }
+    }
     // WindowServer may clamp the owned window as its display changes mode.
     // Refresh only the last applied rect, never the pre-session original.
     if (uh_app_desktop_state() == 1 && uh_app_process_start(pid) == started &&
@@ -438,7 +451,12 @@ bool gd_layout_virtual_resize(void *display_handle, CGDirectDisplayID display,
 
 static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
     CGRect area = CGDisplayBounds(display);
-    __block CGRect result = area;
+    // AX clamps a titled window below the menu bar even when AppKit
+    // cannot answer during startup. Leave room in the fallback as well.
+    CGRect fallback = area;
+    fallback.origin.y += 40;
+    fallback.size.height -= 40;
+    __block CGRect result = fallback;
     void (^readScreen)(void) = ^{
         for (NSScreen *screen in NSScreen.screens) {
             if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != display) continue;
@@ -463,13 +481,13 @@ static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
             dispatch_semaphore_signal(done);
         });
         if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)))
-            return area;
+            return fallback;
     }
     return result;
 }
 
 void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
-                      bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination) {
+                      bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination, void *initialScreen) {
     @autoreleasepool {
         CGRect frame;
         if (!started || uh_app_process_start(pid) != started || uh_app_desktop_state() != 1 ||
@@ -524,6 +542,17 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
         AXError result = AXUIElementSetAttributeValue(window, kAXSizeAttribute, size);
         CFRelease(size);
         if (result != kAXErrorSuccess) return;
+        // Measure the application's minimum width while it still belongs
+        // to its original display. Moving it first can cause WindowServer
+        // to snap it back to the main display during the mode change.
+        CGRect measured;
+        if (initialScreen && destination && !layout->changed && !restore &&
+            uh_ax_rect(window, &measured) && measured.size.width > CGDisplayBounds(destination).size.width &&
+            measured.size.width <= 2304 && uh_app_process_start(pid) == started &&
+            gd_virtual_resize(initialScreen, destination, ceil(measured.size.width),
+                              MIN(2304, round(ceil(measured.size.width) * height / MAX(width, 1))), 220)) {
+            wanted = uh_virtual_work_area(destination);
+        }
         if (!CGPointEqualToPoint(frame.origin, wanted.origin)) {
             AXValueRef pos = AXValueCreate(kAXValueCGPointType, &wanted.origin);
             if (pos) {

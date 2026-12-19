@@ -15,6 +15,9 @@ final class RemoteKeyboard extends LinearLayout {
     private final LinearLayout grip, body;
     private final ScrollView scroll;
     private final EditText field;
+    private final DirectInput direct;
+    boolean phoneIme() { return page==0 || page==3; }
+    private EditText editor() { return page==3?direct:field; }
     private final LinkedHashSet<Integer> modifiers=new LinkedHashSet<>();
     private final HashMap<Integer,TextView> modifierKeys=new HashMap<>();
     private final android.os.Handler repeatTimer=new android.os.Handler(android.os.Looper.getMainLooper());
@@ -36,6 +39,7 @@ final class RemoteKeyboard extends LinearLayout {
     private boolean awaitingIme;
 
     private void requestIme() {
+        EditText field=editor();
         if(!awaitingIme || !field.isShown() || !field.hasWindowFocus()) return;
         field.requestFocus();
         if(!field.hasFocus()) return;
@@ -66,6 +70,12 @@ final class RemoteKeyboard extends LinearLayout {
         body=host.column();
         body.setPadding(dp(4),dp(3),dp(4),dp(4));
         scroll.addView(body);
+        direct=new DirectInput(host);
+        direct.setTextSize(15);
+        direct.setTextColor(Color.WHITE);
+        direct.setHintTextColor(DIM);
+        direct.setBackground(host.shape(KEY,9));
+        direct.setPadding(dp(10),0,dp(10),0);
         field=new EditText(host);
         field.setSingleLine();
         field.setFocusableInTouchMode(true);
@@ -85,7 +95,7 @@ final class RemoteKeyboard extends LinearLayout {
 
     @Override protected void onMeasure(int w,int h) {
         int available=MeasureSpec.getSize(h);
-        int cap=page==0 ? available : Math.min(dp(392),Math.round(available*.52f));
+        int cap=phoneIme() ? available : Math.min(dp(392),Math.round(available*.52f));
         if(floating) w=MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(w),dp(650)),MeasureSpec.EXACTLY);
         if(page==2 && body.getChildCount()>0) {
             int rows=body.getChildCount();
@@ -161,21 +171,22 @@ final class RemoteKeyboard extends LinearLayout {
         field.setHint(oneApp?"输入文字后发送":"粘贴会覆盖电脑剪贴板");
         setVisibility(VISIBLE);
         if(!same) select(next);
-        else if(page==0) {
+        else if(phoneIme()) {
             awaitingIme=true;
-            field.post(this::requestIme);
+            editor().post(this::requestIme);
         }
     }
 
     private void hideIme() {
         awaitingIme=false;
-        field.clearFocus();
+        direct.reset();
+        editor().clearFocus();
         host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
     }
 
     void close() {
         if(getVisibility()!=VISIBLE) return;
-        if(page==0) hideIme();
+        if(phoneIme()) hideIme();
         field.setText("");
         resetModifiers();
         setVisibility(GONE);
@@ -183,20 +194,22 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     private void select(int index) {
-        if(page==0 && index!=0) hideIme();
+        if(phoneIme() && index!=page) hideIme();
         page=index;
         resetModifiers();
         modifierKeys.clear();
         body.removeAllViews();
         scroll.scrollTo(0,0);
-        if(page==0) {
+        if(phoneIme()) {
+            EditText field=editor();
             LinearLayout line=host.row(body);
             if(field.getParent()!=null) ((ViewGroup)field.getParent()).removeView(field);
             line.addView(field,new LayoutParams(0,dp(44),3));
-            key(line,host.inSingleApp()?"发送":"粘贴",1,44,ACCENT,this::paste);
+            if(page==3) key(line,"收起",1,44,KEY,this::close);
+            else key(line,host.inSingleApp()?"发送":"粘贴",1,44,ACCENT,this::paste);
             awaitingIme=true;
             field.requestFocus();
-            field.post(this::requestIme);
+            editor().post(this::requestIme);
             // SurfaceView re-layout or dismissal of the window picker can
             // delay the IME connection beyond the first posted callback.
             field.postDelayed(this::requestIme,180);
@@ -362,7 +375,7 @@ final class RemoteKeyboard extends LinearLayout {
     @Override public void onWindowFocusChanged(boolean focused){
         super.onWindowFocusChanged(focused);
         if(!focused)resetModifiers();
-        else if(awaitingIme) field.post(this::requestIme);
+        else if(awaitingIme) editor().post(this::requestIme);
     }
 
     @Override protected void onDetachedFromWindow(){

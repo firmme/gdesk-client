@@ -42,6 +42,30 @@ static bool gd_virtual_wait(CGDirectDisplayID display, uint32_t width, uint32_t 
     return false;
 }
 
+// Some narrow HiDPI modes come up at native 1x, doubling the desktop
+// in points. Prefer the requested logical size, keeping the working native
+// mode if WindowServer cannot provide a smaller screen.
+static bool gd_virtual_fit(id<GDVirtualScreen> screen, CGDirectDisplayID display,
+                           uint32_t width, uint32_t height, bool hidpi) {
+    if (!gd_virtual_wait(display, width, height, hidpi)) return false;
+    if (!hidpi || CGDisplayBounds(display).size.width == width) return true;
+    // Prefer the 2x backing mode before falling back to a 1x desktop.
+    NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
+    NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options));
+    for (id item in modes) {
+        CGDisplayModeRef mode = (__bridge CGDisplayModeRef)item;
+        if (CGDisplayModeGetWidth(mode) == width && CGDisplayModeGetHeight(mode) == height &&
+            CGDisplayModeGetPixelWidth(mode) == 2 * width &&
+            CGDisplaySetDisplayMode(display, mode, NULL) == kCGErrorSuccess &&
+            gd_virtual_wait(display, width, height, false)) return true;
+    }
+    id compact = gd_virtual_settings(width, height, false);
+    if (compact && [screen applySettings:compact] && gd_virtual_wait(display, width, height, false))
+        return true;
+    id original = gd_virtual_settings(width, height, true);
+    return original && [screen applySettings:original] && gd_virtual_wait(display, width, height, true);
+}
+
 void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t *display) {
     @autoreleasepool {
         if (!display || !gd_virtual_mode_valid(width, height) || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() ||
@@ -72,7 +96,7 @@ void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t 
                                               initWithDescriptor:descriptor];
             if (!screen || ![screen applySettings:settings]) return NULL;
             CGDirectDisplayID number = screen.displayID;
-            if (gd_virtual_wait(number, width, height, hidpi)) {
+            if (gd_virtual_fit(screen, number, width, height, hidpi)) {
                 *display = number;
                 return (__bridge_retained void *)screen;
             }
@@ -100,7 +124,7 @@ static bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
             bool previousHidpi = CGDisplayModeGetPixelWidth(current) > previous.size.width;
             CGDisplayModeRelease(current);
             id settings = gd_virtual_settings(width, height, !dpi || dpi >= 144);
-            if (settings && [screen applySettings:settings] && gd_virtual_wait(display, width, height, !dpi || dpi >= 144)) return true;
+            if (settings && [screen applySettings:settings] && gd_virtual_fit(screen, display, width, height, !dpi || dpi >= 144)) return true;
             if (gd_extended(display)) {
                 id rollback = gd_virtual_settings((uint32_t)previous.size.width,
                                                   (uint32_t)previous.size.height, previousHidpi);

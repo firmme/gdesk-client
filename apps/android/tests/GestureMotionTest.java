@@ -16,6 +16,17 @@ public final class GestureMotionTest {
         }
         assert GestureMotion.logicalSize(115,3,120)==120;
         assert GestureMotion.logicalSize(9000,2,160)==2048;
+        // A Mac window with a 1001 pt minimum width must remain readable
+        // in both orientations, with its whole width reachable by panning.
+        for(int[] size:new int[][]{{390,800},{800,390}}) {
+            int sw=size[0]*3, sh=size[1]*3;
+            float fit=GestureMotion.fitScale(1001,size[1],sw,sh);
+            float zoom=GestureMotion.readableZoom(1001,size[1],sw,sh,3,96);
+            int width=Math.round(1001*fit*zoom);
+            assert width==3003;
+            assert GestureMotion.offset(0,width,sw)==(width-sw)/2f;
+            assert GestureMotion.offset(1,width,sw)==(sw-width)/2f;
+        }
         assert GestureMotion.readableZoom(360,760,1080,2280,3,96)==1;
         assert GestureMotion.readableZoom(540,1140,1080,2280,3,144)==1;
         assert GestureMotion.readableZoom(1440,900,1080,2280,3,96)==4;
