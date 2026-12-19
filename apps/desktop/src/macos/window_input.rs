@@ -3,8 +3,9 @@ use protocol::app_window::AppWindow;
 
 unsafe extern "C" {
     fn uh_app_process_start(pid: i32) -> u64;
-    fn gd_virtual_mouse(id: u32, pid: i32, started: u64, kind: u32,
-        x: f64, y: f64, count: i64, shift: bool, tag: i64);
+    fn gd_virtual_input_screen(display: u32) -> bool;
+    fn gd_virtual_key_target(display: u32) -> i32;
+    fn gd_virtual_scroll(display: u32, x: f64, y: f64, dx: i32, dy: i32, tag: i64);
     fn gd_text_focused(pid: i32, started: u64) -> bool;
     fn uh_app_input_point(
         id: u32,
@@ -12,7 +13,6 @@ unsafe extern "C" {
         started: u64,
         width: u32,
         height: u32,
-        display: u32,
         has_point: bool,
         keyboard: bool,
         x: u16,
@@ -29,7 +29,7 @@ unsafe extern "C" {
         released: *const std::ffi::c_void,
     ) -> bool;
     fn uh_app_input_text(pid: i32, started: u64, text: *const u16, len: usize, tag: i64);
-    fn uh_app_input_scroll(pid: i32, started: u64, id: u32, x: f64, y: f64, dx: i32, dy: i32, tag: i64);
+    fn uh_app_input_scroll(pid: i32, started: u64, x: f64, y: f64, dx: i32, dy: i32, tag: i64);
 }
 
 fn app_key(vk: u16) -> Option<u16> {
@@ -76,13 +76,189 @@ fn hit_action(action: &Action, last_move: u64) -> Option<Position> {
     }
 }
 
-// Separate from desktop Input. Nothing in this session uses the system-wide event stream.
+// System events are needed for native menu tracking and IME composition.
+struct VirtualInput {
+    display: u32,
+    keys: HashSet<u16>,
+    buttons: HashSet<u8>,
+    click: Option<(Instant, u8, CGPoint, i64)>,
+    pointer: Option<CGPoint>,
+    key_owner: Option<(i32, u64)>,
+    last_move: u64,
+}
+
+fn virtual_point(pos: Position, screen: Display) -> Option<CGPoint> {
+    if pos.relative || screen.w <= 0 || screen.h <= 0 {
+        return None;
+    }
+    let (x, y) = pos.pixel(screen);
+    Some(CGPoint::new(x.into(), y.into()))
+}
+
+impl VirtualInput {
+    fn new(display: u32) -> Self {
+        Self {
+            display,
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+            click: None,
+            pointer: None,
+            key_owner: None,
+            last_move: 0,
+        }
+    }
+
+    // The CoreGraphics source stays on the calling thread, never across await.
+    fn with_input(&mut self, apply: impl FnOnce(&mut Input)) {
+        let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
+            return;
+        };
+        let mut input = Input {
+            source,
+            keys: std::mem::take(&mut self.keys),
+            buttons: std::mem::take(&mut self.buttons),
+            pointer: PointerTrack::default(),
+            click: self.click.take(),
+        };
+        apply(&mut input);
+        self.keys = std::mem::take(&mut input.keys);
+        self.buttons = std::mem::take(&mut input.buttons);
+        self.click = input.click.take();
+    }
+
+    fn screen(&self) -> Option<Display> {
+        if !unsafe { gd_virtual_input_screen(self.display) } {
+            return None;
+        }
+        let b = core_graphics::display::CGDisplay::new(self.display).bounds();
+        Some(Display {
+            index: self.display,
+            x: b.origin.x as _,
+            y: b.origin.y as _,
+            w: b.size.width as _,
+            h: b.size.height as _,
+        })
+    }
+
+    fn release_keys(&mut self) {
+        let owner = self.key_owner.take();
+        let keys = std::mem::take(&mut self.keys);
+        if let Some((pid, started)) = owner
+            && started != 0
+            && unsafe { uh_app_process_start(pid) } == started
+            && unsafe { CGPreflightPostEventAccess() }
+            && let Ok(source) = CGEventSource::new(CGEventSourceStateID::Private)
+        {
+            for vk in keys {
+                if let Some(key) = app_key(vk)
+                    && let Ok(event) = CGEvent::new_keyboard_event(source.clone(), key, false)
+                {
+                    event.set_integer_value_field(
+                        EventField::EVENT_SOURCE_USER_DATA,
+                        crate::privacy_screen::REMOTE_INPUT_TAG as i64,
+                    );
+                    event.post_to_pid(pid);
+                }
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        self.release_keys();
+        let buttons = std::mem::take(&mut self.buttons);
+        if let (Some(p), Some(s)) = (self.pointer, self.screen())
+            && p.x >= f64::from(s.x)
+            && p.y >= f64::from(s.y)
+            && p.x < f64::from(s.x + s.w)
+            && p.y < f64::from(s.y + s.h)
+        {
+            self.with_input(|input| {
+                for b in buttons {
+                    let _ = input.mouse(p, b, Some(false));
+                }
+            });
+        }
+        self.click = None;
+    }
+
+    fn apply(&mut self, action: Action) {
+        let Some(screen) = self.screen() else {
+            self.release();
+            return;
+        };
+        if let Action::Key(vk, down) = action {
+            if app_key(vk).is_none() {
+                return;
+            }
+            let pid = unsafe { gd_virtual_key_target(self.display) };
+            let started = if pid > 0 {
+                unsafe { uh_app_process_start(pid) }
+            } else {
+                0
+            };
+            let owner = (pid, started);
+            if self.key_owner != Some(owner) {
+                self.release_keys();
+            }
+            if started == 0 || (!down && !self.keys.contains(&vk)) {
+                return;
+            }
+            self.key_owner = Some(owner);
+            self.with_input(|input| {
+                let _ = input.key(vk, down);
+            });
+            return;
+        }
+        let Some(position) = hit_action(&action, self.last_move) else {
+            return;
+        };
+        let Some(at) = virtual_point(position, screen) else {
+            return;
+        };
+        self.last_move = self.last_move.max(position.seq);
+        self.pointer = Some(at);
+        match action {
+            Action::Move(_) => {
+                let button = self.buttons.iter().copied().min().unwrap_or(255);
+                self.with_input(|input| {
+                    let _ = input.mouse(at, button, None);
+                });
+            }
+            Action::Button(button, down, _) if self.buttons.contains(&button) != down => {
+                self.with_input(|input| {
+                    let _ = input.mouse(at, button, Some(down));
+                });
+            }
+            Action::Wheel(dy, _) | Action::Scroll(_, dy, _) => {
+                let dx = if let Action::Scroll(dx, _, _) = action {
+                    dx
+                } else {
+                    0
+                };
+                unsafe {
+                    gd_virtual_scroll(
+                        self.display,
+                        at.x,
+                        at.y,
+                        dx.clamp(-1200, 1200),
+                        dy.clamp(-1200, 1200),
+                        crate::privacy_screen::REMOTE_INPUT_TAG as i64,
+                    )
+                };
+            }
+            _ => {}
+        }
+    }
+}
+
+// Legacy single-window mode keeps its original PID/window checks.
 pub(in crate::video) struct WindowInput {
     id: u32,
     pid: i32,
     started: u64,
     size: [u32; 2],
     display: u32,
+    virtual_input: Option<VirtualInput>,
     keys: HashSet<u16>,
     buttons: [Option<Press>; 3],
     pointer: [f64; 2],
@@ -99,6 +275,7 @@ impl WindowInput {
             started: unsafe { uh_app_process_start(pid) },
             size: [target.width, target.height],
             display: 0,
+            virtual_input: None,
             keys: HashSet::new(),
             buttons: [None, None, None],
             pointer: [0.; 2],
@@ -109,9 +286,16 @@ impl WindowInput {
 
     pub(in crate::video) fn set_display(&mut self, display: u32) {
         self.display = display;
+        self.virtual_input = (display != 0).then(|| VirtualInput::new(display));
     }
 
     pub(in crate::video) fn text_focused(&self) -> bool {
+        if self.display != 0 {
+            return unsafe {
+                gd_virtual_key_target(self.display) == self.pid
+                    && gd_text_focused(self.pid, self.started)
+            };
+        }
         self.resolve(None, true, 0).is_some() && unsafe { gd_text_focused(self.pid, self.started) }
     }
 
@@ -134,7 +318,6 @@ impl WindowInput {
                 self.started,
                 self.size[0],
                 self.size[1],
-                self.display,
                 at.is_some(),
                 keyboard,
                 p.x,
@@ -149,11 +332,23 @@ impl WindowInput {
     }
 
     pub(in crate::video) fn foreground(&self) -> bool {
+        if self.display != 0 {
+            return self
+                .virtual_input
+                .as_ref()
+                .and_then(VirtualInput::screen)
+                .is_some();
+        }
         self.resolve(None, false, 0).is_some()
     }
 
     pub(in crate::video) fn held(&self) -> bool {
-        !self.keys.is_empty() || self.buttons.iter().any(Option::is_some)
+        !self.keys.is_empty()
+            || self.buttons.iter().any(Option::is_some)
+            || self
+                .virtual_input
+                .as_ref()
+                .is_some_and(|v| !v.keys.is_empty() || !v.buttons.is_empty())
     }
 
     fn post(&self, event: CGEvent) {
@@ -185,14 +380,6 @@ impl WindowInput {
             (2, None) => (Button::Center, Event::OtherMouseDragged),
             _ => (Button::Left, Event::MouseMoved),
         };
-        if self.display != 0 {
-            unsafe {
-                gd_virtual_mouse(self.id, self.pid, self.started, kind as u32, point[0], point[1],
-                    self.last_click.map_or(1, |x| x.3), self.keys.contains(&16),
-                    crate::privacy_screen::REMOTE_INPUT_TAG as i64);
-            }
-            return;
-        }
         if let Ok(event) =
             CGEvent::new_mouse_event(source, kind, CGPoint::new(point[0], point[1]), button)
         {
@@ -208,6 +395,9 @@ impl WindowInput {
     }
 
     pub(in crate::video) fn release(&mut self) {
+        if let Some(virtual_input) = &mut self.virtual_input {
+            virtual_input.release();
+        }
         let keys = std::mem::take(&mut self.keys);
         let buttons = std::mem::take(&mut self.buttons);
         self.last_click = None;
@@ -234,6 +424,32 @@ impl WindowInput {
     }
 
     pub(in crate::video) fn apply(&mut self, action: Action) {
+        if self.display != 0 {
+            match action {
+                Action::Release => self.release(),
+                Action::AppText(text)
+                    if protocol::app_window::valid_app_text(&text) && self.text_focused() =>
+                {
+                    self.release();
+                    let text: Vec<_> = text.encode_utf16().collect();
+                    unsafe {
+                        uh_app_input_text(
+                            self.pid,
+                            self.started,
+                            text.as_ptr(),
+                            text.len(),
+                            crate::privacy_screen::REMOTE_INPUT_TAG as i64,
+                        )
+                    };
+                }
+                _ => {
+                    if let Some(input) = &mut self.virtual_input {
+                        input.apply(action);
+                    }
+                }
+            }
+            return;
+        }
         let pos = match &action {
             Action::Release => {
                 self.release();
@@ -258,8 +474,11 @@ impl WindowInput {
             }
             _ => 0,
         };
-        let Some((at, click)) = self.resolve(pos, matches!(action, Action::Key(..) | Action::AppText(_)), click_mode)
-        else {
+        let Some((at, click)) = self.resolve(
+            pos,
+            matches!(action, Action::Key(..) | Action::AppText(_)),
+            click_mode,
+        ) else {
             self.release();
             return;
         };
@@ -267,8 +486,15 @@ impl WindowInput {
             self.release();
             let text: Vec<_> = text.encode_utf16().collect();
             if self.resolve(None, true, 0).is_some() {
-                unsafe { uh_app_input_text(self.pid, self.started, text.as_ptr(), text.len(),
-                    crate::privacy_screen::REMOTE_INPUT_TAG as i64) };
+                unsafe {
+                    uh_app_input_text(
+                        self.pid,
+                        self.started,
+                        text.as_ptr(),
+                        text.len(),
+                        crate::privacy_screen::REMOTE_INPUT_TAG as i64,
+                    )
+                };
             }
             return;
         }
@@ -285,7 +511,6 @@ impl WindowInput {
                 uh_app_input_scroll(
                     self.pid,
                     self.started,
-                    if self.display == 0 { 0 } else { self.id },
                     at[0],
                     at[1],
                     dx.clamp(-1200, 1200),
@@ -464,6 +689,36 @@ fn single_window_newer_move_does_not_discard_reliable_click() {
                 }
             ),
             5
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn virtual_input_maps_whole_screen_with_offset_and_rejects_relative_input() {
+    let screen = Display {
+        index: 7,
+        x: -480,
+        y: 120,
+        w: 480,
+        h: 896,
+    };
+    let top_left = virtual_point(Position::default(), screen).unwrap();
+    assert_eq!((top_left.x, top_left.y), (-480., 120.));
+    let p = Position {
+        x: u16::MAX,
+        y: u16::MAX,
+        ..Position::default()
+    };
+    let bottom_right = virtual_point(p, screen).unwrap();
+    assert_eq!((bottom_right.x, bottom_right.y), (-1., 1015.));
+    assert!(
+        virtual_point(
+            Position {
+                relative: true,
+                ..p
+            },
+            screen
         )
         .is_none()
     );

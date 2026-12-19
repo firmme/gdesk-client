@@ -4,6 +4,7 @@
 mod catalog;
 #[path = "virtual_monitor.rs"]
 mod monitor;
+pub use monitor::AppScreen;
 pub(crate) use monitor::disconnect_idle_virtual_output;
 pub use monitor::virtual_monitor;
 use anyhow::{Result, anyhow, ensure};
@@ -443,6 +444,18 @@ pub struct AppLayout {
 }
 
 impl AppLayout {
+    pub fn app_screen(&self) -> Option<AppScreen> {
+        self.own_output.as_ref()?.screen()
+    }
+
+    pub fn has_virtual_output(&self) -> bool {
+        self.own_output.is_some()
+    }
+
+    pub fn placed_on_app_screen(&self, target: &Window) -> bool {
+        self.on_owned_output(target)
+    }
+
     // Explorer may recreate the taskbar well after the driver reports its
     // final mode. Compare the work area used for the last SetWindowPos with
     // the one the compositor is using now.
@@ -764,6 +777,30 @@ pub fn allows_scoped_input(root: &Window, target: &Window, at: Option<(i32, i32)
     }
 }
 
+// The full virtual display is the scope. Keyboard follows focus on that
+// screen; pointer coordinates never cross into another display.
+pub fn allows_screen_input(screen: AppScreen, at: Option<(i32, i32)>) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MonitorFromWindow, MONITOR_DEFAULTTONULL};
+    if !default_desktop() || !screen.still_current() { return false; }
+    let Ok(_dpi) = PhysicalDpi::enter() else { return false; };
+    unsafe {
+        if let Some((x, y)) = at {
+            let point = POINT { x, y };
+            return screen.contains(x, y)
+                && MonitorFromPoint(point, MONITOR_DEFAULTTONULL) as isize == screen.monitor;
+        }
+        let hwnd = GetForegroundWindow();
+        let mut bounds = RECT::default();
+        !hwnd.is_null()
+            && MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) as isize == screen.monitor
+            && DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&mut bounds as *mut RECT).cast(), size_of_val(&bounds) as u32) == 0
+            && bounds.right > bounds.left && bounds.bottom > bounds.top
+            && screen.contains(bounds.left, bounds.top)
+            && screen.contains(bounds.right - 1, bounds.bottom - 1)
+    }
+}
+
 pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
     allows_scoped_input(target, target, at)
 }
@@ -847,27 +884,18 @@ pub fn capture(
 pub fn capture_scoped(
     root: Window,
     target: Window,
+    screen: Option<AppScreen>,
     width: usize,
     height: usize,
     fps: u32,
     tx: watch::Sender<(Instant, Arc<Vec<u8>>)>,
 ) -> Result<()> {
-    {
-        let _dpi = PhysicalDpi::enter()?;
-        if let Some(crop) = monitor::Crop::for_window(&target) {
-            match capture_source(&root, &target, width, height, fps, &tx, Some(crop)) {
-                Ok(()) => return Ok(()),
-                Err(_) if tx.is_closed() => return Ok(()),
-                Err(e) => eprintln!("虚拟屏采集结束，改用窗口采集：{e}"),
-            }
-        }
-    }
-    capture_source(&root, &target, width, height, fps, &tx, None)
+    capture_source(&root, &target, width, height, fps, &tx, screen)
 }
 
 fn capture_source(
     root: &Window, target: &Window, width: usize, height: usize, fps: u32,
-    tx: &watch::Sender<(Instant, Arc<Vec<u8>>)>, crop: Option<monitor::Crop>,
+    tx: &watch::Sender<(Instant, Arc<Vec<u8>>)>, screen: Option<AppScreen>,
 ) -> Result<()> {
     ensure!(
         width > 0
@@ -884,7 +912,9 @@ fn capture_source(
     );
     let _dpi = PhysicalDpi::enter()?;
     ensure!(
-        scoped_window(root, target.id as usize as HWND).is_some_and(|w| target.same_target(&w)),
+        screen.map_or_else(
+            || scoped_window(root, target.id as usize as HWND).is_some_and(|w| target.same_target(&w)),
+            |display| display.still_current() && root_is_live(root)),
         "selected window changed"
     );
     // windows 0.54 caches agile WGC activation factories for the process
@@ -920,13 +950,13 @@ fn capture_source(
     let wgc_device: IDirect3DDevice =
         unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
     let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()?;
-    let item: GraphicsCaptureItem = if let Some(region) = crop {
+    let item: GraphicsCaptureItem = if let Some(region) = screen {
         use windows::Win32::Graphics::Gdi::HMONITOR;
         unsafe { interop.CreateForMonitor(HMONITOR(region.monitor))? }
     } else {
         unsafe { interop.CreateForWindow(CaptureHwnd(target.id as isize))? }
     };
-    let (sw, sh) = crop.map_or((target.width, target.height), |r| (r.width, r.height));
+    let (sw, sh) = screen.map_or((target.width, target.height), |r| (r.width, r.height));
     let size = item.Size()?;
     ensure!(
         size.Width == sw as i32 && size.Height == sh as i32,
@@ -945,8 +975,7 @@ fn capture_source(
         size,
     )?;
     let session = pool.CreateCaptureSession(&item)?;
-    // Unsupported on early WGC versions. The window-only source remains in force.
-    let _ = session.SetIsCursorCaptureEnabled(false);
+    let _ = session.SetIsCursorCaptureEnabled(screen.is_some());
     session.StartCapture()?;
     let result = (|| {
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 60)));
@@ -956,13 +985,15 @@ fn capture_source(
         let started = Instant::now();
         while !tx.is_closed() {
             let tick = Instant::now();
-            ensure!(crop.is_none() || first || started.elapsed() < Duration::from_secs(2),
+            ensure!(screen.is_none() || first || started.elapsed() < Duration::from_secs(2),
                 "虚拟屏未返回首帧");
             ensure!(
                 !invalid.load(Ordering::Acquire)
                     && default_desktop()
-                    && scoped_window(root, target.id as usize as HWND)
-                        .is_some_and(|w| target.same_target(&w)),
+                    && screen.map_or_else(
+                        || scoped_window(root, target.id as usize as HWND)
+                            .is_some_and(|w| target.same_target(&w)),
+                        |display| display.still_current() && root_is_live(root)),
                 "selected window was closed, moved, resized, minimized, or left the normal desktop"
             );
             match pool.TryGetNextFrame() {
@@ -984,8 +1015,8 @@ fn capture_source(
                                     && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM,
                                 "capture texture geometry does not match selected window"
                             );
-                            desc.Width = target.width;
-                            desc.Height = target.height;
+                            desc.Width = sw;
+                            desc.Height = sh;
                             desc.Usage = D3D11_USAGE_STAGING;
                             desc.BindFlags = 0;
                             desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
@@ -995,31 +1026,21 @@ fn capture_source(
                         let stage = stage
                             .as_ref()
                             .ok_or_else(|| anyhow!("staging texture unavailable"))?;
-                        if let Some(region) = crop {
-                            ensure!(monitor::unobstructed(target), "窗口被遮挡");
-                            let area = D3D11_BOX {
-                                left: region.left, right: region.left + target.width,
-                                top: region.top, bottom: region.top + target.height,
-                                front: 0, back: 1,
-                            };
-                            context.CopySubresourceRegion(stage, 0, 0, 0, 0, &texture, 0, Some(&area));
-                        } else {
-                            context.CopyResource(stage, &texture);
-                        }
+                        context.CopyResource(stage, &texture);
                         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                         context.Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
                         let pitch = mapped.RowPitch as usize;
-                        let valid = !mapped.pData.is_null() && pitch >= target.width as usize * 4;
+                        let valid = !mapped.pData.is_null() && pitch >= sw as usize * 4;
                         if valid {
                             let data = std::slice::from_raw_parts(
                                 mapped.pData.cast(),
-                                pitch * target.height as usize,
+                                pitch * sh as usize,
                             );
                             nv12(
                                 data,
                                 pitch,
-                                target.width as usize,
-                                target.height as usize,
+                                sw as usize,
+                                sh as usize,
                                 &mut next,
                                 width,
                                 height,
@@ -1032,13 +1053,12 @@ fn capture_source(
                     ensure!(
                         !invalid.load(Ordering::Acquire)
                             && default_desktop()
-                            && scoped_window(root, target.id as usize as HWND)
-                        .is_some_and(|w| target.same_target(&w)),
+                            && screen.map_or_else(
+                                || scoped_window(root, target.id as usize as HWND)
+                                    .is_some_and(|w| target.same_target(&w)),
+                                |display| display.still_current() && root_is_live(root)),
                         "selected window changed"
                     );
-                    if crop.is_some() {
-                        ensure!(monitor::Crop::for_window(target) == crop, "虚拟屏或前台窗口已变化");
-                    }
                     if !first || tx.borrow().1.as_ref() != &next {
                         first = true;
                         let old = tx.send_replace((tick, Arc::new(next))).1;

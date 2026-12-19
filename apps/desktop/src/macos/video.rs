@@ -56,7 +56,6 @@ unsafe extern "C" {
     fn uh_app_process_start(pid: i32) -> u64;
     fn uh_app_window_presence(id: u32, pid: i32) -> i32;
     fn gd_virtual_create(width: u32, height: u32, dpi: u32, display: *mut u32) -> *mut std::ffi::c_void;
-    fn gd_layout_original_restored(window: u32, pid: i32, started: u64, state: *const LayoutState) -> bool;
     fn gd_layout_virtual_resize(handle: *mut std::ffi::c_void, display: u32,
         window: u32, pid: i32, started: u64, state: *mut LayoutState, width: u32, height: u32,
         dpi: u32) -> bool;
@@ -349,10 +348,15 @@ impl AppLayout {
         self.screen.as_ref().map_or(0, |s| s.id)
     }
 
+    pub(super) fn screen_size(&self) -> [u32; 2] {
+        [self.mode.0, self.mode.1]
+    }
+
     pub(super) async fn prepare(
         &mut self, activate: bool, viewport: Option<protocol::app_window::Viewport>,
     ) -> Result<protocol::app_window::AppWindow> {
         let display = self.display();
+        anyhow::ensure!(display != 0, "无法创建专用虚拟屏；可改用远程桌面");
         let fallback = if display != 0 && !self.state.changed { self.initial } else { (0, 0) };
         let viewport = viewport.filter(|v| v.valid());
         let (w, h) = viewport.map_or(fallback, |v| {
@@ -390,23 +394,7 @@ impl AppLayout {
                                 false, true, 0, 0, 0);
                         });
                     }
-                    self.screen = None;
-                    tokio::time::sleep(Duration::from_millis(150)).await;
-                    // If AX restored our partial move, size only this same
-                    // tracked window on its current display. Never reflow after
-                    // a local move or when restoration cannot be confirmed.
-                    if !self.state.detached && (!self.state.changed ||
-                        unsafe { gd_layout_original_restored(self.id, self.pid, self.started, &self.state) })
-                    {
-                        self.state = LayoutState::default();
-                        if w != 0 && h != 0 {
-                            tokio::task::block_in_place(|| unsafe {
-                                uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                                    false, false, w, h, 0);
-                            });
-                        }
-                    }
-                    continue;
+                    anyhow::bail!("所选窗口无法移入专用虚拟屏；可改用远程桌面");
                 }
                 return Ok(window);
             }

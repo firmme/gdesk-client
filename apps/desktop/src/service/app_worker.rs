@@ -827,7 +827,7 @@ mod tests {
                     eprintln!("epoch {epoch}: display {display:?}, window {}x{}, encode {}x{}, dpi {:?}",
                         window.width, window.height, fit.width, fit.height, header.app_dpi);
                     assert_eq!(display[0] > display[1], width > height);
-                    assert_eq!(header.source_size, Some([window.width, window.height]));
+                    assert_eq!(header.source_size, Some(display));
                     assert_eq!(fit.width > fit.height, width > height);
                     let aspect_error = (window.width * u32::from(height))
                         .abs_diff(window.height * u32::from(width));

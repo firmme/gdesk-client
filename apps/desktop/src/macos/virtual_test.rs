@@ -21,6 +21,17 @@ async fn virtual_app_round_trip() -> Result<()> {
         &source,
         r#"
 #import <AppKit/AppKit.h>
+@interface FixtureActions : NSObject
+@property NSWindow *document;
+@property NSPanel *popup;
+- (void)choose:(id)sender;
+@end
+@implementation FixtureActions
+- (void)choose:(id)sender {
+    self.document.title = @"Popup selected";
+    [self.popup orderOut:nil];
+}
+@end
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
@@ -38,8 +49,25 @@ int main(void) {
         [w makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
         [w makeFirstResponder:nil];
+        FixtureActions *actions = [FixtureActions new];
+        actions.document = w;
+        [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown handler:^NSEvent *(NSEvent *e) {
+            if (e.window != w || ![w.screen.localizedName isEqual:@"GDesk"]) return e;
+            NSRect screen = w.screen.frame;
+            NSPanel *panel = [[NSPanel alloc] initWithContentRect:
+                NSMakeRect(screen.origin.x + 2, NSMaxY(screen) - 148, 34, 40)
+                styleMask:NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+            panel.backgroundColor = NSColor.whiteColor;
+            panel.level = NSFloatingWindowLevel;
+            NSButton *button = [NSButton buttonWithTitle:@"✓" target:actions action:@selector(choose:)];
+            button.frame = NSMakeRect(0, 0, 34, 30);
+            [panel.contentView addSubview:button];
+            actions.popup = panel;
+            [panel orderFrontRegardless];
+            return nil;
+        }];
         [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *timer) {
-            if (![w.title isEqual:@"Scrolled"] && [field.stringValue isEqual:@"输入成功"]) w.title = @"Success";
+            if ([w.title isEqual:@"GDesk virtual screen test"] && [field.stringValue isEqual:@"输入成功"]) w.title = @"Success";
         }];
         [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskScrollWheel handler:^NSEvent *(NSEvent *e) {
             if (e.window == w && NSPointInRect(e.locationInWindow, field.frame)) w.title = @"Scrolled";
@@ -82,11 +110,12 @@ int main(void) {
     let display = layout.display();
     assert_ne!(display, 0);
     assert_eq!((window.width, window.height), (390, 800));
+    let [width, height] = layout.screen_size();
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
     let (failed, mut error) = watch::channel(false);
     let output = Box::new(Output {
         probe: None,
-        size: (390, 800),
+        size: (width as usize, height as usize),
         color: ColorMode::True,
         frames,
         failed,
@@ -97,8 +126,8 @@ int main(void) {
             Box::into_raw(output).cast(),
             window.id as _,
             pid as _,
-            390,
-            800,
+            width as _,
+            height as _,
             30,
             display,
         )
@@ -109,8 +138,8 @@ int main(void) {
     }
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(
-        rx.borrow().1[400 * 390 + 15] > 180,
-        "white left inset missing"
+        rx.borrow().1[400 * width as usize + width as usize / 2] > 180,
+        "document missing from the full virtual screen"
     );
     let mut input = WindowInput::new(&window);
     input.set_display(display);
@@ -135,13 +164,40 @@ int main(void) {
     input.apply(Action::Scroll(0, 60, point));
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(find().await?.title, "Scrolled");
+    let popup_pixel = 112 * width as usize + 12;
+    let background = rx.borrow().1[popup_pixel];
+    input.apply(Action::Button(1, true, point));
+    input.apply(Action::Button(1, false, point));
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if rx
+                .borrow()
+                .1
+                .get(popup_pixel)
+                .is_some_and(|luma| luma.abs_diff(background) > 35)
+            {
+                break;
+            }
+            rx.changed().await?;
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    // This panel sits to the left of the document, outside its old crop.
+    let choice = Position {
+        seq: 2,
+        relative: false,
+        x: (17 * 65535 / (width - 1)) as u16,
+        y: (133 * 65535 / (height - 1)) as u16,
+    };
+    input.apply(Action::Button(0, true, choice));
+    input.apply(Action::Button(0, false, choice));
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(find().await?.title, "Popup selected");
     drop(input);
     drop(stream);
     let landscape = layout
-        .prepare(
-            false,
-            Some(Viewport::logical(740, 350)),
-        )
+        .prepare(false, Some(Viewport::logical(740, 350)))
         .await?;
     assert_eq!((landscape.width, landscape.height), (740, 350));
     drop(layout);

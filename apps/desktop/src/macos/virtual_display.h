@@ -8,14 +8,6 @@
 - (void)setQueue:(dispatch_queue_t)queue;
 @end
 
-typedef void (*GDSetWindowLocation)(CGEventRef, CGPoint);
-static GDSetWindowLocation gd_window_location(void) {
-    static GDSetWindowLocation set = NULL;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ set = (GDSetWindowLocation)dlsym(RTLD_DEFAULT, "CGEventSetWindowLocation"); });
-    return set;
-}
-
 static bool gd_extended(CGDirectDisplayID display) {
     return display && CGDisplayIsActive(display) && !CGDisplayIsMain(display) &&
         !CGDisplayIsInMirrorSet(display) && !CGDisplayIsAsleep(display);
@@ -48,7 +40,7 @@ static bool gd_virtual_wait(CGDirectDisplayID display, uint32_t width, uint32_t 
 
 void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t *display) {
     @autoreleasepool {
-        if (!display || !gd_virtual_mode_valid(width, height) || !gd_window_location() || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() ||
+        if (!display || !gd_virtual_mode_valid(width, height) || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() ||
             !CGPreflightPostEventAccess() || uh_app_desktop_state() != 1) return NULL;
         // Adding an uncovered display would invalidate a parked privacy session.
         @synchronized(uh_privacy_lock()) {

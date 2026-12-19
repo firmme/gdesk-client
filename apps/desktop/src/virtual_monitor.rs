@@ -119,108 +119,53 @@ fn never_select_primary_mirrored_disconnected_or_physical() {
     assert!(!is_vdd("PCI", "GPU", active));
 }
 
-// A session can crop only a complete document on the verified output. If it
-// leaves this monitor, loses focus, or another application covers the crop,
-// fall back to WGC's HWND source. Thumbnails never use a monitor.
+// Snapshot of the exact session-owned extended output. This is also the
+// coordinate system sent to the controller; the primary display is excluded.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Crop {
+pub struct AppScreen {
     pub monitor: isize,
+    pub x: i32,
+    pub y: i32,
     pub width: u32,
     pub height: u32,
-    pub left: u32,
-    pub top: u32,
+    device: GdiName,
 }
 
-impl Crop {
-    pub fn for_window(window: &super::Window) -> Option<Self> {
-        let monitor = virtual_monitor()?;
-        let mut info = MONITORINFO::default();
-        info.cbSize = size_of_val(&info) as _;
-        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+impl AppScreen {
+    fn snapshot(monitor: HMONITOR, device: GdiName) -> Option<Self> {
+        let _dpi = PhysicalDpi::enter().ok()?;
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of_val(&info) as _;
+        if monitor.is_null() || unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } == 0
+            || info.monitorInfo.dwFlags != 0 || info.szDevice != device {
             return None;
         }
-        let area = info.rcMonitor;
-        let crop = Self {
-            monitor: monitor as _,
-            width: area.right.checked_sub(area.left)?.try_into().ok()?,
-            height: area.bottom.checked_sub(area.top)?.try_into().ok()?,
-            left: window.x.checked_sub(area.left)?.try_into().ok()?,
-            top: window.y.checked_sub(area.top)?.try_into().ok()?,
-        };
-        (crop.fits(window.width, window.height) && unobstructed(window)).then_some(crop)
+        let r = info.monitorInfo.rcMonitor;
+        let width: u32 = r.right.checked_sub(r.left)?.try_into().ok()?;
+        let height: u32 = r.bottom.checked_sub(r.top)?.try_into().ok()?;
+        if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) { return None; }
+        Some(Self { monitor: monitor as _, x: r.left, y: r.top, width, height, device })
     }
 
-    fn fits(&self, w: u32, h: u32) -> bool {
-        self.width <= 8192
-            && self.height <= 8192
-            && self.left.checked_add(w).is_some_and(|x| x <= self.width)
-            && self.top.checked_add(h).is_some_and(|y| y <= self.height)
+    pub fn still_current(self) -> bool {
+        Self::snapshot(self.monitor as HMONITOR, self.device) == Some(self)
     }
-}
 
-pub(super) fn unobstructed(target: &super::Window) -> bool {
-    use windows_sys::Win32::{
-        Foundation::{HWND, RECT},
-        UI::WindowsAndMessaging::*,
-    };
-    let hwnd = target.id as usize as HWND;
-    unsafe {
-        if GetForegroundWindow() != hwnd {
-            return false;
-        }
-        let mut above = GetTopWindow(std::ptr::null_mut());
-        for _ in 0..512 {
-            if above == hwnd {
-                return true;
-            }
-            if above.is_null() {
-                break;
-            }
-            if IsWindowVisible(above) != 0 && IsIconic(above) == 0 {
-                let mut r = RECT::default();
-                if GetWindowRect(above, &mut r) == 0 {
-                    return false;
-                }
-                if r.left < target.x + target.width as i32
-                    && r.right > target.x
-                    && r.top < target.y + target.height as i32
-                    && r.bottom > target.y
-                {
-                    let mut pid = 0;
-                    GetWindowThreadProcessId(above, &mut pid);
-                    if pid != target.pid
-                        || !super::owned_by(target.id, above as usize as u64, |id| {
-                            let item = id as usize as HWND;
-                            let mut owner_pid = 0;
-                            GetWindowThreadProcessId(item, &mut owner_pid);
-                            (owner_pid == target.pid)
-                                .then(|| GetWindow(item, GW_OWNER) as usize as u64)
-                        })
-                    {
-                        return false;
-                    }
-                }
-            }
-            above = GetWindow(above, GW_HWNDNEXT);
-        }
+    pub fn contains(self, x: i32, y: i32) -> bool {
+        let dx = i64::from(x) - i64::from(self.x);
+        let dy = i64::from(y) - i64::from(self.y);
+        (0..i64::from(self.width)).contains(&dx) && (0..i64::from(self.height)).contains(&dy)
     }
-    false
 }
 
 #[test]
-fn crop_requires_full_containment() {
-    let mut crop = Crop {
-        monitor: 1,
-        width: 1920,
-        height: 1080,
-        left: 50,
-        top: 32,
-    };
-    assert!(crop.fits(1870, 1048));
-    assert!(!crop.fits(1871, 1048));
-    assert!(!crop.fits(1870, 1049));
-    crop.left = u32::MAX;
-    assert!(!crop.fits(1, 1));
+fn screen_coordinates_include_negative_origin_but_exclude_edges() {
+    let screen = AppScreen { monitor: 1, x: -1080, y: -25, width: 1080, height: 2400, device: [0; 32] };
+    assert!(screen.contains(-1080, -25));
+    assert!(screen.contains(-1, 2374));
+    assert!(!screen.contains(0, 0));
+    assert!(!screen.contains(-1081, 0));
+    assert!(!screen.contains(-1, 2375));
 }
 
 type Target = (i32, u32, u32);
@@ -505,6 +450,11 @@ impl SessionOutput {
 
     pub fn monitor(&self) -> Option<HMONITOR> {
         independent_monitor(&self.device()?)
+    }
+
+    pub fn screen(&self) -> Option<AppScreen> {
+        let device = self.device()?;
+        AppScreen::snapshot(independent_monitor(&device)?, device)
     }
 
     // Ask Windows to choose a signal for an exact desktop source even if

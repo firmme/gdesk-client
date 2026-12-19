@@ -956,23 +956,24 @@ async fn host_scoped_mac(
     focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_recovery = None::<Instant>;
     let mut failures = 0;
-    let mut window_capture = false;
     let mut missing_checks = 0;
     let mut last_presence = Instant::now();
     for epoch in 1u64.. {
         let mut scoped = WindowInput::new(&active);
-        let display = if window_capture { 0 } else { layout.display() };
-        scoped.set_display(layout.display());
+        let display = layout.display();
+        scoped.set_display(display);
         let mut clicked = None::<Instant>;
         let mut blocked = true;
         write(&mut tx, &Reply::Blocked(true)).await?;
-        let mut mode = Settings { app_epoch: Some(epoch), ..mode_for_window(original, &active) };
-        if viewport.is_some() {
-            // ScreenCaptureKit frames are in points. Request Retina detail
-            // within the selected quality tier, retaining points for input.
-            let fit = original.fit.unwrap_or_else(|| original.preset(original.size).fit.unwrap());
-            mode.fit = Some(fit.for_source(active.width * 2, active.height * 2));
-        }
+        let [width, height] = layout.screen_size();
+        let scale = if viewport.is_some() { 2 } else { 1 };
+        let fit = original.fit.unwrap_or_else(|| original.preset(original.size).fit.unwrap());
+        let mut mode = Settings {
+            app_epoch: Some(epoch),
+            fit: Some(fit.for_source(width * scale, height * scale)),
+            source_size: Some([width, height]),
+            ..mode_for_window(original, &active)
+        };
         mode = limit_app_viewport(mode, sizes.applied);
         let (delay, mut samples) = watch::channel(0u64);
         let decoded = AtomicU64::new(0);
@@ -991,9 +992,6 @@ async fn host_scoped_mac(
                             return app_window_ended(&mut tx).await;
                         }
                         if failures >= 2 { return result; }
-                        if display != 0 && !captured.load(Ordering::Acquire) {
-                            window_capture = true;
-                        }
                         failures += 1;
                         tokio::time::sleep(Duration::from_millis(180)).await;
                         break (false, None);
@@ -1070,10 +1068,12 @@ impl Drop for CaptureThread {
 async fn send_window(
     c: &Connection, initial: crate::app_window_windows::Window,
     active: crate::app_window_windows::Window, original: Settings,
+    screen: Option<crate::app_window_windows::AppScreen>,
     current_viewport: Option<Viewport>, generation: u64,
     delay: &watch::Sender<u64>, decoded: &std::sync::atomic::AtomicU64,
 ) -> Result<()> {
     use crate::app_window_windows as windows;
+    let (source_w, source_h) = screen.map_or((active.width, active.height), |s| (s.width, s.height));
     let mode = Settings {
         app_epoch: Some(generation),
         app_dpi: Some(windows::window_dpi(&active)),
@@ -1083,7 +1083,7 @@ async fn send_window(
         }),
         ..mode_for_window(original, &AppWindow {
             id: active.id, pid: active.pid, title: String::new(),
-            width: active.width, height: active.height,
+            width: source_w, height: source_h,
         })
     };
     let mode = limit_app_viewport(mode, current_viewport);
@@ -1093,7 +1093,7 @@ async fn send_window(
     let (done, mut worker) = tokio::sync::oneshot::channel();
     _capture = CaptureThread(Some(std::thread::Builder::new().name("gdesk-app-capture".into())
         .spawn(move || {
-            let _ = done.send(windows::capture_scoped(initial, active, w, h, fps, frames));
+            let _ = done.send(windows::capture_scoped(initial, active, screen, w, h, fps, frames));
         })?));
     tokio::select! {
         biased;
@@ -1131,6 +1131,15 @@ async fn host_scoped_windows(
         }
         (windows::scoped_foreground(&activation).or_else(|| windows::refresh_root(&activation)), layout)
     }).await?;
+    let mut screen = layout.app_screen();
+    let use_screen = layout.has_virtual_output();
+    if use_screen && (screen.is_none() || !layout.placed_on_app_screen(&root)) {
+        tokio::task::block_in_place(|| drop(layout));
+        return reply_error(tx, CatalogError {
+            error: "所选应用未能移到专用虚拟屏；请重试或改用远程桌面".into(),
+            desktop_state: None,
+        }).await;
+    }
     if first.is_none() {
         drop(layout);
         return reply_error(tx, CatalogError {
@@ -1144,7 +1153,7 @@ async fn host_scoped_windows(
         interactive: true,
         text_input: true,
         focus_recovery: true,
-        virtual_display: first.as_ref().is_some_and(windows::on_virtual_monitor),
+        virtual_display: use_screen,
         viewport_updates: viewport.is_some(),
     }).await?;
     write(&mut tx, &Reply::Blocked(true)).await?;
@@ -1153,11 +1162,12 @@ async fn host_scoped_windows(
     let mut epoch = 1u64;
     let (delay, mut samples) = watch::channel(0u64);
     let decoded = AtomicU64::new(0);
-    let stream = |active, size, epoch| {
-        Box::pin(send_window(c, root.clone(), active, original, size, epoch, &delay, &decoded))
+    let stream = |active, display, size, epoch| {
+        Box::pin(send_window(c, root.clone(), active, original, display, size, epoch, &delay, &decoded))
     };
-    let mut video = first.clone().map(|w| stream(w, viewport, epoch));
+    let mut video = first.clone().map(|w| stream(w, screen, viewport, epoch));
     let mut scoped = first.map(WindowInput::new);
+    if let Some(current) = scoped.as_mut() { current.screen = screen; }
     let mut clicked = None::<Instant>;
     let mut blocked = true;
     let mut sizes = ViewportChanges::new(viewport);
@@ -1255,6 +1265,44 @@ async fn host_scoped_windows(
             foreground = windows::scoped_foreground(&root);
             retry_at = Some(Instant::now());
         }
+        if use_screen {
+            let current_screen = layout.app_screen();
+            anyhow::ensure!(current_screen.is_some(), "专用虚拟屏已不可用");
+            if current_screen != screen || resized.is_some() || (video.is_none()
+                && retry_at.is_some_and(|when| Instant::now() >= when)) {
+                if resized.is_none() && video.is_none() {
+                    retries += 1;
+                    anyhow::ensure!(retries <= 2, "无法采集专用虚拟屏");
+                }
+                if let Some(current) = scoped.as_mut() {
+                    current.release();
+                    current.screen = current_screen;
+                }
+                screen = current_screen;
+                epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
+                decoded.store(0, Ordering::Release);
+                clicked = None;
+                retry_at = None;
+                video = Some(stream(root.clone(), screen, sizes.applied, epoch));
+            }
+            if decoded.load(Ordering::Acquire) == epoch { retries = 0; }
+            if let Some(current) = scoped.as_mut()
+                && !current.input.keys.is_empty()
+                && screen.is_some_and(|s| !windows::allows_screen_input(s, None))
+            {
+                current.release();
+            }
+            let denied = (resizable && sizes.pending.is_some()) || decoded.load(Ordering::Acquire) != epoch;
+            if keyboard_probe(&mut clicked, denied) && foreground.as_ref()
+                .is_some_and(|w| windows::text_focused(&root, w)) {
+                write(&mut tx, &Reply::AppKeyboard(epoch)).await?;
+            }
+            if denied != blocked {
+                blocked = denied;
+                write(&mut tx, &Reply::Blocked(denied)).await?;
+            }
+            continue;
+        }
         let regained = foreground.is_some() && !had_focus;
         had_focus = foreground.is_some();
         let retry = retry_at.is_some_and(|when| Instant::now() >= when);
@@ -1276,7 +1324,7 @@ async fn host_scoped_windows(
             epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
             clicked = None;
             scoped = Some(WindowInput::new(active.clone()));
-            video = Some(stream(active.clone(), sizes.applied, epoch));
+            video = Some(stream(active.clone(), None, sizes.applied, epoch));
         }
         let denied = (resizable && sizes.pending.is_some()) || decoded.load(Ordering::Acquire) != epoch
             || scoped.as_ref().zip(foreground.as_ref())
@@ -1296,6 +1344,7 @@ async fn host_scoped_windows(
 #[cfg(windows)]
 struct WindowInput {
     target: crate::app_window_windows::Window,
+    screen: Option<crate::app_window_windows::AppScreen>,
     input: Input,
     last_move: u64,
 }
@@ -1304,6 +1353,7 @@ impl WindowInput {
     fn new(target: crate::app_window_windows::Window) -> Self {
         Self {
             target,
+            screen: None,
             input: Input::default(),
             last_move: 0,
         }
@@ -1322,13 +1372,11 @@ impl WindowInput {
     }
 
     fn point(&self, position: Position) -> (i32, i32) {
-        position.pixel(Display {
-            index: 0,
-            x: self.target.x,
-            y: self.target.y,
-            w: self.target.width as i32,
-            h: self.target.height as i32,
-        })
+        let (x, y, w, h) = self.screen.map_or(
+            (self.target.x, self.target.y, self.target.width, self.target.height),
+            |s| (s.x, s.y, s.width, s.height),
+        );
+        position.pixel(Display { index: 0, x, y, w: w as i32, h: h as i32 })
     }
 
     fn apply(&mut self, action: Action) -> bool {
@@ -1356,9 +1404,10 @@ impl WindowInput {
         };
         // No injection into a different foreground target, obscuring window,
         // privileged desktop, or after bounds change. No auto-activation.
-        if !match root {
-            Some(root) => crate::app_window_windows::allows_scoped_input(root, &self.target, at),
-            None => crate::app_window_windows::allows_input(&self.target, at),
+        if !match (self.screen, root) {
+            (Some(screen), _) => crate::app_window_windows::allows_screen_input(screen, at),
+            (None, Some(root)) => crate::app_window_windows::allows_scoped_input(root, &self.target, at),
+            (None, None) => crate::app_window_windows::allows_input(&self.target, at),
         }
             || !app_modifiers_safe(&action, &self.input)
         {
@@ -1386,6 +1435,8 @@ impl WindowInput {
             Action::AppText(text) => {
                 self.release();
                 match root {
+                    Some(root) if self.screen.is_some() => crate::app_window_windows::scoped_foreground(root)
+                        .is_some_and(|w| crate::app_window_windows::post_scoped_text(root, &w, &text)),
                     Some(root) => crate::app_window_windows::post_scoped_text(root, &self.target, &text),
                     None => crate::app_window_windows::post_text(&self.target, &text),
                 }
