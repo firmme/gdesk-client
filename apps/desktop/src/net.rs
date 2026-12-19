@@ -173,6 +173,7 @@ async fn connect_round(
         ),
     );
     let can_direct = matches!(r.route.as_str(), "auto" | "public" | "direct");
+    #[cfg(not(target_os = "android"))]
     let observed_ip = state
         .lock()
         .unwrap()
@@ -180,6 +181,9 @@ async fn connect_round(
         .iter()
         .find(|d| d.online && d.id == r.peer)
         .and_then(|d| d.last_ip.as_ref()?.parse::<IpAddr>().ok());
+    // Android has no coordinator-observed peer IP in its connection state.
+    #[cfg(target_os = "android")]
+    let observed_ip: Option<IpAddr> = None;
     let offer = can_direct
         && round == 2
         && observed_ip.is_some()
