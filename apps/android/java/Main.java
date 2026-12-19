@@ -1001,30 +1001,7 @@ public final class Main extends Activity {
         TextView title=label(header,name,21,TEXT);
         grow(title);
         JSONObject appHost=accountReady && user!=0 && online && !device.optBoolean("controllerOnly") ? device : null;
-        if(appHost!=null) {
-            Button apps=new Button(this);
-            apps.setText("应用");
-            apps.setAllCaps(false);
-            apps.setTextSize(13);
-            apps.setTextColor(BLUE);
-            apps.setGravity(Gravity.CENTER);
-            apps.setSingleLine();
-            apps.setMinWidth(0);
-            apps.setMinimumWidth(0);
-            apps.setPadding(dp(10),0,dp(10),0);
-            style(apps,0xffeef4ff,12);
-            Symbol icon=new Symbol(Symbol.Kind.WINDOWS,dp(17));
-            icon.setColorFilter(new android.graphics.PorterDuffColorFilter(BLUE,android.graphics.PorterDuff.Mode.SRC_IN));
-            apps.setCompoundDrawablesRelative(icon,null,null,null);
-            apps.setCompoundDrawablePadding(dp(5));
-            LinearLayout.LayoutParams chip=new LinearLayout.LayoutParams(-2,dp(48));
-            chip.setMarginStart(dp(8));
-            header.addView(apps,chip);
-            apps.setOnClickListener(v->{
-                sheet.dismiss();
-                openAppLibrary(appHost.optString("id"));
-            });
-        } else title.setPadding(0,dp(12),0,dp(3));
+        title.setPadding(0,dp(12),0,dp(3));
         label(body,(online?"在线":"离线")+" · "+platform+" · "+(service?"后台服务":"前台客户端"),13,online?BLUE:SUB);
         showOfflinePresence(body,device);
         Runnable refresh=()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,advanced);
@@ -1040,6 +1017,17 @@ public final class Main extends Activity {
             externalDeviceTool(actions,sheet,permissions,"files",Symbol.Kind.FOLDER,"文件管理","Files",key,name);
             externalDeviceTool(actions,sheet,permissions,"terminal",Symbol.Kind.TERMINAL,"终端","Terminal",key,name);
             externalDeviceTool(actions,sheet,permissions,"tcp",Symbol.Kind.ROUTE,"端口映射","Tcp",key,name);
+
+            if(appHost!=null){
+                label(body,"远程应用",13,SUB);
+                appLibrary.addShortcuts(body,key,()->{
+                    sheet.dismiss();
+                    openAppLibrary(key);
+                },application->{
+                    sheet.dismiss();
+                    connectApp(key,application);
+                });
+            }
         }
 
         label(body,"连接偏好",13,SUB);
