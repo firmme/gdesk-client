@@ -9,8 +9,8 @@ use std::{
     time::Duration,
 };
 use windows_sys::Win32::{
-    Devices::DeviceAndDriverInstallation::*,
-    Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS, GetLastError, WAIT_OBJECT_0},
+    Devices::{DeviceAndDriverInstallation::*, Properties::{DEVPKEY_Device_DriverInfPath, DEVPROP_TYPE_STRING}},
+    Foundation::{CloseHandle, ERROR_NOT_FOUND, ERROR_NO_MORE_ITEMS, GetLastError, WAIT_OBJECT_0},
     System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
@@ -23,6 +23,7 @@ const CONTROL_SHA: &str = "875b905fdc1b4b589f99bf96cdfa31cb3b813e7755738645326ce
 const DRIVER: &str = "VirtualDisplayDriver-x64.Driver.Only.zip";
 const DRIVER_SHA: &str = "9238068c6288e05445381e7bfb111d71e1a554d44f5f9293d5156d181c83c066";
 const INSTALL: &str = "--install-virtual-display";
+const UNINSTALL: &str = "--uninstall-virtual-display";
 
 async fn download(asset: &str, expected: &str, limit: usize) -> Result<Vec<u8>> {
     let mut response = reqwest::Client::builder()
@@ -63,20 +64,21 @@ fn checked(ok: i32) -> Result<()> {
     Ok(())
 }
 
-fn installed() -> Result<bool> {
+fn display_nodes(flags: u32) -> Result<(Devices, Vec<SP_DEVINFO_DATA>)> {
     unsafe {
         let list = Devices(SetupDiGetClassDevsW(
             &GUID_DEVCLASS_DISPLAY,
             null(),
             null_mut(),
-            DIGCF_PRESENT,
+            flags,
         ));
-        ensure!(list.0 != -1, "无法查询显示适配器");
-        let mut node = SP_DEVINFO_DATA::default();
-        node.cbSize = size_of_val(&node) as _;
+        ensure!(list.0 != -1, "无法查询显示设备");
+        let mut matching = Vec::new();
         for n in 0.. {
+            let mut node = SP_DEVINFO_DATA::default();
+            node.cbSize = size_of_val(&node) as _;
             if SetupDiEnumDeviceInfo(list.0, n, &mut node) == 0 {
-                ensure!(GetLastError() == ERROR_NO_MORE_ITEMS, "枚举显示适配器失败");
+                ensure!(GetLastError() == ERROR_NO_MORE_ITEMS, "枚举显示设备失败");
                 break;
             }
             let mut ids = [0u16; 2048];
@@ -89,21 +91,89 @@ fn installed() -> Result<bool> {
                 size_of_val(&ids) as _,
                 null_mut(),
             ) != 0
-                && ids
-                    .split(|&v| v == 0)
-                    .take_while(|v| !v.is_empty())
-                    .any(|id| {
-                        let id = String::from_utf16_lossy(id);
-                        id.eq_ignore_ascii_case(HARDWARE) || id.eq_ignore_ascii_case("MttVDD")
-                    })
+                && ids.split(|&v| v == 0).take_while(|id| !id.is_empty()).any(|id| {
+                    let id = String::from_utf16_lossy(id);
+                    id.eq_ignore_ascii_case(HARDWARE) || id.eq_ignore_ascii_case("MttVDD")
+                })
             {
-                return Ok(true);
+                matching.push(node);
+            }
+        }
+        Ok((list, matching))
+    }
+}
+
+fn installed() -> Result<bool> {
+    Ok(!display_nodes(DIGCF_PRESENT)?.1.is_empty())
+}
+
+fn is_published_inf(name: &str) -> bool {
+    name.to_ascii_lowercase().strip_prefix("oem")
+        .and_then(|s| s.strip_suffix(".inf"))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn published_inf(list: &Devices, node: &SP_DEVINFO_DATA) -> Result<Option<String>> {
+    let mut buffer = [0u16; 260];
+    let mut kind = 0;
+    unsafe {
+        let ok = SetupDiGetDevicePropertyW(
+            list.0, node, &DEVPKEY_Device_DriverInfPath, &mut kind, buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as _, null_mut(), 0,
+        );
+        if ok == 0 && GetLastError() == ERROR_NOT_FOUND {
+            // An unbound root device can remain after a failed installation.
+            return Ok(None);
+        }
+        checked(ok).context("无法确认虚拟屏设备使用的驱动包")?;
+        ensure!(kind == DEVPROP_TYPE_STRING, "驱动包名称格式无效");
+        let name = String::from_utf16(&buffer[..buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len())])?;
+        ensure!(is_published_inf(&name), "驱动包名称不是 Windows 第三方 INF，未删除");
+        let mut store_path = [0u16; 1024];
+        checked(SetupGetInfDriverStoreLocationW(
+            wide(&name).as_ptr(), null(), null(), store_path.as_mut_ptr(),
+            store_path.len() as _, null_mut(),
+        )).context("无法定位 Windows 驱动包，未删除")?;
+        let store_path = String::from_utf16(&store_path[..store_path.iter().position(|&c| c == 0).unwrap_or(store_path.len())])?;
+        ensure!(std::path::Path::new(&store_path).file_name().and_then(|s| s.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("MttVDD.inf")), "该设备使用的不是 MttVDD 驱动，未删除");
+        Ok(Some(name.to_ascii_lowercase()))
+    }
+}
+
+fn uninstall() -> Result<bool> {
+    ensure!(cfg!(target_arch = "x86_64") && crate::admin::elevated(), "需要 x64 Windows 和管理员权限");
+    let (list, nodes) = display_nodes(0)?;
+    let packages = nodes.iter().map(|node| published_inf(&list, node)).collect::<Result<Vec<_>>>()?;
+    let mut needs_reboot = false;
+    unsafe {
+        for node in &nodes {
+            let mut reboot = 0;
+            checked(DiUninstallDevice(null_mut(), list.0, node, 0, &mut reboot))
+                .context("Windows 未移除 MttVDD 设备")?;
+            needs_reboot |= reboot != 0;
+        }
+        // No force flag: Windows refuses to remove any INF still used by another device.
+        for package in packages.into_iter().flatten().collect::<std::collections::BTreeSet<_>>() {
+            if let Err(error) = checked(SetupUninstallOEMInfW(wide(&package).as_ptr(), 0, null_mut())) {
+                return Err(error.context(if needs_reboot {
+                    "设备已请求移除；请重启后通过 Virtual Driver Control 检查剩余驱动包"
+                } else {
+                    "设备已移除，但驱动包仍被占用或无法移除；请用 Virtual Driver Control 检查"
+                }));
             }
         }
     }
-    Ok(false)
+    Ok(needs_reboot)
 }
 
+#[test]
+fn only_accepts_published_oem_inf_names() {
+    assert!(is_published_inf("OEM123.inf"));
+    for invalid in ["oem.inf", "MttVDD.inf", "oem1.inf.bak", r"..\oem1.inf", "oem-1.inf"] {
+        assert!(!is_published_inf(invalid));
+    }
+}
 async fn install() -> Result<bool> {
     ensure!(
         cfg!(target_arch = "x86_64") && crate::admin::elevated(),
@@ -186,12 +256,14 @@ async fn install() -> Result<bool> {
 }
 
 pub fn helper() {
-    if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(INSTALL)) {
-        return;
-    }
-    let result = tokio::runtime::Runtime::new()
-        .map_err(anyhow::Error::from)
-        .and_then(|rt| rt.block_on(install()));
+    let flag = std::env::args_os().nth(1);
+    let (result, operation) = match flag.as_deref().and_then(|flag| flag.to_str()) {
+        Some(INSTALL) => (tokio::runtime::Runtime::new()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(install())), "安装"),
+        Some(UNINSTALL) => (uninstall(), "卸载"),
+        _ => return,
+    };
     let code = match result {
         Ok(false) => 0,
         Ok(true) => 3010,
@@ -199,7 +271,7 @@ pub fn helper() {
             unsafe {
                 MessageBoxW(
                     null_mut(),
-                    wide(&format!("虚拟屏安装失败：{error:#}")).as_ptr(),
+                    wide(&format!("虚拟屏驱动{operation}失败：{error:#}")).as_ptr(),
                     wide("GDesk").as_ptr(),
                     MB_ICONERROR,
                 );
@@ -210,7 +282,7 @@ pub fn helper() {
     std::process::exit(code);
 }
 
-fn run_elevated(path: &std::path::Path, parameters: &str) -> Result<u32> {
+pub(crate) fn run_elevated(path: &std::path::Path, parameters: &str) -> Result<u32> {
     let exe = wide(path.to_str().context("程序路径无效")?);
     let args = wide(parameters);
     let verb = wide("runas");
@@ -238,6 +310,26 @@ fn request_install() -> Result<String> {
         0 => Ok("驱动已安装。若未检测到扩展屏，请在显示设置中选择「扩展」。".into()),
         3010 => Ok("驱动已安装，请重启 Windows。".into()),
         _ => anyhow::bail!("未完成安装，可使用 Virtual Driver Control 检查。"),
+    }
+}
+
+pub(crate) fn maintenance_available(has_sessions: bool) -> bool {
+    !has_sessions && !crate::desktop::is_system()
+        && unsafe { GetSystemMetrics(SM_REMOTESESSION) } == 0
+}
+
+pub(crate) fn confirm_maintenance(message: &str) -> bool {
+    unsafe {
+        MessageBoxW(null_mut(), wide(message).as_ptr(), wide("GDesk").as_ptr(),
+            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES
+    }
+}
+
+fn request_uninstall() -> Result<String> {
+    match run_elevated(&std::env::current_exe()?, UNINSTALL)? {
+        0 => Ok("MttVDD 虚拟屏驱动已卸载。".into()),
+        3010 => Ok("MttVDD 驱动卸载已提交，请重启 Windows。".into()),
+        _ => anyhow::bail!("卸载未完成，请查看管理员提示。"),
     }
 }
 
@@ -282,7 +374,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
     detected: None,
 });
 
-pub fn diagnostics(ui: &mut eframe::egui::Ui) {
+pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     use eframe::egui::Button;
     ui.separator();
     ui.strong("远程应用 · 虚拟屏");
@@ -321,10 +413,23 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui) {
             Button::new("下载并打开 Virtual Driver Control · x64 便携版"),
         )
         .clicked();
-    if install || manage {
+    let local = maintenance_available(has_sessions);
+    let uninstall = ui
+        .add_enabled(
+            !state.busy && present && local,
+            Button::new("卸载 MttVDD 虚拟屏驱动"),
+        )
+        .clicked()
+        && confirm_maintenance("仅卸载 MttVDD 虚拟屏驱动。卸载会关闭虚拟屏，并可能改动窗口位置或中断正在使用虚拟屏的连接（包括后台服务会话）。请确认本机仍有可用的实体显示器。继续卸载？");
+    if present && !local {
+        ui.weak("断开本窗口中的会话后，在本机卸载驱动。");
+    }
+    if install || manage || uninstall {
         state.busy = true;
         state.message = if install {
             "正在安装签名驱动，请确认系统提示…"
+        } else if uninstall {
+            "正在卸载 MttVDD，请确认管理员提示。"
         } else {
             "正在下载并校验便携版…"
         }
@@ -337,6 +442,8 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui) {
             .spawn(move || {
                 let result = if install {
                     request_install()
+                } else if uninstall {
+                    request_uninstall()
                 } else {
                     launch_control()
                 };

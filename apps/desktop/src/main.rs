@@ -172,6 +172,8 @@ fn interactive_admin() -> bool {
 fn main() -> Result<()> {
     #[cfg(windows)]
     virtual_driver::helper();
+    #[cfg(windows)]
+    service::maintenance_helper();
     if std::env::args().any(|arg| arg == "--version") {
         println!("GDesk {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -196,10 +198,6 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--install-service") {
         return service::install_with_feedback();
-    }
-    #[cfg(windows)]
-    if std::env::args().any(|a| a == "--uninstall-service") {
-        return service::uninstall();
     }
     #[cfg(windows)]
     if std::env::args().any(|a| a == "--service") {

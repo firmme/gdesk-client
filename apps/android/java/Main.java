@@ -702,7 +702,7 @@ public final class Main extends Activity {
         profileAction(helpActions,Symbol.Kind.KEYBOARD,"键盘使用","输入法与快捷键",()->guide("键盘使用",
             "输入法","点选电脑上的输入位置，再打开手机键盘。粘贴会覆盖电脑剪贴板。",
             "快捷键","轻点快捷键即可发送完整组合键。",
-            "电脑键盘","先选 Ctrl、Shift 等修饰键，再点目标键。发送后自动取消选中。"));
+            "电脑键盘","从工具栏的键盘菜单选类型或开启悬浮。电脑键盘用「功能 / 字母」换页，换页保留修饰键，发送后清除。"));
         profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","查看版本和更新设置",()->detail("软件更新",updatePanel));
     }
 
@@ -2163,7 +2163,49 @@ public final class Main extends Activity {
         command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
         return true;
     }
-    private void keyboard() { openKeyboard(singleApp && appTextInput?0:1); }
+    private void keyboard() {
+        if(viewOnly) return;
+        pad.release();
+        boolean shown=keyboard.isShown();
+        boolean canText=!singleApp || appTextInput;
+        boolean floating=prefs.getBoolean("floatingKeyboard",false);
+        int active=shown?keyboard.type():-1;
+        PopupMenu menu=new PopupMenu(this,sessionKeyboard,Gravity.END);
+        if(canText) menu.getMenu().add(1,10,0,"手机输入法");
+        menu.getMenu().add(1,11,1,"快捷键");
+        menu.getMenu().add(1,12,2,"电脑键盘");
+        menu.getMenu().setGroupCheckable(1,true,true);
+        if(active>=0 && menu.getMenu().findItem(10+active)!=null)
+            menu.getMenu().findItem(10+active).setChecked(true);
+        menu.getMenu().add(2,20,3,"悬浮 GDesk 键盘").setCheckable(true).setChecked(floating);
+        if(shown) menu.getMenu().add(2,21,4,"收起键盘");
+        menu.setOnMenuItemClickListener(item->{
+            int id=item.getItemId();
+            if(id==21) { keyboard.close(); return true; }
+            if(id==20) {
+                prefs.edit().putBoolean("floatingKeyboard",!floating).apply();
+                if(shown && keyboard.type()!=0) placeKeyboard(!floating);
+                return true;
+            }
+            // Apply after the popup leaves the window so the phone IME can focus.
+            stage.post(()->openKeyboard(id-10));
+            return true;
+        });
+        menu.show();
+    }
+
+    private void placeKeyboard(boolean floating) {
+        if(keyboard.floating()==floating) return;
+        ((ViewGroup)keyboard.getParent()).removeView(keyboard);
+        keyboard.setFloating(floating);
+        if(floating) {
+            FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+            lp.setMargins(dp(8),0,dp(8),dp(8));
+            // Above the video and pointer surface, behind the session toolbar.
+            stage.addView(keyboard,stage.indexOfChild(rail),lp);
+        } else remote.addView(keyboard,new LinearLayout.LayoutParams(-1,-2));
+        stage.post(this::fit);
+    }
 
     private void foldRail() {
         panel.setVisibility(View.GONE);
@@ -2179,7 +2221,8 @@ public final class Main extends Activity {
         if (!draft && !canInput()) return;
         pad.release();
         foldRail();
-        handle.setVisibility(View.GONE);
+        if(singleApp && !appTextInput && page==0) page=2;
+        placeKeyboard(page!=0 && prefs.getBoolean("floatingKeyboard",false));
         keyboard.open(mac,page);
     }
 
@@ -2328,7 +2371,7 @@ public final class Main extends Activity {
         if (old.width!=w || old.height!=h)
             video.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));
         video.setTranslationX(offsetX);
-        float dock=keyboard.isShown()?Math.max(0,(sh-h)/2f):0;
+        float dock=keyboard.isShown() && !keyboard.floating()?Math.max(0,(sh-h)/2f):0;
         video.setTranslationY(offsetY+dock);
         pad.invalidate();
     }

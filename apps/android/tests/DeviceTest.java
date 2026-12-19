@@ -4,6 +4,7 @@ import android.app.*;
 
 import android.os.*;
 import android.view.*;
+import android.view.accessibility.AccessibilityNodeInfo;
 import android.widget.Button;
 import java.io.InputStream;
 import java.lang.reflect.*;
@@ -18,50 +19,104 @@ public final class DeviceTest extends Instrumentation {
         waitForIdleSync();
     }
 
+    private boolean clickMenuText(AccessibilityNodeInfo node,String title) {
+        if(node==null) return false;
+        if(title.contentEquals(node.getText()==null?"":node.getText())) {
+            AccessibilityNodeInfo current=node;
+            while(current!=null) {
+                if(current.isClickable() && current.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                    return true;
+                current=current.getParent();
+            }
+        }
+        for(int i=0;i<node.getChildCount();i++) {
+            if(clickMenuText(node.getChild(i),title)) return true;
+        }
+        return false;
+    }
+
+    private void keyboardOption(String title) throws Exception {
+        View rail=(View)get(app,"rail");
+        if(!rail.isShown()) tap((View)get(app,"handle"));
+        tap((View)get(app,"sessionKeyboard"));
+        for(int i=0;i<20;i++) {
+            if(clickMenuText(getUiAutomation().getRootInActiveWindow(),title)) {
+                waitForIdleSync();
+                return;
+            }
+            SystemClock.sleep(50);
+        }
+        throw new Exception("keyboard toolbar option not found: "+title);
+    }
+
     private void checkKeyboard(View remote) throws Exception {
         ViewGroup rail=(ViewGroup)get(app,"rail");
         ViewGroup keyboard=(ViewGroup)get(app,"keyboard");
-        ViewGroup tabs=(ViewGroup)get(keyboard,"tabs");
         ViewGroup body=(ViewGroup)get(keyboard,"body");
         View stage=(View)get(app,"stage");
-        tap(rail.getChildAt(1));
-        if(!keyboard.isShown() || rail.isShown() || body.getChildCount()!=2)
-            throw new Exception("landscape shortcut layout");
-        tap(((ViewGroup)body.getChildAt(0)).getChildAt(0));
-        if(!keyboard.isShown()) throw new Exception("shortcut dismissed keyboard");
-        tap(tabs.getChildAt(2));
-        ViewGroup bottom=(ViewGroup)body.getChildAt(4);
-        View modifier=bottom.getChildAt(0);
-        tap(modifier);
-        if(!modifier.isSelected()) throw new Exception("modifier selection");
-        tap(((ViewGroup)body.getChildAt(2)).getChildAt(1));
-        if(modifier.isSelected()) throw new Exception("modifier release");
-        tap(tabs.getChildAt(3));
-        tap((View)get(app,"handle"));
-        tap(rail.getChildAt(0));
-        ViewGroup menu=(ViewGroup)((ViewGroup)get(app,"panel")).getChildAt(0);
-        tap(((ViewGroup)menu.getChildAt(0)).getChildAt(1));
-        for(int i=0;i<50 && remote.getWidth()>remote.getHeight();i++) SystemClock.sleep(100);
-        waitForIdleSync();
-        tap((View)get(app,"handle"));
-        tap(rail.getChildAt(1));
-        SystemClock.sleep(350);
-        if(body.getChildCount()!=(remote.getWidth()>=560*app.getResources().getDisplayMetrics().density?2:4)
-                || stage.getHeight()<remote.getHeight()*.47f)
-            throw new Exception("portrait keyboard "+body.getChildCount()+" "+stage.getHeight()+"/"+remote.getHeight());
-        if(Build.VERSION.SDK_INT>=30 && remote.getRootWindowInsets().isVisible(WindowInsets.Type.statusBars()))
-            throw new Exception("status bar visible");
-        View pad=(View)get(app,"pad");
-        if(Math.abs(pad.getY()+pad.getHeight()-stage.getHeight())>2)
-            throw new Exception("desktop not docked");
-        tap(tabs.getChildAt(0));
-        SystemClock.sleep(650);
-        if(!((View)get(keyboard,"field")).hasFocus() || stage.getHeight()<=0)
-            throw new Exception("IME focus or stage");
-        tap(tabs.getChildAt(2));
-        SystemClock.sleep(450);
-        runOnMainSync(app::onBackPressed);
-        if(keyboard.isShown() || !remote.isShown()) throw new Exception("back from keyboard");
+        android.content.SharedPreferences prefs=app.getSharedPreferences("identity",0);
+        boolean old=prefs.getBoolean("floatingKeyboard",false);
+        try {
+            prefs.edit().putBoolean("floatingKeyboard",false).commit();
+            keyboardOption("快捷键");
+            int shortcutRows=remote.getWidth()>=560*app.getResources().getDisplayMetrics().density?2:4;
+            if(!keyboard.isShown() || rail.isShown() || body.getChildCount()!=shortcutRows)
+                throw new Exception("landscape shortcut layout");
+            tap(((ViewGroup)body.getChildAt(0)).getChildAt(0));
+            if(!keyboard.isShown()) throw new Exception("shortcut dismissed keyboard");
+            keyboardOption("电脑键盘");
+            ViewGroup bottom=(ViewGroup)body.getChildAt(4);
+            for(int i=0;i<3;i++) tap(bottom.getChildAt(i));
+            tap(((ViewGroup)body.getChildAt(3)).getChildAt(0)); // Shift
+            tap(bottom.getChildAt(bottom.getChildCount()-1));
+            bottom=(ViewGroup)body.getChildAt(4);
+            for(int i=0;i<3;i++)
+                if(!bottom.getChildAt(i).isSelected()) throw new Exception("modifier lost across pages");
+            ViewGroup nav=(ViewGroup)body.getChildAt(3);
+            if(!nav.getChildAt(0).isSelected()) throw new Exception("Shift lost across pages");
+            tap(nav.getChildAt(3)); // PgUp consumes the pending chord.
+            if(nav.getChildAt(0).isSelected() || bottom.getChildAt(0).isSelected())
+                throw new Exception("modifier not released after chord");
+            tap(bottom.getChildAt(bottom.getChildCount()-1));
+            if(stage.getHeight()>=remote.getHeight()) throw new Exception("keyboard not docked");
+            keyboardOption("悬浮 GDesk 键盘");
+            if(keyboard.getParent()!=stage || stage.getHeight()!=remote.getHeight())
+                throw new Exception("floating keyboard resized viewport");
+            View drag=((ViewGroup)get(keyboard,"grip")).getChildAt(0);
+            runOnMainSync(()->swipe(drag,drag.getWidth()/2f,drag.getHeight()/2f,0,-32));
+            if(keyboard.getTranslationY()>=0) throw new Exception("floating keyboard did not drag");
+            View ctrl=((ViewGroup)body.getChildAt(4)).getChildAt(0);
+            tap(ctrl);
+            if(!ctrl.isSelected()) throw new Exception("modifier did not arm in floating mode");
+            keyboardOption("收起键盘");
+            if(keyboard.isShown() || ctrl.isSelected()) throw new Exception("keyboard did not close cleanly");
+            keyboardOption("手机输入法");
+            SystemClock.sleep(650);
+            if(!((View)get(keyboard,"field")).hasFocus() || stage.getHeight()<=0)
+                throw new Exception("IME focus or stage");
+            runOnMainSync(app::onBackPressed);
+            if(keyboard.isShown() || !remote.isShown()) throw new Exception("back from keyboard");
+
+            tap((View)get(app,"handle"));
+            tap(rail.getChildAt(2));
+            ViewGroup scroll=(ViewGroup)get(app,"sessionScroll");
+            ViewGroup content=(ViewGroup)scroll.getChildAt(0);
+            tap(((ViewGroup)content.getChildAt(0)).getChildAt(2)); // Rotate
+            for(int i=0;i<50 && remote.getWidth()>remote.getHeight();i++) SystemClock.sleep(100);
+            waitForIdleSync();
+            prefs.edit().putBoolean("floatingKeyboard",false).commit();
+            keyboardOption("电脑键盘");
+            if(body.getChildCount()!=5 || stage.getHeight()<remote.getHeight()*.47f)
+                throw new Exception("portrait keyboard "+body.getChildCount()+" "+stage.getHeight()+"/"+remote.getHeight());
+            if(Build.VERSION.SDK_INT>=30 && remote.getRootWindowInsets().isVisible(WindowInsets.Type.statusBars()))
+                throw new Exception("status bar visible");
+            View pad=(View)get(app,"pad");
+            if(Math.abs(pad.getY()+pad.getHeight()-stage.getHeight())>2)
+                throw new Exception("desktop not docked");
+            runOnMainSync(app::onBackPressed);
+        } finally {
+            prefs.edit().putBoolean("floatingKeyboard",old).commit();
+        }
     }
 
     @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }

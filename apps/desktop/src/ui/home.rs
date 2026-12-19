@@ -2802,6 +2802,9 @@ impl App {
         );
         #[cfg(windows)]
         {
+            if self.service_state.0.elapsed() >= Duration::from_secs(2) {
+                self.service_state = (Instant::now(), service::status());
+            }
             ui.colored_label(
                 if self.service_state.1 == "运行中" {
                     GREEN
@@ -2810,6 +2813,7 @@ impl App {
                 },
                 format!("Windows 服务 · {}", self.service_state.1),
             );
+            service::maintenance_controls(ui, &self.service_state.1, !sessions.is_empty());
             ui.collapsing("控制管理员程序",|ui|{
                             ui.label("退出被控电脑上的客户端，右键 GDesk 选择「以管理员身份运行」，在本机确认 UAC 后重新连接。登录、锁屏和 UAC 安全桌面需要安装后台服务。");
                         });
@@ -2836,7 +2840,7 @@ impl App {
         }
         ui.separator();
         #[cfg(windows)]
-        crate::virtual_driver::diagnostics(ui);
+        crate::virtual_driver::diagnostics(ui, !sessions.is_empty());
         #[cfg(target_os = "macos")]
         ui.weak("远程应用优先使用临时虚拟屏，需要屏幕录制和辅助功能权限。系统不支持时使用原窗口。");
         ui.separator();

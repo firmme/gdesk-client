@@ -12,7 +12,7 @@ import java.util.LinkedHashSet;
 final class RemoteKeyboard extends LinearLayout {
     private static final int ACCENT=0xff428aff, KEY=0xff303642, DIM=0xffbac7dc;
     private final Main host;
-    private final LinearLayout tabs, body;
+    private final LinearLayout grip, body;
     private final ScrollView scroll;
     private final EditText field;
     private final LinkedHashSet<Integer> modifiers=new LinkedHashSet<>();
@@ -29,7 +29,9 @@ final class RemoteKeyboard extends LinearLayout {
             repeatTimer.postDelayed(this,85);
         }
     };
-    private boolean mac, wide;
+    private boolean mac, wide, floating, functions;
+    private float startRawX, startRawY, startX, startY;
+    private int dragPointer=-1;
     private int page=1;
     private boolean awaitingIme;
 
@@ -49,20 +51,16 @@ final class RemoteKeyboard extends LinearLayout {
         setOrientation(VERTICAL);
         setVisibility(GONE);
         setBackgroundColor(0xff101319);
-        tabs=host.row(this);
-        tabs.setBackgroundColor(0xff202631);
-        String[] titles={"输入法","快捷键","电脑键盘","×"};
-        for(int i=0;i<titles.length;i++) {
-            int index=i;
-            TextView t=key(tabs,titles[i],1,44,0,()->{
-                if(index==3) close(); else select(index);
-            });
-            t.setTextSize(i==3?24:15);
-            if(i==3) {
-                t.setContentDescription("关闭键盘");
-                t.setLayoutParams(new LayoutParams(dp(44),dp(44)));
-            }
-        }
+        setClickable(true);
+        grip=host.row(this);
+        grip.setVisibility(GONE);
+        TextView drag=key(grip,"⠿  拖动键盘",1,30,Color.TRANSPARENT,()->{});
+        drag.setContentDescription("拖动悬浮键盘");
+        drag.setTextColor(DIM);
+        drag.setOnTouchListener((v,event)->dragFloating(event));
+        TextView close=key(grip,"×",1,30,Color.TRANSPARENT,this::close);
+        close.setLayoutParams(new LayoutParams(dp(40),dp(34)));
+        close.setContentDescription("收起键盘");
         scroll=new ScrollView(host);
         addView(scroll,new LayoutParams(-1,-2));
         body=host.column();
@@ -88,9 +86,10 @@ final class RemoteKeyboard extends LinearLayout {
     @Override protected void onMeasure(int w,int h) {
         int available=MeasureSpec.getSize(h);
         int cap=page==0 ? available : Math.min(dp(392),Math.round(available*.52f));
+        if(floating) w=MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(w),dp(650)),MeasureSpec.EXACTLY);
         if(page==2 && body.getChildCount()>0) {
             int rows=body.getChildCount();
-            int fixed=dp(44)+2*dp(3)+body.getPaddingTop()+body.getPaddingBottom()+rows*2*dp(1);
+            int fixed=(floating?dp(36):0)+body.getPaddingTop()+body.getPaddingBottom()+rows*2*dp(1);
             int comfortable=fixed+rows*dp(28);
             cap=Math.min(dp(392),Math.min(Math.round(available*.72f),Math.max(cap,comfortable)));
             int normal=dp(MeasureSpec.getSize(w)>=dp(560)?36:45);
@@ -103,15 +102,69 @@ final class RemoteKeyboard extends LinearLayout {
         super.onMeasure(w,MeasureSpec.makeMeasureSpec(cap,MeasureSpec.AT_MOST));
     }
 
+    int type() { return page; }
+
+    boolean floating() { return floating; }
+
+    void setFloating(boolean enabled) {
+        floating=enabled;
+        grip.setVisibility(enabled?VISIBLE:GONE);
+        setBackground(enabled?host.shape(0xfa101319,14):host.shape(0xff101319,0));
+        setTranslationX(0);
+        setTranslationY(0);
+    }
+
+    private void moveFloating(float x,float y) {
+        if(!floating || !(getParent() instanceof View)) return;
+        View parent=(View)getParent();
+        setTranslationX(Math.max(-getLeft(),Math.min(x,parent.getWidth()-getRight())));
+        setTranslationY(Math.max(-getTop(),Math.min(y,parent.getHeight()-getBottom())));
+    }
+
+    private boolean dragFloating(MotionEvent event) {
+        int index=event.getActionIndex();
+        switch(event.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                dragPointer=event.getPointerId(index);
+                startRawX=event.getRawX();
+                startRawY=event.getRawY();
+                startX=getTranslationX();
+                startY=getTranslationY();
+                stopRepeat();
+                break;
+            case MotionEvent.ACTION_MOVE:
+                if(dragPointer==event.getPointerId(0))
+                    moveFloating(startX+event.getRawX()-startRawX,startY+event.getRawY()-startRawY);
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                dragPointer=-1;
+                break;
+            default:
+                break;
+        }
+        return true;
+    }
+
+    @Override protected void onLayout(boolean changed,int l,int t,int r,int b) {
+        super.onLayout(changed,l,t,r,b);
+        if(floating) moveFloating(getTranslationX(),getTranslationY());
+    }
+
     void open(boolean isMac,int index) {
+        boolean oneApp=host.inSingleApp();
+        int next=oneApp && !host.appTextInput()?2:index;
+        boolean same=isShown() && mac==isMac && next==page;
         mac=isMac;
         wide=((View)getParent()).getWidth()>=dp(560);
-        boolean oneApp=host.inSingleApp();
-        boolean canText=!oneApp || host.appTextInput();
-        tabs.getChildAt(0).setVisibility(canText?VISIBLE:GONE);
         field.setHint(oneApp?"输入文字后发送":"粘贴会覆盖电脑剪贴板");
         setVisibility(VISIBLE);
-        select(canText?index:2);
+        if(!same) select(next);
+        else if(page==0) {
+            awaitingIme=true;
+            field.post(this::requestIme);
+        }
     }
 
     private void hideIme() {
@@ -136,12 +189,6 @@ final class RemoteKeyboard extends LinearLayout {
         modifierKeys.clear();
         body.removeAllViews();
         scroll.scrollTo(0,0);
-        for(int i=0;i<3;i++) {
-            TextView t=(TextView)tabs.getChildAt(i);
-            t.setSelected(i==page);
-            t.setTextColor(i==page?0xff87bbff:DIM);
-            host.style(t,i==page?0xff294266:Color.TRANSPARENT,9);
-        }
         if(page==0) {
             LinearLayout line=host.row(body);
             if(field.getParent()!=null) ((ViewGroup)field.getParent()).removeView(field);
@@ -212,16 +259,35 @@ final class RemoteKeyboard extends LinearLayout {
         }
     }
 
+    private static final int CHANGE_PAGE=-1;
+
+    private void changeComputerPage() {
+        // The view instances change, not the pending chord.
+        stopRepeat();
+        functions=!functions;
+        modifierKeys.clear();
+        body.removeAllViews();
+        computer();
+        scroll.scrollTo(0,0);
+    }
+
     private void computer() {
-        keys("Esc 1 2 3 4 5 6 7 8 9 0 - = ⌫",27,49,50,51,52,53,54,55,56,57,48,189,187,8);
-        keys("Tab Q W E R T Y U I O P [ ] \\",9,81,87,69,82,84,89,85,73,79,80,219,221,220);
-        // The macOS receiver does not map the Windows Caps Lock code.
-        if(mac) keys("A S D F G H J K L ; ' Enter",65,83,68,70,71,72,74,75,76,186,222,13);
-        else keys("Caps A S D F G H J K L ; ' Enter",20,65,83,68,70,71,72,74,75,76,186,222,13);
-        keys("Shift Z X C V B N M , . / Del",16,90,88,67,86,66,78,77,188,190,191,46);
-        keys("Home End PgUp PgDn",36,35,33,34);
-        if(mac) keys("Ctrl Opt ⌘ ` 空格 ← ↑ ↓ →",17,18,91,192,32,37,38,40,39);
-        else keys("Ctrl Win Alt ` 空格 ← ↑ ↓ →",17,91,18,192,32,37,38,40,39);
+        if(functions) {
+            keys("F1 F2 F3 F4",112,113,114,115);
+            keys("F5 F6 F7 F8",116,117,118,119);
+            keys("F9 F10 F11 F12",120,121,122,123);
+            keys("Shift Home End PgUp PgDn Del",16,36,35,33,34,46);
+        } else {
+            keys("Esc 1 2 3 4 5 6 7 8 9 0 - = ⌫",27,49,50,51,52,53,54,55,56,57,48,189,187,8);
+            keys("Tab Q W E R T Y U I O P [ ] \\",9,81,87,69,82,84,89,85,73,79,80,219,221,220);
+            // The macOS receiver does not map the Windows Caps Lock code.
+            if(mac) keys("A S D F G H J K L ; ' Enter",65,83,68,70,71,72,74,75,76,186,222,13);
+            else keys("Caps A S D F G H J K L ; ' Enter",20,65,83,68,70,71,72,74,75,76,186,222,13);
+            keys("Shift Z X C V B N M , . /",16,90,88,67,86,66,78,77,188,190,191);
+        }
+        String modifiers=mac?"Ctrl Opt ⌘":"Ctrl Win Alt";
+        keys(modifiers+" ` 空格 ← ↑ ↓ → "+(functions?"字母":"功能"),
+                17,mac?18:91,mac?91:18,192,32,37,38,40,39,CHANGE_PAGE);
     }
 
     private void keys(String labels,int... codes) {
@@ -233,13 +299,19 @@ final class RemoteKeyboard extends LinearLayout {
             float weight=code==32?4:name.length()>1?1.65f:1;
             boolean mod=code==16 || code==17 || code==18 || code==91;
             TextView t=key(line,name,weight,wide?36:45,mod?0xff3c4b63:KEY,()->press(code));
+            if(code==CHANGE_PAGE) {
+                host.style(t,0xff294266,7);
+                t.setContentDescription(functions?"切换到字母键":"切换到功能键");
+                t.setOnClickListener(v->changeComputerPage());
+            }
             t.setAutoSizeTextTypeUniformWithConfiguration(9,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             t.setSingleLine();
             t.setHorizontallyScrolling(false);
             if(mod) {
                 modifierKeys.put(code,t);
                 t.setOnClickListener(v->toggleModifier(code));
-            } else if(code!=20 && code!=27 && code!=13) {
+                setModifierStyle(code,modifiers.contains(code));
+            } else if(code!=CHANGE_PAGE && (code<112 || code>123) && code!=20 && code!=27 && code!=13) {
                 t.setOnTouchListener((v,event)->holdKey(t,code,event));
             }
         }
@@ -289,7 +361,7 @@ final class RemoteKeyboard extends LinearLayout {
 
     @Override public void onWindowFocusChanged(boolean focused){
         super.onWindowFocusChanged(focused);
-        if(!focused)stopRepeat();
+        if(!focused)resetModifiers();
         else if(awaitingIme) field.post(this::requestIme);
     }
 

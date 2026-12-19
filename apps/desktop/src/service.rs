@@ -13,6 +13,7 @@ use std::{
 use windows_sys::Win32::UI::{Shell::*, WindowsAndMessaging::*};
 use windows_sys::Win32::{
     Foundation::*,
+    Storage::FileSystem::DELETE,
     Security::*,
     System::{RemoteDesktop::*, Services::*, Threading::*},
 };
@@ -484,49 +485,188 @@ fn install() -> Result<()> {
     }
 }
 
-pub fn uninstall() -> Result<()> {
-    anyhow::ensure!(
-        crate::admin::elevated(),
-        "卸载服务需要管理员权限，请以管理员身份运行后重试"
-    );
-    let name = crate::desktop::wide(SERVICE_NAME);
-    unsafe {
-        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_ALL_ACCESS);
-        anyhow::ensure!(
-            !scm.is_null(),
-            "打开服务管理器失败: {}",
-            std::io::Error::last_os_error()
-        );
-        let svc = OpenServiceW(scm, name.as_ptr(), SERVICE_ALL_ACCESS);
-        if svc.is_null() {
-            let err = GetLastError();
-            CloseServiceHandle(scm);
-            if err == ERROR_SERVICE_DOES_NOT_EXIST {
-                return Ok(());
-            }
-            anyhow::bail!(
-                "打开服务失败: {}",
-                std::io::Error::from_raw_os_error(err as i32)
-            );
-        }
-        let mut status = SERVICE_STATUS::default();
-        let _ = ControlService(svc, SERVICE_CONTROL_STOP, &mut status);
-        for _ in 0..20 {
-            if QueryServiceStatus(svc, &mut status) == 0 || status.dwCurrentState == SERVICE_STOPPED
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        let ok = DeleteService(svc) != 0;
-        let err = std::io::Error::last_os_error();
-        CloseServiceHandle(svc);
-        CloseServiceHandle(scm);
-        anyhow::ensure!(ok, "删除服务失败: {err}");
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+enum Maintenance {
+    Start,
+    Stop,
+    Uninstall,
 }
 
+impl Maintenance {
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Start => "--start-service",
+            Self::Stop => "--stop-service",
+            Self::Uninstall => "--uninstall-service",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Start => "启动服务",
+            Self::Stop => "停止服务",
+            Self::Uninstall => "卸载服务",
+        }
+    }
+
+    fn warning(self) -> &'static str {
+        match self {
+            Self::Start => "启动本机 GDesk 服务？Windows 可能要求管理员确认。",
+            Self::Stop => "停止本机 GDesk 服务会断开后台服务上的连接（这些连接可能不在当前会话列表里），暂时关闭无人值守。服务仍保留，重启 Windows 时会按原设置启动。请确认当前可以在本机操作。继续停止？",
+            Self::Uninstall => "卸载本机 GDesk 服务会断开后台服务上的连接（这些连接可能不在当前会话列表里）并关闭无人值守。客户端和设备身份数据会保留。请确认当前可以在本机操作。继续卸载？",
+        }
+    }
+}
+
+fn owns_command(command: &str, root: &std::path::Path) -> bool {
+    let Some(exe) = command.trim().strip_prefix('"').and_then(|s| s.strip_suffix("\" --service")) else {
+        return false;
+    };
+    let path = std::path::Path::new(exe);
+    use std::path::Component;
+    if path.components().any(|part| matches!(part, Component::ParentDir | Component::CurDir)) {
+        return false;
+    }
+    let Some(relative) = path.to_str().zip(root.to_str()).and_then(|(path, root)| {
+        path.to_ascii_lowercase().strip_prefix(&format!("{}\\", root.to_ascii_lowercase())).map(str::to_owned)
+    }) else {
+        return false;
+    };
+    let parts: Vec<_> = relative.split('\\').collect();
+    let valid_exe = |name: &str| name == "udphole.exe"
+        || name.strip_prefix("udphole-").and_then(|s| s.strip_suffix(".exe"))
+            .is_some_and(|v| semver::Version::parse(v).is_ok());
+    match parts.as_slice() {
+        [name] => valid_exe(name),
+        [build, name] => valid_exe(name) && build.rsplit_once('-').is_some_and(|(version, nonce)| {
+            nonce.len() == 32 && nonce.bytes().all(|b| b.is_ascii_hexdigit())
+                && semver::Version::parse(version).is_ok()
+        }),
+        _ => false,
+    }
+}
+
+fn manage_service(action: Maintenance) -> Result<()> {
+    anyhow::ensure!(crate::admin::elevated(), "需要管理员权限");
+    let mut program_files = [0u16; 260];
+    anyhow::ensure!(
+        unsafe { SHGetFolderPathW(null_mut(), CSIDL_PROGRAM_FILES as _, null_mut(), 0, program_files.as_mut_ptr()) } == 0,
+        "无法定位 Program Files"
+    );
+    let root = PathBuf::from(String::from_utf16_lossy(
+        &program_files[..program_files.iter().position(|&c| c == 0).unwrap_or(program_files.len())],
+    )).join("UDPHole");
+    let rights = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | match action {
+        Maintenance::Start => SERVICE_START,
+        Maintenance::Stop => SERVICE_STOP,
+        Maintenance::Uninstall => SERVICE_STOP | DELETE,
+    };
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        anyhow::ensure!(!scm.is_null(), "打开服务管理器失败：{}", std::io::Error::last_os_error());
+        let svc = OpenServiceW(scm, wide(SERVICE_NAME).as_ptr(), rights);
+        let error = GetLastError();
+        CloseServiceHandle(scm);
+        if svc.is_null() {
+            if error == ERROR_SERVICE_DOES_NOT_EXIST && matches!(action, Maintenance::Uninstall) {
+                return Ok(());
+            }
+            return Err(std::io::Error::from_raw_os_error(error as i32).into());
+        }
+        let result = (|| {
+            let (command, _) = service_config(svc)?;
+            anyhow::ensure!(owns_command(&command, &root), "服务路径与 GDesk 安装不匹配，未做更改");
+            match action {
+                Maintenance::Start if service_state(svc)? != SERVICE_RUNNING => start_and_wait(svc)?,
+                Maintenance::Start => {}
+                Maintenance::Stop => stop_for_update(svc)?,
+                Maintenance::Uninstall => {
+                    stop_for_update(svc)?;
+                    if DeleteService(svc) == 0 {
+                        return Err(std::io::Error::last_os_error().into());
+                    }
+                }
+            }
+            Ok(())
+        })();
+        CloseServiceHandle(svc);
+        result
+    }
+}
+
+pub fn maintenance_helper() {
+    let Some(flag) = std::env::args().nth(1) else { return };
+    let Some(action) = [Maintenance::Start, Maintenance::Stop, Maintenance::Uninstall]
+        .into_iter().find(|action| action.flag() == flag) else { return };
+    let result = manage_service(action);
+    if let Err(error) = result {
+        unsafe {
+            MessageBoxW(null_mut(), wide(&format!("{}失败：{error:#}", action.label())).as_ptr(),
+                wide("GDesk 服务").as_ptr(), MB_OK | MB_ICONERROR);
+        }
+        std::process::exit(1);
+    }
+    std::process::exit(0);
+}
+
+static MAINTENANCE_UI: std::sync::Mutex<(bool, String)> = std::sync::Mutex::new((false, String::new()));
+
+pub fn maintenance_controls(ui: &mut eframe::egui::Ui, status: &str, has_sessions: bool) {
+    let local = crate::virtual_driver::maintenance_available(has_sessions);
+    let running = status.starts_with("运行中") || status == "已暂停";
+    let stopped = status == "已停止";
+    let mut state = MAINTENANCE_UI.lock().unwrap();
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        for (candidate, shown) in [
+            (Maintenance::Start, stopped),
+            (Maintenance::Stop, running),
+            (Maintenance::Uninstall, running || stopped),
+        ] {
+            if shown && ui.add_enabled(local && !state.0, eframe::egui::Button::new(candidate.label())).clicked() {
+                action = Some(candidate);
+            }
+        }
+    });
+    if (running || stopped) && !local {
+        ui.weak("断开本窗口中的会话后，在本机操作。");
+    }
+    if let Some(action) = action.filter(|action| crate::virtual_driver::confirm_maintenance(action.warning())) {
+        state.0 = true;
+        state.1 = "请在本机确认管理员提示。".into();
+        let ctx = ui.ctx().clone();
+        if let Err(error) = std::thread::Builder::new().name("gdesk-service-maintenance".into()).spawn(move || {
+            let result = std::env::current_exe().map_err(anyhow::Error::from)
+                .and_then(|path| crate::virtual_driver::run_elevated(&path, action.flag()));
+            let message = match result {
+                Ok(0) => format!("{}操作已完成。", action.label()),
+                Ok(_) => format!("{}未完成，请查看管理员提示。", action.label()),
+                Err(e) => format!("{e:#}"),
+            };
+            *MAINTENANCE_UI.lock().unwrap() = (false, message);
+            ctx.request_repaint();
+        }) {
+            *state = (false, format!("无法启动服务操作：{error}"));
+        }
+    }
+    if !state.1.is_empty() {
+        ui.weak(&state.1);
+    }
+}
+
+#[test]
+fn maintenance_requires_gdesk_service_command() {
+    let root = std::path::Path::new(r"C:\Program Files\UDPHole");
+    assert!(owns_command(r#""C:\Program Files\UDPHole\0.5.11-0123456789abcdef0123456789abcdef\UDPHole-0.5.11.exe" --service"#, root));
+    for command in [
+        r#""C:\Program Files\UDPHoleBackup\UDPHole.exe" --service"#,
+        r#""C:\Program Files\UDPHole\..\Other\UDPHole.exe" --service"#,
+        r#""C:\Program Files\UDPHole\other.exe" --service"#,
+        r#""C:\Program Files\UDPHole\UDPHole.exe" --service --extra"#,
+    ] {
+        assert!(!owns_command(command, root), "{command}");
+    }
+}
 pub fn run_service() -> Result<()> {
     let mut name = crate::desktop::wide(SERVICE_NAME);
     let table = [
