@@ -388,7 +388,7 @@ fn launch_control() -> Result<String> {
 struct Status {
     busy: bool,
     message: String,
-    detected: Option<(std::time::Instant, bool, bool)>,
+    detected: Option<(std::time::Instant, bool, bool, bool)>,
 }
 static STATUS: Mutex<Status> = Mutex::new(Status {
     busy: false,
@@ -413,13 +413,16 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
             std::time::Instant::now(),
             installed().unwrap_or(false),
             crate::app_window_windows::virtual_monitor().is_some(),
+            crate::app_window_windows::spare_virtual_output(),
         ));
     }
-    let (_, present, active) = state.detected.unwrap();
-    ui.label(if active {
+    let (_, present, active, spare) = state.detected.unwrap();
+    ui.label(if spare {
+        "已检测到可用的独立虚拟屏，单应用连接时会尝试启用。"
+    } else if active {
         "虚拟屏已开启。若不是单应用会话正在使用，可断开闲置虚拟屏。"
     } else if present {
-        "驱动已安装。虚拟屏会在单应用连接时自动启用。"
+        "驱动已安装，但没有可独立启用的虚拟屏。若虚拟屏是主屏，请在驱动中增加一块虚拟屏并断开新增的扩展屏。"
     } else {
         "未检测到虚拟屏，将使用原窗口。安装需确认 UAC，屏幕可能短暂闪烁。"
     });

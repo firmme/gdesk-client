@@ -36,9 +36,11 @@ int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 100, 640, 420)
+        NSWindow *w = [[NSWindow alloc] initWithContentRect:NSMakeRect(120, 100, 1024, 420)
             styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskResizable
             backing:NSBackingStoreBuffered defer:NO];
+        // Like Books, the window is wider than both 480 and 960 point modes.
+        w.minSize = NSMakeSize(1001, 300);
         w.title = @"GDesk virtual screen test";
         w.backgroundColor = NSColor.whiteColor;
         NSTextField *field = [[NSTextField alloc] initWithFrame:NSInsetRect(w.contentView.bounds, 30, 30)];
@@ -57,7 +59,7 @@ int main(void) {
             NSPanel *panel = [[NSPanel alloc] initWithContentRect:
                 NSMakeRect(screen.origin.x + 2, NSMaxY(screen) - 148, 34, 40)
                 styleMask:NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
-            panel.backgroundColor = NSColor.whiteColor;
+            panel.backgroundColor = NSColor.blackColor;
             panel.level = NSFloatingWindowLevel;
             NSButton *button = [NSButton buttonWithTitle:@"✓" target:actions action:@selector(choose:)];
             button.frame = NSMakeRect(0, 0, 34, 30);
@@ -109,8 +111,10 @@ int main(void) {
     let window = layout.prepare(true, size).await?;
     let display = layout.display();
     assert_ne!(display, 0);
-    assert_eq!((window.width, window.height), (390, 800));
+
     let [width, height] = layout.screen_size();
+    assert!(height > width && window.width >= 1001 && window.width <= width && window.height <= height);
+    assert!(unsafe { gd_virtual_contains(display, window.id as _, pid as _) });
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
     let (failed, mut error) = watch::channel(false);
     let output = Box::new(Output {
@@ -164,7 +168,7 @@ int main(void) {
     input.apply(Action::Scroll(0, 60, point));
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert_eq!(find().await?.title, "Scrolled");
-    let popup_pixel = 112 * width as usize + 12;
+    let popup_pixel = 111 * width as usize + 4;
     let background = rx.borrow().1[popup_pixel];
     input.apply(Action::Button(1, true, point));
     input.apply(Action::Button(1, false, point));
@@ -199,7 +203,9 @@ int main(void) {
     let landscape = layout
         .prepare(false, Some(Viewport::logical(740, 350)))
         .await?;
-    assert_eq!((landscape.width, landscape.height), (740, 350));
+    let [width, height] = layout.screen_size();
+    assert!(width > height && landscape.width <= width && landscape.height <= height);
+    assert!(unsafe { gd_virtual_contains(display, landscape.id as _, pid as _) });
     drop(layout);
     tokio::time::sleep(Duration::from_millis(300)).await;
     let restored = find().await?;

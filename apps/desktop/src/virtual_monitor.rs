@@ -363,7 +363,7 @@ pub(crate) fn disconnect_idle_virtual_output() -> anyhow::Result<bool> {
         query(QDC_ONLY_ACTIVE_PATHS).ok_or_else(|| anyhow::anyhow!("无法读取当前屏幕配置。"))?;
     let mut own = active
         .iter()
-        .filter(|p| is_session_target(p) && supported_adapter(p, &installed));
+        .filter(|p| non_primary_source(p, &modes) && is_session_target(p) && supported_adapter(p, &installed));
     let Some(path) = own.next() else {
         return Ok(false);
     };
@@ -379,6 +379,28 @@ pub(crate) fn disconnect_idle_virtual_output() -> anyhow::Result<bool> {
     Ok(true)
 }
 
+// With the lid closed Windows may already be using MttVDD for the
+// desktop. Only a different, inactive target with a free source is ours.
+fn spare_output(active: &[DISPLAYCONFIG_PATH_INFO]) -> Option<DISPLAYCONFIG_PATH_INFO> {
+    if active.is_empty() { return None; }
+    let installed = crate::virtual_driver::adapter_interfaces().ok()?;
+    if installed.is_empty() { return None; }
+    let (all, _) = query(QDC_ALL_PATHS)?;
+    let mut candidates = all.into_iter().filter(|p| {
+        p.targetInfo.targetAvailable != 0
+            && p.flags & DISPLAYCONFIG_PATH_ACTIVE == 0
+            && !active.iter().any(|a| target(p) == target(a) || same_source(p, a))
+            && is_session_target(p)
+            && supported_adapter(p, &installed)
+    });
+    let first = candidates.next()?;
+    (!candidates.any(|p| target(&p) != target(&first))).then_some(first)
+}
+
+pub(crate) fn spare_virtual_output() -> bool {
+    query(QDC_ONLY_ACTIVE_PATHS).and_then(|(active, _)| spare_output(&active)).is_some()
+}
+
 pub(super) struct SessionOutput {
     target: Target,
     last_viewport: Option<protocol::app_window::Viewport>,
@@ -390,25 +412,8 @@ impl SessionOutput {
     pub fn open() -> Option<Self> {
         let slot = SessionSlot::acquire()?;
         let (mut active, modes) = query(QDC_ONLY_ACTIVE_PATHS)?;
-        if active.is_empty() || active.iter().any(is_session_target) {
-            return None;
-        }
-        let installed = crate::virtual_driver::adapter_interfaces().ok()?;
-        if installed.is_empty() {
-            return None;
-        }
-        let (all, _) = query(QDC_ALL_PATHS)?;
-        let mut candidates = all.into_iter().filter(|p| {
-            p.targetInfo.targetAvailable != 0
-                && !active.iter().any(|a| same_source(p, a))
-                && is_session_target(p)
-                && supported_adapter(p, &installed)
-        });
-        let mut path = candidates.next()?;
+        let mut path = spare_output(&active)?;
         let key = target(&path);
-        if candidates.any(|other| target(&other) != key) {
-            return None;
-        }
         path.flags = DISPLAYCONFIG_PATH_ACTIVE;
         path.sourceInfo.Anonymous.modeInfoIdx = u32::MAX;
         path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
@@ -683,8 +688,8 @@ fn native_session_output_lifecycle() -> anyhow::Result<()> {
     };
     let primary = mode_of_primary();
     anyhow::ensure!(
-        !active.iter().any(is_session_target),
-        "start with MttVDD disconnected"
+        spare_output(&active).is_some(),
+        "need one disconnected MttVDD target"
     );
     {
         let mut output = SessionOutput::open()

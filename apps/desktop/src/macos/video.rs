@@ -349,7 +349,9 @@ impl AppLayout {
     }
 
     pub(super) fn screen_size(&self) -> [u32; 2] {
-        [self.mode.0, self.mode.1]
+        // Capture and pointer coordinates must use the same logical bounds.
+        let size = CGDisplay::new(self.display()).bounds().size;
+        [size.width as u32, size.height as u32]
     }
 
     pub(super) async fn prepare(
@@ -376,6 +378,29 @@ impl AppLayout {
             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
                 activate, false, w, h, display);
         });
+        // AX may report success while the app enforces a minimum size. Grow
+        // the owned screen once, keeping the original placement for teardown.
+        if self.state.changed && !self.state.detached
+            && let Some(screen) = &self.screen
+            && !unsafe { gd_virtual_contains(display, self.id, self.pid) }
+        {
+            let [sw, sh] = self.screen_size();
+            let [_, _, actual_w, actual_h] = self.state.applied;
+            let width = sw.max(actual_w.ceil() as u32);
+            let height = sh.max((actual_h.ceil() as u32).saturating_add(96));
+            if (width > sw || height > sh) && width <= 2304 && height <= 2304 {
+                // These are already logical bounds, so request a 1x mode.
+                tokio::task::block_in_place(|| unsafe {
+                    if gd_layout_virtual_resize(screen.handle, display, self.id, self.pid,
+                        self.started, &mut self.state, width, height, 110)
+                    {
+                        self.mode = (width, height, 110);
+                        uh_layout_window(self.id, self.pid, self.started, &mut self.state,
+                            false, false, width, height, display);
+                    }
+                });
+            }
+        }
         // WindowServer and ScreenCaptureKit may lag activation or an unlock
         // animation. Re-read actual dimensions and never substitute another ID.
         for _ in 0..8 {

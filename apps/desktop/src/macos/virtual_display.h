@@ -27,11 +27,15 @@ static id gd_virtual_settings(uint32_t width, uint32_t height, bool hidpi) {
     return settings;
 }
 
-static bool gd_virtual_wait(CGDirectDisplayID display, uint32_t width, uint32_t height) {
+static bool gd_virtual_wait(CGDirectDisplayID display, uint32_t width, uint32_t height, bool hidpi) {
     for (int n = 0; n < 40; n++) {
         if (gd_extended(display)) {
             CGRect area = CGDisplayBounds(display);
             if (area.size.width == width && area.size.height == height) return true;
+            // On narrow HiDPI screens WindowServer may choose the native 1x
+            // mode for the same backing pixels. Allow it to settle first.
+            if (hidpi && n >= 6 && area.size.width == 2 * width && area.size.height == 2 * height)
+                return true;
         }
         usleep(25000);
     }
@@ -68,7 +72,7 @@ void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t 
                                               initWithDescriptor:descriptor];
             if (!screen || ![screen applySettings:settings]) return NULL;
             CGDirectDisplayID number = screen.displayID;
-            if (gd_virtual_wait(number, width, height)) {
+            if (gd_virtual_wait(number, width, height, hidpi)) {
                 *display = number;
                 return (__bridge_retained void *)screen;
             }
@@ -91,14 +95,17 @@ static bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
             id<GDVirtualScreen> screen = (__bridge id<GDVirtualScreen>)handle;
             if (screen.displayID != display) return false;
             CGRect previous = CGDisplayBounds(display);
-            bool previousHidpi = CGDisplayPixelsWide(display) > previous.size.width;
+            CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+            if (!current) return false;
+            bool previousHidpi = CGDisplayModeGetPixelWidth(current) > previous.size.width;
+            CGDisplayModeRelease(current);
             id settings = gd_virtual_settings(width, height, !dpi || dpi >= 144);
-            if (settings && [screen applySettings:settings] && gd_virtual_wait(display, width, height)) return true;
+            if (settings && [screen applySettings:settings] && gd_virtual_wait(display, width, height, !dpi || dpi >= 144)) return true;
             if (gd_extended(display)) {
                 id rollback = gd_virtual_settings((uint32_t)previous.size.width,
                                                   (uint32_t)previous.size.height, previousHidpi);
                 if (rollback && [screen applySettings:rollback])
-                    gd_virtual_wait(display, (uint32_t)previous.size.width, (uint32_t)previous.size.height);
+                    gd_virtual_wait(display, (uint32_t)previous.size.width, (uint32_t)previous.size.height, previousHidpi);
             }
         } @catch (NSException *exception) {
             NSLog(@"GDesk virtual display resize unavailable: %@", exception.name);

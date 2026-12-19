@@ -5,7 +5,7 @@ mod catalog;
 #[path = "virtual_monitor.rs"]
 mod monitor;
 pub use monitor::AppScreen;
-pub(crate) use monitor::disconnect_idle_virtual_output;
+pub(crate) use monitor::{disconnect_idle_virtual_output, spare_virtual_output};
 pub use monitor::virtual_monitor;
 use anyhow::{Result, anyhow, ensure};
 pub use catalog::{AmbiguousAppWindows, open_app, scan_catalog};

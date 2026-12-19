@@ -454,7 +454,17 @@ static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
         }
     };
     if (NSThread.isMainThread) readScreen();
-    else dispatch_sync(dispatch_get_main_queue(), readScreen);
+    else {
+        // The main run loop may be waiting for this worker during teardown.
+        // Never block capture indefinitely on AppKit.
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            readScreen();
+            dispatch_semaphore_signal(done);
+        });
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)))
+            return area;
+    }
     return result;
 }
 
