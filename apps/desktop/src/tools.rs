@@ -309,6 +309,16 @@ pub async fn run(
         }
     }
     let work = async {
+        #[cfg(windows)]
+        if !r.caller && crate::service::is_host()
+            && matches!(r.kind, Kind::Files | Kind::Terminal | Kind::Tcp)
+        {
+            let result = crate::service::app_worker::tools(c, &p, r.kind, &r.peer).await;
+            if result.is_err() {
+                c.close(3u32.into(), b"user-session");
+            }
+            return result;
+        }
         match r.kind {
             Kind::Tcp => tcp(r, c, &p, &mut rx, state).await,
             Kind::Terminal => terminal(r.caller, c, &p, &mut rx).await,
@@ -330,6 +340,7 @@ pub async fn run(
         match (close.error_code.into_inner(), close.reason.as_ref()) {
             (0, b"stop") => return Ok(()),
             (1, b"consent") => anyhow::bail!("对端授权未通过"),
+            (3, b"user-session") => anyhow::bail!("请确认被控端已由绑定的 Windows 用户登录并解锁"),
             (2, b"screen") => anyhow::bail!("对端尚未授权录屏"),
             _ => {}
         }
@@ -630,6 +641,7 @@ pub(crate) async fn files(
     rx: &mut mpsc::Receiver<Action>,
 ) -> Result<()> {
     if !caller {
+        anyhow::ensure!(!crate::service::is_host(), "文件管理必须在用户会话中运行");
         return crate::files::run_host(c, p).await;
     }
     crate::files::run_controller(c, p, rx).await
@@ -643,6 +655,7 @@ pub(crate) async fn terminal(
     if caller {
         crate::terminal::run_controller(c, p, rx).await
     } else {
+        anyhow::ensure!(!crate::service::is_host(), "终端必须在用户会话中运行");
         crate::terminal::run_host(c, p).await
     }
 }

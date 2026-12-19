@@ -226,7 +226,7 @@ async fn coordinate(
                         if perms_supported {event("permsSupported",&[])?;}
                         cross_supported=supports_cross_assist(&nonce);
                         if cross_supported {event("crossAssistSupported",&[])?;}
-                        Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),assistance:true,cross_assist:true}
+                        Msg::Hello{id:hex::encode(key.verifying_key()),name:"Android".into(),sig:sign(&key,&format!("udphole/1/{nonce}/Android")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),assistance:true,controller_roster:true,cross_assist:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
                         if audit_supported {event(&format!("connection-audit {}",json!({"records":records,"feishu":feishu_configured})),&[])?;}
@@ -371,6 +371,7 @@ async fn outbound(
     }
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = c.close_reason() {
         match close.reason.as_ref() {
+            b"user-session" => bail!("请确认被控端已由绑定的 Windows 用户登录并解锁"),
             b"consent" => bail!("对端未授权或协助验证码无效"),
             b"screen" => bail!("对端 Mac 未授权录屏"),
             _ => {}

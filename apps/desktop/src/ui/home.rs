@@ -9,34 +9,12 @@ const GREEN: Color32 = Color32::from_rgb(13, 126, 87);
 const INK: Color32 = Color32::from_rgb(29, 43, 62);
 const RADIUS: u8 = if cfg!(windows) { 5 } else { 11 };
 
-// Only desktop sessions may reuse a verified sibling endpoint.
-fn same_connect_target(model: &Model, requested: &str, existing: &str, kind: Kind) -> bool {
-    if requested == existing {
-        return true;
-    }
-    if kind != Kind::Desktop || model.user.is_none() {
-        return false;
-    }
-    let Some(a) = model.peers.iter().find(|d| d.id == requested) else {
-        return false;
-    };
-    let Some(b) = model.peers.iter().find(|d| d.id == existing) else {
-        return false;
-    };
-    a.machine.is_some()
-        && a.machine == b.machine
-        && matches!(
-            (a.role.as_deref(), b.role.as_deref()),
-            (Some("svc"), Some("win")) | (Some("win"), Some("svc"))
-        )
-}
-
 fn existing_session(model: &Model, peer: &str, kind: Kind) -> Option<String> {
     model
         .outbound_sessions
         .iter()
-        .filter(|(_, (id, action))| *action == kind && same_connect_target(model, peer, id, kind))
-        .min_by_key(|(sid, (id, _))| (id != peer, !model.panels.contains_key(*sid), *sid))
+        .filter(|(_, (id, action))| *action == kind && id == peer)
+        .min_by_key(|(sid, _)| (!model.panels.contains_key(*sid), *sid))
         .map(|(sid, _)| sid.clone())
 }
 
@@ -44,7 +22,7 @@ fn connect_pending(model: &Model, peer: &str, kind: Kind) -> bool {
     model.pending_kind.iter().any(|(id, action)| {
         *action == kind
             && model.pending.contains_key(id)
-            && same_connect_target(model, peer, id, kind)
+            && id == peer
     })
 }
 
@@ -57,7 +35,7 @@ fn is_connecting(model: &Model, peer: &str, kind: Kind) -> bool {
     }
     model.outbound_sessions.iter().any(|(sid, (id, action))| {
         *action == kind
-            && same_connect_target(model, peer, id, kind)
+            && id == peer
             && (kind == Kind::Benchmark
                 || !model.panels.contains_key(sid)
                 || model
@@ -68,7 +46,7 @@ fn is_connecting(model: &Model, peer: &str, kind: Kind) -> bool {
 }
 
 #[test]
-fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
+fn session_and_pending_requests_are_scoped_to_the_service_id() {
     let mut model = Model::default();
     model.user = Some(1);
     for (id, role, machine) in [
@@ -95,7 +73,7 @@ fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
         .outbound_sessions
         .insert("port-svc".into(), ("svc".into(), Kind::Tcp));
     assert_eq!(
-        existing_session(&model, "win", Kind::Desktop).as_deref(),
+        existing_session(&model, "svc", Kind::Desktop).as_deref(),
         Some("desktop-svc")
     );
     assert_eq!(existing_session(&model, "win", Kind::Tcp), None);
@@ -109,7 +87,8 @@ fn existing_session_accepts_known_sibling_and_pending_but_not_other_tools() {
     );
     model.pending.insert("svc".into(), Instant::now());
     model.pending_kind.insert("svc".into(), Kind::Desktop);
-    assert!(connect_pending(&model, "win", Kind::Desktop));
+    assert!(!connect_pending(&model, "win", Kind::Desktop));
+    assert!(connect_pending(&model, "svc", Kind::Desktop));
     assert!(!connect_pending(&model, "win", Kind::Terminal));
     assert!(is_connecting(&model, "win", Kind::Desktop));
     model.pending.clear();
@@ -142,7 +121,6 @@ pub(super) struct Home {
     selected: String,
     apps: app_shelf::Shelf,
     pins: HashSet<String>,
-    endpoint: HashMap<String, String>,
     diagnostics: bool,
     feishu: crate::audit::FeishuSettings,
     #[cfg(target_os = "macos")]
@@ -189,7 +167,7 @@ fn online(d: &Device) -> &'static str {
 }
 fn role(d: &Device) -> &'static str {
     if d.controller_only() {
-        return "移动端 · 仅主控";
+        return "仅主控";
     }
     match d.role.as_deref() {
         Some("svc") => "后台服务",
@@ -204,7 +182,7 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
     let at = |x, y| center + vec2(x, y) * size;
     let line = Stroke::new((size / 16.).clamp(1.5, 2.5), BLUE);
     let rect = |x, y, w, h| egui::Rect::from_min_size(at(x, y), vec2(w, h) * size);
-    if group[0].controller_only() {
+    if group[0].controller_only() && group[0].machine.is_none() {
         p.rect_stroke(
             rect(-0.29, -0.49, 0.58, 0.98),
             3.,
@@ -214,7 +192,7 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
         p.line_segment([at(-0.09, 0.34), at(0.09, 0.34)], line);
     } else if group
         .iter()
-        .any(|d| matches!(d.role.as_deref(), Some("win" | "svc")))
+        .any(|d| matches!(d.role.as_deref(), Some("win" | "svc" | "ctrl" | "ui")))
     {
         for x in [-0.42, 0.04] {
             for y in [-0.42, 0.04] {
@@ -1203,6 +1181,10 @@ impl App {
         });
     }
     fn access_settings(&mut self, ui: &mut egui::Ui) {
+        if cfg!(windows) {
+            ui.label("Windows 服务接收协助请求。绑定用户须在已解锁的桌面上逐次确认。");
+            return;
+        }
         let mut m = self.state.lock().unwrap();
         let mut enabled = m.assist.enabled();
         let guard = admin::DESKTOP.try_lock().ok();
@@ -1494,13 +1476,24 @@ impl App {
             ));
         }
     }
+    fn local_host<'a>(&self, peers: &'a [Device]) -> Option<&'a Device> {
+        peers.iter().find(|d| d.role.as_deref() == Some("svc") && d.online
+            && self.machine.is_some() && d.machine == self.machine)
+    }
+
     fn assistance(&mut self, ui: &mut egui::Ui, peers: &[Device], online: bool) {
         ui.heading("远程协助");
         ui.add_space(10.);
         card(ui, Icon::Monitor, "本设备", |ui| {
             self.access_settings(ui);
             ui.separator();
-            let machine = assist::machine(&self.id);
+            let machine = if cfg!(windows) {
+                let Some(host) = self.local_host(peers) else {
+                    ui.weak("可控制其他设备，本机不可被控");
+                    return;
+                };
+                assist::machine(&host.id)
+            } else { assist::machine(&self.id) };
             ui.horizontal_wrapped(|ui| {
                 ui.weak("本设备 ID");
                 ui.label(
@@ -1515,7 +1508,7 @@ impl App {
                 }
             });
             let mut m = self.state.lock().unwrap();
-            if !m.assist.enabled() || m.controller.is_some() {
+            if cfg!(windows) || !m.assist.enabled() || m.controller.is_some() {
                 self.home.reveal = false;
                 return;
             }
@@ -1653,7 +1646,7 @@ impl App {
                 let key = assist_pending_key(&input);
                 if !valid {
                     ui.weak("请输入 12 位设备 ID。");
-                } else if input == assist::machine(&self.id) {
+                } else if input == assist::machine(&self.id) || self.local_host(peers).is_some_and(|h| input == assist::machine(&h.id)) {
                     ui.weak("不能连接本机。");
                 } else if !m.cross_assist_supported {
                     ui.weak("协调服务尚未支持跨账号协助。");
@@ -1875,7 +1868,7 @@ impl App {
             return false;
         }
         if m.peers.iter().any(|d| d.id == peer && d.controller_only()) {
-            m.failure = Some("移动端仅可发起连接".into());
+            m.failure = Some("此设备仅可发起连接".into());
             return false;
         }
         let msg = if kind == Kind::Desktop {
@@ -1889,9 +1882,8 @@ impl App {
                 kind,
             }
         };
-        let matches_target = |id: &str| same_connect_target(&m, peer, id, Kind::Desktop);
-        let app_awaiting_reply = m.app_window_pending.keys().any(|id| matches_target(id));
-        let desktop_awaiting_reply = m.desktop_request_pending.iter().any(|id| matches_target(id));
+        let app_awaiting_reply = m.app_window_pending.contains_key(peer);
+        let desktop_awaiting_reply = m.desktop_request_pending.contains(peer);
         if kind == Kind::Desktop && (app_awaiting_reply || desktop_awaiting_reply) {
             m.failure = Some(
                 "之前的连接请求尚未收到回复。请重新连接 GDesk 账号后重试。".into(),
@@ -2012,6 +2004,10 @@ impl App {
                 self.state.lock().unwrap().switch = None;
             }
         }
+        #[cfg(windows)]
+        if self.service_state.0.elapsed() >= Duration::from_secs(2) {
+            self.service_state = (Instant::now(), service::status());
+        }
         egui::TopBottomPanel::top("local")
             .frame(Frame::new().fill(Color32::WHITE).inner_margin(10.))
             .show(ctx, |ui| {
@@ -2035,6 +2031,10 @@ impl App {
                                 "○  本机离线"
                             },
                         );
+                    }
+                    #[cfg(windows)]
+                    if online_local && (self.service_state.1 != "运行中" || self.local_host(peers).is_none()) {
+                        ui.colored_label(Color32::from_rgb(153, 94, 0), "可控制其他设备，本机不可被控");
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         use egui::ViewportCommand as Cmd;
@@ -2089,9 +2089,6 @@ impl App {
                         }
                         #[cfg(windows)]
                         let (critical, warning, summary) = {
-                            if self.service_state.0.elapsed() >= Duration::from_secs(2) {
-                                self.service_state = (Instant::now(), service::status());
-                            }
                             (
                                 false,
                                 self.service_state.1 != "运行中",
@@ -2137,7 +2134,9 @@ impl App {
                         if ui.add(button).on_hover_text(summary).clicked() {
                             self.home.diagnostics = true;
                         }
-                        admin::unattended_menu(ui, &self.state, &mut self.unattended_error);
+                        if !cfg!(windows) {
+                            admin::unattended_menu(ui, &self.state, &mut self.unattended_error);
+                        }
                         let drag = ui.allocate_response(
                             vec2(ui.available_width(), 32.),
                             egui::Sense::click_and_drag(),
@@ -2319,7 +2318,7 @@ impl App {
                                     let available = if local {
                                         d.online
                                     } else {
-                                        group.iter().any(|d| d.online)
+                                        d.online
                                     };
                                     let (connecting, active_desktop) = {
                                         let m = self.state.lock().unwrap();
@@ -2382,9 +2381,9 @@ impl App {
                                         egui::Align2::LEFT_CENTER,
                                         if d.controller_only() {
                                             if available {
-                                                "移动端 · 在线"
+                                                "仅主控 · 在线"
                                             } else {
-                                                "移动端 · 离线"
+                                                "仅主控 · 离线"
                                             }
                                         } else if available {
                                             "在线"
@@ -2436,36 +2435,7 @@ impl App {
                                         && (active_desktop
                                             || (online_local && available && !connecting))
                                     {
-                                        let target = self
-                                            .home
-                                            .endpoint
-                                            .get(id)
-                                            .and_then(|selected| {
-                                                group.iter().find(|d| &d.id == selected)
-                                            })
-                                            .filter(|d| d.online || active_desktop)
-                                            .or_else(|| {
-                                                group.iter().find(|d| {
-                                                    existing_session(
-                                                        &self.state.lock().unwrap(),
-                                                        &d.id,
-                                                        Kind::Desktop,
-                                                    )
-                                                    .is_some()
-                                                })
-                                            })
-                                            .or_else(|| group.iter().find(|d| d.online));
-                                        if let Some(target) = target {
-                                            self.home
-                                                .endpoint
-                                                .insert(id.to_owned(), target.id.clone());
-                                            self.connect(
-                                                ui.ctx(),
-                                                &target.id,
-                                                Kind::Desktop,
-                                                vec![],
-                                            );
-                                        }
+                                        self.connect(ui.ctx(), &d.id, Kind::Desktop, vec![]);
                                     }
                                 }
                             });
@@ -2565,11 +2535,11 @@ impl App {
                             ui.heading(if d.id == self.id {
                                 "本机 · 设备信息"
                             } else {
-                                "移动端 · 设备信息"
+                                "仅主控 · 设备信息"
                             });
                             cover(ui, d);
-                            if d.controller_only() {
-                                ui.weak("移动端仅可发起连接。");
+                            if d.controller_only() && d.id != self.id {
+                                ui.weak("此设备仅可发起连接。");
                             }
                             if let Some(machine) = &d.machine {
                                 ui.label(format!("设备 ID  {machine}"));
@@ -2594,9 +2564,15 @@ impl App {
                             }
                             if d.id == self.id {
                                 ui.separator();
-                                let self_id = self.id.clone();
-                                let self_perms = self.state.lock().unwrap().self_permissions;
-                                self.permission_controls(ui, &self_id, self_perms);
+                                if cfg!(windows) {
+                                    if let Some(host) = group.iter().find(|x| x.role.as_deref() == Some("svc")) {
+                                        self.permission_controls(ui, &host.id, host.permissions.unwrap_or_default());
+                                    } else {
+                                        ui.weak("可控制其他设备，本机不可被控");
+                                    }
+                                } else {
+                                    self.permission_controls(ui, &d.id, d.permissions.unwrap_or_default());
+                                }
                             }
                             return;
                         }
@@ -2624,67 +2600,16 @@ impl App {
                             }
                         });
                         cover(ui, d);
-                        let mut peer = d;
-                        if group.len() > 1 {
-                            let choice = self.home.endpoint.entry(id.into()).or_insert_with(|| {
-                                group.iter().find(|x| x.online).unwrap_or(&d).id.clone()
-                            });
-                            if !group.iter().any(|x| x.id == *choice) {
-                                *choice = d.id.clone();
-                            }
-                            let choices: Vec<_> = group
-                                .iter()
-                                .map(|x| {
-                                    let label = if x.online {
-                                        role(x).to_owned()
-                                    } else {
-                                        format!("{}（离线）", role(x))
-                                    };
-                                    (x.id.as_str(), label)
-                                })
-                                .collect();
-                            if let Some(index) =
-                                segmented_choice(ui, "连接方式", &choice.as_str(), &choices).inner
-                            {
-                                *choice = group[index].id.clone();
-                            }
-                            peer = group.iter().copied().find(|x| x.id == *choice).unwrap_or(d);
-                        } else {
-                            ui.colored_label(
-                                if peer.online { GREEN } else { Color32::GRAY },
-                                online(peer),
-                            );
-                        }
+                        let peer = d;
+                        ui.colored_label(if peer.online { GREEN } else { Color32::GRAY }, online(peer));
                         if let Some(presence) = crate::audit::presence(peer) {
                             ui.weak(presence);
                         }
                         ui.add_space(8.);
                         ui.horizontal_wrapped(|ui| {
                             for spec in DEVICE_ACTIONS {
-                                let (target, state) = {
-                                    let model = self.state.lock().unwrap();
-                                    let target = if spec.kind == Kind::Tcp {
-                                        // Keep the existing mapping window reachable even if the
-                                        // selected endpoint or its presence changes.
-                                        group
-                                            .iter()
-                                            .copied()
-                                            .find(|x| {
-                                                x.role.as_deref() != Some("svc")
-                                                    && device_action_state(&model, &x.id, spec.kind)
-                                                        != ActionState::Idle
-                                            })
-                                            .or_else(|| {
-                                                group.iter().copied().find(|x| {
-                                                    x.online && x.role.as_deref() != Some("svc")
-                                                })
-                                            })
-                                            .unwrap_or(peer)
-                                    } else {
-                                        peer
-                                    };
-                                    (target, device_action_state(&model, &target.id, spec.kind))
-                                };
+                                let target = peer;
+                                let state = device_action_state(&self.state.lock().unwrap(), &target.id, spec.kind);
                                 let feature_allowed = spec.kind == Kind::Desktop
                                     || target.permissions.unwrap_or_default().allows(spec.kind);
                                 let can_connect = online_local
@@ -2700,19 +2625,7 @@ impl App {
                                 }
                             }
                         });
-                        let app_target = if peer.role.as_deref() == Some("svc") {
-                            group.iter().copied()
-                                .find(|d| d.role.as_deref() == Some("win") && d.online)
-                                .unwrap_or(peer)
-                        } else {
-                            peer
-                        };
-                        if !app_target.controller_only() {
-                            self.app_shelf(
-                                ui, key(group[0]), app_target,
-                                online_local, pending.contains_key(&app_target.id),
-                            );
-                        }
+                        self.app_shelf(ui, key(d), peer, online_local, pending.contains_key(&peer.id));
                         let mut model = self.state.lock().unwrap();
                         if let Some(result) = model.benchmarks.get(&peer.id) {
                             Frame::new()
@@ -2802,9 +2715,6 @@ impl App {
         );
         #[cfg(windows)]
         {
-            if self.service_state.0.elapsed() >= Duration::from_secs(2) {
-                self.service_state = (Instant::now(), service::status());
-            }
             ui.colored_label(
                 if self.service_state.1 == "运行中" {
                     GREEN
@@ -2814,10 +2724,8 @@ impl App {
                 format!("Windows 服务 · {}", self.service_state.1),
             );
             service::maintenance_controls(ui, &self.service_state.1, !sessions.is_empty());
-            ui.collapsing("控制管理员程序",|ui|{
-                            ui.label("退出被控电脑上的客户端，右键 GDesk 选择「以管理员身份运行」，在本机确认 UAC 后重新连接。登录、锁屏和 UAC 安全桌面需要安装后台服务。");
-                        });
-            if ui.button("安装、更新或重装服务").clicked() {
+            ui.weak("登录、锁屏和 UAC 桌面由 Windows 服务提供。文件、终端、端口映射和远程应用需要绑定用户登录并解锁。");
+            if ui.button("安装或更新服务").clicked() {
                 self.notice = service::startup_notice()
                     .unwrap_or_else(|e| {
                         note(&self.state, format!("检查服务失败：{e}"));

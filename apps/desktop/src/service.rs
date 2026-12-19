@@ -687,7 +687,7 @@ fn maintenance_requires_gdesk_service_command() {
     }
 }
 const AUTO_UPDATE: &str = "--update-existing-service";
-const AUTO_UPDATE_FALLBACK: &str = "可在「诊断 → 安装、更新或重装服务」手动更新。";
+const AUTO_UPDATE_FALLBACK: &str = "可在「诊断 → 安装或更新服务」手动更新。";
 
 fn protected_existing_service(command: &str, root: &std::path::Path, version: &str) -> Option<PathBuf> {
     if !owns_command(command, root) || upgrade_from(command, version).is_none() {
@@ -770,17 +770,15 @@ fn auto_update_installed_service() -> Result<bool> {
                 Ok(meta) => {
                     anyhow::ensure!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
                         && meta.len() <= 184, "现有服务的用户配置无效");
-                    Some(std::fs::read_to_string(owner_path)?)
+                    std::fs::read_to_string(owner_path)?
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => anyhow::bail!("旧服务没有绑定 Windows 用户，请使用绑定用户手动更新"),
                 Err(error) => return Err(error.into()),
             };
             let build = create_build_dir().context("无法创建受保护的服务目录")?;
             let staged = (|| {
                 let exe = stage_binary(&build, &source)?;
-                if let Some(owner) = owner {
-                    app_worker::stage(&build, &exe, &build.join("ffmpeg.exe"), &owner)?;
-                }
+                app_worker::stage(&build, &exe, &build.join("ffmpeg.exe"), &owner)?;
                 Ok::<_, anyhow::Error>(exe)
             })();
             let exe = match staged {

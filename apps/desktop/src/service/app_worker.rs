@@ -30,7 +30,7 @@ use windows_sys::Win32::{
 const PREFIX: &str = r"\\.\pipe\GDesk-Scoped-";
 const SERVER_NAME: &str = "app-worker.local";
 const STARTUP: Duration = Duration::from_secs(7);
-static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
 
 struct Handle(HANDLE);
 impl Drop for Handle {
@@ -305,7 +305,7 @@ pub(crate) struct Worker {
 pub(crate) async fn connect() -> Result<Worker> {
     let permit = WORKERS
         .try_acquire()
-        .context("正在打开其他远程应用，请稍后再试")?;
+        .context("用户会话助手繁忙，请稍后再试")?;
     let (sid, exe) = configuration()?;
     let name = format!("{PREFIX}{:032x}", rand::random::<u128>());
     let (mut pipe, child) = {
@@ -389,6 +389,111 @@ fn end_of_app(reply: &serde_json::Value) -> bool {
     reply.get("AppEnded").and_then(serde_json::Value::as_bool) == Some(true)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Task {
+    Application,
+    Files,
+    Terminal,
+    Ports(crate::port_forward::TcpHostPolicy, Option<Vec<u16>>),
+    Assist(String),
+}
+
+pub(crate) async fn confirm(message: String) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A cancelled worker must exit even if the modal dialog is still open.
+    std::thread::spawn(move || {
+        let answer = unsafe {
+            MessageBoxW(null_mut(), desktop::wide(&message).as_ptr(),
+                desktop::wide("GDesk · 请求授权").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TOPMOST | MB_SETFOREGROUND)
+        };
+        let _ = tx.send(answer == IDYES);
+    });
+    matches!(timeout(Duration::from_secs(45), rx).await, Ok(Ok(true)))
+}
+
+async fn start(worker: &Worker, task: Task) -> Result<(SendStream, RecvStream)> {
+    let (mut tx, rx) = worker.connection.open_bi().await?;
+    tx.write_all(&worker.proof).await?;
+    write(&mut tx, &task).await?;
+    Ok((tx, rx))
+}
+
+pub(crate) async fn authorize_assist(remote: &Connection, peer: &str) -> Result<()> {
+    let worker = connect().await?;
+    let (_tx, mut rx) = start(&worker, Task::Assist(crate::assist::machine(peer))).await?;
+    let allowed = tokio::select! {
+        result = timeout(Duration::from_secs(50), read::<bool>(&mut rx)) => result??,
+        _ = remote.closed() => false,
+    };
+    ensure!(allowed && unlocked_owner(), "未批准远程协助");
+    Ok(())
+}
+
+pub(crate) async fn tools(remote: &Connection, panel: &PanelRef, kind: protocol::Kind, peer: &str) -> Result<()> {
+    use protocol::Kind;
+    let task = match kind {
+        Kind::Files => Task::Files,
+        Kind::Terminal => Task::Terminal,
+        Kind::Tcp => Task::Ports(crate::port_forward::TcpHostPolicy::load(), crate::tools::rules().remove(peer)),
+        _ => anyhow::bail!("未知用户会话请求"),
+    };
+    bridge(connect().await?, remote, panel, task, unlocked_owner).await
+}
+
+async fn bridge(mut worker: Worker, remote: &Connection, panel: &PanelRef, task: Task, owner_available: fn() -> bool) -> Result<()> {
+    ensure!(owner_available(), "Windows 用户会话不可用");
+    let (_tx, mut rx) = start(&worker, task).await?;
+    // The authenticated first stream carries only the task and audit signal.
+    // Mirror each subsequent bidirectional stream independently, including FINs.
+    let mut streams = JoinSet::new();
+    let mut opened = false;
+    let mut check = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tokio::select! {
+            _ = check.tick() => ensure!(owner_available(), "Windows 用户会话不可用"),
+            _ = worker._pipe.read_u8() => anyhow::bail!("用户会话助手已退出"),
+            _ = worker.connection.closed() => anyhow::bail!("用户会话已结束"),
+            _ = remote.closed() => return Ok(()),
+            result = rx.read_u8(), if !opened => {
+                ensure!(result? == 1);
+                opened = true;
+                crate::audit::opened(panel).await;
+            }
+            pair = remote.accept_bi(), if streams.len() < 128 => {
+                let (to_remote, from_remote) = pair?;
+                let (to_local, from_local) = worker.connection.open_bi().await?;
+                streams.spawn(async move {
+                    tokio::try_join!(relay(from_remote, to_local), relay(from_local, to_remote))
+                });
+            }
+            _ = streams.join_next(), if !streams.is_empty() => {}
+        }
+    }
+}
+
+async fn serve_tools(c: &Connection, panel: &PanelRef, mut tx: SendStream, task: Task) -> Result<()> {
+    let (events, mut rx) = tokio::sync::mpsc::channel(1);
+    panel.lock().unwrap().opened = Some(crate::audit::Opened { sid: String::new(), tx: events });
+    let run = async {
+        match task {
+            Task::Files => crate::files::run_host(c, panel).await,
+            Task::Terminal => crate::terminal::run_host(c, panel).await,
+            Task::Ports(policy, ports) => crate::port_forward::worker_host(c, panel, policy, ports).await,
+            _ => anyhow::bail!("Invalid worker task"),
+        }
+    };
+    tokio::pin!(run);
+    tokio::select! {
+        result = &mut run => result,
+        Some(_) = rx.recv() => {
+            tx.write_all(&[1]).await?;
+            run.await
+        }
+    }
+}
+
 impl Worker {
     pub(crate) async fn forward(
         mut self,
@@ -401,6 +506,7 @@ impl Worker {
     ) -> Result<()> {
         let (mut out, mut incoming) = self.connection.open_bi().await.context("远程应用：打开本地应用进程连接失败")?;
         out.write_all(&self.proof).await.context("远程应用：本地应用进程握手发送失败")?;
+        write(&mut out, &Task::Application).await?;
         write(&mut out, request).await.context("远程应用：向本地应用进程转交请求失败")?;
         // Preserve the host's original notification timing: opening a session
         // does not wait for its first encoded frame.
@@ -545,9 +651,22 @@ pub(crate) fn run(name: &str) -> Result<()> {
                 Ok::<_, anyhow::Error>((connection, tx, rx))
             })
             .await??;
-            let request = read::<Hello<Settings>>(&mut rx).await?;
             let panel = PanelRef::default();
-            let result = video::app::host_inner(&connection, &panel, tx, rx, request, true).await;
+            let result = match read::<Task>(&mut rx).await? {
+                Task::Application => {
+                    let request = read::<Hello<Settings>>(&mut rx).await?;
+                    video::app::host_inner(&connection, &panel, tx, rx, request, true).await
+                }
+                Task::Assist(machine) => {
+                    let allow = confirm(format!("设备 {machine} 请求远程协助。允许对方在本次会话中查看屏幕、控制键鼠和访问剪贴板？仅在确认对方身份后同意。")).await;
+                    let mut tx = tx;
+                    write(&mut tx, &allow).await?;
+                    tx.finish()?;
+                    let _ = timeout(Duration::from_secs(2), tx.stopped()).await;
+                    Ok(())
+                }
+                task => serve_tools(&connection, &panel, tx, task).await,
+            };
             drop(connection);
             let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
             result
@@ -613,6 +732,61 @@ mod tests {
             _permit: WORKERS.acquire().await?,
             proof,
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires an unlocked ordinary Windows user session"]
+    async fn native_tools_use_user_worker() -> Result<()> {
+        use serde_json::{Value, json};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        for task in [Task::Files, Task::Terminal, Task::Ports(Default::default(), Some(vec![port]))] {
+            let worker = synthetic_worker().await?;
+            let (_a, _b, controller, host) = crate::tests::pair().await?;
+            let files = matches!(task, Task::Files);
+            let ports = matches!(task, Task::Ports(..));
+            let panel = PanelRef::default();
+            let viewer = async {
+                for _ in 0..if files { 3 } else { 1 } {
+                    let (mut tx, mut rx) = controller.open_bi().await?;
+                    if files {
+                        write(&mut tx, &"FileRoot").await?;
+                        tx.finish()?;
+                        assert_eq!(read::<String>(&mut rx).await?, "C:\\");
+                    } else {
+                        tx.write_all(if ports { b"PFV2" } else { b"V" }).await?;
+                        write(&mut tx, &json!({"Hello":{"version":2}})).await?;
+                        assert!(read::<Value>(&mut rx).await?.get("Welcome").is_some());
+                        if ports {
+                            write(&mut tx, &json!({"AuthorizeRule":{"rule_id":"test","name":"",
+                                "target_host":"127.0.0.1","target_port":80}})).await?;
+                            assert!(read::<Value>(&mut rx).await?.get("Denied").is_some());
+                            write(&mut tx, &json!({"AuthorizeRule":{"rule_id":"local","name":"",
+                                "target_host":"127.0.0.1","target_port":port}})).await?;
+                            assert!(read::<Value>(&mut rx).await?.get("Authorized").is_some());
+                            let (mut data, mut reply) = controller.open_bi().await?;
+                            data.write_all(b"PFD2").await?;
+                            write(&mut data, &json!({"rule_id":"local"})).await?;
+                            let (mut socket, _) = listener.accept().await?;
+                            assert_eq!(read::<String>(&mut reply).await?, "Connected");
+                            data.write_all(b"ping").await?;
+                            let mut bytes = [0; 4];
+                            socket.read_exact(&mut bytes).await?;
+                            assert_eq!(&bytes, b"ping");
+                            socket.write_all(b"pong").await?;
+                            reply.read_exact(&mut bytes).await?;
+                            assert_eq!(&bytes, b"pong");
+                        }
+                    }
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            tokio::select! {
+                result = timeout(Duration::from_secs(8), viewer) => result??,
+                result = bridge(worker, &host, &panel, task, || true) => anyhow::bail!("worker ended early: {result:?}"),
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -901,6 +1075,7 @@ mod tests {
             let mut supplied = [0; 32];
             events.read_exact(&mut supplied).await?;
             assert_eq!(supplied, proof);
+            assert!(matches!(read::<Task>(&mut events).await?, Task::Application));
             assert!(read::<Hello<Settings>>(&mut events).await?.supported());
             write(
                 &mut control,

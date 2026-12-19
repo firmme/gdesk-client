@@ -325,7 +325,7 @@ fn main() -> Result<()> {
                         .unwrap()
                         .peers
                         .iter()
-                        .find(|p| p.online && p.name.eq_ignore_ascii_case(target))
+                        .find(|p| p.online && !p.controller_only() && p.name.eq_ignore_ascii_case(target))
                         .cloned();
                     if let Some(p) = p {
                         sent = true;
@@ -471,6 +471,39 @@ fn peer_stopped(state: &Shared, sid: &str) {
     }
 }
 
+#[cfg(windows)]
+fn windows_inbound(model: &Model, host: bool, peer: &str, kind: Kind, confirm_only: bool) -> bool {
+    if !host || !model.online || !model.account_ready || model.user.is_none() || model.revoked {
+        return false;
+    }
+    if kind == Kind::Assist || confirm_only {
+        return kind == Kind::Assist && confirm_only;
+    }
+    model.peers.iter().any(|d| d.online && d.id == peer)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_only_accepts_bound_service_requests() {
+    let mut model = Model { online: true, account_ready: true, user: Some(1), ..Default::default() };
+    model.peers.push(Device {
+        id: "controller".into(), role: Some("ctrl".into()), online: true, name: "PC".into(),
+        machine: None, last_seen: None, last_ip: None, app_version: None, permissions: None,
+    });
+    for kind in [Kind::Desktop, Kind::Files, Kind::Terminal, Kind::Tcp, Kind::Benchmark] {
+        assert!(!windows_inbound(&model, false, "controller", kind, false));
+        assert!(windows_inbound(&model, true, "controller", kind, false));
+        assert!(!windows_inbound(&model, true, "unknown", kind, false));
+        assert!(!windows_inbound(&model, true, "unknown", kind, true));
+    }
+    assert!(!windows_inbound(&model, false, "unknown", Kind::Assist, true));
+    assert!(!windows_inbound(&model, true, "controller", Kind::Assist, false));
+    assert!(windows_inbound(&model, true, "unknown", Kind::Assist, true));
+    model.user = None;
+    assert!(!windows_inbound(&model, true, "unknown", Kind::Assist, true));
+    assert!(!windows_inbound(&model, true, "controller", Kind::Desktop, false));
+}
+
 struct Tasks(tokio::task::JoinSet<()>);
 struct Revoked;
 async fn run(
@@ -509,7 +542,7 @@ async fn run(
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
             v.cross_assist_supported = supports_cross_assist(&nonce);
-            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),assistance:true,cross_assist:!service::is_host() && !interactive_admin() && !diag}
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),assistance:true,controller_roster:true,cross_assist:!interactive_admin() && !diag}
         },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
@@ -588,14 +621,21 @@ async fn run(
         },
         Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only}=>{
         let cross_valid = !confirm_only || (kind == Kind::Assist
-            && !service::is_host() && !interactive_admin() && !diag
+            && !interactive_admin() && !diag
             && {
                 let m = state.lock().unwrap();
                 m.user.is_some() && (!caller || m.pending.contains_key(&assist_pending_key(&assist::machine(&peer))))
             });
-        let reject = if !cross_valid {true} else if kind==Kind::Assist && !caller && !state.lock().unwrap().assist.enabled() {true} else if interactive_admin(){
-            !admin::eligible(kind,caller,diag)
-        }else{!caller && diag && kind!=Kind::Benchmark};
+        // Reject before creating session state, NAT probes or UI prompts.
+        #[cfg(windows)]
+        let reject = !cross_valid || if caller {
+            interactive_admin()
+        } else {
+            !windows_inbound(&state.lock().unwrap(), service::is_host(), &peer, kind, confirm_only)
+        };
+        #[cfg(target_os="macos")]
+        let reject = !cross_valid || (!caller && ((kind == Kind::Assist && !state.lock().unwrap().assist.enabled())
+            || (diag && kind != Kind::Benchmark)));
         if reject{Msg::Closed(sid)}else{
         let code=if caller && kind==Kind::Assist {state.lock().unwrap().codes.remove(&peer)}else{None};
         let (tx,rx)=mpsc::channel(8);let v=state.clone();let id=sid.clone();let done=out.clone();
@@ -836,6 +876,13 @@ async fn session(
             .allows(r.kind, r.caller, authorized_group_peer)
     };
     let assisted = r.kind == Kind::Assist;
+    #[cfg(windows)]
+    if service::is_host() && !r.caller && assisted {
+        if !confirm_only || service::app_worker::authorize_assist(&link.conn, &r.peer).await.is_err() {
+            link.conn.close(1u32.into(), b"consent");
+            anyhow::bail!("远程协助未获授权");
+        }
+    }
     let verified = if assisted && !confirm_only {
         match assist::exchange(&link.conn, r.caller, code, v).await {
             Ok(ok) => ok,
@@ -899,7 +946,7 @@ async fn session(
             "无人值守授权已变更"
         );
         if !r.caller && r.kind.is_desktop() {
-            anyhow::ensure!(!assisted || model.assist.enabled(), "远程协助已关闭");
+            anyhow::ensure!(!assisted || (service::is_host() && confirm_only) || model.assist.enabled(), "远程协助已关闭");
             model.controller = Some((r.sid.clone(), peer_name.clone()));
         }
         model.sessions.insert(
@@ -953,6 +1000,18 @@ async fn session(
             }
             Ok(())
         }
+        #[cfg(windows)]
+        Kind::Assist if service::is_host() => tokio::select! {
+            result = tools::run(&r, c, v, audit_supported) => result,
+            _ = async {
+                while service::app_worker::unlocked_owner() {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            } => {
+                c.close(1u32.into(), b"consent");
+                anyhow::bail!("协助用户已离开桌面")
+            }
+        },
         _ => tools::run(&r, c, v, audit_supported).await,
     }
 }

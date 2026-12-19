@@ -110,7 +110,7 @@ pub struct Device {
 impl Device {
     pub fn controller_only(&self) -> bool {
         // Older hubs forward Android's fixed Hello name without a role.
-        matches!(self.role.as_deref(), Some("android" | "ios" | "mobile"))
+        matches!(self.role.as_deref(), Some("android" | "ios" | "mobile" | "ctrl" | "win" | "ui"))
             || (self.role.is_none() && self.name == "Android")
     }
 }
@@ -129,7 +129,11 @@ fn mobile_is_not_a_host() {
         permissions: None,
     };
     assert!(d.controller_only());
-    d.role = Some("win".into());
+    for role in ["win", "ctrl", "ui"] {
+        d.role = Some(role.into());
+        assert!(d.controller_only());
+    }
+    d.role = Some("svc".into());
     assert!(!d.controller_only());
     d.name = "Phone".into();
     d.role = Some("android".into());
@@ -194,6 +198,8 @@ pub enum Msg {
         assistance: bool,
         #[serde(default)]
         cross_assist: bool,
+        #[serde(default)]
+        controller_roster: bool,
     },
     PairService(String),
     ClaimService(String),

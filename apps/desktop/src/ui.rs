@@ -614,7 +614,7 @@ impl eframe::App for App {
         }
         let _just_updated = updates::started();
         #[cfg(windows)]
-        if _just_updated {
+        if _just_updated || (ctx.cumulative_frame_nr() == 0 && self.service_state.1.contains("版本待更新")) {
             service::start_automatic_update(ctx, self.state.clone());
         }
         if self.state.lock().unwrap().updates.restart {
@@ -644,7 +644,7 @@ impl eframe::App for App {
                 ui.heading("Windows 远程桌面服务");
                 ui.add_space(8.);
                 ui.label(message);
-                ui.label("服务以 SYSTEM 权限开机运行，关闭客户端后仍可访问锁屏和登录桌面。安装后将服务独立绑定至当前账号，退出前台账号不会移除服务。同账号设备可免确认控制键鼠、访问剪贴板、读写文件、执行命令和使用共享端口。请仅在可信设备登录。");
+                ui.label("服务独立绑定至当前账号，关闭客户端后仍可访问锁屏和登录桌面。同账号设备可无人值守控制桌面。远程应用、文件、终端和端口映射使用安装时绑定的普通 Windows 用户权限，需要该用户登录并解锁。跨账号协助须逐次确认。");
                 ui.label("仅控制其他电脑时可以跳过。继续安装需要管理员权限。");
                 let source = self.install_source.get_or_insert_with(service::find_ffmpeg);
                 match source {
