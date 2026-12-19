@@ -49,6 +49,16 @@ public final class DeviceTest extends Instrumentation {
         return null;
     }
 
+    private AccessibilityNodeInfo findNode(AccessibilityNodeInfo node,String description) {
+        if(node==null)return null;
+        if(description.contentEquals(node.getContentDescription()==null?"":node.getContentDescription()))return node;
+        for(int i=0;i<node.getChildCount();i++){
+            AccessibilityNodeInfo found=findNode(node.getChild(i),description);
+            if(found!=null)return found;
+        }
+        return null;
+    }
+
     private void checkDeviceApps(ViewGroup devices) throws Exception {
         Field user=app.getClass().getDeclaredField("user");
         Field account=app.getClass().getDeclaredField("accountReady");
@@ -70,13 +80,38 @@ public final class DeviceTest extends Instrumentation {
                 throw new Exception("app entry leaked to first-level device cards");
             View more=findView(devices,"PC 更多",true);
             if(more==null) throw new Exception("missing synthetic device control");
-            tap(more);
-            boolean clicked=false;
-            for(int i=0;i<20 && !clicked;i++) {
-                clicked=clickMenuText(getUiAutomation().getRootInActiveWindow(),"应用");
-                if(!clicked) SystemClock.sleep(50);
+            android.content.SharedPreferences prefs=app.getPreferences(0);
+            String pinKey="appPins:synthetic";
+            String previous=prefs.getString(pinKey,null);
+            String a=String.format("%064x",1), b=String.format("%064x",2);
+            prefs.edit().putString(pinKey,new org.json.JSONArray()
+                    .put(new org.json.JSONObject().put("id",a).put("name","Chrome"))
+                    .put(new org.json.JSONObject().put("id",b).put("name","Editor"))
+                    .put(new org.json.JSONObject().put("id",a).put("name","Duplicate"))
+                    .toString()).apply();
+            try {
+                tap(more);
+                AccessibilityNodeInfo root=null, libraryTile=null, chrome=null, editor=null;
+                for(int i=0;i<20 && editor==null;i++){
+                    root=getUiAutomation().getRootInActiveWindow();
+                    libraryTile=findNode(root,"应用");
+                    chrome=findNode(root,"Chrome");
+                    editor=findNode(root,"Editor");
+                    if(editor==null) SystemClock.sleep(50);
+                }
+                if(libraryTile==null || chrome==null || editor==null || findNode(root,"Duplicate")!=null)
+                    throw new Exception("device sheet missing ordered app shortcuts");
+                android.graphics.Rect entry=new android.graphics.Rect(), first=new android.graphics.Rect(), second=new android.graphics.Rect();
+                libraryTile.getBoundsInScreen(entry);
+                chrome.getBoundsInScreen(first);
+                editor.getBoundsInScreen(second);
+                if(entry.top!=first.top || first.top!=second.top || !(entry.left<first.left && first.left<second.left))
+                    throw new Exception("app shortcuts are not in one horizontal row");
+                if(!libraryTile.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                    throw new Exception("apps entry was not clickable");
+            } finally {
+                prefs.edit().putString(pinKey,previous).apply();
             }
-            if(!clicked) throw new Exception("device sheet missing compact apps entry");
             waitForIdleSync();
             Dialog library=(Dialog)get(app,"dialog");
             if(library==null || !library.isShowing()

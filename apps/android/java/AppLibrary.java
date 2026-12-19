@@ -70,6 +70,47 @@ final class AppLibrary {
         return view;
     }
 
+    void addShortcuts(LinearLayout body,String peer,Runnable library,Consumer<String> open){
+        HorizontalScrollView shelf=new HorizontalScrollView(host);
+        shelf.setHorizontalScrollBarEnabled(true);
+        shelf.setFillViewport(false);
+        LinearLayout strip=new LinearLayout(host);
+        strip.setOrientation(LinearLayout.HORIZONTAL);
+        shelf.addView(strip,new android.widget.FrameLayout.LayoutParams(-2,-2));
+        body.addView(shelf,-1,-2);
+        shortcut(strip,null,"应用",library);
+        JSONArray pinned=saved(peer);
+        Set<String> added=new HashSet<>();
+        for(int i=0;i<Math.min(MAX,pinned.length());i++){
+            JSONObject item=pinned.optJSONObject(i);
+            if(item==null)continue;
+            String id=item.optString("id"), name=clean(item.optString("name"));
+            if(!name.isEmpty() && id.matches("[a-f0-9]{64}") && added.add(id))
+                shortcut(strip,item,name,()->open.accept(id));
+        }
+    }
+
+    private void shortcut(LinearLayout strip,JSONObject app,String name,Runnable open){
+        LinearLayout tile=host.column();
+        tile.setGravity(Gravity.CENTER);
+        tile.setMinimumHeight(host.dp(68));
+        tile.setPadding(host.dp(4),host.dp(6),host.dp(4),host.dp(6));
+        host.style(tile,app==null?0xffeef4ff:Main.PAPER,12);
+        tile.setFocusable(true);
+        tile.setContentDescription(name);
+        tile.setOnClickListener(v->open.run());
+        tile.addView(glyph(app,Symbol.Kind.WINDOWS),host.dp(27),host.dp(27));
+        TextView title=host.label(tile,name,12,app==null?Main.BLUE:Main.TEXT);
+        title.setGravity(Gravity.CENTER);
+        title.setSingleLine();
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        title.setPadding(0,host.dp(4),0,0);
+        title.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(host.dp(76),-2);
+        if(strip.getChildCount()!=0)cell.setMarginStart(host.dp(8));
+        strip.addView(tile,cell);
+    }
+
     Dialog library(String peer,Consumer<String> open,Runnable scan){
         Sheet sheet=new Sheet(host,"远程应用","只显示和操作选中的远端窗口",false);
         host.lightButton(sheet.header,"选择运行中的窗口",()->{
