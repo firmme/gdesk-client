@@ -1021,20 +1021,27 @@ impl Settings {
     fn for_screen(self, screen: Display) -> Self {
         let logical = [screen.w.max(1) as u32, screen.h.max(1) as u32];
         #[cfg(windows)]
-        let capture_size = logical;
+        let backing = None;
         #[cfg(target_os = "macos")]
-        let capture_size = if self.monitor.is_some()
-            && let Some(m) = core_graphics::display::CGDisplay::new(screen.index).display_mode()
-        {
-            [m.pixel_width() as u32, m.pixel_height() as u32]
+        let backing = if self.fit.is_some() && screen.index != 0 {
+            core_graphics::display::CGDisplay::new(screen.index)
+                .display_mode()
+                .map(|mode| [mode.pixel_width() as u32, mode.pixel_height() as u32])
         } else {
-            logical
+            None
         };
+        self.with_screen_geometry(logical, backing)
+    }
+
+    fn with_screen_geometry(self, logical: [u32; 2], backing: Option<[u32; 2]>) -> Self {
+        // HiDPI affects the video budget, not the coordinate space used by input.
+        let mut pixels = backing.filter(|size| size[0] > 0 && size[1] > 0).unwrap_or(logical);
+        if (logical[0] < logical[1]) != (pixels[0] < pixels[1]) {
+            pixels.swap(0, 1);
+        }
         Self {
             source_size: Some(logical),
-            fit: self
-                .fit
-                .map(|fit| fit.for_source(capture_size[0], capture_size[1])),
+            fit: self.fit.map(|fit| fit.for_source(pixels[0], pixels[1])),
             ..self
         }
     }
@@ -2987,6 +2994,84 @@ mod tests {
             assert_ne!(events[1].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
         }
     }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires screen recording permission, an active HiDPI display and FFmpeg"]
+    async fn mac_hidpi_capture_decodes_above_logical_resolution() -> Result<()> {
+        let main = input_name()?;
+        let screen = displays()?.into_iter().find(|d| d.index == main)
+            .ok_or_else(|| anyhow::anyhow!("missing main display"))?;
+        let logical = [screen.w as u32, screen.h as u32];
+        for tier in [5, 8] {
+            let (_a, _b, client, host) = crate::tests::pair().await?;
+            let mode = Settings { fps: 30, ..Settings::default() }.preset(tier).for_screen(screen);
+            let (w, h, _, rate) = profile(mode);
+            anyhow::ensure!(
+                w.min(h) > screen.w.min(screen.h) as usize,
+                "test display must have a HiDPI logical short edge smaller than the selected tier"
+            );
+            let panel = PanelRef::default();
+            let (delay, _) = watch::channel(0);
+            let decoded_frame = async {
+                loop {
+                    if let Some(frame) = panel.lock().unwrap().frame.as_ref() {
+                        assert_eq!(frame.size, [w, h]);
+                        assert_eq!(frame.source_size, Some(logical));
+                        eprintln!("logical {logical:?}, tier {tier}: decoded {w}x{h}");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                result = capture(&host,mode,screen,ColorMode::True,rate,&delay,None) => {
+                    result?;
+                    anyhow::bail!("capture ended before a frame");
+                },
+                result = render(&client, &panel) => {
+                    result?;
+                    anyhow::bail!("decoder ended before a frame");
+                },
+                result = timeout(Duration::from_secs(12), decoded_frame) => result?,
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hidpi_resolution_uses_backing_pixels_but_preserves_logical_input() {
+        let logical = [1470, 956];
+        let backing = Some([2940, 1912]);
+        let request = Settings::default().preset(5);
+        let mode = request.with_screen_geometry(logical, backing);
+        assert_eq!(profile(mode), (1660, 1080, 60, 10));
+        assert_eq!(mode.source_size, Some(logical));
+        assert_eq!(mode.monitor, None);
+        assert_eq!(
+            profile(Settings::default().preset(8).with_screen_geometry(logical, backing)),
+            (2212, 1440, 60, 10)
+        );
+        assert_eq!(
+            profile(request.with_screen_geometry([956, 1470], backing)),
+            (1080, 1660, 60, 10)
+        );
+        for unavailable in [None, Some([0, 1912]), Some(logical)] {
+            assert_eq!(
+                profile(request.with_screen_geometry(logical, unavailable)),
+                (1468, 956, 60, 10)
+            );
+        }
+        let display = Display { index: 0, x: -1470, y: 25, w: 1470, h: 956 };
+        for (x, y, point) in [
+            (0, 0, (-1470, 25)),
+            (65535, 0, (-1, 25)),
+            (0, 65535, (-1470, 980)),
+            (65535, 65535, (-1, 980)),
+        ] {
+            assert_eq!(Position { x, y, ..Default::default() }.pixel(display), point);
+        }
+    }
+
     #[test]
     fn resolution_fits_source_orientation_and_preserves_legacy_sizes() {
         let video = Settings::default();
