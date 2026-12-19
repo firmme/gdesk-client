@@ -146,7 +146,7 @@ pub fn startup_notice() -> Result<Option<String>> {
 
 mod ffmpeg;
 pub(crate) mod app_worker;
-pub use ffmpeg::find_ffmpeg;
+pub use ffmpeg::{find_ffmpeg, install_ffmpeg_with_winget};
 
 pub fn pairing_ticket() -> Option<(String, bool)> {
     let path = std::env::current_exe().ok()?.with_file_name("pairing");

@@ -1,6 +1,8 @@
 use super::*;
 #[cfg(windows)]
 mod background_tray;
+#[cfg(windows)]
+mod ffmpeg_setup;
 mod home;
 use eframe::egui::{self, Color32, Key};
 use tools::{Action, Panel};
@@ -186,6 +188,8 @@ pub fn show(
                 service_transfer: false,
                 #[cfg(windows)]
                 service_pairing_started: None,
+                #[cfg(windows)]
+                ffmpeg_setup: Default::default(),
                 state,
                 tx,
                 id,
@@ -261,6 +265,8 @@ struct App {
     service_transfer: bool,
     #[cfg(windows)]
     service_pairing_started: Option<Instant>,
+    #[cfg(windows)]
+    ffmpeg_setup: ffmpeg_setup::Setup,
     gpu: eframe::egui_wgpu::RenderState,
     preview: Option<String>,
     state: Shared,
@@ -647,6 +653,10 @@ impl eframe::App for App {
             self.notice = None;
         }
         #[cfg(windows)]
+        if self.ffmpeg_setup.tick(ctx, !revoked && self.notice.is_none() && self.preview.is_none()) {
+            self.install_source = None;
+        }
+        #[cfg(windows)]
         if let Some(message) = self.notice.clone() {
             egui::Modal::new("service_offer".into()).show(ctx, |ui| {
                 ui.set_width(390.);
@@ -658,7 +668,11 @@ impl eframe::App for App {
                 let source = self.install_source.get_or_insert_with(service::find_ffmpeg);
                 match source {
                     Ok(path) => ui.label(format!("请确认 FFmpeg 来源可信，服务将使用其副本。\n{}",path.display())),
-                    Err(e) => ui.label(format!("{e}。继续安装时将打开文件选择器。")),
+                    Err(e) => {
+                        let response = ui.label(format!("{e}。也可在安装服务时手动选择文件。"));
+                        self.ffmpeg_setup.controls(ui);
+                        response
+                    },
                 };
                 ui.add_space(8.);
                 ui.horizontal(|ui| {

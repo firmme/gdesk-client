@@ -2880,7 +2880,11 @@ impl App {
         ui.collapsing("FFmpeg 与编码器", |ui| {
             match service::find_ffmpeg() {
                 Ok(path) => ui.label(path.display().to_string()),
-                Err(e) => ui.label(e.to_string()),
+                Err(e) => {
+                    let response = ui.label(e.to_string());
+                    self.ffmpeg_setup.controls(ui);
+                    response
+                }
             };
             ui.label("编码格式和硬件解码状态可在远程工具条的「更多」中查看。");
         });

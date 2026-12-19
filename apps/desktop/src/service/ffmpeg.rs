@@ -120,7 +120,83 @@ pub fn find_ffmpeg() -> Result<PathBuf> {
         return Ok(path);
     }
     let dirs = std::env::var_os("PATH").unwrap_or_default();
-    search(std::iter::once(exe.parent().unwrap().to_owned()).chain(std::env::split_paths(&dirs)))
+    search(
+        std::iter::once(exe.parent().unwrap().to_owned())
+            .chain(std::env::split_paths(&dirs))
+            .chain(local_root().ok().map(|p| p.join(r"Microsoft\WinGet\Links"))),
+    )
+}
+
+const WINGET_ARGS: &[&str] = &[
+    "install",
+    "--id",
+    "Gyan.FFmpeg.Essentials",
+    "--exact",
+    "--source",
+    "winget",
+    "--scope",
+    "user",
+    "--accept-package-agreements",
+    "--accept-source-agreements",
+    "--disable-interactivity",
+];
+
+fn local_root() -> Result<PathBuf> {
+    let path = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+    path.filter(|p| p.is_absolute())
+        .context("无法定位 Windows 本地应用目录")
+}
+
+fn winget_link(local: &Path) -> PathBuf {
+    local.join(r"Microsoft\WinGet\Links\ffmpeg.exe")
+}
+
+pub fn install_ffmpeg_with_winget() -> Result<PathBuf> {
+    use std::{
+        os::windows::process::CommandExt,
+        process::{Command, Stdio},
+        time::{Duration, Instant},
+    };
+    anyhow::ensure!(
+        !is_service_mode() && !crate::desktop::is_system() && !crate::admin::elevated(),
+        "请以普通用户运行 GDesk 后再安装 FFmpeg"
+    );
+    let local = local_root()?;
+    let winget = local.join(r"Microsoft\WindowsApps\winget.exe");
+    let mut child = Command::new(winget)
+        .args(WINGET_ARGS)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context("无法启动 WinGet，请安装或更新 Windows 的「应用安装程序」，也可手动选择 FFmpeg")?;
+    let deadline = Instant::now() + Duration::from_secs(300);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            result => {
+                let _ = child.kill();
+                let _ = child.wait();
+                result?;
+                anyhow::bail!("WinGet 安装超时，请检查网络，或手动选择 FFmpeg");
+            }
+        }
+    };
+    anyhow::ensure!(
+        status.success(),
+        "WinGet 安装未完成（{status}），请检查网络或手动安装"
+    );
+    let path = resolve(&winget_link(&local)).with_context(|| {
+        format!("WinGet 返回 {status}，没有找到已安装的 FFmpeg；请检查网络或手动安装")
+    })?;
+    // The portably installed executable is reached through WinGet's link, not this
+    // process's potentially stale PATH. Test its real H.264 output before claiming success.
+    let scratch = tempfile::tempdir()?;
+    probe_output(&path, &scratch.path().join("probe.h264"))
+        .context("已找到 FFmpeg，但 H.264 编码测试失败")?;
+    Ok(path)
 }
 
 pub(super) fn choose(reason: &anyhow::Error) -> Result<PathBuf> {
@@ -154,13 +230,16 @@ fn has_idr(bytes: &[u8]) -> bool {
 }
 
 pub(super) fn probe(path: &Path) -> Result<()> {
+    probe_output(path, &path.parent().unwrap().join("probe.h264"))
+}
+
+fn probe_output(path: &Path, output: &Path) -> Result<()> {
     use std::{
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
     let dir = path.parent().unwrap();
-    let output = dir.join("probe.h264");
-    let file = fs::File::create_new(&output)?;
+    let file = fs::File::create_new(output)?;
     // Redirect to a file so a full pipe cannot deadlock the timeout loop.
     let mut child = Command::new(path)
         .current_dir(dir)
@@ -202,7 +281,7 @@ pub(super) fn probe(path: &Path) -> Result<()> {
                     "进程退出 ({status})，请使用含 libx264 的静态版"
                 );
                 let mut bytes = Vec::new();
-                fs::File::open(&output)?
+                fs::File::open(output)?
                     .take(1024 * 1024)
                     .read_to_end(&mut bytes)?;
                 anyhow::ensure!(has_idr(&bytes), "未输出 H.264 关键帧");
@@ -289,6 +368,34 @@ mod tests {
             let media = root.join("ffmpeg.exe");
             fs::write(&media, b"not a PE file")?;
             assert!(probe(&media).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn winget_install_is_exact_user_scoped_and_keeps_hash_verification() {
+        assert!(
+            WINGET_ARGS
+                .windows(2)
+                .any(|w| w == ["--id", "Gyan.FFmpeg.Essentials"])
+        );
+        assert!(WINGET_ARGS.windows(2).any(|w| w == ["--source", "winget"]));
+        assert!(WINGET_ARGS.windows(2).any(|w| w == ["--scope", "user"]));
+        assert!(WINGET_ARGS.contains(&"--exact"));
+        assert!(!WINGET_ARGS.contains(&"--ignore-security-hash"));
+        assert!(!WINGET_ARGS.contains(&"--force"));
+    }
+
+    #[test]
+    fn winget_link_does_not_require_a_path_refresh() -> Result<()> {
+        fixture(|root| {
+            let link = winget_link(root);
+            fs::create_dir_all(link.parent().unwrap())?;
+            fs::write(&link, b"stand-in for a WinGet portable binary")?;
+            assert_eq!(
+                search([link.parent().unwrap().to_owned()].into_iter())?,
+                link.canonicalize()?
+            );
             Ok(())
         })
     }
