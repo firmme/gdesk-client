@@ -174,6 +174,8 @@ fn main() -> Result<()> {
     virtual_driver::helper();
     #[cfg(windows)]
     service::maintenance_helper();
+    #[cfg(windows)]
+    service::auto_update_helper();
     if std::env::args().any(|arg| arg == "--version") {
         println!("GDesk {}", env!("CARGO_PKG_VERSION"));
         return Ok(());

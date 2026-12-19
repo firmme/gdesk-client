@@ -612,7 +612,11 @@ impl eframe::App for App {
             self.connection.abort();
             return;
         }
-        updates::started();
+        let _just_updated = updates::started();
+        #[cfg(windows)]
+        if _just_updated {
+            service::start_automatic_update(ctx, self.state.clone());
+        }
         if self.state.lock().unwrap().updates.restart {
             self.connection.abort();
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

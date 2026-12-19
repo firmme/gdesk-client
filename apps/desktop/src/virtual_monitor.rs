@@ -507,6 +507,28 @@ impl SessionOutput {
         independent_monitor(&self.device()?)
     }
 
+    // Ask Windows to choose a signal for an exact desktop source even if
+    // EnumDisplaySettings omitted it. Keep every other path fully specified.
+    fn native_source(&self, device: &GdiName, [w, h]: [u32; 2]) -> Option<()> {
+        let (mut paths, mut modes) = query(QDC_ONLY_ACTIVE_PATHS)?;
+        let index = paths.iter().position(|p| target(p) == self.target && is_session_target(p))?;
+        let path = &paths[index];
+        if source_name(path)? != *device || !non_primary_source(path, &modes)
+            || paths.iter().filter(|other| same_source(path, other)).count() != 1 {
+            return None;
+        }
+        let source = unsafe { &mut modes[path.sourceInfo.Anonymous.modeInfoIdx as usize].Anonymous.sourceMode };
+        source.width = w;
+        source.height = h;
+        let signal = &mut paths[index].targetInfo;
+        signal.Anonymous.modeInfoIdx = u32::MAX;
+        signal.rotation = if w < h { DISPLAYCONFIG_ROTATION_ROTATE90 } else { DISPLAYCONFIG_ROTATION_IDENTITY };
+        signal.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+        signal.refreshRate = DISPLAYCONFIG_RATIONAL::default();
+        signal.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        apply(&paths, &modes).then_some(())
+    }
+
     pub fn fit(&mut self, viewport: protocol::app_window::Viewport) {
         if !viewport.valid() || self.last_viewport == Some(viewport) {
             return;
@@ -523,50 +545,65 @@ impl SessionOutput {
         let orientation = unsafe { current.Anonymous1.Anonymous2.dmDisplayOrientation };
         let mut modes = Vec::new();
         for index in 0..1024 {
-            let Some(mode) = current_mode(&device, index) else {
-                break;
-            };
+            let Some(mode) = current_mode(&device, index) else { break };
             if mode.dmBitsPerPel != current.dmBitsPerPel
-                || mode.dmPelsWidth < 320
-                || mode.dmPelsHeight < 320
-                || mode.dmPelsWidth > 8192
-                || mode.dmPelsHeight > 8192
-            {
+                || mode.dmPelsWidth < 320 || mode.dmPelsHeight < 320
+                || mode.dmPelsWidth > 8192 || mode.dmPelsHeight > 8192 {
                 continue;
             }
-            modes.push((mode.dmPelsWidth, mode.dmPelsHeight, orientation));
-            modes.push((mode.dmPelsHeight, mode.dmPelsWidth, (orientation + 1) % 4));
+            // EnumDisplaySettings can expose native (unrotated) modes even
+            // when ENUM_CURRENT_SETTINGS is portrait. Normalize each mode
+            // using its own orientation, never the active mode's orientation.
+            let reported = if mode.dmFields & DM_DISPLAYORIENTATION != 0 {
+                unsafe { mode.Anonymous1.Anonymous2.dmDisplayOrientation }
+            } else { DMDO_DEFAULT };
+            modes.extend(oriented_modes(mode.dmPelsWidth, mode.dmPelsHeight, reported));
         }
-        modes.sort_by_key(|&(w, h, o)| (mode_score([w, h], [width, height]), o != orientation));
+        modes.push((current.dmPelsWidth, current.dmPelsHeight, orientation));
+        let enumerated = modes.iter().any(|&(w, h, _)| (w, h) == (width, height));
+        if viewport.physical().is_some() && !enumerated {
+            modes.push((width, height, DMDO_DEFAULT));
+            modes.push((width, height, DMDO_90));
+        }
+        modes.sort_unstable();
         modes.dedup();
-        self.last_viewport = Some(viewport);
-        let mut matched = false;
-        for (w, h, o) in modes.into_iter().take(24) {
-            if (w, h) == (current.dmPelsWidth, current.dmPelsHeight) {
-                matched = true;
-                break;
+        modes.sort_by_key(|&(w, h, o)| (mode_score([w, h], [width, height]), o != orientation, o));
+        let mut probe_source = viewport.physical().is_some() && !enumerated;
+        for (w, h, o) in modes {
+            if self.device() != Some(device) || independent_monitor(&device).is_none() { return; }
+            if (w, h, o) != (current.dmPelsWidth, current.dmPelsHeight, orientation) {
+                let mut mode = current;
+                mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
+                mode.dmPelsWidth = w;
+                mode.dmPelsHeight = h;
+                mode.Anonymous1.Anonymous2.dmDisplayOrientation = o;
+                let mut change = |flags| unsafe {
+                    ChangeDisplaySettingsExW(
+                        device.as_ptr(), &mut mode, std::ptr::null_mut(), flags, std::ptr::null_mut(),
+                    ) == DISP_CHANGE_SUCCESSFUL
+                };
+                if !change(CDS_TEST) || !change(CDS_FULLSCREEN) {
+                    if (w, h) != (width, height) || !std::mem::take(&mut probe_source)
+                        || self.native_source(&device, [w, h]).is_none() {
+                        continue;
+                    }
+                }
             }
-            let mut mode = current;
-            mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
-            mode.dmPelsWidth = w;
-            mode.dmPelsHeight = h;
-            mode.Anonymous1.Anonymous2.dmDisplayOrientation = o;
-            let mut change = |flags| unsafe {
-                ChangeDisplaySettingsExW(
-                    device.as_ptr(),
-                    &mut mode,
-                    std::ptr::null_mut(),
-                    flags,
-                    std::ptr::null(),
-                ) == DISP_CHANGE_SUCCESSFUL
-            };
-            if change(CDS_TEST) && change(CDS_FULLSCREEN) {
-                matched = true;
-                break;
+            // A successful API status alone doesn't prove the monitor applied
+            // it. A stale read must not cache this viewport as already fitted.
+            for _ in 0..6 {
+                if self.device() != Some(device) { return; }
+                if current_mode(&device, ENUM_CURRENT_SETTINGS).is_some_and(|mode| {
+                    (mode.dmPelsWidth, mode.dmPelsHeight) == (w, h)
+                }) {
+                    if (w > h) == (width > height) {
+                        self.last_viewport = Some(viewport);
+                    }
+                    self.fit_scale(device, viewport);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-        }
-        if matched {
-            self.fit_scale(device, viewport);
         }
     }
 
@@ -586,7 +623,7 @@ impl SessionOutput {
 
     fn close(&mut self) -> Option<()> {
         if let Some((device, old, applied)) = self.old_scale.take()
-            && self.device() == Some(device)
+            && self.device() == Some(device) && independent_monitor(&device).is_some()
         {
             crate::video::display_mode::restore_virtual_scale(&device, old, applied);
         }
@@ -603,7 +640,9 @@ impl SessionOutput {
             return None;
         }
         active.retain(|p| target(p) != self.target);
-        apply(&active, &modes).then_some(())
+        if !apply(&active, &modes) { return None; }
+        let (remaining, _) = query(QDC_ONLY_ACTIVE_PATHS)?;
+        (!remaining.iter().any(|p| target(p) == self.target)).then_some(())
     }
 }
 
@@ -621,6 +660,32 @@ impl Drop for SessionOutput {
     }
 }
 
+#[cfg(test)]
+pub(crate) fn test_mobile_mode() -> Option<[u32; 2]> {
+    let (paths, _) = query(QDC_ONLY_ACTIVE_PATHS)?;
+    let path = paths.iter().find(|path| is_session_target(path))?;
+    let mode = current_mode(&source_name(path)?, ENUM_CURRENT_SETTINGS)?;
+    Some([mode.dmPelsWidth, mode.dmPelsHeight])
+}
+
+fn oriented_modes(width: u32, height: u32, reported: u32) -> [(u32, u32, u32); 4] {
+    let (w, h) = if reported == DMDO_90 || reported == DMDO_270 {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    [(w, h, DMDO_DEFAULT), (h, w, DMDO_90), (w, h, DMDO_180), (h, w, DMDO_270)]
+}
+
+#[test]
+fn landscape_is_available_after_rotating_a_portrait_display() {
+    let landscape = oriented_modes(1920, 1080, DMDO_DEFAULT);
+    assert_eq!(landscape, oriented_modes(1080, 1920, DMDO_90));
+    assert_eq!(landscape, oriented_modes(1080, 1920, DMDO_270));
+    assert_eq!(landscape, oriented_modes(1920, 1080, DMDO_180));
+    assert_eq!(landscape[0], (1920, 1080, DMDO_DEFAULT));
+}
+
 fn mode_score([w, h]: [u32; 2], [wanted_w, wanted_h]: [u32; 2]) -> (bool, u64, u64) {
     let (w, h, a, b) = (
         u64::from(w),
@@ -632,7 +697,9 @@ fn mode_score([w, h]: [u32; 2], [wanted_w, wanted_h]: [u32; 2]) -> (bool, u64, u
     // Equal-aspect candidates are ordered by their distance in pixels.
     (
         (w > h) != (a > b),
-        ((w * b).abs_diff(h * a) * 100 + h * b / 2) / (h * b),
+        // Rank by the fraction of the phone-shaped window that can fill the
+        // display. Cross products make the ranking identical after rotation.
+        ((w * b).abs_diff(h * a) * 100 + (w * b).max(h * a) / 2) / (w * b).max(h * a),
         w.abs_diff(a) + h.abs_diff(b),
     )
 }
@@ -645,6 +712,12 @@ fn session_mode_prefers_exact_then_orientation_and_aspect() {
     assert!(mode_score([1080, 1920], target) < mode_score([2400, 1080], target));
     // Tiny aspect differences must not choose a much lower-resolution mode.
     assert!(mode_score([1080, 1920], [1080, 2280]) < mode_score([768, 1366], [1080, 2280]));
+    for (phone, mobile, standard) in [
+        ([1260, 2800], [1080, 2400], [1080, 1920]),
+        ([2800, 1260], [2400, 1080], [1920, 1080]),
+    ] {
+        assert!(mode_score(mobile, phone) < mode_score(standard, phone));
+    }
 }
 
 #[test]
@@ -674,7 +747,13 @@ fn native_session_output_lifecycle() -> anyhow::Result<()> {
             disconnect_idle_virtual_output().is_err(),
             "manual cleanup must not interrupt a session"
         );
-        for [w, h] in [[1080, 1920], [1920, 1080], [1080, 2280]] {
+        let mobile = std::env::var_os("GDESK_TEST_MOBILE_MODES").is_some();
+        let cases = if mobile {
+            [[1080, 2400], [2400, 1080], [1080, 2400]]
+        } else {
+            [[1080, 1920], [1920, 1080], [1080, 2280]]
+        };
+        for [w, h] in cases.into_iter().chain([[1260, 2696], [2696, 1260], [1260, 2696]]) {
             output.fit(Viewport {
                 width: (w / 3) as u16,
                 height: (h / 3) as u16,
@@ -689,7 +768,9 @@ fn native_session_output_lifecycle() -> anyhow::Result<()> {
                 mode.dmPelsWidth, mode.dmPelsHeight
             );
             assert_eq!(mode_of_primary(), primary);
-            if h != 2280 {
+            if w == 2696 || h == 2696 {
+                assert_eq!(mode.dmPelsWidth > mode.dmPelsHeight, w > h);
+            } else if mobile || h != 2280 {
                 assert_eq!([mode.dmPelsWidth, mode.dmPelsHeight], [w, h]);
             } else {
                 assert!(mode.dmPelsHeight > mode.dmPelsWidth);

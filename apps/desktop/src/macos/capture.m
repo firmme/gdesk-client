@@ -297,6 +297,19 @@ void uh_app_window_json_release(CFTypeRef json) {
     if (json) CFRelease(json);
 }
 
+// Include off-screen windows: minimized is not the same as closed.
+int32_t uh_app_window_presence(CGWindowID wid, pid_t pid) {
+    @autoreleasepool {
+        NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+        if (!windows) return -1;
+        for (NSDictionary *w in windows) {
+            if ([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == wid &&
+                [w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid) return 1;
+        }
+        return 0;
+    }
+}
+
 static BOOL uh_window_still_valid(CGWindowID target, pid_t owner, CGSize initial) {
     CFArrayRef native = CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, target);
     if (!native) return NO;

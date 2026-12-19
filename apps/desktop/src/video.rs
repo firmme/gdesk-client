@@ -56,6 +56,7 @@ enum Reply {
     DesktopState(DesktopState),
     AppParked(bool),
     AppKeyboard(u64),
+    AppEnded(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -902,6 +903,9 @@ pub struct Settings {
     pub app_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_dpi: Option<u32>,
+    /// Controller area used to lay out this capture generation, in pixels and dpi.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_viewport: Option<[u32; 3]>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub app_media: bool,
     #[serde(default)]
@@ -922,6 +926,7 @@ impl Default for Settings {
             source_size: None,
             app_epoch: None,
             app_dpi: None,
+            app_viewport: None,
             app_media: false,
             monitor: None,
             target_cursor: false,
@@ -941,6 +946,7 @@ impl Settings {
             source_size: None,
             app_epoch: None,
             app_dpi: None,
+            app_viewport: None,
             app_media: false,
             monitor: None,
             target_cursor: false,
@@ -1016,6 +1022,7 @@ impl Settings {
             app_media: false,
             app_epoch: None,
             app_dpi: None,
+            app_viewport: None,
             ..self.checked()?
         })
     }
@@ -2070,7 +2077,7 @@ pub async fn run(
                             return Ok::<(), anyhow::Error>(());
                         }
                     }
-                    Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) => {}
+                    Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) | Reply::AppEnded(_) => {}
                 }
             }
         };
@@ -3054,6 +3061,7 @@ mod tests {
                         source_size: None,
                         app_epoch: None,
                         app_dpi: None,
+                        app_viewport: None,
                         app_media: false,
                         monitor: None,
                         target_cursor: hevc,

@@ -208,24 +208,21 @@ pub fn install_with_feedback() -> Result<()> {
     result
 }
 
+fn program_files_service_root() -> Result<PathBuf> {
+    let mut path = [0u16; 260];
+    let hr = unsafe {
+        SHGetFolderPathW(null_mut(), CSIDL_PROGRAM_FILES as i32, null_mut(), 0, path.as_mut_ptr())
+    };
+    anyhow::ensure!(hr == 0, "无法定位 Program Files ({hr})");
+    Ok(PathBuf::from(String::from_utf16(
+        &path[..path.iter().position(|&c| c == 0).context("Program Files 路径过长")?],
+    )?).join("UDPHole"))
+}
+
 fn create_build_dir() -> Result<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::{Security::Authorization::*, Storage::FileSystem::CreateDirectoryW};
-    let mut path = [0u16; 260];
-    let hr = unsafe {
-        SHGetFolderPathW(
-            null_mut(),
-            CSIDL_PROGRAM_FILES as i32,
-            null_mut(),
-            0,
-            path.as_mut_ptr(),
-        )
-    };
-    anyhow::ensure!(hr == 0, "无法定位 Program Files ({hr})");
-    let dir = PathBuf::from(String::from_utf16(
-        &path[..path.iter().position(|&c| c == 0).unwrap()],
-    )?)
-    .join("UDPHole");
+    let dir = program_files_service_root()?;
     std::fs::create_dir_all(&dir)?;
     anyhow::ensure!(
         std::fs::symlink_metadata(&dir)?.file_attributes()
@@ -265,7 +262,7 @@ fn create_build_dir() -> Result<PathBuf> {
     Ok(build)
 }
 
-fn stage(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
+fn stage_binary(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
     use std::fs::File;
     let target = build.join(format!("UDPHole-{VERSION}.exe"));
     let media = build.join("ffmpeg.exe");
@@ -278,6 +275,12 @@ fn stage(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
             .with_context(|| format!("复制 {} 失败", from.display()))?;
     }
     ffmpeg::probe(&media).context("FFmpeg H.264 编码失败")?;
+    Ok(target)
+}
+
+fn stage(build: &std::path::Path, source: &std::path::Path) -> Result<PathBuf> {
+    let target = stage_binary(build, source)?;
+    let media = build.join("ffmpeg.exe");
     if let Some(ticket) =
         std::env::args().find_map(|a| a.strip_prefix("--pair=").map(str::to_owned))
     {
@@ -389,19 +392,42 @@ fn start_and_wait(svc: SC_HANDLE) -> Result<()> {
     anyhow::bail!("等待服务启动超时")
 }
 
-fn update_service(svc: SC_HANDLE, bin: &[u16]) -> Result<()> {
+fn update_target(start_type: u32, running: bool, preserve_state: bool) -> Result<(u32, bool)> {
+    anyhow::ensure!(
+        !(preserve_state && running && start_type == SERVICE_DISABLED),
+        "当前服务已禁用但仍在运行，未自动停止，请到诊断手动更新"
+    );
+    Ok(if preserve_state { (start_type, running) } else { (SERVICE_AUTO_START, true) })
+}
+
+#[test]
+fn automatic_service_upgrade_preserves_start_mode_and_does_not_restart_a_stopped_service() {
+    assert_eq!(update_target(SERVICE_AUTO_START, false, true).unwrap(), (SERVICE_AUTO_START, false));
+    assert_eq!(update_target(SERVICE_DEMAND_START, true, true).unwrap(), (SERVICE_DEMAND_START, true));
+    assert_eq!(update_target(SERVICE_DISABLED, false, true).unwrap(), (SERVICE_DISABLED, false));
+    assert!(update_target(SERVICE_DISABLED, true, true).is_err());
+    assert_eq!(update_target(SERVICE_DISABLED, false, false).unwrap(), (SERVICE_AUTO_START, true));
+}
+
+fn update_service(svc: SC_HANDLE, bin: &[u16], preserve_state: bool) -> Result<()> {
     let (old, start_type) = service_config(svc)?;
     let running = match service_state(svc)? {
         SERVICE_RUNNING => true,
         SERVICE_STOPPED => false,
         _ => anyhow::bail!("旧服务正在切换状态或已暂停，请稍后重试"),
     };
+    let (target_start_type, target_running) = update_target(start_type, running, preserve_state)?;
     if running {
         stop_for_update(svc).context("无法停止旧服务")?;
     }
-    let change = configure(svc, bin, SERVICE_AUTO_START).context("更新服务配置失败");
+    let change = configure(svc, bin, target_start_type).context("更新服务配置失败");
     let changed = change.is_ok();
-    if let Err(error) = change.and_then(|_| start_and_wait(svc).context("启动新服务失败")) {
+    if let Err(error) = change.and_then(|_| {
+        if target_running {
+            start_and_wait(svc).context("启动新服务失败")?;
+        }
+        Ok(())
+    }) {
         let rollback = || -> Result<()> {
             if changed {
                 configure(svc, &wide(&old), start_type)?;
@@ -471,7 +497,7 @@ fn install() -> Result<()> {
             }
             result
         } else {
-            update_service(svc, &bin_w)
+            update_service(svc, &bin_w, false)
         };
         if result.is_ok() {
             let desc = SERVICE_DESCRIPTIONW {
@@ -548,14 +574,7 @@ fn owns_command(command: &str, root: &std::path::Path) -> bool {
 
 fn manage_service(action: Maintenance) -> Result<()> {
     anyhow::ensure!(crate::admin::elevated(), "需要管理员权限");
-    let mut program_files = [0u16; 260];
-    anyhow::ensure!(
-        unsafe { SHGetFolderPathW(null_mut(), CSIDL_PROGRAM_FILES as _, null_mut(), 0, program_files.as_mut_ptr()) } == 0,
-        "无法定位 Program Files"
-    );
-    let root = PathBuf::from(String::from_utf16_lossy(
-        &program_files[..program_files.iter().position(|&c| c == 0).unwrap_or(program_files.len())],
-    )).join("UDPHole");
+    let root = program_files_service_root()?;
     let rights = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | match action {
         Maintenance::Start => SERVICE_START,
         Maintenance::Stop => SERVICE_STOP,
@@ -667,6 +686,207 @@ fn maintenance_requires_gdesk_service_command() {
         assert!(!owns_command(command, root), "{command}");
     }
 }
+const AUTO_UPDATE: &str = "--update-existing-service";
+const AUTO_UPDATE_FALLBACK: &str = "可在「诊断 → 安装、更新或重装服务」手动更新。";
+
+fn protected_existing_service(command: &str, root: &std::path::Path, version: &str) -> Option<PathBuf> {
+    if !owns_command(command, root) || upgrade_from(command, version).is_none() {
+        return None;
+    }
+    let binary = command.trim().strip_prefix('"')?.strip_suffix("\" --service")?;
+    let path = PathBuf::from(binary);
+    // Only releases staged in the version+nonce directory used by GDesk have
+    // its admin-only ACL. Legacy or third-party installations stay manual.
+    let grandparent = path.parent()?.parent()?.to_str()?;
+    grandparent.eq_ignore_ascii_case(root.to_str()?).then_some(path)
+}
+
+fn service_command() -> Result<Option<String>> {
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        anyhow::ensure!(!scm.is_null(), "无法查询 Windows 服务控制管理器");
+        let svc = OpenServiceW(scm, wide(SERVICE_NAME).as_ptr(), SERVICE_QUERY_CONFIG);
+        let status = GetLastError();
+        CloseServiceHandle(scm);
+        if svc.is_null() {
+            if status == ERROR_SERVICE_DOES_NOT_EXIST {
+                return Ok(None);
+            }
+            return Err(std::io::Error::from_raw_os_error(status as i32).into());
+        }
+        let result = service_config(svc).map(|(command, _)| Some(command));
+        CloseServiceHandle(svc);
+        result
+    }
+}
+
+fn reserve_auto_attempt(root: &std::path::Path, version: &str) -> Result<bool> {
+    let version = semver::Version::parse(version)?;
+    let dir = root.join("service-update-attempts");
+    std::fs::create_dir_all(&dir)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(version.to_string())) {
+        Ok(file) => {
+            file.sync_all()?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn auto_update_installed_service() -> Result<bool> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    anyhow::ensure!(crate::admin::elevated(), "更新 Windows 服务需要管理员权限");
+    let root = program_files_service_root()?;
+    unsafe {
+        let scm = OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT);
+        anyhow::ensure!(!scm.is_null(), "无法打开 Windows 服务控制管理器");
+        let svc = OpenServiceW(scm, wide(SERVICE_NAME).as_ptr(),
+            SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP);
+        let status = GetLastError();
+        CloseServiceHandle(scm);
+        if svc.is_null() {
+            if status == ERROR_SERVICE_DOES_NOT_EXIST {
+                return Ok(false);
+            }
+            return Err(std::io::Error::from_raw_os_error(status as i32).into());
+        }
+        let result = (|| {
+            let (command, _) = service_config(svc)?;
+            let Some(previous) = protected_existing_service(&command, &root, VERSION) else {
+                return Ok(false);
+            };
+            let previous_dir = previous.parent().context("服务目录无效")?;
+            let source = previous_dir.join("ffmpeg.exe");
+            for path in [&root, previous_dir, &previous, &source] {
+                anyhow::ensure!(
+                    std::fs::symlink_metadata(path)?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+                    "现有服务文件包含重解析点"
+                );
+            }
+            let owner_path = previous_dir.join("app-owner");
+            let owner = match std::fs::symlink_metadata(&owner_path) {
+                Ok(meta) => {
+                    anyhow::ensure!(meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                        && meta.len() <= 184, "现有服务的用户配置无效");
+                    Some(std::fs::read_to_string(owner_path)?)
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
+            let build = create_build_dir().context("无法创建受保护的服务目录")?;
+            let staged = (|| {
+                let exe = stage_binary(&build, &source)?;
+                if let Some(owner) = owner {
+                    app_worker::stage(&build, &exe, &build.join("ffmpeg.exe"), &owner)?;
+                }
+                Ok::<_, anyhow::Error>(exe)
+            })();
+            let exe = match staged {
+                Ok(exe) => exe,
+                Err(error) => {
+                    // Nothing has pointed the SCM to this fresh staging path.
+                    let _ = std::fs::remove_dir_all(&build);
+                    return Err(error);
+                }
+            };
+            // Never create an absent service, switch identities, or re-enable
+            // a service the user stopped or disabled.
+            let (still_configured, _) = service_config(svc)?;
+            anyhow::ensure!(still_configured == command, "服务配置刚刚发生变化，请手动更新");
+            update_service(svc, &wide(&format!("\"{}\" --service", exe.display())), true)?;
+            Ok(true)
+        })();
+        CloseServiceHandle(svc);
+        result
+    }
+}
+
+pub fn auto_update_helper() {
+    if std::env::args().nth(1).as_deref() != Some(AUTO_UPDATE) {
+        return;
+    }
+    match auto_update_installed_service() {
+        Ok(true) => std::process::exit(0),
+        Ok(false) => std::process::exit(2),
+        Err(error) => {
+            unsafe {
+                MessageBoxW(null_mut(), wide(&format!(
+                    "现有 GDesk 服务未更新：{error:#}\n{AUTO_UPDATE_FALLBACK}"
+                )).as_ptr(), wide("GDesk 服务").as_ptr(), MB_OK | MB_ICONERROR);
+            }
+            std::process::exit(1);
+        }
+    }
+}
+
+pub fn start_automatic_update(ctx: &eframe::egui::Context, shared: crate::Shared) {
+    if crate::admin::elevated() || crate::desktop::is_system() || is_service_mode() {
+        return;
+    }
+    let preparatory = || -> Result<bool> {
+        let Some(command) = service_command()? else { return Ok(false) };
+        if protected_existing_service(&command, &program_files_service_root()?, VERSION).is_none() {
+            return Ok(false);
+        }
+        reserve_auto_attempt(&crate::identity::home(), VERSION)
+    };
+    match preparatory() {
+        Ok(false) => return,
+        Err(error) => {
+            crate::note(&shared, format!("无法检查或记录自动服务更新：{error:#}。{AUTO_UPDATE_FALLBACK}"));
+            return;
+        }
+        Ok(true) => {}
+    }
+    *MAINTENANCE_UI.lock().unwrap() = (true, "客户端已更新。请确认 Windows 管理员提示；同意后将更新现有服务，正在使用服务的连接会断开。".into());
+    let ctx = ctx.clone();
+    let status = shared.clone();
+    if let Err(error) = std::thread::Builder::new().name("gdesk-service-auto-update".into()).spawn(move || {
+        let result = std::env::current_exe().map_err(anyhow::Error::from)
+            .and_then(|path| crate::virtual_driver::run_elevated(&path, AUTO_UPDATE));
+        let message = match result {
+            Ok(0) => format!("Windows 服务已更新到 v{VERSION}。"),
+            Ok(2) => "没有需要自动更新的 GDesk 服务。".into(),
+            Err(error) if error.downcast_ref::<std::io::Error>().is_some_and(|error|
+                error.raw_os_error() == Some(ERROR_CANCELLED as i32)) =>
+                format!("已取消管理员授权。{AUTO_UPDATE_FALLBACK}"),
+            Ok(_) | Err(_) => format!("Windows 服务未自动更新。{AUTO_UPDATE_FALLBACK}"),
+        };
+        *MAINTENANCE_UI.lock().unwrap() = (false, message.clone());
+        crate::note(&shared, message);
+        ctx.request_repaint();
+    }) {
+        let message = format!("无法启动自动服务更新：{error}。{AUTO_UPDATE_FALLBACK}");
+        *MAINTENANCE_UI.lock().unwrap() = (false, message.clone());
+        crate::note(&status, message);
+    }
+}
+
+#[test]
+fn automatic_service_update_claims_only_one_attempt_per_version() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(reserve_auto_attempt(home.path(), "0.5.12").unwrap());
+    assert!(home.path().join("service-update-attempts/0.5.12").is_file());
+    // Even if the user denies UAC, the durable marker is already reserved.
+    assert!(!reserve_auto_attempt(home.path(), "0.5.12").unwrap());
+    assert!(reserve_auto_attempt(home.path(), "0.5.13").unwrap());
+}
+
+#[test]
+fn automatic_service_update_only_accepts_older_protected_installations() {
+    let root = std::path::Path::new(r"C:\Program Files\UDPHole");
+    let older = r#""C:\Program Files\UDPHole\0.5.11-0123456789abcdef0123456789abcdef\UDPHole-0.5.11.exe" --service"#;
+    assert!(protected_existing_service(older, root, "0.5.12").is_some());
+    assert!(protected_existing_service(older, root, "0.5.11").is_none());
+    assert!(protected_existing_service(older, root, "0.5.10").is_none());
+    let legacy = r#""C:\Program Files\UDPHole\UDPHole.exe" --service"#;
+    assert!(protected_existing_service(legacy, root, "0.5.12").is_none());
+    let unrelated = r#""C:\Windows\System32\anything.exe" --service"#;
+    assert!(protected_existing_service(unrelated, root, "0.5.12").is_none());
+}
+
 pub fn run_service() -> Result<()> {
     let mut name = crate::desktop::wide(SERVICE_NAME);
     let table = [

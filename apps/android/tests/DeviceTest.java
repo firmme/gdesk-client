@@ -35,6 +35,63 @@ public final class DeviceTest extends Instrumentation {
         return false;
     }
 
+    private View findView(View view,String title,boolean byDescription) {
+        CharSequence value=byDescription?view.getContentDescription():
+                view instanceof android.widget.TextView?((android.widget.TextView)view).getText():null;
+        if(value!=null && title.contentEquals(value)) return view;
+        if(view instanceof ViewGroup) {
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++) {
+                View found=findView(group.getChildAt(i),title,byDescription);
+                if(found!=null) return found;
+            }
+        }
+        return null;
+    }
+
+    private void checkDeviceApps(ViewGroup devices) throws Exception {
+        Field user=app.getClass().getDeclaredField("user");
+        Field account=app.getClass().getDeclaredField("accountReady");
+        Method render=app.getClass().getDeclaredMethod("renderPeers");
+        user.setAccessible(true);
+        account.setAccessible(true);
+        render.setAccessible(true);
+        long previousUser=user.getLong(app);
+        boolean previousAccount=account.getBoolean(app);
+        Runnable refresh=()->{
+            try { render.invoke(app); } catch(Exception e) { throw new RuntimeException(e); }
+        };
+        try {
+            user.setLong(app,42L);
+            account.setBoolean(app,true);
+            runOnMainSync(refresh);
+            waitForIdleSync();
+            if(findView(devices,"应用",false)!=null || findView(devices,"远程应用",false)!=null)
+                throw new Exception("app entry leaked to first-level device cards");
+            View more=findView(devices,"PC 更多",true);
+            if(more==null) throw new Exception("missing synthetic device control");
+            tap(more);
+            boolean clicked=false;
+            for(int i=0;i<20 && !clicked;i++) {
+                clicked=clickMenuText(getUiAutomation().getRootInActiveWindow(),"应用");
+                if(!clicked) SystemClock.sleep(50);
+            }
+            if(!clicked) throw new Exception("device sheet missing compact apps entry");
+            waitForIdleSync();
+            Dialog library=(Dialog)get(app,"dialog");
+            if(library==null || !library.isShowing()
+                    || findView(library.getWindow().getDecorView(),"选择运行中的窗口",false)==null
+                    || findView(library.getWindow().getDecorView(),"添加应用",false)==null)
+                throw new Exception("apps entry did not open the full app library");
+            runOnMainSync(library::dismiss);
+        } finally {
+            user.setLong(app,previousUser);
+            account.setBoolean(app,previousAccount);
+            runOnMainSync(refresh);
+            waitForIdleSync();
+        }
+    }
+
     private void keyboardOption(String title) throws Exception {
         View rail=(View)get(app,"rail");
         if(!rail.isShown()) tap((View)get(app,"handle"));
@@ -163,7 +220,9 @@ public final class DeviceTest extends Instrumentation {
             String mobile="{\"id\":\"phone\",\"controllerOnly\":true,\"online\":true,\"name\":\"Android\"}";
             event.invoke(app,id,"peers ["+device+","+service+","+legacy+","+mobile+"]",new byte[0]);
             waitForIdleSync();
-            if(((ViewGroup)get(app,"devices")).getChildCount()!=3) throw new Exception("machine groups");
+            ViewGroup devices=(ViewGroup)get(app,"devices");
+            if(devices.getChildCount()!=3) throw new Exception("machine groups");
+            checkDeviceApps(devices);
             ViewGroup nav=(ViewGroup)get(app,"nav");
             tap(nav.getChildAt(2));
             ViewGroup profile=(ViewGroup)get(app,"info");
@@ -263,7 +322,7 @@ public final class DeviceTest extends Instrumentation {
                 throw new Exception("Opus initialization");
             runOnMainSync(()->sound.performClick());
             checkKeyboard(remote);
-            result.putString("result","PASS keyboard, rotation, enhanced screens, view-only, pause, Opus init, H264 1280x720, trackpad, touch, viewport "+w+"x"+h);
+            result.putString("result","PASS device app entry, keyboard, rotation, enhanced screens, view-only, pause, Opus init, H264 1280x720, trackpad, touch, viewport "+w+"x"+h);
             code = Activity.RESULT_OK;
         } catch (Throwable ex) {
             result.putString("result",android.util.Log.getStackTraceString(ex));

@@ -352,6 +352,9 @@ pub(super) async fn view(
     let replies = async {
         loop {
             let reply = read::<Reply>(&mut input).await?;
+            if matches!(reply, Reply::AppEnded(true)) {
+                anyhow::bail!("所选应用窗口已关闭");
+            }
             let mut panel = p.lock().unwrap();
             match reply {
                 Reply::Blocked(value) => panel.video.blocked = value,
@@ -431,6 +434,7 @@ fn mode_for_window(mode: Settings, target: &AppWindow) -> Settings {
         target_cursor: false,
         app_epoch: None,
         app_dpi: None,
+        app_viewport: None,
         app_media: true,
         ..mode
     }
@@ -915,6 +919,14 @@ impl ViewportChanges {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+async fn app_window_ended(tx: &mut quinn::SendStream) -> Result<()> {
+    write(tx, &Reply::AppEnded(true)).await?;
+    tx.finish()?;
+    let _ = timeout(Duration::from_secs(1), tx.stopped()).await;
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 async fn host_scoped_mac(
     c: &Connection, p: &PanelRef, mut tx: quinn::SendStream, input: quinn::RecvStream,
@@ -945,6 +957,8 @@ async fn host_scoped_mac(
     let mut last_recovery = None::<Instant>;
     let mut failures = 0;
     let mut window_capture = false;
+    let mut missing_checks = 0;
+    let mut last_presence = Instant::now();
     for epoch in 1u64.. {
         let mut scoped = WindowInput::new(&active);
         let display = if window_capture { 0 } else { layout.display() };
@@ -972,6 +986,10 @@ async fn host_scoped_mac(
             loop {
                 tokio::select! {
                     result = &mut video => {
+                        if tokio::task::block_in_place(|| layout.window_missing()) {
+                            scoped.release();
+                            return app_window_ended(&mut tx).await;
+                        }
                         if failures >= 2 { return result; }
                         if display != 0 && !captured.load(Ordering::Acquire) {
                             window_capture = true;
@@ -997,6 +1015,16 @@ async fn host_scoped_mac(
                     },
                     _ = focus.tick() => {
                         anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
+                        if last_presence.elapsed() >= Duration::from_millis(300) {
+                            last_presence = Instant::now();
+                            if tokio::task::block_in_place(|| layout.window_missing()) {
+                                missing_checks += 1;
+                                if missing_checks >= 3 {
+                                    scoped.release();
+                                    return app_window_ended(&mut tx).await;
+                                }
+                            } else { missing_checks = 0; }
+                        }
                         if let Some(size) = sizes.take() { break (false, Some(size)); }
                         let presented = decoded.load(Ordering::Acquire) == epoch;
                         if presented { failures = 0; }
@@ -1024,6 +1052,62 @@ async fn host_scoped_mac(
     anyhow::bail!("Window generation exhausted")
 }
 
+// The receiver and encoder are dropped first. Closing the receiver stops
+// WGC. Join before display changes or layout rollback touch its monitor.
+#[cfg(windows)]
+struct CaptureThread(Option<std::thread::JoinHandle<()>>);
+
+#[cfg(windows)]
+impl Drop for CaptureThread {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(windows)]
+async fn send_window(
+    c: &Connection, initial: crate::app_window_windows::Window,
+    active: crate::app_window_windows::Window, original: Settings,
+    current_viewport: Option<Viewport>, generation: u64,
+    delay: &watch::Sender<u64>, decoded: &std::sync::atomic::AtomicU64,
+) -> Result<()> {
+    use crate::app_window_windows as windows;
+    let mode = Settings {
+        app_epoch: Some(generation),
+        app_dpi: Some(windows::window_dpi(&active)),
+        app_viewport: current_viewport.and_then(|v| {
+            let [w, h] = v.physical()?;
+            Some([w, h, u32::from(v.density_dpi?)])
+        }),
+        ..mode_for_window(original, &AppWindow {
+            id: active.id, pid: active.pid, title: String::new(),
+            width: active.width, height: active.height,
+        })
+    };
+    let mode = limit_app_viewport(mode, current_viewport);
+    let (w, h, fps, rate) = profile(mode);
+    let _capture;
+    let (frames, mut receiver) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+    let (done, mut worker) = tokio::sync::oneshot::channel();
+    _capture = CaptureThread(Some(std::thread::Builder::new().name("gdesk-app-capture".into())
+        .spawn(move || {
+            let _ = done.send(windows::capture_scoped(initial, active, w, h, fps, frames));
+        })?));
+    tokio::select! {
+        biased;
+        res = &mut worker => { res??; anyhow::bail!("Selected window is unavailable"); }
+        res = timeout(Duration::from_secs(7), receiver.changed()) => res??,
+    }
+    let encoders = windows_encoders(&hardware_adapter_vendors(), mode.hevc);
+    tokio::select! {
+        biased;
+        result = &mut worker => result?,
+        result = encode_observed(c, mode, rate, &encoders, receiver, delay, Some(decoded)) => result,
+    }
+}
+
 #[cfg(windows)]
 async fn host_scoped_windows(
     c: &Connection,
@@ -1047,6 +1131,13 @@ async fn host_scoped_windows(
         }
         (windows::scoped_foreground(&activation).or_else(|| windows::refresh_root(&activation)), layout)
     }).await?;
+    if first.is_none() {
+        drop(layout);
+        return reply_error(tx, CatalogError {
+            error: "所选应用窗口已关闭或不可用".into(),
+            desktop_state: None,
+        }).await;
+    }
     write(&mut tx, &Ready {
         single_app: VERSION,
         title: root.title.clone(),
@@ -1060,147 +1151,146 @@ async fn host_scoped_windows(
     crate::audit::opened(p).await;
 
     let mut epoch = 1u64;
-    let (target, mut requests) = watch::channel(first.clone().map(|w| (epoch, w, viewport)));
     let (delay, mut samples) = watch::channel(0u64);
     let decoded = AtomicU64::new(0);
-    let video = async {
-        loop {
-            let request = requests.borrow_and_update().clone();
-            if let Some((generation, active, current_viewport)) = request {
-                let send_video = async {
-                    let mode = Settings {
-                        app_epoch: Some(generation),
-                        app_dpi: Some(windows::window_dpi(&active)),
-                        ..mode_for_window(original, &AppWindow {
-                            id: active.id, pid: active.pid, title: String::new(),
-                            width: active.width, height: active.height,
-                        })
-                    };
-                    let mode = limit_app_viewport(mode, current_viewport);
-                    let (w, h, fps, rate) = profile(mode);
-                    let (frames, mut receiver) = watch::channel((Instant::now(), Arc::new(Vec::new())));
-                    let (done, mut worker) = tokio::sync::oneshot::channel();
-                    let initial = root.clone();
-                    std::thread::Builder::new().name("gdesk-app-capture".into())
-                        .spawn(move || {
-                            let _ = done.send(windows::capture_scoped(initial, active, w, h, fps, frames));
-                        })?;
-                    tokio::select! {
-                        biased;
-                        res = &mut worker => { res??; anyhow::bail!("Selected window is unavailable"); }
-                        res = timeout(Duration::from_secs(7), receiver.changed()) => res??,
-                    }
-                    let encoders = windows_encoders(&hardware_adapter_vendors(), mode.hevc);
-                    tokio::select! {
-                        biased;
-                        result = &mut worker => result?,
-                        result = encode_observed(c, mode, rate, &encoders, receiver, &delay, Some(&decoded)) => result,
-                    }
-                };
-                tokio::select! {
-                    biased;
-                    change = requests.changed() => { change?; continue; }
-                    _ = send_video => {
-                        decoded.compare_exchange(generation, 0, Ordering::AcqRel, Ordering::Relaxed).ok();
+    let stream = |active, size, epoch| {
+        Box::pin(send_window(c, root.clone(), active, original, size, epoch, &delay, &decoded))
+    };
+    let mut video = first.clone().map(|w| stream(w, viewport, epoch));
+    let mut scoped = first.map(WindowInput::new);
+    let mut clicked = None::<Instant>;
+    let mut blocked = true;
+    let mut sizes = ViewportChanges::new(viewport);
+    let mut retries = 0;
+    let mut retry_at = None;
+    let mut hidden_since = None;
+    if scoped.as_ref().is_some_and(|current| current.target.id != root.id) {
+        // The initial frame may be a modal. Fit the document when it returns.
+        sizes.pending = viewport;
+    }
+    let mut had_focus = scoped.as_ref().is_some_and(|window| windows::allows_scoped_input(&root, &window.target, None));
+    let mut last_recovery = None::<Instant>;
+    let mut actions = std::pin::pin!(futures_util::stream::unfold(
+        input, |mut stream| async move { Some((read::<Action>(&mut stream).await, stream)) }
+    ));
+    let mut focus = tokio::time::interval(Duration::from_millis(55));
+    focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut report = tokio::time::interval(Duration::from_millis(300));
+    report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let mut recover = false;
+        tokio::select! {
+            result = async { video.as_mut().unwrap().await }, if video.is_some() => {
+                video = None;
+                if let Err(error) = result {
+                    eprintln!("GDesk: app capture {epoch} ended: {error:#}");
+                }
+                decoded.store(0, Ordering::Release);
+                retry_at = Some(Instant::now() + Duration::from_millis(160));
+            }
+            action = actions.next() => match action.unwrap()? {
+                Action::AppViewport(size) => {
+                    sizes.queue(size);
+                    if sizes.pending.is_some() {
+                        clicked = None;
+                        if let Some(current) = scoped.as_mut() { current.release(); }
                     }
                 }
-            }
-            requests.changed().await?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
-    let control = async {
-        let mut scoped = first.map(WindowInput::new);
-        let mut clicked = None::<Instant>;
-        let mut blocked = true;
-        let mut sizes = ViewportChanges::new(viewport);
-        if scoped.as_ref().is_some_and(|current| current.target.id != root.id) {
-            // The initial frame may be a modal. Fit the document when it returns.
-            sizes.pending = viewport;
-        }
-        let mut had_focus = scoped.as_ref().is_some_and(|window| windows::allows_scoped_input(&root, &window.target, None));
-        let mut last_recovery = None::<Instant>;
-        let mut actions = std::pin::pin!(futures_util::stream::unfold(
-            input, |mut stream| async move { Some((read::<Action>(&mut stream).await, stream)) }
-        ));
-        let mut focus = tokio::time::interval(Duration::from_millis(55));
-        focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut report = tokio::time::interval(Duration::from_millis(300));
-        report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            let mut recover = false;
-            tokio::select! {
-                action = actions.next() => match action.unwrap()? {
-                    Action::AppViewport(size) => { sizes.queue(size); continue; }
-                    Action::AppRecoverFocus if last_recovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
-                        last_recovery = Some(Instant::now());
-                        recover = true;
-                    }
-                    Action::AppScoped { epoch: received, action }
-                        if scoped_action(epoch, decoded.load(Ordering::Acquire), blocked, received, &action) => {
-                        if let Some(current) = scoped.as_mut() {
-                            let tap = keyboard_hints && matches!(*action, Action::Button(0, false, _));
-                            if current.apply_scoped(&root, *action) && tap {
-                                clicked = Some(Instant::now());
-                            }
+                Action::AppRecoverFocus if last_recovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
+                    last_recovery = Some(Instant::now());
+                    recover = true;
+                }
+                Action::AppScoped { epoch: received, action }
+                    if scoped_action(epoch, decoded.load(Ordering::Acquire), blocked, received, &action) => {
+                    if let Some(current) = scoped.as_mut() {
+                        let tap = keyboard_hints && matches!(*action, Action::Button(0, false, _));
+                        if current.apply_scoped(&root, *action) && tap {
+                            clicked = Some(Instant::now());
                         }
-                        continue;
-                    }
-                    _ => continue
-                },
-                _ = focus.tick() => {},
-                _ = report.tick() => {
-                    if samples.has_changed()? {
-                        let sample = *samples.borrow_and_update();
-                        write(&mut tx, &Reply::Delay(sample)).await?;
                     }
                     continue;
                 }
-            }
-            if recover {
-                if let Some(current) = scoped.as_mut() { current.release(); }
-                let _ = tokio::task::block_in_place(|| layout.activate(&root));
-            }
-            anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
-            let mut foreground = windows::scoped_foreground(&root);
-            let resized = foreground.as_ref().is_some_and(|w| w.id == root.id)
-                .then(|| sizes.take()).flatten();
-            if let Some(size) = resized
-            {
-                if let Some(current) = scoped.as_mut() { current.release(); }
-                tokio::task::block_in_place(|| layout.fit(&root, size));
-                foreground = windows::scoped_foreground(&root);
-            }
-            let regained = foreground.is_some() && !had_focus;
-            had_focus = foreground.is_some();
-            let refreshed = if recover && foreground.is_none() { windows::refresh_root(&root) } else { None };
-            if let Some(active) = foreground.as_ref().or(refreshed.as_ref())
-                && (resized.is_some() || recover || regained || scoped.as_ref().is_none_or(|old| !old.target.same_target(active)))
-            {
-                if let Some(old) = scoped.as_mut() { old.release(); }
-                epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
-                clicked = None;
-                scoped = Some(WindowInput::new(active.clone()));
-                target.send_replace(Some((epoch, active.clone(), sizes.applied)));
-            }
-            let denied = decoded.load(Ordering::Acquire) != epoch
-                || scoped.as_ref().zip(foreground.as_ref())
-                    .is_none_or(|(current, active)| !current.target.same_target(active));
-            if denied && let Some(current) = scoped.as_mut() && current.held() { current.release(); }
-            if keyboard_probe(&mut clicked, denied)
-                && scoped.as_ref().is_some_and(|w| windows::text_focused(&root, &w.target)) {
-                write(&mut tx, &Reply::AppKeyboard(epoch)).await?;
-            }
-            if denied != blocked {
-                blocked = denied;
-                write(&mut tx, &Reply::Blocked(denied)).await?;
+                _ => continue
+            },
+            _ = focus.tick() => {},
+            _ = report.tick() => {
+                if samples.has_changed()? {
+                    let sample = *samples.borrow_and_update();
+                    write(&mut tx, &Reply::Delay(sample)).await?;
+                }
+                continue;
             }
         }
-        #[allow(unreachable_code)]
-        Ok::<(), anyhow::Error>(())
-    };
-    tokio::select! { res = video => res, res = control => res }
+        if recover {
+            if let Some(current) = scoped.as_mut() { current.release(); }
+            let _ = tokio::task::block_in_place(|| layout.activate(&root));
+        }
+        anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
+        // Some apps hide the HWND on close and keep their process alive.
+        // A minimized window still has WS_VISIBLE and remains recoverable.
+        let hidden = if windows::window_hidden(&root) {
+            hidden_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(350)
+        } else {
+            hidden_since = None;
+            false
+        };
+        if hidden || windows::window_ended(&root) {
+            if let Some(current) = scoped.as_mut() { current.release(); }
+            drop(video.take());
+            tokio::task::block_in_place(|| drop(layout));
+            return app_window_ended(&mut tx).await;
+        }
+        let mut foreground = windows::scoped_foreground(&root);
+        let work_changed = sizes.applied.is_some() && layout.work_area_changed();
+        let resizable = (sizes.pending.is_some() || work_changed) && foreground.as_ref().map_or_else(
+            || windows::refresh_root(&root).is_some(), |w| w.id == root.id);
+        let resized = if resizable && work_changed && sizes.pending.is_none() {
+            sizes.applied
+        } else { resizable.then(|| sizes.take()).flatten() };
+        if let Some(size) = resized {
+            if let Some(current) = scoped.as_mut() { current.release(); }
+            drop(video.take());
+            decoded.store(0, Ordering::Release);
+            tokio::task::block_in_place(|| layout.fit(&root, size));
+            foreground = windows::scoped_foreground(&root);
+            retry_at = Some(Instant::now());
+        }
+        let regained = foreground.is_some() && !had_focus;
+        had_focus = foreground.is_some();
+        let retry = retry_at.is_some_and(|when| Instant::now() >= when);
+        let refreshed = if (recover || retry) && foreground.is_none() {
+            windows::refresh_root(&root)
+        } else { None };
+        let active = foreground.as_ref().or(refreshed.as_ref());
+        let changed = active.is_some_and(|w| scoped.as_ref().is_none_or(|old| !old.target.same_target(w)));
+        if changed || resized.is_some() || decoded.load(Ordering::Acquire) == epoch {
+            retries = 0;
+        }
+        if let Some(active) = active && (retry || recover || regained || changed) {
+            if retry && !changed && resized.is_none() {
+                retries += 1;
+                anyhow::ensure!(retries <= 2, "无法采集或编码所选窗口");
+            }
+            retry_at = None;
+            if let Some(old) = scoped.as_mut() { old.release(); }
+            epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
+            clicked = None;
+            scoped = Some(WindowInput::new(active.clone()));
+            video = Some(stream(active.clone(), sizes.applied, epoch));
+        }
+        let denied = (resizable && sizes.pending.is_some()) || decoded.load(Ordering::Acquire) != epoch
+            || scoped.as_ref().zip(foreground.as_ref())
+                .is_none_or(|(current, active)| !current.target.same_target(active));
+        if denied && let Some(current) = scoped.as_mut() && current.held() { current.release(); }
+        if keyboard_probe(&mut clicked, denied)
+            && scoped.as_ref().is_some_and(|w| windows::text_focused(&root, &w.target)) {
+            write(&mut tx, &Reply::AppKeyboard(epoch)).await?;
+        }
+        if denied != blocked {
+            blocked = denied;
+            write(&mut tx, &Reply::Blocked(denied)).await?;
+        }
+    }
 }
 
 #[cfg(windows)]

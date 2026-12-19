@@ -370,6 +370,17 @@ pub fn restore_and_activate(root: &Window) -> Option<Window> {
     scoped_foreground(root)
 }
 
+pub fn window_hidden(root: &Window) -> bool {
+    unsafe { IsWindowVisible(root.id as usize as HWND) == 0 }
+}
+
+pub fn window_ended(root: &Window) -> bool {
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(root.id as usize as HWND, &mut pid) };
+    thread != root.thread || pid != root.pid
+        || process_start(pid).is_some_and(|started| started != root.process_start)
+}
+
 pub fn refresh_root(root: &Window) -> Option<Window> {
     if !default_desktop() {
         return None;
@@ -400,6 +411,7 @@ struct SavedPlacement {
 }
 
 fn read_placement(root: &Window) -> Option<WINDOWPLACEMENT> {
+    let _dpi = PhysicalDpi::enter().ok()?;
     let hwnd = root.id as usize as HWND;
     let mut pid = 0;
     let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
@@ -425,12 +437,38 @@ pub struct AppLayout {
     saved: Option<SavedPlacement>,
     detached: bool,
     virtual_screen: Option<isize>,
+    work_area: Option<[i32; 4]>,
     virtual_initialized: bool,
     own_output: Option<monitor::SessionOutput>,
 }
 
 impl AppLayout {
+    // Explorer may recreate the taskbar well after the driver reports its
+    // final mode. Compare the work area used for the last SetWindowPos with
+    // the one the compositor is using now.
+    pub fn work_area_changed(&self) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO};
+        let (Some(screen), Some(previous)) = (self.virtual_screen, self.work_area) else {
+            return false;
+        };
+        let Ok(_dpi) = PhysicalDpi::enter() else { return false };
+        let mut info = MONITORINFO::default();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if unsafe { GetMonitorInfoW(screen as _, &mut info) } == 0 { return false; }
+        let r = info.rcWork;
+        previous != [r.left, r.top, r.right, r.bottom]
+    }
+
+    fn on_owned_output(&self, root: &Window) -> bool {
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONULL};
+        self.own_output.as_ref().and_then(|output| output.monitor()).is_some_and(|monitor| {
+            unsafe { MonitorFromWindow(root.id as usize as HWND, MONITOR_DEFAULTTONULL) == monitor }
+        })
+    }
+
     fn prepare_virtual_output(&mut self) {
+        #[cfg(test)]
+        if std::env::var_os("GDESK_TEST_NO_VIRTUAL_WINDOW").is_some() { return; }
         if !self.virtual_initialized {
             self.own_output = monitor::SessionOutput::open();
             self.virtual_screen = self.own_output.as_ref().and_then(|output| output.monitor())
@@ -445,9 +483,11 @@ impl AppLayout {
         let current = read_placement(root)?;
         if self.saved.as_ref().is_some_and(|saved| {
             !saved.root.same_identity(root)
-                || saved.expected.as_ref().is_some_and(|last| !placement_matches(last, &current))
+                || (saved.expected.as_ref().is_some_and(|last| !placement_matches(last, &current))
+                    && !self.on_owned_output(root))
         }) {
-            // A local resize, move or show-state change takes precedence.
+            // Outside our output, a local move takes precedence. On it,
+            // WM_DPICHANGED and work area updates can arrive after SetWindowPos.
             self.saved = None;
             self.detached = true;
             return None;
@@ -465,20 +505,23 @@ impl AppLayout {
 
     fn settle(&mut self, root: &Window, before: &WINDOWPLACEMENT) -> bool {
         let mut last = None;
+        let mut stable = 0;
         // Let both the asynchronous HWND operation and a consequent
         // WM_DPICHANGED settle. Don't accept the first changed geometry.
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(15));
             let Some(current) = read_placement(root) else { return false };
-            if !placement_matches(before, &current)
-                && last.as_ref().is_some_and(|last| placement_matches(last, &current))
-            {
+            let frame = refresh_root(root);
+            stable = if last.as_ref().is_some_and(|(p, w): &(WINDOWPLACEMENT, Window)| {
+                placement_matches(p, &current) && frame.as_ref().is_some_and(|f| w.same_target(f))
+            }) { stable + 1 } else { 0 };
+            if !placement_matches(before, &current) && stable >= 3 {
                 if let Some(saved) = &mut self.saved {
                     saved.expected = Some(current);
                 }
                 return true;
             }
-            last = Some(current);
+            last = frame.map(|w| (current, w));
         }
         false
     }
@@ -520,24 +563,30 @@ impl AppLayout {
 
     pub fn fit(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
         if !viewport.valid() || !default_desktop() || !root_is_live(root) { return; }
+        let Ok(_dpi) = PhysicalDpi::enter() else { return };
+        self.work_area = None;
         if self.own_output.is_some() {
-            let Some(previous) = self.before_mutation(root) else { return; };
+            let Some(previous) = self.before_mutation(root) else { return };
+            // Snapshot before the display change. The system can reposition
+            // the HWND while changing modes, before we ask it to move.
+            if self.saved.is_some() { self.track_mutation(root, previous); }
             let output = self.own_output.as_mut().unwrap();
             output.fit(viewport);
             self.virtual_screen = output.monitor().map(|monitor| monitor as isize);
-            if let Some(after) = read_placement(root).filter(|p| !placement_matches(p, &previous)) {
-                // Rotation can move a window before we apply the new layout.
+            if self.virtual_screen.is_none() { return; }
+            if read_placement(root).is_some_and(|p| !placement_matches(&p, &previous)) {
                 self.track_mutation(root, previous);
-                if let Some(saved) = &mut self.saved { saved.expected = Some(after); }
             }
         }
-        let before = window_dpi(root);
         self.fit_once(root, viewport);
         // After crossing displays, Windows may apply WM_DPICHANGED and resize
         // the frame. Recompute from the window's actual destination DPI and
         // borders, including when the first fit followed an owned dialog.
-        if self.virtual_screen.is_some() && before != window_dpi(root) {
+        if self.virtual_screen.is_some() {
             self.fit_once(root, viewport);
+        }
+        if let Some(saved) = &mut self.saved {
+            saved.expected = read_placement(root);
         }
     }
 
@@ -575,12 +624,21 @@ impl AppLayout {
                 return;
             }
             let area = info.rcWork;
-            let dpi = window_dpi(root) as i32;
-            let width = ((i32::from(viewport.width) * dpi + 48) / 96).min(area.right - area.left);
-            let height = ((i32::from(viewport.height) * dpi + 48) / 96).min(area.bottom - area.top);
-            if width < 64 || height < 64 {
-                return;
+            if destination.is_some() {
+                self.work_area = Some([area.left, area.top, area.right, area.bottom]);
             }
+            let dpi = window_dpi(root) as i32;
+            let bounds = [
+                (area.right - area.left).max(0) as u32,
+                (area.bottom - area.top).max(0) as u32,
+            ];
+            let logical = [
+                ((i32::from(viewport.width) * dpi + 48) / 96) as u32,
+                ((i32::from(viewport.height) * dpi + 48) / 96) as u32,
+            ];
+            let limits = if destination.is_some() && viewport.physical().is_some() {
+                bounds
+            } else { [bounds[0].min(logical[0]), bounds[1].min(logical[1])] };
             let mut previous = before;
             if IsZoomed(hwnd) != 0 {
                 if ShowWindowAsync(hwnd, SW_RESTORE) == 0 {
@@ -599,8 +657,22 @@ impl AppLayout {
             if GetWindowRect(hwnd, &mut outer) == 0 || !default_desktop() || !root_is_live(root) {
                 return;
             }
+            // Keep the invisible resize margins within the work area too.
+            // The shell otherwise clamps the outer rect after WM_DISPLAYCHANGE.
+            let limits = if destination.is_some() && resizable {
+                let margins = [
+                    (outer.right - outer.left - current.width as i32).max(0) as u32,
+                    (outer.bottom - outer.top - current.height as i32).max(0) as u32,
+                ];
+                [
+                    limits[0].min(bounds[0].saturating_sub(margins[0])),
+                    limits[1].min(bounds[1].saturating_sub(margins[1])),
+                ]
+            } else { limits };
+            let [width, height] = viewport.fit_window(limits).map(|n| n as i32);
+            if width < 64 || height < 64 { return; }
             let (x, y) = if destination.is_some() {
-                (area.left, area.top)
+                (area.left + current.x - outer.left, area.top + current.y - outer.top)
             } else {
                 (current.x.clamp(area.left, area.right - width), current.y.clamp(area.top, area.bottom - height))
             };
@@ -636,19 +708,25 @@ impl Drop for AppLayout {
         // desktop to remain unlocked or the window to remain foreground.
         if read_placement(&saved.root).is_some_and(|current| {
             saved.expected.as_ref().is_none_or(|expected| placement_matches(expected, &current))
+                || self.on_owned_output(&saved.root)
         }) {
             saved.original.flags |= windows_sys::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
-            unsafe {
-                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPlacement(
-                    saved.root.id as usize as HWND, &saved.original);
-            }
-            if self.own_output.is_some() {
-                for _ in 0..20 {
-                    if read_placement(&saved.root).is_none_or(|p| placement_matches(&p, &saved.original)) {
-                        break;
+            let mut stable = 0;
+            for attempt in 0..40 {
+                let Some(current) = read_placement(&saved.root) else { break };
+                if placement_matches(&current, &saved.original) {
+                    stable += 1;
+                    if stable >= 3 { break; }
+                } else {
+                    stable = 0;
+                    if attempt % 10 == 0 {
+                        unsafe {
+                            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPlacement(
+                                saved.root.id as usize as HWND, &saved.original);
+                        }
                     }
-                    std::thread::sleep(Duration::from_millis(15));
                 }
+                std::thread::sleep(Duration::from_millis(15));
             }
         }
         // own_output drops after restoring the window, including early exits.
@@ -809,6 +887,12 @@ fn capture_source(
         scoped_window(root, target.id as usize as HWND).is_some_and(|w| target.same_target(&w)),
         "selected window changed"
     );
+    // windows 0.54 caches agile WGC activation factories for the process
+    // lifetime. Keep the MTA alive for exactly that lifetime, including gaps
+    // between picker previews and restarted capture threads.
+    use windows::Win32::System::Com::{CoIncrementMTAUsage, CO_MTA_USAGE_COOKIE};
+    static MTA: std::sync::OnceLock<windows::core::Result<CO_MTA_USAGE_COOKIE>> = std::sync::OnceLock::new();
+    MTA.get_or_init(|| unsafe { CoIncrementMTAUsage() }).clone()?;
     unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
     let _apartment = Apartment;
     ensure!(
@@ -1074,7 +1158,7 @@ fn nv12(src: &[u8], pitch: usize, sw: usize, sh: usize, dst: &mut [u8], w: usize
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1108,7 +1192,7 @@ mod tests {
         assert_eq!(out, [235, 235, 235, 235, 128, 128]);
     }
 
-    struct TestWindow(std::process::Child);
+    pub(crate) struct TestWindow(std::process::Child);
     impl Drop for TestWindow {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -1116,7 +1200,7 @@ mod tests {
         }
     }
 
-    fn spawn_test_window(role: &str) -> Result<(TestWindow, Window)> {
+    pub(crate) fn spawn_test_window(role: &str) -> Result<(TestWindow, Window)> {
         use std::process::{Command, Stdio};
         let mut helper = TestWindow(
             Command::new(std::env::current_exe()?)
@@ -1423,3 +1507,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) use monitor::test_mobile_mode;

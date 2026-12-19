@@ -54,6 +54,7 @@ unsafe extern "C" {
         audio: bool,
     ) -> *mut std::ffi::c_void;
     fn uh_app_process_start(pid: i32) -> u64;
+    fn uh_app_window_presence(id: u32, pid: i32) -> i32;
     fn gd_virtual_create(width: u32, height: u32, dpi: u32, display: *mut u32) -> *mut std::ffi::c_void;
     fn gd_layout_original_restored(window: u32, pid: i32, started: u64, state: *const LayoutState) -> bool;
     fn gd_layout_virtual_resize(handle: *mut std::ffi::c_void, display: u32,
@@ -338,6 +339,12 @@ impl AppLayout {
         }
     }
 
+    pub(super) fn window_missing(&self) -> bool {
+        let started = unsafe { uh_app_process_start(self.pid) };
+        (self.started != 0 && started != self.started)
+            || unsafe { uh_app_window_presence(self.id, self.pid) == 0 }
+    }
+
     pub(super) fn display(&self) -> u32 {
         self.screen.as_ref().map_or(0, |s| s.id)
     }
@@ -348,7 +355,10 @@ impl AppLayout {
         let display = self.display();
         let fallback = if display != 0 && !self.state.changed { self.initial } else { (0, 0) };
         let viewport = viewport.filter(|v| v.valid());
-        let (w, h) = viewport.map_or(fallback, |v| (u32::from(v.width), u32::from(v.height)));
+        let (w, h) = viewport.map_or(fallback, |v| {
+            let [w, h] = v.fit_window([u32::from(v.width), u32::from(v.height)]);
+            (w, h)
+        });
         if let (Some(screen), Some(viewport)) = (&self.screen, viewport) {
             let next = virtual_mode(w, h, viewport.density_dpi);
             if self.state.changed && next != self.mode && tokio::task::block_in_place(|| unsafe {

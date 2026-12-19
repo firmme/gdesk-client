@@ -715,6 +715,9 @@ async fn control_phase(
     let replies = async {
         loop {
             let v = read(&mut rx).await?;
+            if single_app && v.get("AppEnded").and_then(Value::as_bool) == Some(true) {
+                anyhow::bail!("所选应用窗口已关闭");
+            }
             if unlock && v.get("DesktopState").is_some() {
                 unlocked.set(v["DesktopState"] == "ready");
             }
@@ -756,6 +759,8 @@ async fn control_phase(
             let header = match read(&mut stream).await {
                 Ok(header) if !parked || header["app_media"] == true => header,
                 _ if parked || parking.get() => continue,
+                // Rotation may reset a superseded stream before its header arrives.
+                Err(_) if single_app && focus_recovery && c.close_reason().is_none() => continue,
                 Err(e) => return Err::<(), anyhow::Error>(e),
                 _ => unreachable!(),
             };
@@ -766,6 +771,9 @@ async fn control_phase(
             } else {
                 0
             };
+            if single_app && focus_recovery && (epoch == 0 || epoch < app_epoch.get()) {
+                continue;
+            }
             app_epoch.set(epoch);
             let source_size = video_source_size(&header, &screens, selected.get()).or(app_size);
             let mut d = nut::Demux::default();
@@ -785,6 +793,9 @@ async fn control_phase(
                         if epoch != 0 {
                             let dpi = header["app_dpi"].as_u64().filter(|v| (96..=768).contains(v)).unwrap_or(96);
                             ready.push_str(&format!(" {epoch} {dpi}"));
+                            if let Ok([w, h, density]) = serde_json::from_value::<[u32; 3]>(header["app_viewport"].clone()) {
+                                ready.push_str(&format!(" {w} {h} {density}"));
+                            }
                         }
                         event(&ready, &d.config)?;
                         first = false;

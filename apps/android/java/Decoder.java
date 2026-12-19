@@ -14,10 +14,11 @@ import java.util.function.Consumer;
 // Feed access units on the network thread. Drain independently so even a
 // single frame on an otherwise idle desktop receives its acknowledgement.
 final class Decoder implements AutoCloseable {
-    private MediaCodec codec;
+    private volatile MediaCodec codec;
     private final Surface surface;
     private final MediaFormat format;
-    private final Runnable decoded;
+    private final Runnable decoded, presented;
+    private boolean revealed;
     private final Consumer<Exception> failed;
     private final CountDownLatch first = new CountDownLatch(1);
     private Thread drain;
@@ -25,9 +26,10 @@ final class Decoder implements AutoCloseable {
     private long pts;
 
     Decoder(Surface surface, int width, int height, byte[] config, Runnable decoded,
-            Consumer<Exception> failed) throws Exception {
+            Runnable presented, Consumer<Exception> failed) throws Exception {
         this.surface = surface;
         this.decoded = decoded;
+        this.presented = presented;
         this.failed = failed;
         format = MediaFormat.createVideoFormat("video/avc", width, height);
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
@@ -53,6 +55,7 @@ final class Decoder implements AutoCloseable {
         running = true;
         try {
             codec.configure(format, surface, null, 0);
+            codec.setOnFrameRenderedListener((source, pts, nanoTime) -> reveal(source), main);
             codec.start();
         } catch (Exception ex) {
             close();
@@ -66,7 +69,15 @@ final class Decoder implements AutoCloseable {
                     if (index >= 0) {
                         codec.releaseOutputBuffer(index, true);
                         if (replay) replay = false;
-                        else if (running) { first.countDown(); decoded.run(); }
+                        else if (running) {
+                            if (first.getCount() != 0) {
+                                // Some codecs batch render callbacks until a second
+                                // frame. An idle app may only ever send the first.
+                                main.postDelayed(() -> reveal(decoder), 250);
+                            }
+                            first.countDown();
+                            decoded.run();
+                        }
                     }
                 }
             } catch (Exception ex) {
@@ -98,6 +109,14 @@ final class Decoder implements AutoCloseable {
             return;
         }
         if (!first.await(1000, TimeUnit.MILLISECONDS)) throw new IllegalStateException("首帧解码超时");
+    }
+
+    private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
+    private void reveal(MediaCodec source) {
+        if (running && source == codec && !revealed) {
+            revealed = true;
+            presented.run();
+        }
     }
 
     private volatile boolean replay;

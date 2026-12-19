@@ -232,10 +232,11 @@ struct Child {
 impl Drop for Child {
     fn drop(&mut self) {
         let handle = self.handle;
-        // Give the worker time to release held input after the control pipe closes.
+        // Allow an in-flight mode change, asynchronous placement restore and
+        // output removal to complete on cancellation, including during startup.
         std::thread::spawn(move || unsafe {
             let handle = handle as HANDLE;
-            if WaitForSingleObject(handle, 1500) == WAIT_TIMEOUT {
+            if WaitForSingleObject(handle, 10000) == WAIT_TIMEOUT {
                 let _ = TerminateProcess(handle, 1);
             }
             CloseHandle(handle);
@@ -362,9 +363,13 @@ async fn authorize_worker(
         let mut trust = rustls::RootCertStore::empty();
         trust.add(cert.into())?;
         let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
-        endpoint.set_default_client_config(quinn::ClientConfig::with_root_certificates(Arc::new(
-            trust,
-        ))?);
+        // The worker link is a separate QUIC connection. A static window
+        // produces no video or ACK traffic, even while the phone is online.
+        let mut transport = quinn::TransportConfig::default();
+        transport.keep_alive_interval(Some(Duration::from_secs(5)));
+        let mut client = quinn::ClientConfig::with_root_certificates(Arc::new(trust))?;
+        client.transport_config(Arc::new(transport));
+        endpoint.set_default_client_config(client);
         let connection = endpoint
             .connect(([127, 0, 0, 1], port).into(), SERVER_NAME)?
             .await?;
@@ -380,9 +385,13 @@ async fn relay(mut source: RecvStream, mut dest: SendStream) -> Result<()> {
     Ok(())
 }
 
+fn end_of_app(reply: &serde_json::Value) -> bool {
+    reply.get("AppEnded").and_then(serde_json::Value::as_bool) == Some(true)
+}
+
 impl Worker {
     pub(crate) async fn forward(
-        self,
+        mut self,
         remote: &Connection,
         panel: &PanelRef,
         mut send: SendStream,
@@ -395,7 +404,11 @@ impl Worker {
         write(&mut out, request).await.context("远程应用：向本地应用进程转交请求失败")?;
         // Preserve the host's original notification timing: opening a session
         // does not wait for its first encoded frame.
-        let first: serde_json::Value = match timeout(Duration::from_secs(25), read(&mut incoming)).await {
+        let first = tokio::select! {
+            first = timeout(Duration::from_secs(25), read(&mut incoming)) => first,
+            _ = remote.closed() => return Ok(()),
+        };
+        let first: serde_json::Value = match first {
             Ok(Ok(first)) => first,
             status => {
                 let detail = match status {
@@ -459,6 +472,11 @@ impl Worker {
                     crate::audit::opened(panel).await;
                 }
                 write(&mut output, &reply).await?;
+                if end_of_app(&reply) {
+                    // This is a terminal control reply. Finish the remote
+                    // stream now; don't wait on any media relay or EOF.
+                    break;
+                }
             }
             output.finish()?;
             let _ = timeout(Duration::from_secs(2), output.stopped()).await;
@@ -467,12 +485,29 @@ impl Worker {
         let input = relay(receive, out);
         tokio::pin!(input, replies, media);
         let mut input_done = false;
-        loop {
-            tokio::select! {
+        let side_exit = loop {
+            let result = tokio::select! {
+                biased;
                 result = &mut replies => return result,
-                result = &mut input, if !input_done => { result?; input_done = true; },
-                result = &mut media => return result,
-            }
+                _ = remote.closed() => return Ok(()),
+                result = &mut input, if !input_done => {
+                    input_done = true;
+                    if result.is_ok() { continue; }
+                    result
+                },
+                // The worker owns the other end for its whole lifetime. A
+                // process exit can otherwise leave QUIC waiting for idle timeout.
+                _ = self._pipe.read_u8(), if self._child.is_some() => Err(anyhow::anyhow!("远程应用组件已退出")),
+                result = &mut media => result,
+            };
+            break result;
+        };
+        // A local capture stream or media connection can end before the
+        // ordered control stream delivers the final AppEnded notification.
+        // Drain it briefly instead of discarding the terminal reply.
+        match timeout(Duration::from_secs(2), &mut replies).await {
+            Ok(result) => result,
+            Err(_) => side_exit,
         }
     }
 }
@@ -513,7 +548,8 @@ pub(crate) fn run(name: &str) -> Result<()> {
             let request = read::<Hello<Settings>>(&mut rx).await?;
             let panel = PanelRef::default();
             let result = video::app::host_inner(&connection, &panel, tx, rx, request, true).await;
-            endpoint.wait_idle().await;
+            drop(connection);
+            let _ = timeout(Duration::from_secs(1), endpoint.wait_idle()).await;
             result
         };
         tokio::select! {
@@ -538,6 +574,47 @@ mod tests {
         run(&std::env::var("GDESK_TEST_WORKER_PIPE")?)
     }
 
+    async fn synthetic_worker() -> Result<Worker> { synthetic_worker_with_virtual(false).await }
+
+    async fn synthetic_worker_with_virtual(virtual_output: bool) -> Result<Worker> {
+        let name = format!("{PREFIX}{:032x}", rand::random::<u128>());
+        let mut pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .reject_remote_clients(true)
+            .create(&name)?;
+        // A separate normal-user process, using the shipping pipe and app handler.
+        use std::os::windows::process::CommandExt;
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "service::app_worker::tests::native_worker_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("GDESK_TEST_WORKER_PIPE", &name)
+            .envs((!virtual_output).then_some(("GDESK_TEST_NO_VIRTUAL_WINDOW", "1")))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::inherit())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()?;
+        use std::os::windows::io::IntoRawHandle;
+        let id = child.id();
+        let child = Child {
+            handle: child.into_raw_handle() as usize,
+            id,
+        };
+        let (connection, endpoint, proof) = authorize_worker(&mut pipe, id).await?;
+        Ok(Worker {
+            connection,
+            _endpoint: endpoint,
+            _pipe: pipe,
+            _child: Some(child),
+            _permit: WORKERS.acquire().await?,
+            proof,
+        })
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "requires an unlocked interactive Windows test desktop"]
     async fn native_catalog_crosses_the_worker_bridge() -> Result<()> {
@@ -555,41 +632,7 @@ mod tests {
             Hello::new(Settings::default()),
             picker,
         ] {
-            let name = format!("{PREFIX}{:032x}", rand::random::<u128>());
-            let mut pipe = ServerOptions::new()
-                .first_pipe_instance(true)
-                .reject_remote_clients(true)
-                .create(&name)?;
-            // A separate normal-user process, using the shipping pipe and app handler.
-            use std::os::windows::process::CommandExt;
-            let child = std::process::Command::new(std::env::current_exe()?)
-                .args([
-                    "--exact",
-                    "service::app_worker::tests::native_worker_fixture",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env("GDESK_TEST_WORKER_PIPE", &name)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::inherit())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()?;
-            use std::os::windows::io::IntoRawHandle;
-            let id = child.id();
-            let child = Child {
-                handle: child.into_raw_handle() as usize,
-                id,
-            };
-            let (connection, endpoint, proof) = authorize_worker(&mut pipe, id).await?;
-            let worker = Worker {
-                connection,
-                _endpoint: endpoint,
-                _pipe: pipe,
-                _child: Some(child),
-                _permit: WORKERS.acquire().await?,
-                proof,
-            };
+            let worker = synthetic_worker().await?;
             let scan = matches!(request.catalog, Some(CatalogRequest::Scan));
             let pick = request.catalog.is_none();
             let with_art = request.window_art;
@@ -629,6 +672,189 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "creates and closes only its own synthetic window; needs an unlocked interactive Windows desktop"]
+    async fn native_closed_window_ends_session_through_worker_bridge() -> Result<()> {
+        use protocol::app_window::{Offer, Selection};
+        ensure!(desktop::app_desktop_state() == protocol::app_window::DesktopState::Ready, "test needs normal Windows desktop");
+        let (fixture, target) = crate::app_window_windows::tests::spawn_test_window("blue")?;
+        let worker = synthetic_worker().await?;
+        let (_a, _b, controller, host) = crate::tests::pair().await?;
+        let mut request = Hello::new(Settings::default());
+        request.focus_recovery = true;
+        let panel = PanelRef::default();
+        let viewer = async {
+            let (mut input, mut replies) = controller.open_bi().await?;
+            write(&mut input, &request).await?;
+            let offer: Offer = read(&mut replies).await?;
+            let selection = Selection { id: target.id, pid: target.pid };
+            assert!(offer.accepts(selection), "synthetic fixture was not offered");
+            write(&mut input, &selection).await?;
+            let ready: Ready = read(&mut replies).await?;
+            assert_eq!(ready.title, target.title);
+            assert!(ready.focus_recovery && !ready.virtual_display);
+            drop(fixture);
+            loop {
+                let reply: serde_json::Value = read(&mut replies).await?;
+                if end_of_app(&reply) {
+                    assert!(replies.read_to_end(0).await?.is_empty());
+                    break;
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        let broker = async {
+            let (tx, mut rx) = host.accept_bi().await?;
+            let hello: Hello<Settings> = read(&mut rx).await?;
+            worker.forward(&host, &panel, tx, rx, &hello, None).await
+        };
+        timeout(Duration::from_secs(15), async { tokio::try_join!(viewer, broker) }).await??;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires an unlocked Windows desktop with an idle MttVDD"]
+    async fn native_worker_cancellation_restores_before_reconnect() -> Result<()> {
+        use protocol::app_window::{Offer, Selection, Viewport};
+        use crate::app_window_windows::{refresh_root, test_mobile_mode, tests::spawn_test_window};
+        let (_fixture, target) = spawn_test_window("layout")?;
+        ensure!(test_mobile_mode().is_none(), "MttVDD in use");
+        for exit in ["disconnect", "connection lost", "cancel during startup"] {
+            let worker = synthetic_worker_with_virtual(true).await?;
+            let (_a, _b, controller, host) = crate::tests::pair().await?;
+            let mut request = Hello::new(Settings::default());
+            request.focus_recovery = true;
+            request.viewport = Some(Viewport {
+                width: 384, height: 822, width_px: Some(1260),
+                height_px: Some(2696), density_dpi: Some(525),
+            });
+            let panel = PanelRef::default();
+            let viewer = async {
+                let (mut input, mut replies) = controller.open_bi().await?;
+                write(&mut input, &request).await?;
+                let offer: Offer = read(&mut replies).await?;
+                let selected = Selection { id: target.id, pid: target.pid };
+                ensure!(offer.accepts(selected));
+                write(&mut input, &selected).await?;
+                if exit == "cancel during startup" {
+                    while test_mobile_mode().is_none() { sleep(Duration::from_millis(10)).await; }
+                } else {
+                    let ready: Ready = read(&mut replies).await?;
+                    assert!(ready.virtual_display);
+                    assert!(!refresh_root(&target).unwrap().same_target(&target));
+                }
+                if exit == "disconnect" {
+                    input.finish()?;
+                    while read::<serde_json::Value>(&mut replies).await.is_ok() {}
+                } else {
+                    controller.close(0u32.into(), b"test disconnect");
+                }
+                Ok::<_, anyhow::Error>(())
+            };
+            let broker = async {
+                let (tx, mut rx) = host.accept_bi().await?;
+                let hello: Hello<Settings> = read(&mut rx).await?;
+                let result = worker.forward(&host, &panel, tx, rx, &hello, None).await;
+                if exit == "disconnect" { result?; }
+                Ok::<_, anyhow::Error>(())
+            };
+            timeout(Duration::from_secs(15), async { tokio::try_join!(viewer, broker) }).await??;
+            timeout(Duration::from_secs(5), async {
+                while test_mobile_mode().is_some()
+                    || !refresh_root(&target).is_some_and(|w| w.same_target(&target)) {
+                    sleep(Duration::from_millis(30)).await;
+                }
+            }).await.with_context(|| format!("failed to restore after {exit}"))?;
+            eprintln!("{exit}: original frame restored and session display gone");
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a Windows desktop with an idle MttVDD and FFmpeg"]
+    async fn native_mobile_rotation_and_close_through_worker_bridge() -> Result<()> {
+        use protocol::app_window::{Offer, Selection, Viewport};
+        use crate::app_window_windows::test_mobile_mode;
+        let (fixture, target) = crate::app_window_windows::tests::spawn_test_window("layout")?;
+        let worker = synthetic_worker_with_virtual(true).await?;
+        let (_a, _b, controller, host) = crate::tests::pair().await?;
+        let phone = |w: u16, h: u16| Viewport {
+            width: (u32::from(w) * 160 / 525) as u16,
+            height: (u32::from(h) * 160 / 525) as u16,
+            width_px: Some(w), height_px: Some(h), density_dpi: Some(525),
+        };
+        let mut request = Hello::new(Settings::default());
+        request.focus_recovery = true;
+        request.viewport = Some(phone(1260, 2696));
+        let panel = PanelRef::default();
+        let viewer = async {
+            let (mut input, mut replies) = controller.open_bi().await?;
+            write(&mut input, &request).await?;
+            let offer: Offer = read(&mut replies).await?;
+            let selection = Selection { id: target.id, pid: target.pid };
+            assert!(offer.accepts(selection));
+            write(&mut input, &selection).await?;
+            let ready: Ready = read(&mut replies).await?;
+            assert!(ready.viewport_updates && ready.virtual_display);
+            let mut previous = 0;
+            let mut streams = Vec::new();
+            for [width, height] in [[1260, 2696], [2696, 1260], [1260, 2696]] {
+                let size = phone(width, height);
+                if previous != 0 {
+                    write(&mut input, &serde_json::json!({"AppViewport":size})).await?;
+                }
+                loop {
+                    // Hardware encoder fallback can open a stream without a frame.
+                    let (mut ack, mut media) = tokio::select! {
+                        media = controller.accept_bi() => media?,
+                        _ = sleep(Duration::from_secs(8)) => anyhow::bail!("no video for {size:?}"),
+                    };
+                    let Ok(header) = read::<Settings>(&mut media).await else { continue };
+                    let mut magic = [0; 25];
+                    if media.read_exact(&mut magic).await.is_err() { continue; }
+                    assert_eq!(&magic, b"nut/multimedia container\0");
+                    let epoch = header.app_epoch.unwrap();
+                    if header.app_viewport != Some([width.into(), height.into(), 525]) {
+                        // A late work-area correction can precede the next
+                        // viewport request on a different QUIC stream.
+                        assert!(epoch > previous);
+                        continue;
+                    }
+                    assert!(epoch > previous);
+                    let window = crate::app_window_windows::refresh_root(&target).unwrap();
+                    let display = test_mobile_mode().unwrap();
+                    let fit = header.fit.unwrap();
+                    eprintln!("epoch {epoch}: display {display:?}, window {}x{}, encode {}x{}, dpi {:?}",
+                        window.width, window.height, fit.width, fit.height, header.app_dpi);
+                    assert_eq!(display[0] > display[1], width > height);
+                    assert_eq!(header.source_size, Some([window.width, window.height]));
+                    assert_eq!(fit.width > fit.height, width > height);
+                    let aspect_error = (window.width * u32::from(height))
+                        .abs_diff(window.height * u32::from(width));
+                    assert!(aspect_error <= u32::from(width.max(height)) * 2);
+                    ack.write_u8(1).await?;
+                    streams.push((ack, media));
+                    previous = epoch;
+                    break;
+                }
+            }
+            drop(fixture);
+            loop {
+                let reply: serde_json::Value = read(&mut replies).await?;
+                if end_of_app(&reply) { break; }
+            }
+            assert_eq!(test_mobile_mode(), None);
+            Ok::<_, anyhow::Error>(())
+        };
+        let broker = async {
+            let (tx, mut rx) = host.accept_bi().await?;
+            let hello: Hello<Settings> = read(&mut rx).await?;
+            worker.forward(&host, &panel, tx, rx, &hello, None).await
+        };
+        timeout(Duration::from_secs(30), async { tokio::try_join!(viewer, broker) }).await??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn media_and_input_share_existing_controller_connection() -> Result<()> {
         let (_a, _b, controller, host) = crate::tests::pair().await?;
@@ -660,8 +886,9 @@ mod tests {
             assert_eq!(&frame, b"video frame");
             ack.write_all(b"ack").await?;
             write(&mut send, &serde_json::json!({"input":"event"})).await?;
-            let stopped: String = read(&mut control).await?;
-            assert_eq!(stopped, "done");
+            let stopped: serde_json::Value = read(&mut control).await?;
+            assert!(end_of_app(&stopped));
+            assert!(control.read_to_end(0).await?.is_empty());
             Ok::<_, anyhow::Error>(())
         };
         let bridge = async {
@@ -704,8 +931,10 @@ mod tests {
             let mut acknowledged = [0; 3];
             ack.read_exact(&mut acknowledged).await?;
             assert_eq!(&acknowledged, b"ack");
-            write(&mut control, &"done".to_owned()).await?;
-            control.finish()?;
+            write(&mut control, &serde_json::json!({"AppEnded":true})).await?;
+            // The worker must receive EOS on its terminal control stream
+            // even if the worker has not itself sent a FIN yet.
+            let _ = timeout(Duration::from_secs(1), control.stopped()).await;
             Ok::<_, anyhow::Error>(())
         };
         timeout(Duration::from_secs(5), async {

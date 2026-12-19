@@ -107,6 +107,16 @@ public final class PointerTest {
         p.move(85,90,85,50,100,100);
         p.up(5100);
         assert events.size()==4 : "Black bars must not inject in direct-touch mode";
+        for(int[] size:new int[][]{{1260,2696},{2696,1260},{1260,2696}}) {
+            int w=size[0], h=size[1];
+            for(int x:new int[]{0,w-1}) for(int y:new int[]{0,h-1}) {
+                events.clear();
+                p.down(x+23,y+48,x,y,w,h,6000,300,24);
+                p.up(6050);
+                String point="\"x\":"+Math.round(x/(float)w*65535)+",\"y\":"+Math.round(y/(float)h*65535);
+                assert events.size()==2 && events.get(0).contains(point) && events.get(1).contains(point);
+            }
+        }
         System.out.println("Pointer tests passed");
     }
 }

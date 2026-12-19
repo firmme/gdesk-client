@@ -65,6 +65,19 @@ impl Viewport {
         (w <= 8192 && h <= 8192 && w >= 160 && h >= 120).then_some([w, h])
     }
 
+    /// Fit the phone's aspect ratio within a real available work area.
+    pub fn fit_window(self, limit: [u32; 2]) -> [u32; 2] {
+        let [w, h] = self.physical().unwrap_or([self.width.into(), self.height.into()]);
+        let [lw, lh] = limit;
+        if w == 0 || h == 0 { return [0, 0]; }
+        let (w, h, lw, lh) = (u64::from(w), u64::from(h), u64::from(lw), u64::from(lh));
+        if lw * h <= lh * w {
+            [lw as u32, ((lw * h + w / 2) / w) as u32]
+        } else {
+            [((lh * w + h / 2) / h) as u32, lh as u32]
+        }
+    }
+
     pub fn valid(&self) -> bool {
         (160..=2048).contains(&self.width) && (120..=2048).contains(&self.height)
             && match (self.width_px, self.height_px, self.density_dpi) {
@@ -358,4 +371,15 @@ mod tests {
         app.id = r"C:\App.exe".into();
         assert!(!app.validate());
     }
+}
+
+#[test]
+fn phone_window_keeps_physical_aspect_when_the_driver_has_no_exact_mode() {
+    let portrait = Viewport { width: 360, height: 760, width_px: Some(1080),
+        height_px: Some(2280), density_dpi: Some(480) };
+    assert_eq!(portrait.fit_window([1080, 1920]), [909, 1920]);
+    let landscape = Viewport { width: portrait.height, height: portrait.width,
+        width_px: portrait.height_px, height_px: portrait.width_px, ..portrait };
+    assert_eq!(landscape.fit_window([1920, 1080]), [1920, 909]);
+    assert_eq!(portrait.fit_window([1080, 2280]), [1080, 2280]);
 }

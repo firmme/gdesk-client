@@ -470,8 +470,9 @@ pub fn helper_mode() -> bool {
 
 // A newly started UI acknowledges readiness. Delay cleanup until the updater's
 // executable is no longer mapped by Windows; retain rollback data on failure.
-pub fn started() {
+pub fn started() -> bool {
     static MARKED: std::sync::Once = std::sync::Once::new();
+    let mut updated = false;
     MARKED.call_once(|| {
         let mut args = std::env::args_os().skip(1);
         if args.next().as_deref() != Some(OsStr::new(STARTED)) {
@@ -494,6 +495,7 @@ pub fn started() {
             return;
         };
         drop(mark);
+        updated = true;
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(3));
             if stage_for(&stage, &dest) && regular(&stage.join("ready")) {
@@ -506,6 +508,7 @@ pub fn started() {
             }
         });
     });
+    updated
 }
 
 #[cfg(test)]

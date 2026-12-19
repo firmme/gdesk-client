@@ -859,6 +859,30 @@ async fn unlock_reuses_connection_and_resumes_only_the_requested_app() -> Result
 }
 
 #[tokio::test]
+async fn closed_app_ends_session_even_without_a_video_stream() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (_tx, actions) = mpsc::channel(16);
+    let app = "c".repeat(64);
+    let event = |_: &str, _: &[u8]| Ok(());
+    let client = async {
+        let result = control(&viewer, actions, json!({"size":2,"single_app":true,"app_launch":app}),
+            &event, true).await;
+        ensure!(format!("{:#}", result.unwrap_err()) == "所选应用窗口已关闭");
+        Ok::<_, anyhow::Error>(())
+    };
+    let serve = async {
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        ensure!(read(&mut rx).await?["catalog"]["id"] == app);
+        write(&mut tx, r#"{"single_app":1,"title":"Notes","interactive":true}"#).await?;
+        write(&mut tx, r#"{"AppEnded":true}"#).await?;
+        tx.finish()?;
+        Ok::<_, anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5), async { tokio::try_join!(client, serve) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn single_app_rejects_old_desktop_without_rendering_or_fallback() -> Result<()> {
     let (_server, _client, host, viewer) = pair().await?;
     let (_action, actions) = mpsc::channel(2);

@@ -39,6 +39,7 @@ public final class Main extends Activity {
     private String connError = "";
     private FrameLayout stage;
     private SurfaceView video;
+    private View videoCurtain;
     private Pad pad;
     private RemoteKeyboard keyboard;
     private byte[] seed;
@@ -133,6 +134,8 @@ public final class Main extends Activity {
     private int appViewportOrientation;
     private ViewTreeObserver.OnPreDrawListener appViewportLayout;
     private String sentAppViewport="";
+    private int frameAreaWidth, frameAreaHeight, frameDensity;
+    private boolean framePresented;
     private int appDpi=96;
     private final Runnable handoffTimeout=()->{
         if(switchingApp==null)return;
@@ -233,8 +236,11 @@ public final class Main extends Activity {
         if(singleApp && appOpened && appViewportUpdates && peer!=null && appViewportLayoutReady) {
             String viewport=appViewport();
             if(viewport!=null && !viewport.equals(sentAppViewport)) {
+                pad.release();
+                keyboard.stopRepeat();
                 sentAppViewport=viewport;
                 command(session,"app-viewport "+viewport);
+                syncAppFrame();
             }
         } else if(matchRemoteDisplay) applyVideoMode();
     };
@@ -894,11 +900,6 @@ public final class Main extends Activity {
             box.setOnClickListener(v->more.performClick());
             return;
         }
-        JSONObject appHost=frontAppHost(d,members);
-        if(accountReady && user!=0 && appHost!=null) {
-            String appKey=appHost.optString("id");
-            appLibrary.shortcuts(devices,appKey,id->connectApp(appKey,id),()->openAppLibrary(appKey));
-        }
         more.setOnClickListener(v->openExternalDeviceSheet(machine,members,d,pinned,platform));
         box.setOnClickListener(v->more.performClick());
         cover.setContentDescription(name+(online?"，连接远程桌面":"，设备离线"));
@@ -907,11 +908,13 @@ public final class Main extends Activity {
             else toast("设备离线，无法连接");
         });
     }
-    private JSONObject frontAppHost(JSONObject selected,java.util.List<JSONObject> members){
-        if(isAppHost(selected))return selected;
-        for(JSONObject item:members)if(isAppHost(item))return item;
+    private JSONObject appHostForDevice(JSONObject selected,java.util.List<JSONObject> members){
+        // Device selection already prefers an online service, and respects
+        // an explicit foreground endpoint selected by the user.
+        if(selected.optBoolean("online") && !selected.optBoolean("controllerOnly"))return selected;
         for(JSONObject item:members)if(item.optBoolean("online") && !item.optBoolean("controllerOnly")
                 && "svc".equals(item.optString("role")))return item;
+        for(JSONObject item:members)if(isAppHost(item))return item;
         return null;
     }
 
@@ -1009,23 +1012,37 @@ public final class Main extends Activity {
         body.removeAllViews();
         String key=device.optString("id"),name=device.optString("name");
         boolean online=device.optBoolean("online"), service="svc".equals(device.optString("role"));
-        label(body,name,21,TEXT).setPadding(0,dp(12),0,dp(3));
+        LinearLayout header=row(body);
+        TextView title=label(header,name,21,TEXT);
+        grow(title);
+        JSONObject appHost=accountReady && user!=0?appHostForDevice(device,members):null;
+        if(appHost!=null) {
+            Button apps=new Button(this);
+            apps.setText("应用");
+            apps.setAllCaps(false);
+            apps.setTextSize(13);
+            apps.setTextColor(BLUE);
+            apps.setGravity(Gravity.CENTER);
+            apps.setSingleLine();
+            apps.setMinWidth(0);
+            apps.setMinimumWidth(0);
+            apps.setPadding(dp(10),0,dp(10),0);
+            style(apps,0xffeef4ff,12);
+            Symbol icon=new Symbol(Symbol.Kind.WINDOWS,dp(17));
+            icon.setColorFilter(new android.graphics.PorterDuffColorFilter(BLUE,android.graphics.PorterDuff.Mode.SRC_IN));
+            apps.setCompoundDrawablesRelative(icon,null,null,null);
+            apps.setCompoundDrawablePadding(dp(5));
+            LinearLayout.LayoutParams chip=new LinearLayout.LayoutParams(-2,dp(48));
+            chip.setMarginStart(dp(8));
+            header.addView(apps,chip);
+            apps.setOnClickListener(v->{
+                sheet.dismiss();
+                openAppLibrary(appHost.optString("id"));
+            });
+        } else title.setPadding(0,dp(12),0,dp(3));
         label(body,(online?"在线":"离线")+" · "+platform+" · "+(service?"后台服务":"前台客户端"),13,online?BLUE:SUB);
         showOfflinePresence(body,device);
         Runnable refresh=()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,advanced);
-
-        if(accountReady && user!=0) {
-            JSONObject appHost=frontAppHost(device,members);
-            if(appHost==null){
-                label(body,"远程应用：被控设备不在线",13,SUB);
-            }else{
-                profileAction(body,Symbol.Kind.WINDOWS,"远程应用",
-                        "打开已添加的应用，或选择运行中的窗口",()->{
-                    sheet.dismiss();
-                    openAppLibrary(appHost.optString("id"));
-                });
-            }
-        }
 
         if(online){
             LinearLayout launch=row(body);
@@ -1640,6 +1657,7 @@ public final class Main extends Activity {
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         setWatch(only);
         if(singleApp) foldRail();
+        coverVideo();
         resetZoom();
         path.setText("正在连接…");
         waiting.setText(singleApp?"正在获取远端窗口…":"正在连接远程桌面…");
@@ -1684,6 +1702,7 @@ public final class Main extends Activity {
             clearAppViewportLayout();
             appViewportLayoutReady=true;
             fit();
+            syncAppFrame();
             requestDesktop();
             stage.removeCallbacks(updateViewportMode);
             stage.postDelayed(updateViewportMode,250);
@@ -1729,6 +1748,26 @@ public final class Main extends Activity {
         waitingCopy = false;
         updateControls();
         pad.invalidate();
+    }
+
+    private void coverVideo() {
+        videoCurtain.setVisibility(View.VISIBLE);
+    }
+
+    // A stream can arrive after the next rotation. Its decode ACK only
+    // releases encoder backpressure. Keep input and the surface gated together.
+    private void syncAppFrame() {
+        if(!singleApp || !framePresented || frameAreaWidth==0) return;
+        boolean matches=appViewportLayoutReady && stage.getWidth()==frameAreaWidth
+                && stage.getHeight()==frameAreaHeight
+                && getResources().getDisplayMetrics().densityDpi==frameDensity;
+        if(!matches && hasFrame) {
+            pad.release();
+            keyboard.stopRepeat();
+        }
+        hasFrame=matches;
+        videoCurtain.setVisibility(matches?View.GONE:View.VISIBLE);
+        showStatus();
     }
 
     private void showStatus() {
@@ -2337,6 +2376,9 @@ public final class Main extends Activity {
             video.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
         }
         stage.addView(video);
+        videoCurtain=new View(this);
+        videoCurtain.setBackgroundColor(Color.BLACK);
+        stage.addView(videoCurtain,new FrameLayout.LayoutParams(-1,-1));
         stage.addView(pad,new FrameLayout.LayoutParams(-1,-1));
         video.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
             if(or>ol && (r-l!=or-ol || b-t!=ob-ot) && !pad.twoFingers) pad.release();
@@ -2361,6 +2403,7 @@ public final class Main extends Activity {
         remote.addView(keyboard,new LinearLayout.LayoutParams(-1,-2));
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
             if(r-l!=or-ol || b-t!=ob-ot) {
+                syncAppFrame();
                 stage.post(this::fit);
                 stage.post(this::requestDesktop);
                 stage.removeCallbacks(updateViewportMode);
@@ -2464,6 +2507,7 @@ public final class Main extends Activity {
                 centerX=centerY=.5f;
             }
             awaitAppViewportLayout();
+            syncAppFrame();
         }
     }
 
@@ -2546,6 +2590,9 @@ public final class Main extends Activity {
         stage.removeCallbacks(updateViewportMode);
         keyboard.close();
         pad.release();
+        coverVideo();
+        framePresented=hasFrame=false;
+        frameAreaWidth=frameAreaHeight=frameDensity=0;
         if (dialog!=null) {dialog.dismiss(); dialog=null;}
         listening=false;
         assistCode=null;
@@ -2759,7 +2806,11 @@ public final class Main extends Activity {
                 runOnUiThread(() -> {
                     if (session != id) return;
                     pad.release();
-                    hasFrame = ready = false;
+                    if (!hasFrame || singleApp) coverVideo();
+                    framePresented = hasFrame = ready = false;
+                    frameAreaWidth=parts.length>=11?Integer.parseInt(parts[8]):0;
+                    frameAreaHeight=parts.length>=11?Integer.parseInt(parts[9]):0;
+                    frameDensity=parts.length>=11?Integer.parseInt(parts[10]):0;
                     appFrameEpoch=0;
                     videoGeneration=generation;
                     keyboard.stopRepeat();
@@ -2774,21 +2825,20 @@ public final class Main extends Activity {
                 });
                 SessionMetrics current = metrics;
                 current.streamChanged();
-                decoder = new Decoder(surface, w, h, data, new Runnable() {
-                    boolean first = true;
-                    public void run() {
-                        current.decoded();
-                        command(id, "ack " + parts[1]);
-                        if (first) {
-                            first = false;
-                            runOnUiThread(() -> {
-                                if (id != session || videoGeneration!=generation) return;
-                                appFrameEpoch=epoch;
-                                hasFrame=true;
-                                showStatus();
-                            });
-                        }
+                decoder = new Decoder(surface, w, h, data, () -> {
+                    current.decoded();
+                    command(id, "ack " + parts[1]);
+                }, () -> {
+                    if (id != session || videoGeneration!=generation) return;
+                    appFrameEpoch=epoch;
+                    framePresented=true;
+                    if(singleApp && frameAreaWidth!=0) {
+                        syncAppFrame();
+                        return;
                     }
+                    hasFrame=true;
+                    videoCurtain.setVisibility(View.GONE);
+                    showStatus();
                 }, ex -> fail(id, "解码失败 " + ex));
             } else if (message.equals("frame")) {
                 metrics.receive(data.length);
@@ -2985,7 +3035,8 @@ public final class Main extends Activity {
             if(target.scan)peer=target.origin;
             appFrameEpoch=0;
             videoGeneration=-1;
-            ownerDesktop=hasFrame=ready=paused=parkingApp=unlockReady=false;
+            coverVideo();
+            framePresented=ownerDesktop=hasFrame=ready=paused=parkingApp=unlockReady=false;
             mediaEnabled=mediaBulk=privacyAllowed=lockSupported=false;
             screens=new JSONArray();
             blocked=true;
