@@ -6,6 +6,7 @@ use std::sync::{
 };
 use wgpu::*;
 pub struct Frame {
+    pub decoded_at: std::time::Instant,
     pub size: [usize; 2],
     pub source_size: Option<[u32; 2]>,
     pub data: Vec<u8>,
@@ -161,7 +162,7 @@ impl Renderer {
 struct Draw {
     crop: Crop,
     renderer: Arc<Renderer>,
-    uploaded: std::sync::atomic::AtomicBool,
+    uploaded: std::sync::Mutex<Option<std::time::Instant>>,
     draws: Arc<AtomicU64>,
 }
 impl ew::CallbackTrait for Draw {
@@ -200,8 +201,8 @@ impl ew::CallbackTrait for Draw {
                 );
             }
             // write_texture has copied both planes. Return the allocation to the decoder.
+            *self.uploaded.lock().unwrap() = Some(f.decoded_at);
             *self.renderer.spare.lock().unwrap() = Some(f);
-            self.uploaded.store(true, Ordering::Relaxed);
         }
         Vec::new()
     }
@@ -214,10 +215,10 @@ impl ew::CallbackTrait for Draw {
         pass.set_pipeline(&self.renderer.pipeline);
         pass.set_bind_group(0, &self.renderer.group, &[]);
         pass.draw(0..3, 0..1);
-        if self.uploaded.swap(false, Ordering::Relaxed) {
+        if let Some(_decoded_at) = self.uploaded.lock().unwrap().take() {
             self.draws.fetch_add(1, Ordering::Relaxed);
             #[cfg(not(test))]
-            crate::trace("draw", 0);
+            crate::trace("draw", _decoded_at.elapsed().as_micros() as u64);
         }
     }
 }

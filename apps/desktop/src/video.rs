@@ -5,6 +5,9 @@ use std::{
     process::Stdio,
 };
 use tokio::sync::watch;
+#[cfg(all(test, windows))]
+#[path = "drag_test.rs"]
+mod drag_test;
 #[cfg(target_os = "macos")]
 #[path = "macos/video.rs"]
 mod mac;
@@ -581,7 +584,28 @@ impl InputWorker {
                 });
             };
 
-            while let Ok((generation, cmd)) = rx.recv() {
+            let mut queued = None;
+            while let Some((generation, mut cmd)) = queued.take().or_else(|| rx.recv().ok()) {
+                // Positions are cumulative. Collapse a backlog of absolute drag
+                // samples without crossing a button, mode or desktop transition.
+                if let InputCmd::Move { pos, .. } = &cmd
+                    && !pos.relative
+                {
+                    while let Ok((epoch, next)) = rx.try_recv() {
+                        if epoch == generation
+                            && let InputCmd::Move { pos: a, .. } = &cmd
+                            && let InputCmd::Move { pos: b, .. } = &next
+                            && !b.relative
+                        {
+                            if b.seq > a.seq {
+                                cmd = next;
+                            }
+                        } else {
+                            queued = Some((epoch, next));
+                            break;
+                        }
+                    }
+                }
                 if generation != active.load(std::sync::atomic::Ordering::Acquire)
                     && !matches!(cmd, InputCmd::PointerMode { .. })
                 {
@@ -1077,6 +1101,39 @@ pub fn profile(mode: Settings) -> (usize, usize, u32, u32) {
     );
     (w, h, mode.fps, mode.rate)
 }
+// Give native capture a head start. An early failure starts GDI immediately.
+// Keep the other source alive until one has produced a complete frame.
+#[cfg(windows)]
+async fn capture_start<T>(
+    native: impl std::future::Future<Output = Result<()>>,
+    fallback: impl std::future::Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    tokio::pin!(native);
+    tokio::select! {
+        biased;
+        result = &mut native => return match result {
+            Ok(()) => Ok(None),
+            Err(_) => fallback.await.map(Some),
+        },
+        _ = tokio::time::sleep(Duration::from_millis(160)) => {}
+    }
+    tokio::pin!(fallback);
+    tokio::select! {
+        biased;
+        result = &mut native => match result {
+            Ok(()) => Ok(None),
+            Err(_) => fallback.await.map(Some),
+        },
+        result = &mut fallback => match result {
+            Ok(frame) => Ok(Some(frame)),
+            Err(e) => match timeout(Duration::from_millis(300), native).await {
+                Ok(Ok(())) => Ok(None),
+                _ => Err(e),
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 async fn capture(
     c: &Connection,
@@ -1111,46 +1168,18 @@ async fn capture(
         }
         list
     } else {
-        windows_encoders(&hardware_adapter_vendors(), mode.hevc)
+        desktop_encoders(
+            &hardware_adapter_vendors(),
+            mode,
+            matches!(c.remote_address().ip(), std::net::IpAddr::V4(ip) if ip.is_private()),
+            std::thread::available_parallelism().map_or(1, usize::from),
+        )
     };
     let index = screen.index;
     let screen_rect = (screen.x, screen.y, screen.w, screen.h);
     // The native DXGI shader only samples the desktop texture, without the hardware cursor.
     let draw_mouse = if mode.target_cursor { "1" } else { "0" };
-    if !mode.target_cursor {
-        follows_desktop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let (tx, mut rx) = tokio::sync::watch::channel((Instant::now(), Arc::new(Vec::new())));
-        // SetThreadDesktop changes thread-local OS state. Never return a thread
-        // attached to Winlogon to Tokio's general-purpose blocking pool.
-        let (done, worker) = tokio::sync::oneshot::channel();
-        std::thread::Builder::new()
-            .name("gdesk-capture".into())
-            .spawn(move || {
-                let _ = done.send(crate::dxgi::run(index, screen_rect, mode, color, tx));
-            })?;
-        if let Ok(Ok(())) = timeout(Duration::from_secs(2), rx.changed()).await
-            && rx.borrow().1.len() == w * h * 3 / 2
-        {
-            let mut tap_rx = rx.clone();
-            frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
-            let tap = async {
-                while tap_rx.changed().await.is_ok() {
-                    frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
-                }
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                _ = tap => unreachable!(),
-                done = worker => {
-                    if matches!(done, Ok(Ok(true))) {
-                        return Ok(true);
-                    }
-                },
-                result = stream(encoders.clone(), rx) => return result.map(|()| false),
-            }
-        }
-    }
-    follows_desktop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let size = w * h * 3 / 2;
     let [r, g, b] = color.levels();
     let filter = match color {
         ColorMode::True => {
@@ -1163,49 +1192,99 @@ async fn capture(
             "scale={w}:{h}:flags=fast_bilinear,format=rgb24,lutrgb=r=round(val*{r}/255)*255/{r}:g=round(val*{g}/255)*255/{g}:b=round(val*{b}/255)*255/{b},scale=out_color_matrix=bt709,format=nv12"
         ),
     };
-    let mut grab = ffmpeg()?;
-    grab.args([
-        "-filter_threads",
-        "4",
-        "-f",
-        "lavfi",
-        "-i",
-        &format!("ddagrab=output_idx={index}:framerate={fps}:draw_mouse={draw_mouse}:dup_frames=0"),
-        "-vf",
-        &format!("hwdownload,format=bgra,{filter}"),
-    ]);
-    let size = w * h * 3 / 2;
-    let (_source, mut raw, first) = match first_frame(grab, size).await {
-        Ok(pair) => pair,
-        Err(_) if index == 0 => {
-            let mut gdi = ffmpeg()?;
+    let gdi = || async {
+        anyhow::ensure!(index == 0 || (screen.w > 0 && screen.h > 0), "缺少屏幕范围");
+        let mut gdi = ffmpeg()?;
+        gdi.args([
+            "-f",
+            "gdigrab",
+            "-draw_mouse",
+            draw_mouse,
+            "-framerate",
+            &fps.min(60).to_string(),
+        ]);
+        if screen.w > 0 && screen.h > 0 {
             gdi.args([
-                "-f",
-                "gdigrab",
-                "-draw_mouse",
-                draw_mouse,
-                "-framerate",
-                &fps.min(60).to_string(),
+                "-offset_x",
+                &screen.x.to_string(),
+                "-offset_y",
+                &screen.y.to_string(),
+                "-video_size",
+                &format!("{}x{}", screen.w, screen.h),
             ]);
-            if screen.w > 0 && screen.h > 0 {
-                gdi.args([
-                    "-offset_x",
-                    &screen.x.to_string(),
-                    "-offset_y",
-                    &screen.y.to_string(),
-                    "-video_size",
-                    &format!("{}x{}", screen.w, screen.h),
-                ]);
-            }
-            gdi.args([
-                "-i",
-                "desktop",
-                "-vf",
-                &filter,
-            ]);
-            first_frame(gdi, size).await?
         }
-        Err(e) => return Err(e),
+        gdi.args(["-i", "desktop", "-vf", &filter]);
+        first_frame(gdi, size).await
+    };
+    let source = if !mode.target_cursor {
+        follows_desktop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let (tx, mut rx) = tokio::sync::watch::channel((Instant::now(), Arc::new(Vec::new())));
+        // SetThreadDesktop changes thread-local OS state. Never return a thread
+        // attached to Winlogon to Tokio's general-purpose blocking pool.
+        let (done, mut worker) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("gdesk-capture".into())
+            .spawn(move || {
+                let _ = done.send(crate::dxgi::run(index, screen_rect, mode, color, tx));
+            })?;
+        // A driver may block inside DuplicateOutput, before the worker's own
+        // static-desktop seed can run. Race a different API, not a second DXGI session.
+        let native = async {
+            rx.changed().await?;
+            anyhow::ensure!(rx.borrow().1.len() == size, "采集帧尺寸错误");
+            Ok::<_, anyhow::Error>(())
+        };
+        let started = capture_start(native, gdi()).await;
+        if !matches!(started, Ok(None)) && matches!(worker.try_recv(), Ok(Ok(true))) {
+            return Ok(true);
+        }
+        match started {
+            Ok(None) => {
+                let mut tap_rx = rx.clone();
+                frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+                let tap = async {
+                    while tap_rx.changed().await.is_ok() {
+                        frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+                    }
+                    std::future::pending::<()>().await;
+                };
+                tokio::select! {
+                    _ = tap => unreachable!(),
+                    done = worker => {
+                        if matches!(done, Ok(Ok(true))) {
+                            return Ok(true);
+                        }
+                    },
+                    result = stream(encoders.clone(), rx) => return result.map(|()| false),
+                }
+                None
+            }
+            Ok(source) => source,
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    follows_desktop.store(false, std::sync::atomic::Ordering::Relaxed);
+    let (_source, mut raw, first) = match source {
+        Some(source) => source,
+        None => {
+            let mut grab = ffmpeg()?;
+            grab.args([
+                "-filter_threads",
+                "4",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("ddagrab=output_idx={index}:framerate={fps}:draw_mouse={draw_mouse}:dup_frames=0"),
+                "-vf",
+                &format!("hwdownload,format=bgra,{filter}"),
+            ]);
+            match timeout(Duration::from_millis(450), first_frame(grab, size)).await {
+                Ok(Ok(pair)) => pair,
+                _ => gdi().await?,
+            }
+        }
     };
 
     // Keep the last image for exact duplicate detection, including GDI polling.
@@ -1286,7 +1365,8 @@ async fn first_frame(
         ])
         .spawn()?;
     drop(cmd);
-    let (pipe, bytes) = timeout(Duration::from_secs(4), read_frame(pipe, vec![0; size])).await??;
+    let (pipe, bytes) =
+        timeout(Duration::from_millis(1200), read_frame(pipe, vec![0; size])).await??;
     Ok((child, pipe, bytes))
 }
 
@@ -1325,6 +1405,23 @@ fn windows_encoders(vendors: &[u32], hevc: bool) -> Vec<String> {
     }
     out.push("libx264".into());
     out
+}
+
+// At modest resolutions a CPU with spare parallelism can return an isolated
+// drag update without waiting for AMF's next input. Keep hardware available
+// for fallback, higher pixel rates and HEVC.
+fn desktop_encoders(vendors: &[u32], mode: Settings, lan: bool, threads: usize) -> Vec<String> {
+    let mut list = windows_encoders(vendors, mode.hevc);
+    let (w, h, fps, _) = profile(mode);
+    if lan
+        && threads >= 8
+        && w * h <= 1920 * 1080
+        && fps <= 60
+        && list.first().is_some_and(|enc| enc == "h264_amf")
+    {
+        list.rotate_right(1);
+    }
+    list
 }
 
 #[cfg(windows)]
@@ -1487,44 +1584,85 @@ async fn encode_observed(
         // Bound the entire pipeline, including QUIC retransmits and decoder buffering.
         // Never discard arbitrary compressed bytes from a reference chain.
         let rx = &mut rx;
+        // A driver can accept raw input and produce no output. Bound both
+        // the initial pipe write and decode ACK with the same deadline.
+        let first_budget = if cfg!(windows) && enc != "libx264" && enc != "libx265" {
+            // Quick Sync can take over a second just to initialize cold.
+            let init_ms = if enc.ends_with("_qsv") { 3000 } else { 1500 };
+            Duration::from_millis(init_ms) + (c.rtt() * 4).min(Duration::from_secs(3))
+        } else {
+            Duration::from_secs(6)
+        };
         let feed = async move {
-            let mut pending = VecDeque::<Instant>::new();
+            let startup = tokio::time::Instant::now() + first_budget;
+            // AMF with async_depth=1 can withhold the last packet until the
+            // next input. A single repeat drains an isolated image, including
+            // the IDR and the final position of a drag. No periodic idle feed.
+            let amf = enc.ends_with("_amf");
+            let mut pending = VecDeque::<Option<Instant>>::new();
+            let mut drain = None;
+            let mut drain_at = tokio::time::Instant::now();
             let mut first = true;
             let mut primed = false;
             let interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut window = FrameWindow::default();
             loop {
-                if !first {
+                let repeat = if first {
+                    false
+                } else {
+                    let room = pending.len() < window.limit(c.rtt(), interval) + usize::from(amf);
                     tokio::select! {
                         biased;
                         result=ack.read_u8(),if !pending.is_empty()=>{
                             result?;
-                            let elapsed=pending.pop_front().unwrap().elapsed();
+                            let Some(stamp) = pending.pop_front().unwrap() else { continue };
+                            let elapsed=stamp.elapsed();
                             if primed {window.observe(elapsed,interval);}
                             if !primed && let (Some(out), Some(epoch)) = (decoded_epoch, mode.app_epoch) {
                                 out.store(epoch, std::sync::atomic::Ordering::Release);
                             }
                             primed=true;
+                            if pending.is_empty() { drain = None; }
                             // The reverse path of the decode ACK is approximated by half the RTT.
                             delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);
                             continue;
                         }
-                        _=tokio::time::sleep(Duration::from_secs(6)),if !primed=>anyhow::bail!("首帧解码超时"),
-                        changed=rx.changed(),if primed && pending.len()<window.limit(c.rtt(),interval)=>changed?,
+                        _=tokio::time::sleep_until(startup),if !primed=>anyhow::bail!("首帧解码超时"),
+                        changed=rx.changed(),if primed && room=>{changed?; false},
+                        _=tokio::time::sleep_until(drain_at),if room && drain.is_some()=>true,
                     }
-                }
+                };
                 first = false;
-                let (stamp, frame) = rx.borrow_and_update().clone();
-                let (pipe, result) = tokio::task::spawn_blocking(move || {
+                let (stamp, frame) = if repeat {
+                    (None, drain.take().unwrap())
+                } else {
+                    let (stamp, frame) = rx.borrow_and_update().clone();
+                    if amf {
+                        drain = Some(frame.clone());
+                        drain_at = tokio::time::Instant::now()
+                            + if primed {
+                                interval + Duration::from_millis(4)
+                            } else {
+                                Duration::ZERO
+                            };
+                    }
+                    (Some(stamp), frame)
+                };
+                let write_frame = tokio::task::spawn_blocking(move || {
                     let result = std::io::Write::write_all(&mut writer, &frame);
                     (writer, result)
-                })
-                .await?;
+                });
+                let (pipe, result) = if primed {
+                    write_frame.await?
+                } else {
+                    tokio::time::timeout_at(startup, write_frame).await??
+                };
                 if let Err(e) = result {
                     break Err::<(), anyhow::Error>(e.into());
                 }
                 writer = pipe;
                 pending.push_back(stamp);
+                crate::trace("inflight", pending.len() as u64);
             }
         };
         tokio::select! {
@@ -1540,9 +1678,15 @@ async fn encode_observed(
 #[derive(Default)]
 struct FrameWindow {
     late: u8,
+    overloaded: u8,
 }
 impl FrameWindow {
     fn observe(&mut self, elapsed: Duration, interval: Duration) {
+        self.overloaded = if elapsed >= interval * 3 {
+            (self.overloaded + 1).min(5)
+        } else {
+            self.overloaded.saturating_sub(1)
+        };
         if elapsed >= interval * 3 {
             self.late = 0;
         } else if elapsed >= interval * 2 {
@@ -1552,7 +1696,11 @@ impl FrameWindow {
         }
     }
     fn limit(&self, rtt: Duration, interval: Duration) -> usize {
-        if rtt > interval || (!cfg!(windows) && self.late >= 4) {
+        if cfg!(windows) && rtt < interval && self.overloaded >= 3 {
+            // On LAN, stop feeding old frames while the codec is behind.
+            // The watch channel will supply the newest capture after the ACK.
+            1
+        } else if rtt > interval || (!cfg!(windows) && self.late >= 4) {
             3
         } else {
             2
@@ -1575,6 +1723,18 @@ fn frame_window_uses_decode_acks_and_bounds_backlog() {
     window.observe(frame * 4, frame);
     assert_eq!(window.limit(Duration::ZERO, frame), 2);
     assert_eq!(window.limit(frame * 2, frame), 3);
+    for _ in 0..4 {
+        window.observe(frame * 4, frame);
+    }
+    assert_eq!(
+        window.limit(Duration::ZERO, frame),
+        if cfg!(windows) { 1 } else { 2 }
+    );
+    assert_eq!(window.limit(frame * 2, frame), 3);
+    for _ in 0..3 {
+        window.observe(frame, frame);
+    }
+    assert_eq!(window.limit(Duration::ZERO, frame), 2);
 }
 
 // Only count time after compressed data arrived. Quiet desktops and gaps
@@ -1760,6 +1920,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
             let mut bytes = vec![0; w * h * 3 / 2];
             while let Ok(pair) = read_frame(stdout, bytes).await {
                 (stdout, bytes) = pair;
+                let decoded_at = Instant::now();
                 crate::trace("decode", 0);
                 if !software
                     && health.observe(last_packet.lock().unwrap().elapsed(), fps)
@@ -1780,7 +1941,11 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                         size: [w, h],
                         source_size,
                         data: bytes,
+                        decoded_at,
                     });
+                    if old.is_some() {
+                        crate::trace("superseded", 1);
+                    }
                     (old.or_else(|| panel.spare.take()), panel.repaint.clone())
                 };
                 if let Some((ctx, id)) = repaint {
@@ -2799,6 +2964,33 @@ pub async fn run(
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stalled_capture_can_fall_back_without_losing_a_healthy_native_source() -> Result<()> {
+        use std::future::{pending, ready};
+        assert_eq!(
+            capture_start(ready(Ok(())), pending::<Result<u8>>()).await?,
+            None
+        );
+        assert_eq!(
+            capture_start(ready(Err(anyhow::anyhow!("lost"))), ready(Ok(1))).await?,
+            Some(1)
+        );
+        let fallback = capture_start(pending(), ready(Ok(2)));
+        assert_eq!(timeout(Duration::from_secs(1), fallback).await??, Some(2));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let native = async {
+            rx.await?;
+            Ok(())
+        };
+        let failed = async {
+            let _ = tx.send(());
+            anyhow::bail!("GDI unavailable")
+        };
+        assert_eq!(capture_start::<u8>(native, failed).await?, None);
+        Ok(())
+    }
+
     #[test]
     fn desktop_settings_cannot_tag_queued_desktop_frames_as_scoped() -> Result<()> {
         let requested = Settings { app_media: true, app_epoch: Some(17), ..Default::default() };
@@ -3540,6 +3732,27 @@ mod tests {
             res=timeout(Duration::from_secs(15),check)=>res?,
         }
         Ok(())
+    }
+
+    #[test]
+    fn low_latency_amd_choice_respects_codec_capacity_and_route() {
+        let choice = |mode, lan, threads| desktop_encoders(&[0x1002], mode, lan, threads);
+        let mode = Settings::default();
+        assert_eq!(choice(mode, true, 8), ["libx264", "h264_amf"]);
+        assert_eq!(choice(mode, false, 8)[0], "h264_amf");
+        assert_eq!(choice(mode, true, 4)[0], "h264_amf");
+        assert_eq!(
+            choice(Settings { hevc: true, ..mode }, true, 8)[0],
+            "hevc_amf"
+        );
+        assert_eq!(
+            choice(Settings { fps: 120, ..mode }, true, 8)[0],
+            "h264_amf"
+        );
+        assert_eq!(
+            desktop_encoders(&[0x10de, 0x1002], mode, true, 16)[0],
+            "h264_nvenc"
+        );
     }
 
     #[test]

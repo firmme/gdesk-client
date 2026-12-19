@@ -110,6 +110,107 @@ fn sequential(list: &[SocketAddr]) -> Option<SocketAddr> {
         a.port().max(b.port()).checked_add(1)?,
     ))
 }
+
+// A destination-dependent allocator can use unrelated sequences for the two
+// observers and for the peer. Negotiate a single bounded rendezvous on retry.
+pub const RENDEZVOUS: &str = "rendezvous-v1.peer.local";
+const OPENINGS: usize = 256;
+// Even and odd source ports may have separate counters.
+const STRIDE: u16 = (OPENINGS / 2) as u16;
+static RENDEZVOUS_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
+pub fn split_mapping(addrs: &[SocketAddr]) -> bool {
+    let mut it = addrs.iter().filter(|a| public(**a));
+    matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None)
+        if a.ip() == b.ip() && a.port().abs_diff(b.port()) > 2)
+}
+
+// Only run for an online account peer whose address the coordinator observed
+// independently. No peer-specified range, service detection, or unauthenticated
+// response can enter the candidate list. Keep the winning NAT binding for QUIC.
+pub async fn rendezvous(
+    socket: &UdpSocket,
+    r: &net::Request,
+    peer: SocketAddr,
+    changing: bool,
+    observed_ip: Option<IpAddr>,
+) -> Option<UdpSocket> {
+    if !public(peer) || Some(peer.ip()) != observed_ip {
+        return None;
+    }
+    let _slot = RENDEZVOUS_SLOT.try_acquire().ok()?;
+    let nonce = token();
+    let ping = packet(&r.key, &r.sid, 0, &nonce);
+    if changing {
+        let mut openings = futures_util::stream::FuturesUnordered::new();
+        for i in 0..OPENINGS {
+            let Ok(s) = UdpSocket::bind("0.0.0.0:0").await else {
+                break;
+            };
+            if s.send_to(&ping, peer).await.is_err() {
+                continue;
+            }
+            openings.push(async move {
+                let mut b = [0; LENGTH + 1];
+                loop {
+                    let (n, src) = s.recv_from(&mut b).await.ok()?;
+                    if src == peer && matches!(decode(&b[..n], &r.sid, &r.peer), Some((0, _))) {
+                        return Some(s);
+                    }
+                }
+            });
+            if i % 32 == 31 {
+                tokio::time::sleep(Duration::from_millis(4)).await;
+            }
+        }
+        while let Some(s) = openings.next().await {
+            if s.is_some() {
+                return s;
+            }
+        }
+    } else {
+        // One signed challenge per stratum, with a fresh offset each session.
+        // A block of consecutive allocations at the peer spans a stratum.
+        let start = 1024 + rand::random::<u16>() % STRIDE;
+        let send = async {
+            // The other side may receive its signed route a little later.
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            for (i, port) in (start..=u16::MAX).step_by(STRIDE as usize).enumerate() {
+                let _ = socket
+                    .send_to(&ping, SocketAddr::new(peer.ip(), port))
+                    .await;
+                if i % 12 == 11 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        let receive = async {
+            let mut b = [0; LENGTH + 1];
+            loop {
+                let (n, src) = match socket.recv_from(&mut b).await {
+                    Ok(packet) => packet,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                if src.ip() == peer.ip() && matches!(decode(&b[..n], &r.sid, &r.peer), Some((0, _)))
+                {
+                    let _ = socket.send_to(&ping, src).await;
+                    break;
+                }
+            }
+        };
+        tokio::select! { _ = send => (), _ = receive => () }
+    }
+    None
+}
 pub struct Checks {
     send: UdpSocket,
     rx: mpsc::Receiver<Incoming>,
@@ -171,6 +272,22 @@ mod tests {
         b[4] = 0;
         assert!(decode(&b, "session", &id).is_none());
     }
+    #[test]
+    fn split_mapping_is_distinct_from_sequential_and_missing_candidates() {
+        let a = |port| SocketAddr::from(([1, 2, 3, 4], port));
+        let lan = SocketAddr::from(([192, 168, 1, 10], 1234));
+        assert!(split_mapping(&[lan, a(32281), a(6453)]));
+        assert!(split_mapping(&[a(6453), a(32281)]));
+        assert!(!split_mapping(&[lan, a(3000)]));
+        assert!(!split_mapping(&[a(3000), a(3001)]));
+        assert!(!split_mapping(&[a(3000), a(3002)]));
+        assert!(!split_mapping(&[
+            a(3000),
+            SocketAddr::from(([1, 2, 3, 5], 8000))
+        ]));
+        assert!(!split_mapping(&[a(3000), a(4000), a(5000)]));
+    }
+
     #[test]
     fn mapping_roles() {
         let a = "1.2.3.4:12345".parse().unwrap();

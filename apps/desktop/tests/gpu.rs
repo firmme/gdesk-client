@@ -48,6 +48,7 @@ impl eframe::App for Test {
                     ui,
                     frame.wgpu_render_state().unwrap(),
                     (self.count == 1).then_some(renderer::Frame {
+                        decoded_at: std::time::Instant::now(),
                         size: [64, 64],
                         source_size: None,
                         data,

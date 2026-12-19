@@ -256,6 +256,8 @@ unsafe fn gdi_capture(
         }
         let old = SelectObject(mem_dc, bmp);
         let blt_ok = BitBlt(mem_dc, 0, 0, w, h, screen_dc, x, y, SRCCOPY | CAPTUREBLT) != 0;
+        // GetDIBits requires the bitmap to be deselected from the DC.
+        SelectObject(mem_dc, old);
         let mut ok = false;
         if blt_ok {
             bgra.resize((w as usize) * (h as usize) * 4, 0);
@@ -279,9 +281,8 @@ unsafe fn gdi_capture(
                 bgra.as_mut_ptr().cast(),
                 &mut bmi,
                 DIB_RGB_COLORS,
-            ) != 0;
+            ) == h;
         }
-        SelectObject(mem_dc, old);
         DeleteObject(bmp);
         DeleteDC(mem_dc);
         ReleaseDC(null_mut(), screen_dc);
@@ -301,7 +302,7 @@ unsafe fn gdi_capture(
     }
 }
 
-const INITIAL_SEED_DELAY: Duration = Duration::from_millis(60);
+const INITIAL_SEED_DELAY: Duration = Duration::from_millis(16);
 const REOPEN_SEED_DELAY: Duration = Duration::from_millis(120);
 
 /// Tracks whether a freshly opened DXGI duplication session has captured a real
@@ -379,6 +380,7 @@ pub fn run(
         let mut dxgi_failures = 0u32;
         let mut attach_failures = 0;
         let mut seeded_desktop: Option<String> = None;
+        let mut gdi_motion_until = Instant::now();
         let publish = |captured, next: &mut Vec<u8>| {
             if *tx.borrow().1.as_ref() != *next {
                 let old = tx
@@ -386,6 +388,9 @@ pub fn run(
                     .1;
                 *next = Arc::try_unwrap(old).unwrap_or_default();
                 next.resize(size, 0);
+                true
+            } else {
+                false
             }
         };
 
@@ -407,18 +412,16 @@ pub fn run(
                     }
                     dxgi_failures = 0;
                     last_rect = rect;
-                    if pipeline
-                        .ensure_source(desc.ModeDesc.Width, desc.ModeDesc.Height)
-                        .is_err()
-                    {
-                        std::thread::sleep(Duration::from_millis(50));
-                        continue;
-                    }
+                    pipeline.ensure_source(desc.ModeDesc.Width, desc.ModeDesc.Height)?;
                     let mut wait_state =
                         DuplicationWait::new(seeded_desktop.as_deref() == Some(desk_name.as_str()));
                     let mut last_desk_check = Instant::now();
                     while !tx.is_closed() {
-                        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                        // Start waiting for the next present a little early. A late
+                        // wake-up at 60 Hz can otherwise miss a whole refresh.
+                        if let Some(wait) =
+                            due.checked_duration_since(Instant::now() + Duration::from_millis(2))
+                        {
                             std::thread::sleep(wait);
                         }
                         if last_desk_check.elapsed() >= Duration::from_millis(50) {
@@ -433,15 +436,17 @@ pub fn run(
                         let acquire_started = Instant::now();
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                         let mut surface = None;
-                        let acquired = match desktop.AcquireNextFrame(40, &mut info, &mut surface) {
-                            Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => false,
-                            Err(_) => {
-                                // Desktop switch (UAC/Winlogon), mode change, or access lost.
-                                // Re-attach and re-duplicate without interrupting the stream.
-                                break;
-                            }
-                            Ok(()) => true,
-                        };
+                        let wait_ms = if wait_state.awaiting_frame { 16 } else { 40 };
+                        let acquired =
+                            match desktop.AcquireNextFrame(wait_ms, &mut info, &mut surface) {
+                                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => false,
+                                Err(_) => {
+                                    // Desktop switch (UAC/Winlogon), mode change, or access lost.
+                                    // Re-attach and re-duplicate without interrupting the stream.
+                                    break;
+                                }
+                                Ok(()) => true,
+                            };
                         if !acquired || !DuplicationWait::has_desktop_image(info.LastPresentTime) {
                             if acquired && desktop.ReleaseFrame().is_err() {
                                 break;
@@ -457,12 +462,13 @@ pub fn run(
                                 ) {
                                     break;
                                 }
+                                let captured = Instant::now();
                                 if gdi_capture(&mut pipeline, last_rect, &mut gdi_buf, &mut next)
                                     .is_ok()
                                 {
                                     wait_state.mark_captured();
                                     seeded_desktop = Some(desk_name.clone());
-                                    publish(Instant::now(), &mut next);
+                                    publish(captured, &mut next);
                                 } else {
                                     wait_state.defer_seed(Instant::now());
                                 }
@@ -510,7 +516,6 @@ pub fn run(
                     {
                         let retry_ms = if dxgi_failures < 3 { 40 } else { 500 };
                         let gdi_deadline = Instant::now() + Duration::from_millis(retry_ms);
-                        let gdi_interval = Duration::from_secs_f64(1. / fps.min(30) as f64);
                         while !tx.is_closed() && Instant::now() < gdi_deadline {
                             if !matches!(
                                 crate::desktop::sync_thread_desktop(&mut desk_name),
@@ -523,8 +528,12 @@ pub fn run(
                                 .is_ok()
                             {
                                 seeded_desktop = Some(desk_name.clone());
-                                publish(captured, &mut next);
+                                if publish(captured, &mut next) {
+                                    gdi_motion_until = captured + Duration::from_millis(150);
+                                }
                             }
+                            let cap = if captured < gdi_motion_until { 60 } else { 30 };
+                            let gdi_interval = Duration::from_secs_f64(1. / fps.min(cap) as f64);
                             let elapsed = captured.elapsed();
                             if let Some(wait) = gdi_interval.checked_sub(elapsed) {
                                 std::thread::sleep(wait);
@@ -548,9 +557,13 @@ fn duplication_skips_zero_present_time_and_seeds_static_desktop() {
     let mut initial = DuplicationWait::new(false);
     // Pointer-only first acquisition at t=0 must not trigger immediate GDI seed.
     assert!(!initial.observe_empty(t0, t0));
-    assert!(!initial.observe_empty(t0 + Duration::from_millis(40), t0 + Duration::from_millis(40)));
+    assert!(!initial.observe_empty(t0, t0 + Duration::from_millis(15)));
+    assert!(initial.observe_empty(t0, t0 + Duration::from_millis(16)));
     // Once past the initial wait on a static desktop, GDI seeding activates.
-    assert!(initial.observe_empty(t0 + Duration::from_millis(60), t0 + Duration::from_millis(60)));
+    assert!(initial.observe_empty(
+        t0 + Duration::from_millis(60),
+        t0 + Duration::from_millis(60)
+    ));
     // Failed GDI capture throttles retries instead of spinning on every cursor move.
     initial.defer_seed(t0 + Duration::from_millis(60));
     assert!(!initial.observe_empty(

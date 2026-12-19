@@ -2410,6 +2410,9 @@ impl View {
                         {
                             motion = None;
                             *held = *pressed;
+                            if *button == egui::PointerButton::Primary {
+                                crate::trace("primary", u64::from(*pressed));
+                            }
                             send(
                                 p,
                                 Action::Button(

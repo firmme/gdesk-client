@@ -173,9 +173,24 @@ async fn connect_round(
         ),
     );
     let can_direct = matches!(r.route.as_str(), "auto" | "public" | "direct");
+    let observed_ip = state
+        .lock()
+        .unwrap()
+        .peers
+        .iter()
+        .find(|d| d.online && d.id == r.peer)
+        .and_then(|d| d.last_ip.as_ref()?.parse::<IpAddr>().ok());
+    let offer = can_direct
+        && round == 2
+        && observed_ip.is_some()
+        && (!own_changed || punch::split_mapping(&addresses))
+        && r.kind != Kind::Assist;
     let mut names = vec!["peer.local".to_owned()];
     if can_direct {
         names.push(mapping::CAP.into());
+    }
+    if offer {
+        names.push(punch::RENDEZVOUS.into());
     }
     let cert = rcgen::generate_simple_self_signed(names)?;
     let private = cert.key_pair.serialize_der();
@@ -209,7 +224,28 @@ async fn connect_round(
     };
     let peer_der = hex::decode(&cert)?;
     let coordinated = can_direct && mapping::capable(&peer_der) && own_changed != peer_changed;
-    if coordinated {
+    let rendezvous = coordinated
+        && offer
+        && (own_changed || punch::split_mapping(&addresses))
+        && peer_der
+            .windows(punch::RENDEZVOUS.len())
+            .any(|b| b == punch::RENDEZVOUS.as_bytes());
+    if rendezvous {
+        let peer = addresses
+            .iter()
+            .copied()
+            .find(|a| punch::public(*a))
+            .ok_or_else(|| anyhow::anyhow!("缺少公网候选"))?;
+        note(state, "尝试多端口协同直连");
+        if let Ok(Some(winner)) = timeout(
+            Duration::from_millis(950),
+            punch::rendezvous(&sock, r, peer, own_changed, observed_ip),
+        )
+        .await
+        {
+            sock = winner;
+        }
+    } else if coordinated {
         if own_changed {
             let peer = addresses
                 .iter()
@@ -289,6 +325,17 @@ async fn connect_round(
         .map(|d| d.0)
         .filter(|a| punch::public(*a))
         .collect();
+    // Behind the same gateway, give the already started LAN handshake a
+    // short head start over NAT hairpinning. Public-only runs have no LAN path.
+    let public_delay = if dests.iter().any(|d| d.1 == "LAN")
+        && public
+            .iter()
+            .any(|p| local.iter().any(|a| a.ip() == p.ip()))
+    {
+        25
+    } else {
+        0
+    };
     note(
         state,
         format!("对端候选 {public:?} 本端发起公网握手 {dial_public}"),
@@ -353,7 +400,9 @@ async fn connect_round(
     let fallback = tokio::time::sleep(Duration::from_millis(380));
     tokio::pin!(fallback);
     let mut legacy = r.caller && !coordinated;
-    let retry = tokio::time::sleep(Duration::from_millis(420));
+    // Leave time for the authenticated return check and the QUIC/TLS flight
+    // on mobile links, even if one side found the binding earlier.
+    let retry = tokio::time::sleep(Duration::from_millis(if rendezvous { 1400 } else { 420 }));
     tokio::pin!(retry);
     loop {
         tokio::select! {
@@ -361,7 +410,7 @@ async fn connect_round(
             ()=&mut checks,if !public.is_empty()=>{},
             Some(src)=learned.recv()=>{
                 note(state,format!("认证应答 {src}"));
-                if dial_public{dial(src,0,&mut tasks);}
+                if dial_public{dial(src,public_delay,&mut tasks);}
             },
             _=&mut fallback,if legacy=>{
                 legacy=false;
