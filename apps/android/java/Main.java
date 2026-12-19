@@ -1859,6 +1859,22 @@ public final class Main extends Activity {
         rail.setBackgroundColor(0xed101722);
         stage.addView(rail,new FrameLayout.LayoutParams(dp(72),-1,Gravity.END));
         sessionKeyboard=tile(rail,"键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
+        sessionKeyboard.setOnTouchListener((v,event)->{
+            if(pendingKeyboardTap==null) return false;
+            switch(event.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    sessionTimer.removeCallbacks(pendingKeyboardTap);
+                    break;
+                case MotionEvent.ACTION_UP:
+                    // Let Button deliver its posted click before committing a single tap.
+                    scheduleKeyboardTapFallback();
+                    break;
+                case MotionEvent.ACTION_CANCEL:
+                    finishKeyboardTapIfPending();
+                    break;
+            }
+            return false;
+        });
         sessionKeyboard.setTooltipText("单击打开键盘，双击选择类型");
         sessionKeyboard.setOnLongClickListener(v->{
             cancelKeyboardTap();
@@ -2187,7 +2203,21 @@ public final class Main extends Activity {
         command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
         return true;
     }
+    private static final int KEYBOARD_DOUBLE_TAP_MS=Math.max(500,ViewConfiguration.getDoubleTapTimeout());
     private Runnable pendingKeyboardTap;
+    private void finishKeyboardTapIfPending() {
+        Runnable tap=pendingKeyboardTap;
+        if(tap!=null) {
+            cancelKeyboardTap();
+            tap.run();
+        }
+    }
+
+    private void scheduleKeyboardTapFallback() {
+        sessionTimer.removeCallbacks(pendingKeyboardTap);
+        sessionTimer.postDelayed(pendingKeyboardTap,ViewConfiguration.getTapTimeout());
+    }
+
     private void cancelKeyboardTap() {
         if(pendingKeyboardTap==null)return;
         sessionTimer.removeCallbacks(pendingKeyboardTap);
@@ -2210,7 +2240,7 @@ public final class Main extends Activity {
             if(page==0 && singleApp && !appTextInput)page=2;
             openKeyboard(page);
         };
-        sessionTimer.postDelayed(pendingKeyboardTap,ViewConfiguration.getDoubleTapTimeout());
+        sessionTimer.postDelayed(pendingKeyboardTap,KEYBOARD_DOUBLE_TAP_MS);
     }
 
     private void keyboard() {
@@ -2259,6 +2289,7 @@ public final class Main extends Activity {
     }
 
     private void foldRail() {
+        cancelKeyboardTap();
         panel.setVisibility(View.GONE);
         rail.setVisibility(View.GONE);
         handle.setVisibility(View.VISIBLE);
