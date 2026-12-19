@@ -268,7 +268,7 @@ impl App {
             ui.weak(if enabled {
                 "添加常用应用。下次点击即可打开，无需先连完整桌面。"
             } else {
-                "被控端 GDesk 前台在线后，可添加远程应用。"
+                "被控端在线后，可添加远程应用。"
             });
         }
         match action {
@@ -325,12 +325,7 @@ impl App {
             let Some((peer, intent)) = m.app_unlock_peer.as_ref() else { return };
             let target = m.peers.iter().find(|d| d.id == *peer);
             let desktop = target
-                .and_then(|target| {
-                    m.peers.iter().find(|d| {
-                        d.online && d.role.as_deref() == Some("svc")
-                            && same_connect_target(&m, &target.id, &d.id, Kind::Desktop)
-                    }).or(Some(target).filter(|d| d.online))
-                })
+                .filter(|d| d.online && !d.controller_only())
                 .filter(|_| m.online && m.user.is_some() && !m.revoked)
                 .map(|d| d.id.clone());
             ((peer.clone(), intent.clone()), desktop)

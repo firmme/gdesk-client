@@ -354,6 +354,7 @@ pub async fn run_host(
     p: &PanelRef,
     state: &Shared,
 ) -> Result<()> {
+    ensure!(!service::is_host(), "端口映射必须在用户会话中运行");
     run_host_with_policy(
         r,
         c,
@@ -387,7 +388,7 @@ pub(crate) async fn run_host_with_policy(
             let mut magic = [0u8; 4];
             b.read_exact(&mut magic).await?;
             ensure!(&magic == MAGIC_CONTROL, "未知端口映射协议魔数");
-            serve_v2_host(s, b, r, c, p, state, policy, connect_timeout).await
+            serve_v2_host(s, b, c, p, PortAccess::Interactive(state, &r.peer), policy, connect_timeout).await
         }
     }
 }
@@ -439,13 +440,27 @@ async fn serve_legacy_tcp_host(
     }
 }
 
+enum PortAccess<'a> {
+    Interactive(&'a Shared, &'a str),
+    #[cfg(windows)]
+    Worker(Option<Vec<u16>>),
+}
+
+#[cfg(windows)]
+pub(crate) async fn worker_host(c: &Connection, p: &PanelRef, policy: TcpHostPolicy, ports: Option<Vec<u16>>) -> Result<()> {
+    let (s, mut b) = c.accept_bi().await?;
+    let mut magic = [0; 4];
+    b.read_exact(&mut magic).await?;
+    ensure!(&magic == MAGIC_CONTROL, "未知端口映射协议");
+    serve_v2_host(s, b, c, p, PortAccess::Worker(ports), policy, REMOTE_CONNECT_TIMEOUT).await
+}
+
 async fn serve_v2_host(
     mut ctrl_s: SendStream,
     mut ctrl_b: RecvStream,
-    r: &net::Request,
     c: &Connection,
     p: &PanelRef,
-    state: &Shared,
+    access: PortAccess<'_>,
     policy: TcpHostPolicy,
     connect_timeout: Duration,
 ) -> Result<()> {
@@ -504,43 +519,49 @@ async fn serve_v2_host(
                             }).await;
                             continue;
                         }
-                        if service::is_host() {
-                            let allowed_by_rules = tools::rules()
-                                .get(&r.peer)
-                                .is_some_and(|ports| ports.contains(&target_port));
-                            if !allowed_by_rules {
-                                let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
-                                    rule_id,
-                                    reason: format!("后台服务策略未放行目标端口 {target_port}"),
-                                }).await;
-                                continue;
-                            }
-                        } else {
-                            let label = if name.trim().is_empty() {
-                                format!("{target_host}:{target_port}")
-                            } else {
-                                format!("{target_host}:{target_port}（{name}）")
-                            };
-                            let lock = admin::DESKTOP.try_lock();
-                            let auth_res = match lock {
-                                Ok(_guard) => {
-                                    admin::authorize_port_target(
-                                        state,
-                                        &r.peer,
-                                        Kind::Tcp,
-                                        c,
-                                        Some(target_port),
-                                        Some(label),
-                                    ).await
+                        match &access {
+                            #[cfg(windows)]
+                            PortAccess::Worker(ports) => {
+                                let allowed = match ports {
+                                    Some(ports) => ports.contains(&target_port),
+                                    None => crate::service::app_worker::confirm(
+                                        format!("允许同账号设备在本次连接中访问 {target_host}:{target_port}？")
+                                    ).await,
+                                };
+                                if !allowed {
+                                    tools::write(&mut ctrl_s, &ControlResp::Denied {
+                                        rule_id, reason: format!("未授权目标端口 {target_port}"),
+                                    }).await?;
+                                    continue;
                                 }
-                                Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
-                            };
-                            if let Err(e) = auth_res {
-                                let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
-                                    rule_id,
-                                    reason: e.to_string(),
-                                }).await;
-                                continue;
+                            }
+                            PortAccess::Interactive(state, peer) => {
+                                let label = if name.trim().is_empty() {
+                                    format!("{target_host}:{target_port}")
+                                } else {
+                                    format!("{target_host}:{target_port}（{name}）")
+                                };
+                                let lock = admin::DESKTOP.try_lock();
+                                let auth_res = match lock {
+                                    Ok(_guard) => {
+                                        admin::authorize_port_target(
+                                            state,
+                                            peer,
+                                            Kind::Tcp,
+                                            c,
+                                            Some(target_port),
+                                            Some(label),
+                                        ).await
+                                    }
+                                    Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
+                                };
+                                if let Err(e) = auth_res {
+                                    let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
+                                        rule_id,
+                                        reason: e.to_string(),
+                                    }).await;
+                                    continue;
+                                }
                             }
                         }
                         authorized.lock().unwrap().insert(rule_id.clone(), (target_host, target_port));

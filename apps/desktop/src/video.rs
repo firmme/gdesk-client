@@ -2498,7 +2498,9 @@ pub async fn run(
                             }
                         }
                         Action::CtrlAltDel => {
-                            worker.send(InputCmd::CtrlAltDel);
+                            if owner_desktop || !crate::service::is_host() {
+                                worker.send(InputCmd::CtrlAltDel);
+                            }
                         }
                         Action::Sound(enable) => {
                             #[cfg(windows)]

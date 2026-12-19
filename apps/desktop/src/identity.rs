@@ -35,13 +35,17 @@ fn machine_hint(server: &str, guid: &str) -> String {
     hash[..32].to_owned()
 }
 pub fn display_identity(name: &str, server: &str) -> String {
-    let Some(machine) = machine_id(server) else {
-        return name.into();
-    };
-    let role = if crate::service::is_host() {
-        "svc"
+    let machine = machine_id(server).unwrap_or_else(|| {
+        // Keep the role explicit even when MachineGuid cannot be read.
+        machine_hint(server, name)
+    });
+    // Only advertise the new entry after the protected user worker has been staged.
+    let role = if !crate::service::is_host() {
+        "ctrl"
+    } else if crate::service::app_worker::configured() {
+        "host"
     } else {
-        "win"
+        "svc"
     };
     format!("{name}|{role}|{machine}")
 }

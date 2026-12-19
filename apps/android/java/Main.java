@@ -843,7 +843,7 @@ public final class Main extends Activity {
         box.addView(cover,dp(121),-1);
         boolean local=key.equals(localKey);
         boolean mobile=d.optBoolean("controllerOnly");
-        Artwork.Platform devicePlatform=Artwork.Platform.from(role,mobile,service);
+        Artwork.Platform devicePlatform=Artwork.Platform.from(role,mobile && d.isNull("machine"),service || (mobile && !d.isNull("machine")));
         cover.addView(new Artwork(this,devicePlatform,machine));
         TextView badge=new TextView(this);
         badge.setText(local?"本机":online?"在线":"离线");
@@ -877,7 +877,7 @@ public final class Main extends Activity {
             default: platform="客户端"; break;
         }
         detail.addView(new Artwork(this,deviceIcon,iconColor),dp(18),dp(18));
-        String meta=platform+(members.size()>1?(service?" · 服务":" · 前台"):"");
+        String meta=platform+(mobile?" · 仅主控":service?" · 服务":"");
         if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
         TextView caption=label(detail,"  "+meta,11,SUB);
         caption.setSingleLine();
@@ -889,9 +889,9 @@ public final class Main extends Activity {
         if(local || mobile) {
             more.setOnClickListener(v->{
                 guidePanel.removeAllViews();
-                detail(local?"本机 · 设备信息":"移动端 · 设备信息",guidePanel);
+                detail(local?"本机 · 设备信息":"仅主控 · 设备信息",guidePanel);
                 label(guidePanel,name+"  ·  "+(online?"在线":"离线"),17,TEXT);
-                label(guidePanel,"移动端仅可发起连接",14,SUB);
+                label(guidePanel,"此设备仅可发起连接",14,SUB);
                 showOfflinePresence(guidePanel,d);
                 label(guidePanel,"客户端版本："+d.optString("app_version","未知"),14,SUB);
                 label(guidePanel,"设备公钥",14,SUB);
@@ -908,21 +908,6 @@ public final class Main extends Activity {
             else toast("设备离线，无法连接");
         });
     }
-    private JSONObject appHostForDevice(JSONObject selected,java.util.List<JSONObject> members){
-        // Device selection already prefers an online service, and respects
-        // an explicit foreground endpoint selected by the user.
-        if(selected.optBoolean("online") && !selected.optBoolean("controllerOnly"))return selected;
-        for(JSONObject item:members)if(item.optBoolean("online") && !item.optBoolean("controllerOnly")
-                && "svc".equals(item.optString("role")))return item;
-        for(JSONObject item:members)if(isAppHost(item))return item;
-        return null;
-    }
-
-    private boolean isAppHost(JSONObject device){
-        return device.optBoolean("online") && !device.optBoolean("controllerOnly")
-                && !"svc".equals(device.optString("role"));
-    }
-
     private void openExternalDeviceSheet(String machine,java.util.List<JSONObject> members,
             JSONObject device,boolean pinned,String platform) {
         android.app.Dialog sheet=new android.app.Dialog(this);
@@ -1015,7 +1000,7 @@ public final class Main extends Activity {
         LinearLayout header=row(body);
         TextView title=label(header,name,21,TEXT);
         grow(title);
-        JSONObject appHost=accountReady && user!=0?appHostForDevice(device,members):null;
+        JSONObject appHost=accountReady && user!=0 && online && !device.optBoolean("controllerOnly") ? device : null;
         title.setPadding(0,dp(12),0,dp(3));
         label(body,(online?"在线":"离线")+" · "+platform+" · "+(service?"后台服务":"前台客户端"),13,online?BLUE:SUB);
         showOfflinePresence(body,device);
@@ -1035,12 +1020,12 @@ public final class Main extends Activity {
 
             if(appHost!=null){
                 label(body,"远程应用",13,SUB);
-                appLibrary.addShortcuts(body,appHost.optString("id"),()->{
+                appLibrary.addShortcuts(body,key,()->{
                     sheet.dismiss();
-                    openAppLibrary(appHost.optString("id"));
+                    openAppLibrary(key);
                 },application->{
                     sheet.dismiss();
-                    connectApp(appHost.optString("id"),application);
+                    connectApp(key,application);
                 });
             }
         }
@@ -1059,30 +1044,6 @@ public final class Main extends Activity {
             prefs.edit().putBoolean("matchRemoteDisplay"+key,n==1).apply();
             refresh.run();
         });
-        java.util.List<JSONObject> endpoints=new java.util.ArrayList<>();
-        int selectedEndpoint=0;
-        for(JSONObject item:members){
-            String id=item.optString("id");
-            if(id.isEmpty() || (!id.equals(key) && !item.optBoolean("online"))) continue;
-            if(id.equals(key)) selectedEndpoint=endpoints.size();
-            endpoints.add(item);
-        }
-        if(endpoints.size()>1){
-            String[] names=new String[endpoints.size()];
-            for(int i=0;i<names.length;i++){
-                JSONObject item=endpoints.get(i);
-                String id=item.optString("id");
-                names[i]=("svc".equals(item.optString("role"))?"后台服务":"前台客户端")
-                        +" · "+id.substring(0,Math.min(id.length(),8));
-            }
-            externalDeviceChoice(body,Symbol.Kind.ROTATE,"连接端点",names,selectedEndpoint,n->{
-                JSONObject selected=endpoints.get(n);
-                prefs.edit().putString("endpoint"+machine,selected.optString("id")).apply();
-                renderPeers();
-                renderExternalDeviceSheet(sheet,body,machine,members,selected, pinned,platform,advanced);
-            });
-        }
-
         profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","清除这台设备的连接参数覆盖",()->{
             useGlobalConnectionDefaults(key);
             refresh.run();
@@ -1396,7 +1357,6 @@ public final class Main extends Activity {
                 for(java.util.Map.Entry<String,java.util.List<JSONObject>> entry:groups.entrySet()) {
                     String machine=entry.getKey();
                     java.util.List<JSONObject> members=entry.getValue();
-                    String preferred=prefs.getString("endpoint"+machine,"");
                     boolean pinned=prefs.getBoolean("pin"+machine,false), matches=false;
                     int best=-1;
                     JSONObject selected=null;
@@ -1404,7 +1364,7 @@ public final class Main extends Activity {
                         String id=d.optString("id");
                         pinned|=prefs.getBoolean("pin"+id,false);
                         matches|=(id.equals(localId) && "本机".contains(query)) || (d.optString("name")+" "+id+" "+machine).toLowerCase(java.util.Locale.ROOT).contains(query);
-                        int score=(d.optBoolean("online")?4:0)+(preferred.equals(id)?2:0)+("svc".equals(d.optString("role"))?1:0);
+                        int score=("svc".equals(d.optString("role"))?8:0)+(d.optBoolean("online")?4:0);
                         if(score>best) {best=score;selected=d;}
                     }
                     int group=selected==null?OFFLINE_DEVICES:
@@ -1430,7 +1390,7 @@ public final class Main extends Activity {
         }
         if (total==0 && connState==1) {
             label(devices,groups.isEmpty()?"还没有可控电脑":"没有匹配的设备",17,TEXT);
-            label(devices,groups.isEmpty()?"请在电脑登录同一账号。移动端仅可发起连接。":"请检查设备状态、筛选条件或搜索内容。",14,SUB);
+            label(devices,groups.isEmpty()?"请在电脑登录同一账号。此设备仅可发起连接。":"请检查设备状态、筛选条件或搜索内容。",14,SUB);
         }
     }
 
@@ -1493,25 +1453,9 @@ public final class Main extends Activity {
                 }).show();
     }
 
-    private String unlockEndpoint(String key) {
-        String machine="";
-        for(int i=0;i<peers.length();i++){
-            JSONObject d=peers.optJSONObject(i);
-            if(d!=null && key.equals(d.optString("id")) && "win".equals(d.optString("role"))
-                    && !d.isNull("machine")) machine=d.optString("machine");
-        }
-        if(!machine.isEmpty())for(int i=0;i<peers.length();i++){
-            JSONObject d=peers.optJSONObject(i);
-            if(d!=null && d.optBoolean("online") && !d.optBoolean("controllerOnly")
-                    && "svc".equals(d.optString("role")) && machine.equals(d.optString("machine")))
-                return d.optString("id");
-        }
-        return key;
-    }
-
     private void promptAppUnlock() {
         if(!singleApp || peer==null || !accountReady || user==0 || !foreground)return;
-        AppReturn target=new AppReturn(unlockEndpoint(peer),appCatalogScan?"":appLaunch,"",
+        AppReturn target=new AppReturn(peer,appCatalogScan?"":appLaunch,"",
                 user,selectedWindow,selectedPid);
         target.unlock=true;
         target.scan=appCatalogScan;
@@ -1556,7 +1500,7 @@ public final class Main extends Activity {
             toast("账号或连接已变化，未切换会话");
             return;
         }
-        if(target.unlock && !target.peer.equals(unlockEndpoint(target.origin))){
+        if(target.unlock && !target.peer.equals(target.origin)){
             toast("设备状态已变化，请重新打开应用");
             return;
         }

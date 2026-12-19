@@ -19,10 +19,6 @@ const WAIT: Duration = Duration::from_secs(60);
 // Hold through the entire session so an existing controller cannot approve another.
 pub static DESKTOP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-pub fn eligible(kind: Kind, caller: bool, diag: bool) -> bool {
-    !diag && !caller && kind == Kind::Desktop
-}
-
 // This opt-in changes app confirmation, never group authorization or runtime permissions.
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Unattended {
@@ -218,16 +214,11 @@ pub async fn authorize_port_target(
 pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
     #[cfg(windows)]
     if interactive_admin() {
-        ui.heading("管理员桌面");
-        ui.label(
-            "默认每次连接需要确认；开启无人值守后同账号设备可直接接入。关闭窗口可停止远程访问。",
-        );
-        ui.label("文件、终端、端口映射与主动连接已禁用。Windows 安全桌面需现场确认。");
-        ui.separator();
+        ui.heading("管理员模式");
+        ui.label("请使用普通权限启动 GDesk 连接其他设备。只有 Windows 服务能接收本机连接。");
+        return;
     }
     let mut model = state.lock().unwrap();
-    #[cfg(windows)]
-    let active = !model.sessions.is_empty();
     let permit = &mut model.permit;
     if permit
         .0
@@ -236,17 +227,7 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
     {
         permit.cancel();
     }
-    let Some(p) = permit.0.as_mut() else {
-        #[cfg(windows)]
-        if interactive_admin() {
-            ui.strong(if active {
-                "管理员桌面已连接，可在顶部断开"
-            } else {
-                "等待远程桌面请求"
-            });
-        }
-        return;
-    };
+    let Some(p) = permit.0.as_mut() else { return };
     if p.notify {
         p.notify = false;
         ui.ctx()
@@ -431,15 +412,6 @@ mod tests {
                 .is_ok()
         );
         Ok(())
-    }
-    #[test]
-    fn only_inbound_interactive_desktop_can_prompt() {
-        assert!(eligible(Kind::Desktop, false, false));
-        assert!(!eligible(Kind::Desktop, true, false));
-        assert!(!eligible(Kind::Desktop, false, true));
-        for kind in [Kind::Files, Kind::Terminal, Kind::Tcp, Kind::Benchmark] {
-            assert!(!eligible(kind, false, false));
-        }
     }
     #[test]
     fn decisions_are_single_session_and_expire() {
