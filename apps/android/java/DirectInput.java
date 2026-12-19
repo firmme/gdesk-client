@@ -3,6 +3,7 @@ package fun.gblg.udphole;
 import android.text.Editable;
 import android.text.InputType;
 import android.view.KeyEvent;
+import android.view.KeyCharacterMap;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -13,12 +14,13 @@ import android.widget.EditText;
 final class DirectInput extends EditText {
     private final Main host;
     private int generation;
+    private int deadAccent;
 
     DirectInput(Main host) {
         super(host);
         this.host=host;
         setSingleLine();
-        setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        setInputType(InputType.TYPE_CLASS_TEXT);
         setImeOptions(EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI |
                 EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         setHint("直接输入 · 选词即发送");
@@ -28,18 +30,19 @@ final class DirectInput extends EditText {
 
     void reset() {
         generation++;
+        deadAccent=0;
         getText().clear();
     }
 
     private boolean active() {
-        return isShown() && hasFocus() && hasWindowFocus() && host.inSingleApp() && host.appTextInput();
+        return isShown() && hasFocus() && hasWindowFocus() && host.directTextAvailable();
     }
 
     private void commit(String value) {
         if(!active() || value.isEmpty()) return;
         if("\n".equals(value) || "\r".equals(value) || "\r\n".equals(value)) host.chord(13);
         else if("\t".equals(value)) host.chord(9);
-        else host.sendText(value,false);
+        else host.sendDirectText(value);
     }
 
     @Override public InputConnection onCreateInputConnection(EditorInfo info) {
@@ -106,10 +109,19 @@ final class DirectInput extends EditText {
                 case KeyEvent.KEYCODE_DPAD_DOWN: key=40; break;
             }
             if(key!=0 && length()==0) { host.chord(key); return true; }
-            int c=event.getUnicodeChar();
-            if(c>0 && !Character.isISOControl(c) && length()==0) {
-                commit(new String(Character.toChars(c)));
-                return true;
+            if(length()==0 && !event.isCtrlPressed() && !event.isMetaPressed()) {
+                int c=event.getUnicodeChar();
+                if((c&KeyCharacterMap.COMBINING_ACCENT)!=0) {
+                    deadAccent=c&KeyCharacterMap.COMBINING_ACCENT_MASK;
+                    return true;
+                }
+                if(c>0 && !Character.isISOControl(c)) {
+                    int joined=deadAccent==0?0:KeyCharacterMap.getDeadChar(deadAccent,c);
+                    String prefix=joined==0 && deadAccent!=0?new String(Character.toChars(deadAccent)):"";
+                    deadAccent=0;
+                    commit(prefix+new String(Character.toChars(joined!=0?joined:c)));
+                    return true;
+                }
             }
         }
         return super.onKeyDown(code,event);

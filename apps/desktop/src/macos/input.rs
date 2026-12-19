@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 unsafe extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
+    fn gd_desktop_input_text(text: *const u16, len: usize, tag: i64) -> bool;
 }
 
 // The existing wire format uses Windows virtual keys. macOS key codes
@@ -89,7 +90,9 @@ impl Input {
     fn key(&mut self, vk: u16, down: bool) -> Result<(), ()> {
         let event = CGEvent::new_keyboard_event(self.source.clone(), keycode(vk).ok_or(())?, down)?;
         if down {
-            self.keys.insert(vk);
+            if !self.keys.insert(vk) {
+                event.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
+            }
         } else {
             self.keys.remove(&vk);
         }
@@ -163,6 +166,14 @@ impl Input {
             InputCmd::PointerMode { seq, relative } => self.pointer.reset(seq, relative),
             InputCmd::Action(Action::Release) => self.release(),
             InputCmd::Action(Action::Key(vk, down)) => self.key(vk, down)?,
+            InputCmd::Action(Action::AppText(text)) if protocol::app_window::valid_app_text(&text) => {
+                let units: Vec<_> = text.encode_utf16().collect();
+                if !unsafe {
+                    gd_desktop_input_text(units.as_ptr(), units.len(), crate::privacy_screen::REMOTE_INPUT_TAG as i64)
+                } {
+                    return Err(());
+                }
+            }
             InputCmd::Move { pos, screen }
             | InputCmd::Button { pos, screen, .. }
             | InputCmd::Wheel { pos, screen, .. } => {

@@ -20,6 +20,8 @@ public final class Main extends Activity {
     private native boolean queueClipboardBulk(long id,int kind,byte[] data);
     private static final ExecutorService CLIPS = Executors.newSingleThreadExecutor();
     private boolean mediaEnabled, mediaBulk;
+    private boolean desktopTextInput, keyboardPassthrough;
+    private final HardwareKeys hardwareKeys=new HardwareKeys();
     private volatile boolean mediaBusy, mediaDiscard, mediaPreparing;
     private long clipFetchStamp, clipBytes;
     private Button clipAction;
@@ -1478,6 +1480,7 @@ public final class Main extends Activity {
     private void resumeUnlockedApp() {
         if(!unlockReady || parkingApp || desktopApp==null || !desktopApp.unlock ||
                 !foreground || !resumed || !accountReady || viewOnly || !appHandoffAllowed())return;
+        releaseHardwareKeys();
         pad.release();
         keyboard.close();
         panel.setVisibility(View.GONE);
@@ -1547,6 +1550,8 @@ public final class Main extends Activity {
         if(!byAssistId && !available(key)) {assistCode=null;return;}
         if(oneApp && (!accountReady || user==0 || byAssistId)) return;
         if(oneApp) assistCode=null;
+        releaseHardwareKeys();
+        keyboardPassthrough=desktopTextInput=false;
         singleApp=oneApp;
         appCatalogScan=false;
         appLaunch=oneApp?application:"";
@@ -1681,7 +1686,7 @@ public final class Main extends Activity {
 
     private void setWatch(boolean only) {
         only=only || (singleApp && !appInteractive);
-        if (only) { pad.release(); keyboard.close(); }
+        if (only) { releaseHardwareKeys(); keyboardPassthrough=false; pad.release(); keyboard.close(); }
         viewOnly = only;
         if(only)cancelClipboard();
         waitingCopy = false;
@@ -1711,6 +1716,7 @@ public final class Main extends Activity {
 
     private void showStatus() {
         ready = hasFrame && !paused;
+        if(!ready || blocked) releaseHardwareKeys();
         waiting.setVisibility(ready?View.GONE:View.VISIBLE);
         if(ready && singleApp && appOpened) unlockCover.setVisibility(View.GONE);
         if(singleApp && appOpened && !ready){
@@ -1871,7 +1877,7 @@ public final class Main extends Activity {
         sessionInputMode=tile(rail,"鼠标指针",Symbol.Kind.DESKTOP,this::toggleInput);
         tile(rail,"更多",Symbol.Kind.SETTINGS,()->{
             boolean open=!panel.isShown();
-            if(open) { pad.release(); sessionScroll.scrollTo(0,0); }
+            if(open) { releaseHardwareKeys(); pad.release(); sessionScroll.scrollTo(0,0); }
             panel.setVisibility(open?View.VISIBLE:View.GONE);
             sessionTimer.removeCallbacks(refreshStats);
             if (open) refreshStats.run();
@@ -2026,17 +2032,25 @@ public final class Main extends Activity {
         }
         return true;
     }
+    boolean directTextAvailable() {
+        return singleApp?appTextInput:desktopTextInput;
+    }
+
+    boolean sendDirectText(String text) {
+        if(!foreground || !resumed || !hasWindowFocus() || peer==null || session==0
+                || viewOnly || !ready || blocked || paused || parkingApp || !directTextAvailable()) return false;
+        if(text.isEmpty()) return false;
+        if(text.length()>256 || text.codePoints().anyMatch(Character::isISOControl)) {
+            toast("请输入 1 至 256 个字符，不含换行或控制字符");
+            return false;
+        }
+        sendInput("{\"AppText\":"+JSONObject.quote(text)+"}");
+        return true;
+    }
+
     boolean sendText(String text, boolean paste) {
         if (!canInput()) return false;
-        if (singleApp) {
-            if (!appTextInput) {toast("请更新远端 GDesk 以使用输入法");return false;}
-            if (text.isEmpty() || text.length()>256 || text.codePoints().anyMatch(Character::isISOControl)) {
-                toast("请输入 1 至 256 个字符，不含换行或控制字符");
-                return false;
-            }
-            sendInput("{\"AppText\":"+JSONObject.quote(text)+"}");
-            return true;
-        }
+        if (singleApp) return sendDirectText(text);
         if (text.isEmpty() || text.length()>100000) {toast("请发送 1 至 10 万字符的文本"); return false;}
         command(session,"{\"Clipboard\":"+JSONObject.quote(text)+"}");
         if (paste) chord(mac ? 91 : 17,86);
@@ -2190,12 +2204,40 @@ public final class Main extends Activity {
         command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
         return true;
     }
+    private void sendHardwareKey(int key,boolean down) {
+        if(session!=0 && peer!=null) sendInput("{\"Key\":["+key+","+down+"]}");
+    }
+
+    private void releaseHardwareKeys() {
+        // Key-up must still be attempted when a frame is blocked or focus is gone.
+        hardwareKeys.release(this::sendHardwareKey);
+    }
+
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        InputDevice device=event.getDevice();
+        if(!keyboardPassthrough || device==null || device.isVirtual()
+                || event.getDeviceId()<0 || (event.getFlags()&KeyEvent.FLAG_SOFT_KEYBOARD)!=0
+                || !event.isFromSource(InputDevice.SOURCE_KEYBOARD)) return super.dispatchKeyEvent(event);
+        if(!resumed || !foreground || !hasWindowFocus() || remote==null || !remote.isShown()
+                || panel.isShown()) return super.dispatchKeyEvent(event);
+        int code=event.getKeyCode();
+        int key=HardwareKeys.virtualKey(code,mac);
+        if(key==0) return super.dispatchKeyEvent(event);
+        if(peer==null || !ready || viewOnly || blocked || paused || parkingApp) {
+            releaseHardwareKeys();
+            return true;
+        }
+        if(event.getAction()==KeyEvent.ACTION_DOWN || event.getAction()==KeyEvent.ACTION_UP)
+            hardwareKeys.event(event.getDeviceId(),code,key,event.getAction()==KeyEvent.ACTION_DOWN,
+                    event.getRepeatCount(),this::sendHardwareKey);
+        return true;
+    }
+
     private void keyboardTap() {
         if(viewOnly || !resumed || !foreground) return;
-        if(keyboard.isShown()) { keyboard(); return; }
+        if(keyboardPassthrough || keyboard.isShown()) { keyboard(); return; }
         int page=prefs.getInt("sessionKeyboardType",1);
-        if(page<0 || page>3) page=1;
-        if(page==3 && !singleApp) page=0;
+        if(page<0 || page>4) page=1;
         openKeyboard(page);
     }
 
@@ -2203,22 +2245,23 @@ public final class Main extends Activity {
         if(viewOnly) return;
         pad.release();
         boolean shown=keyboard.isShown();
-        boolean canText=!singleApp || appTextInput;
+        boolean canText=directTextAvailable();
         boolean floating=prefs.getBoolean("floatingKeyboard",false);
-        int active=shown?keyboard.type():-1;
+        int active=keyboardPassthrough?4:shown?keyboard.type():-1;
         PopupMenu menu=new PopupMenu(this,sessionKeyboard,Gravity.END);
-        if(canText) menu.getMenu().add(1,10,0,"手机输入法");
-        menu.getMenu().add(1,11,1,"快捷键");
-        menu.getMenu().add(1,12,2,"电脑键盘");
-        if(singleApp && canText) menu.getMenu().add(1,13,3,"直接输入");
+        if(canText) menu.getMenu().add(1,13,0,"手机输入法");
+        menu.getMenu().add(1,14,1,"外接键盘直通");
+        menu.getMenu().add(1,11,2,"快捷键");
+        menu.getMenu().add(1,12,3,"电脑键盘");
+        if(!singleApp) menu.getMenu().add(1,10,4,"剪贴板粘贴");
         menu.getMenu().setGroupCheckable(1,true,true);
         if(active>=0 && menu.getMenu().findItem(10+active)!=null)
             menu.getMenu().findItem(10+active).setChecked(true);
         menu.getMenu().add(2,20,3,"悬浮 GDesk 键盘").setCheckable(true).setChecked(floating);
-        if(shown) menu.getMenu().add(2,21,4,"收起键盘");
+        if(shown || keyboardPassthrough) menu.getMenu().add(2,21,6,keyboardPassthrough?"关闭键盘直通":"收起键盘");
         menu.setOnMenuItemClickListener(item->{
             int id=item.getItemId();
-            if(id==21) { keyboard.close(); return true; }
+            if(id==21) { releaseHardwareKeys(); keyboardPassthrough=false; keyboard.close(); return true; }
             if(id==20) {
                 prefs.edit().putBoolean("floatingKeyboard",!floating).apply();
                 if(shown && !keyboard.phoneIme()) placeKeyboard(!floating);
@@ -2257,9 +2300,20 @@ public final class Main extends Activity {
         boolean draft=singleApp && page==0 && appTextInput && !viewOnly && foreground
                 && resumed && appOpened && !parkingApp;
         if (!draft && !canInput()) return;
+        releaseHardwareKeys();
         pad.release();
         foldRail();
-        if(singleApp && !appTextInput && (page==0 || page==3)) page=2;
+        keyboardPassthrough=page==4;
+        if(keyboardPassthrough) {
+            keyboard.close();
+            toast("外接键盘直通已开启");
+            return;
+        }
+        if(page==3 && !directTextAvailable()) {
+            toast("请更新远端 GDesk 以使用手机输入法");
+            return;
+        }
+        if(singleApp && page==0) page=appTextInput?3:2;
         placeKeyboard(page!=0 && page!=3 && prefs.getBoolean("floatingKeyboard",false));
         keyboard.open(mac,page);
     }
@@ -2297,8 +2351,17 @@ public final class Main extends Activity {
         fit();
     }
 
+    private final android.hardware.input.InputManager.InputDeviceListener keyboardDevices=
+            new android.hardware.input.InputManager.InputDeviceListener() {
+        @Override public void onInputDeviceAdded(int id) {}
+        @Override public void onInputDeviceChanged(int id) { releaseHardwareKeys(); }
+        @Override public void onInputDeviceRemoved(int id) { releaseHardwareKeys(); }
+    };
+
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        getSystemService(android.hardware.input.InputManager.class).registerInputDeviceListener(
+                keyboardDevices,new android.os.Handler(getMainLooper()));
         prefs = getSharedPreferences("identity", MODE_PRIVATE);
         String stored = prefs.getString("seed", null);
         if (stored == null) {
@@ -2464,6 +2527,7 @@ public final class Main extends Activity {
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
+        releaseHardwareKeys();
         if(pad!=null) pad.release();
         if(keyboard!=null) keyboard.resetModifiers();
         if(peer!=null && hasAppViewport() && config.orientation!=appViewportOrientation) {
@@ -2479,6 +2543,7 @@ public final class Main extends Activity {
     }
 
     @Override protected void onPause() {
+        releaseHardwareKeys();
         resumed=false;
         clearAppHandoff();
         if(pad!=null) pad.release();
@@ -2510,6 +2575,8 @@ public final class Main extends Activity {
 
     @Override protected void onDestroy() {
         sessionTimer.removeCallbacksAndMessages(null);
+        releaseHardwareKeys();
+        getSystemService(android.hardware.input.InputManager.class).unregisterInputDeviceListener(keyboardDevices);
         if (session!=0) {
             command(session,"stop");
             session=0;
@@ -2520,7 +2587,7 @@ public final class Main extends Activity {
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
-        if (!focus && pad != null) pad.release();
+        if (!focus) { releaseHardwareKeys(); if(pad!=null) pad.release(); }
         if (focus && remote!=null && remote.isShown()) immersive();
     }
     @Override public void onBackPressed() {
@@ -2555,6 +2622,8 @@ public final class Main extends Activity {
         clearRetry();
         clearAppViewportLayout();
         stage.removeCallbacks(updateViewportMode);
+        releaseHardwareKeys();
+        keyboardPassthrough=desktopTextInput=false;
         keyboard.close();
         pad.release();
         coverVideo();
@@ -2772,6 +2841,7 @@ public final class Main extends Activity {
                 if (decoder != null) { decoder.close(); decoder = null; }
                 runOnUiThread(() -> {
                     if (session != id) return;
+                    releaseHardwareKeys();
                     pad.release();
                     if (!hasFrame || singleApp) coverVideo();
                     framePresented = hasFrame = ready = false;
@@ -2991,6 +3061,8 @@ public final class Main extends Activity {
             }
             AppReturn target=desktopApp;
             desktopApp=null;
+            releaseHardwareKeys();
+            desktopTextInput=false;
             singleApp=true;
             autoRead=false;
             appCatalogScan=target.scan;
@@ -3064,6 +3136,7 @@ public final class Main extends Activity {
                 JSONObject obj = (JSONObject)info;
                 screens=obj.getJSONArray("screens");
                 mac=obj.optBoolean("mac");
+                desktopTextInput=obj.optBoolean("desktop_text_input");
                 mediaBulk=ownerDesktop && obj.optBoolean("clipboard_bulk");
                 mediaEnabled=mediaBulk || obj.optBoolean("clip_files");
                 privacyAllowed=ownerDesktop && obj.optBoolean("privacy_screen_supported") && obj.optBoolean("privacy_screen_allowed");
@@ -3113,9 +3186,9 @@ public final class Main extends Activity {
                 if(blocked) pad.release();
             }
             if (singleApp && appTextInput && !viewOnly && !blocked && ready && !parkingApp
-                    && foreground && resumed && hasWindowFocus() && !keyboard.isShown()
+                    && foreground && resumed && hasWindowFocus() && !keyboard.isShown() && !keyboardPassthrough
                     && appFrameEpoch!=0 && v.optLong("AppKeyboard",0)==appFrameEpoch) {
-                openKeyboard(prefs.getInt("sessionKeyboardType",1)==3?3:0);
+                openKeyboard(3);
             }
             if (v.has("Delay")) delay=" · "+v.optLong("Delay")+" ms";
             if (v.has("Clipboard") && waitingCopy && !viewOnly) {

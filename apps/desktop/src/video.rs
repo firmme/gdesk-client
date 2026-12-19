@@ -106,6 +106,8 @@ enum Screens {
         lock_on_disconnect_supported: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         app_handoff: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        desktop_text_input: bool,
     },
 }
 
@@ -311,6 +313,26 @@ impl Input {
                     }
                 }
                 return accepted;
+            }
+            Action::AppText(text) if protocol::app_window::valid_app_text(&text) => {
+                let mut events = Vec::with_capacity(text.len() * 2);
+                for unit in text.encode_utf16() {
+                    for flag in [0, KEYEVENTF_KEYUP] {
+                        events.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wScan: unit,
+                                    dwFlags: KEYEVENTF_UNICODE | flag,
+                                    dwExtraInfo: crate::privacy_screen::REMOTE_INPUT_TAG,
+                                    ..Default::default()
+                                },
+                            },
+                        });
+                    }
+                }
+                // Never retry a partially accepted batch: it would duplicate text.
+                return unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) != 0 };
             }
             Action::Release => {
                 for k in self.keys.clone() {
@@ -1898,6 +1920,7 @@ pub async fn run(
                     privacy_screen_allowed,
                     lock_on_disconnect_supported: _,
                     app_handoff,
+                    desktop_text_input: _,
                 } => {
                     panel.app_handoff = owner_desktop && app_handoff;
                     panel.clip_files = clip_files;
@@ -2202,6 +2225,7 @@ pub async fn run(
                     privacy_screen_allowed: owner_desktop,
                     lock_on_disconnect_supported: owner_desktop && hello.lock_on_disconnect_ack,
                     app_handoff: handoff,
+                    desktop_text_input: !hello.desktop_state,
                 },
             )
             .await?;
@@ -2596,6 +2620,13 @@ pub async fn run(
                                 .or_else(|| outputs.iter().copied().find(|d| d.index == i));
                             if let Some(s) = target {
                                 return Ok(Some((mode, s, color)));
+                            }
+                        }
+                        Action::AppText(text) => {
+                            if !hello.desktop_state && protocol::app_window::valid_app_text(&text)
+                                && app_desktop_state() == DesktopState::Ready
+                            {
+                                worker.send(InputCmd::Action(Action::AppText(text)));
                             }
                         }
                         Action::Clipboard(text) => {

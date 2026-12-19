@@ -836,10 +836,10 @@ bool uh_app_input_point(uint32_t id, int32_t pid, uint64_t started, uint32_t wid
     }
 }
 
-void uh_app_input_text(int32_t pid, uint64_t started, const uint16_t *text, size_t len, int64_t tag) {
-    if (!started || uh_app_process_start(pid) != started || len == 0 || len > 256) return;
+static bool post_input_text(int32_t pid, const uint16_t *text, size_t len, int64_t tag) {
+    if (len == 0 || len > 256) return false;
     CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStatePrivate);
-    if (!source) return;
+    if (!source) return false;
     CGEventRef down = CGEventCreateKeyboardEvent(source, 0, true);
     CGEventRef up = CGEventCreateKeyboardEvent(source, 0, false);
     if (down && up) {
@@ -849,12 +849,28 @@ void uh_app_input_text(int32_t pid, uint64_t started, const uint16_t *text, size
         CGEventSetFlags(up, 0);
         CGEventSetIntegerValueField(down, kCGEventSourceUserData, tag);
         CGEventSetIntegerValueField(up, kCGEventSourceUserData, tag);
-        CGEventPostToPid(pid, down);
-        CGEventPostToPid(pid, up);
+        if (pid > 0) {
+            CGEventPostToPid(pid, down);
+            CGEventPostToPid(pid, up);
+        } else {
+            CGEventPost(kCGHIDEventTap, down);
+            CGEventPost(kCGHIDEventTap, up);
+        }
     }
+    bool posted = down && up;
     if (down) CFRelease(down);
     if (up) CFRelease(up);
     CFRelease(source);
+    return posted;
+}
+
+void uh_app_input_text(int32_t pid, uint64_t started, const uint16_t *text, size_t len, int64_t tag) {
+    if (pid > 0 && started && uh_app_process_start(pid) == started)
+        post_input_text(pid, text, len, tag);
+}
+
+bool gd_desktop_input_text(const uint16_t *text, size_t len, int64_t tag) {
+    return CGPreflightPostEventAccess() && post_input_text(0, text, len, tag);
 }
 
 void uh_app_input_scroll(int32_t pid, uint64_t started, double x, double y,

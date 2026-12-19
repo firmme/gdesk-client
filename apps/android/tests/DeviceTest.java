@@ -13,6 +13,7 @@ import java.util.Arrays;
 // Separate instrumentation APK. No special launch intents or test endpoints in Main.
 public final class DeviceTest extends Instrumentation {
     private Activity app;
+    private boolean keyboardOnly;
 
     private void tap(View v) {
         runOnMainSync(v::performClick);
@@ -131,7 +132,7 @@ public final class DeviceTest extends Instrumentation {
         View rail=(View)get(app,"rail");
         if(!rail.isShown()) tap((View)get(app,"handle"));
         View button=(View)get(app,"sessionKeyboard");
-        if(!((View)get(app,"keyboard")).isShown()) {
+        if(!((View)get(app,"keyboard")).isShown() && !(boolean)get(app,"keyboardPassthrough")) {
             tap(button);
             waitForIdleSync();
             if(!((View)get(app,"keyboard")).isShown()) throw new Exception("keyboard did not open");
@@ -156,6 +157,7 @@ public final class DeviceTest extends Instrumentation {
         View stage=(View)get(app,"stage");
         android.content.SharedPreferences prefs=app.getSharedPreferences("identity",0);
         boolean old=prefs.getBoolean("floatingKeyboard",false);
+        int previousType=prefs.getInt("sessionKeyboardType",1);
         try {
             prefs.edit().putBoolean("floatingKeyboard",false).commit();
             keyboardOption("快捷键");
@@ -199,9 +201,14 @@ public final class DeviceTest extends Instrumentation {
             if(!ctrl.isSelected()) throw new Exception("modifier did not arm in floating mode");
             keyboardOption("收起键盘");
             if(keyboard.isShown() || ctrl.isSelected()) throw new Exception("keyboard did not close cleanly");
+            keyboardOption("外接键盘直通");
+            if(!(boolean)get(app,"keyboardPassthrough") || keyboard.isShown())
+                throw new Exception("hardware passthrough did not take over");
             keyboardOption("手机输入法");
+            if((boolean)get(app,"keyboardPassthrough"))
+                throw new Exception("hardware passthrough stayed on in IME mode");
             SystemClock.sleep(650);
-            if(!((View)get(keyboard,"field")).hasFocus() || stage.getHeight()<=0)
+            if(!((View)get(keyboard,"direct")).hasFocus() || stage.getHeight()<=0)
                 throw new Exception("IME focus or stage");
             runOnMainSync(app::onBackPressed);
             if(keyboard.isShown() || !remote.isShown()) throw new Exception("back from keyboard");
@@ -224,11 +231,58 @@ public final class DeviceTest extends Instrumentation {
                 throw new Exception("desktop not docked");
             runOnMainSync(app::onBackPressed);
         } finally {
-            prefs.edit().putBoolean("floatingKeyboard",old).commit();
+            prefs.edit().putBoolean("floatingKeyboard",old).putInt("sessionKeyboardType",previousType).commit();
         }
     }
 
-    @Override public void onCreate(Bundle args) { super.onCreate(args); start(); }
+    @Override public void onCreate(Bundle args) {
+        keyboardOnly="true".equals(args.getString("keyboardOnly"));
+        super.onCreate(args);
+        start();
+    }
+
+    private void checkKeyboardRoutes() throws Exception {
+        View remote=(View)get(app,"remote");
+        View home=(View)get(app,"home");
+        ViewGroup keyboard=(ViewGroup)get(app,"keyboard");
+        android.content.SharedPreferences prefs=app.getSharedPreferences("identity",0);
+        int old=prefs.getInt("sessionKeyboardType",1);
+        try {
+            prefs.edit().putInt("sessionKeyboardType",1).commit();
+            runOnMainSync(()->{
+                try {
+                    home.setVisibility(View.GONE);
+                    remote.setVisibility(View.VISIBLE);
+                    for(String name:new String[]{"foreground","resumed","ready","desktopTextInput"}) {
+                        Field field=app.getClass().getDeclaredField(name);
+                        field.setAccessible(true);
+                        field.setBoolean(app,true);
+                    }
+                } catch(Exception ex) { throw new RuntimeException(ex); }
+            });
+            waitForIdleSync();
+            keyboardOption("外接键盘直通");
+            if(!(boolean)get(app,"keyboardPassthrough") || keyboard.isShown())
+                throw new Exception("hardware mode did not activate");
+            keyboardOption("手机输入法");
+            if((boolean)get(app,"keyboardPassthrough") || !keyboard.isShown())
+                throw new Exception("IME mode did not replace hardware mode");
+            android.widget.EditText editor=(android.widget.EditText)get(keyboard,"direct");
+            for(int i=0;i<30 && !editor.hasWindowFocus();i++) SystemClock.sleep(50);
+            runOnMainSync(()->{
+                if(!editor.isShown() || !editor.hasFocus()) throw new AssertionError("IME editor focus");
+                android.view.inputmethod.InputConnection input=editor.onCreateInputConnection(
+                        new android.view.inputmethod.EditorInfo());
+                if(input==null || !input.setComposingText("zhongwen",1)
+                        || !"zhongwen".contentEquals(editor.getText()))
+                    throw new AssertionError("IME preedit");
+                if(!input.commitText("中文",1) || editor.length()!=0)
+                    throw new AssertionError("IME commit did not clear local composition");
+            });
+        } finally {
+            prefs.edit().putInt("sessionKeyboardType",old).commit();
+        }
+    }
 
     private Object get(Object target, String key) throws Exception {
         Field f = target.getClass().getDeclaredField(key);
@@ -263,6 +317,12 @@ public final class DeviceTest extends Instrumentation {
                 try { reset.invoke(app); } catch(Exception e) {throw new RuntimeException(e);}
             });
             ((java.util.concurrent.ExecutorService)get(app,"NETWORK")).submit(()->{}).get();
+            if(keyboardOnly) {
+                checkKeyboardRoutes();
+                result.putString("result","PASS hardware/IME toolbar switching, focus and composition");
+                code=Activity.RESULT_OK;
+                return;
+            }
             Method event=app.getClass().getDeclaredMethod("event",long.class,String.class,byte[].class);
             event.setAccessible(true);
             long id=(long)get(app,"session");
@@ -345,7 +405,7 @@ public final class DeviceTest extends Instrumentation {
                 swipe(pad,.1f*w,.1f*h,.2f*w,.2f*h);
             });
             if (Math.abs((float)get(pointer,"x")-.3f)>.01f) throw new Exception("touch");
-            event.invoke(app,id,"screens {\"mac\":true,\"screens\":[[0,\"main\"],[1,\"external\"]]}",new byte[0]);
+            event.invoke(app,id,"screens {\"mac\":true,\"desktop_text_input\":true,\"screens\":[[0,\"main\"],[1,\"external\"]]}",new byte[0]);
             event.invoke(app,id,"status {\"Delay\":23}",new byte[0]);
             waitForIdleSync();
             if (!(boolean)get(app,"mac") || !get(app,"delay").toString().contains("23"))

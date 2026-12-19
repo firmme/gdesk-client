@@ -529,8 +529,8 @@ impl WindowInput {
                     return;
                 }
                 if let Ok(e) = CGEvent::new_keyboard_event(source, app_key(vk).unwrap(), down) {
-                    if down {
-                        self.keys.insert(vk);
+                    if down && !self.keys.insert(vk) {
+                        e.set_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT, 1);
                     }
                     self.post(e);
                 }
