@@ -712,7 +712,7 @@ impl Drop for InputWorker {
 }
 #[cfg(windows)]
 #[path = "display_mode.rs"]
-mod display_mode;
+pub(crate) mod display_mode;
 #[cfg(target_os = "macos")]
 #[path = "macos/display_mode.rs"]
 mod display_mode;

@@ -54,7 +54,11 @@ unsafe extern "C" {
         audio: bool,
     ) -> *mut std::ffi::c_void;
     fn uh_app_process_start(pid: i32) -> u64;
-    fn gd_virtual_create(width: u32, height: u32, display: *mut u32) -> *mut std::ffi::c_void;
+    fn gd_virtual_create(width: u32, height: u32, dpi: u32, display: *mut u32) -> *mut std::ffi::c_void;
+    fn gd_layout_original_restored(window: u32, pid: i32, started: u64, state: *const LayoutState) -> bool;
+    fn gd_layout_virtual_resize(handle: *mut std::ffi::c_void, display: u32,
+        window: u32, pid: i32, started: u64, state: *mut LayoutState, width: u32, height: u32,
+        dpi: u32) -> bool;
     fn gd_virtual_release(handle: *mut std::ffi::c_void);
     fn gd_virtual_contains(display: u32, id: u32, pid: i32) -> bool;
     fn uh_layout_window(
@@ -297,11 +301,21 @@ impl Drop for VirtualDisplay {
 
 pub(super) struct AppLayout {
     screen: Option<VirtualDisplay>,
+    mode: (u32, u32, u32),
     initial: (u32, u32),
     id: u32,
     pid: i32,
     started: u64,
     state: LayoutState,
+}
+
+fn virtual_mode(width: u32, height: u32, density_dpi: Option<u16>) -> (u32, u32, u32) {
+    // Keep room for the window frame and standard work area in either orientation.
+    (
+        width.saturating_add(64).clamp(480, 2304),
+        height.saturating_add(96).clamp(360, 2304),
+        density_dpi.filter(|dpi| (72..=1000).contains(dpi)).map_or(0, u32::from),
+    )
 }
 
 impl AppLayout {
@@ -310,14 +324,14 @@ impl AppLayout {
         let started = unsafe { uh_app_process_start(pid) };
         let initial = viewport.map_or((target.width.min(1920), target.height.min(1440)),
             |v| (u32::from(v.width), u32::from(v.height)));
-        // Allow rotation and keyboard reflow without a display topology change.
-        let side = initial.0.max(initial.1).clamp(1024, 2048);
+        let mode = virtual_mode(initial.0, initial.1, viewport.and_then(|v| v.density_dpi));
         let mut id = 0;
         let handle = if started != 0 {
-            tokio::task::block_in_place(|| unsafe { gd_virtual_create(side.max(1280) + 64, side + 96, &mut id) })
+            tokio::task::block_in_place(|| unsafe { gd_virtual_create(mode.0, mode.1, mode.2, &mut id) })
         } else { std::ptr::null_mut() };
         Self {
             screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id }),
+            mode,
             initial,
             id: target.id as u32, pid, started,
             state: LayoutState::default(),
@@ -333,7 +347,17 @@ impl AppLayout {
     ) -> Result<protocol::app_window::AppWindow> {
         let display = self.display();
         let fallback = if display != 0 && !self.state.changed { self.initial } else { (0, 0) };
-        let (w, h) = viewport.filter(|v| v.valid()).map_or(fallback, |v| (u32::from(v.width), u32::from(v.height)));
+        let viewport = viewport.filter(|v| v.valid());
+        let (w, h) = viewport.map_or(fallback, |v| (u32::from(v.width), u32::from(v.height)));
+        if let (Some(screen), Some(viewport)) = (&self.screen, viewport) {
+            let next = virtual_mode(w, h, viewport.density_dpi);
+            if self.state.changed && next != self.mode && tokio::task::block_in_place(|| unsafe {
+                gd_layout_virtual_resize(screen.handle, screen.id, self.id, self.pid,
+                    self.started, &mut self.state, next.0, next.1, next.2)
+            }) {
+                self.mode = next;
+            }
+        }
         tokio::task::block_in_place(|| unsafe {
             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
                 activate, false, w, h, display);
@@ -357,8 +381,21 @@ impl AppLayout {
                         });
                     }
                     self.screen = None;
-                    self.state = LayoutState::default();
                     tokio::time::sleep(Duration::from_millis(150)).await;
+                    // If AX restored our partial move, size only this same
+                    // tracked window on its current display. Never reflow after
+                    // a local move or when restoration cannot be confirmed.
+                    if !self.state.detached && (!self.state.changed ||
+                        unsafe { gd_layout_original_restored(self.id, self.pid, self.started, &self.state) })
+                    {
+                        self.state = LayoutState::default();
+                        if w != 0 && h != 0 {
+                            tokio::task::block_in_place(|| unsafe {
+                                uh_layout_window(self.id, self.pid, self.started, &mut self.state,
+                                    false, false, w, h, 0);
+                            });
+                        }
+                    }
                     continue;
                 }
                 return Ok(window);
@@ -618,7 +655,7 @@ mod tests {
     fn virtual_screen_lifetime() {
         let main = CGDisplay::main().id;
         let mut id = 0;
-        let handle = unsafe { gd_virtual_create(1344, 1120, &mut id) };
+        let handle = unsafe { gd_virtual_create(1344, 1120, 0, &mut id) };
         assert!(!handle.is_null(), "macOS did not provide an extended display");
         let screen = VirtualDisplay { handle, id };
         assert_ne!(id, main);
@@ -630,6 +667,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("display still online after session drop");
+    }
+
+    #[test]
+    fn virtual_mode_tracks_rotation_and_density_without_unbounded_modes() {
+        assert_eq!(virtual_mode(390, 800, Some(220)), (480, 896, 220));
+        assert_eq!(virtual_mode(800, 390, Some(220)), (864, 486, 220));
+        assert_eq!(virtual_mode(u32::MAX, u32::MAX, Some(1001)), (2304, 2304, 0));
     }
 
     #[test]

@@ -399,6 +399,30 @@ typedef struct {
     bool changed, detached;
 } UHAppLayout;
 
+bool gd_layout_original_restored(CGWindowID wid, pid_t pid, uint64_t started, const UHAppLayout *layout) {
+    CGRect actual;
+    return started && uh_app_desktop_state() == 1 && uh_app_process_start(pid) == started &&
+        uh_layout_rect(wid, pid, &actual) && uh_input_same_rect(actual, layout->original);
+}
+
+bool gd_layout_virtual_resize(void *display_handle, CGDirectDisplayID display,
+                              CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
+                              uint32_t width, uint32_t height, uint32_t dpi) {
+    CGRect before, after;
+    if (!layout->changed || layout->detached || !started || uh_app_process_start(pid) != started ||
+        !uh_layout_rect(wid, pid, &before) || !uh_input_same_rect(before, layout->applied) ||
+        !CGRectIntersectsRect(CGDisplayBounds(display), before)) return false;
+    bool resized = gd_virtual_resize(display_handle, display, width, height, dpi);
+    // WindowServer may clamp the owned window as its display changes mode.
+    // Refresh only the last applied rect, never the pre-session original.
+    if (uh_app_desktop_state() == 1 && uh_app_process_start(pid) == started &&
+        uh_layout_rect(wid, pid, &after) && CGRectIntersectsRect(CGDisplayBounds(display), after)) {
+        layout->applied = after;
+        return resized;
+    }
+    return false;
+}
+
 void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
                       bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination) {
     @autoreleasepool {

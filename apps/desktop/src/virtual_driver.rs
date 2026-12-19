@@ -107,6 +107,22 @@ fn installed() -> Result<bool> {
     Ok(!display_nodes(DIGCF_PRESENT)?.1.is_empty())
 }
 
+pub(crate) fn adapter_interfaces() -> Result<Vec<String>> {
+    let (list, nodes) = display_nodes(DIGCF_PRESENT)?;
+    let mut adapters = Vec::new();
+    for node in nodes {
+        let mut buffer = [0u16; 256];
+        checked(unsafe {
+            SetupDiGetDeviceInstanceIdW(list.0, &node, buffer.as_mut_ptr(), buffer.len() as _, null_mut())
+        })?;
+        let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        let id = String::from_utf16(&buffer[..len])?;
+        if !id.is_empty() {
+            adapters.push(format!(r"\\?\{}#{{", id.replace(char::from(92), "#").to_ascii_uppercase()));
+        }
+    }
+    Ok(adapters)
+}
 fn is_published_inf(name: &str) -> bool {
     name.to_ascii_lowercase().strip_prefix("oem")
         .and_then(|s| s.strip_suffix(".inf"))
@@ -305,9 +321,15 @@ pub(crate) fn run_elevated(path: &std::path::Path, parameters: &str) -> Result<u
 }
 
 fn request_install() -> Result<String> {
+    let was_installed = installed().unwrap_or(true);
     let code = run_elevated(&std::env::current_exe()?, INSTALL)?;
     match code {
-        0 => Ok("驱动已安装。若未检测到扩展屏，请在显示设置中选择「扩展」。".into()),
+        0 => {
+            if !was_installed && let Err(error) = crate::app_window_windows::disconnect_idle_virtual_output() {
+                return Ok(format!("驱动已安装。未能关闭闲置虚拟屏：{error}"));
+            }
+            Ok("驱动已安装。远程应用连接时会自动启用虚拟屏。".into())
+        }
         3010 => Ok("驱动已安装，请重启 Windows。".into()),
         _ => anyhow::bail!("未完成安装，可使用 Virtual Driver Control 检查。"),
     }
@@ -395,9 +417,9 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     }
     let (_, present, active) = state.detected.unwrap();
     ui.label(if active {
-        "已检测到虚拟扩展屏，远程应用将优先使用。"
+        "虚拟屏已开启。若不是单应用会话正在使用，可断开闲置虚拟屏。"
     } else if present {
-        "已安装驱动，请启用非主屏的扩展显示器。"
+        "驱动已安装。虚拟屏会在单应用连接时自动启用。"
     } else {
         "未检测到虚拟屏，将使用原窗口。安装需确认 UAC，屏幕可能短暂闪烁。"
     });
@@ -414,6 +436,10 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
         )
         .clicked();
     let local = maintenance_available(has_sessions);
+    let disconnect = ui.add_enabled(
+        !state.busy && active && local,
+        Button::new("断开闲置虚拟屏"),
+    ).clicked() && confirm_maintenance("只断开闲置的扩展虚拟屏，不卸载驱动。虚拟屏上的窗口会挪到其他屏幕。继续？");
     let uninstall = ui
         .add_enabled(
             !state.busy && present && local,
@@ -424,10 +450,12 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     if present && !local {
         ui.weak("断开本窗口中的会话后，在本机卸载驱动。");
     }
-    if install || manage || uninstall {
+    if install || manage || uninstall || disconnect {
         state.busy = true;
         state.message = if install {
             "正在安装签名驱动，请确认系统提示…"
+        } else if disconnect {
+            "正在断开闲置虚拟屏…"
         } else if uninstall {
             "正在卸载 MttVDD，请确认管理员提示。"
         } else {
@@ -442,6 +470,9 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
             .spawn(move || {
                 let result = if install {
                     request_install()
+                } else if disconnect {
+                    crate::app_window_windows::disconnect_idle_virtual_output().map(|closed|
+                        if closed { "虚拟屏已断开，驱动仍保留。".into() } else { "没有需要断开的虚拟屏。".into() })
                 } else if uninstall {
                     request_uninstall()
                 } else {

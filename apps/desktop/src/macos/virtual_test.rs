@@ -76,10 +76,7 @@ int main(void) {
         anyhow::bail!("fixture unavailable")
     };
     let root = find().await?;
-    let size = Some(Viewport {
-        width: 390,
-        height: 800,
-    });
+    let size = Some(Viewport::logical(390, 800));
     let mut layout = AppLayout::new(&root, size);
     let window = layout.prepare(true, size).await?;
     let display = layout.display();
@@ -143,10 +140,7 @@ int main(void) {
     let landscape = layout
         .prepare(
             false,
-            Some(Viewport {
-                width: 740,
-                height: 350,
-            }),
+            Some(Viewport::logical(740, 350)),
         )
         .await?;
     assert_eq!((landscape.width, landscape.height), (740, 350));

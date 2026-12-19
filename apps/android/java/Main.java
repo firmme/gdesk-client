@@ -129,7 +129,9 @@ public final class Main extends Activity {
     private AppReturn desktopApp, switchingApp;
     private boolean switchingBack, switchingWatch, unlockReady, parkingApp;
     private View unlockCover;
-    private boolean appViewportUpdates, autoRead;
+    private boolean appViewportUpdates, autoRead, appViewportLayoutReady;
+    private int appViewportOrientation;
+    private ViewTreeObserver.OnPreDrawListener appViewportLayout;
     private String sentAppViewport="";
     private int appDpi=96;
     private final Runnable handoffTimeout=()->{
@@ -228,9 +230,9 @@ public final class Main extends Activity {
     }
 
     private final Runnable updateViewportMode = () -> {
-        if(singleApp && appOpened && appViewportUpdates && peer!=null) {
+        if(singleApp && appOpened && appViewportUpdates && peer!=null && appViewportLayoutReady) {
             String viewport=appViewport();
-            if(!viewport.equals(sentAppViewport)) {
+            if(viewport!=null && !viewport.equals(sentAppViewport)) {
                 sentAppViewport=viewport;
                 command(session,"app-viewport "+viewport);
             }
@@ -1605,8 +1607,9 @@ public final class Main extends Activity {
         returnWatch=false;
         desktopApp=temporaryDesktop;
         parkingApp=unlockReady=appViewportUpdates=false;
-        autoRead=singleApp;
+        autoRead=false;
         sentAppViewport="";
+        appViewportOrientation=getResources().getConfiguration().orientation;
         appDpi=96;
         appTitle="";
         crossAssistRequest=byAssistId;
@@ -1645,27 +1648,64 @@ public final class Main extends Activity {
         remote.setVisibility(View.VISIBLE);
         remote.setKeepScreenOn(true);
         immersive();
+        if(hasAppViewport()) awaitAppViewportLayout();
         requestDesktop();
     }
 
+    private boolean hasAppViewport() {
+        return singleApp || (desktopApp!=null && desktopApp.unlock);
+    }
+
     private String appViewport() {
+        int width=stage.getWidth(), height=stage.getHeight();
+        if(width<=0 || height<=0) return null;
         android.util.DisplayMetrics m=getResources().getDisplayMetrics();
-        int w=stage.getWidth()>0?stage.getWidth():m.widthPixels;
-        int h=stage.getHeight()>0?stage.getHeight():m.heightPixels;
-        return "{\"width\":"+GestureMotion.logicalSize(w,m.density,160)
-                +",\"height\":"+GestureMotion.logicalSize(h,m.density,120)+"}";
+        return GestureMotion.viewportJson(width,height,m.density,m.densityDpi);
+    }
+
+    private void clearAppViewportLayout() {
+        if(appViewportLayout!=null) {
+            stage.getViewTreeObserver().removeOnPreDrawListener(appViewportLayout);
+            appViewportLayout=null;
+        }
+        appViewportLayoutReady=false;
+    }
+
+    private void awaitAppViewportLayout() {
+        // A reused SurfaceView or stage can still have the previous session's
+        // bounds until the first traversal of the visible remote page.
+        clearAppViewportLayout();
+        appViewportLayout=()->{
+            if(!hasAppViewport() || peer==null || !remote.isShown()) {
+                clearAppViewportLayout();
+                return true;
+            }
+            if(appViewport()==null) return true;
+            clearAppViewportLayout();
+            appViewportLayoutReady=true;
+            fit();
+            requestDesktop();
+            stage.removeCallbacks(updateViewportMode);
+            stage.postDelayed(updateViewportMode,250);
+            return true;
+        };
+        stage.getViewTreeObserver().addOnPreDrawListener(appViewportLayout);
+        stage.invalidate();
     }
 
     // A SurfaceView can already have a live surface while its parent is hidden.
     private boolean requested;
     private void requestDesktop() {
         if (requested || peer==null || work.active() || surface==null || !surface.isValid()) return;
+        boolean appSession=hasAppViewport();
+        String viewport=appSession && appViewportLayoutReady?appViewport():null;
+        if(appSession && viewport==null) return;
         requested=true;
         String options=settings();
         sentVideoMode=options;
-        if(singleApp || (desktopApp!=null && desktopApp.unlock)) {
+        if(appSession) {
             String launch=singleApp?appLaunch:desktopApp.catalog;
-            sentAppViewport=appViewport();
+            sentAppViewport=viewport;
             String app="\"viewport\":"+sentAppViewport
                     +(launch.isEmpty()?"":",\"app_launch\":"+JSONObject.quote(launch));
             if(!singleApp && desktopApp.scan)app+=",\"app_catalog\":true";
@@ -2358,12 +2398,11 @@ public final class Main extends Activity {
             menu.setMarginEnd(side);
             panel.setLayoutParams(menu);
         }
-        float scale = Math.min(sw/(float)displayWidth, sh/(float)displayHeight);
+        float scale=GestureMotion.fitScale(displayWidth,displayHeight,sw,sh);
         if (scale <= 0) return;
-        if(singleApp && autoRead) {
-            zoom=GestureMotion.readableZoom(displayWidth,displayHeight,sw,sh,
-                    getResources().getDisplayMetrics().density,appDpi);
-        }
+        if(singleApp) zoom=autoRead
+                ?GestureMotion.readableZoom(displayWidth,displayHeight,sw,sh,getResources().getDisplayMetrics().density,appDpi)
+                :Math.min(zoom,GestureMotion.maxZoom(displayWidth,displayHeight,sw,sh));
         int w=Math.round(displayWidth*scale*zoom), h=Math.round(displayHeight*scale*zoom);
         offsetX=GestureMotion.offset(centerX,w,sw);
         offsetY=GestureMotion.offset(centerY,h,sh);
@@ -2379,7 +2418,7 @@ public final class Main extends Activity {
     private void positionViewport(float x,float y,float nextZoom,boolean changeX,boolean changeY) {
         if(Math.abs(zoom-nextZoom)>.001f)autoRead=false;
         zoom=nextZoom;
-        float scale=Math.min(stage.getWidth()/(float)displayWidth,stage.getHeight()/(float)displayHeight);
+        float scale=GestureMotion.fitScale(displayWidth,displayHeight,stage.getWidth(),stage.getHeight());
         if(scale<=0) return;
         if(changeX) centerX=GestureMotion.center(x,Math.round(displayWidth*scale*zoom),stage.getWidth());
         if(changeY) centerY=GestureMotion.center(y,Math.round(displayHeight*scale*zoom),stage.getHeight());
@@ -2417,6 +2456,15 @@ public final class Main extends Activity {
         super.onConfigurationChanged(config);
         if(pad!=null) pad.release();
         if(keyboard!=null) keyboard.resetModifiers();
+        if(peer!=null && hasAppViewport() && config.orientation!=appViewportOrientation) {
+            appViewportOrientation=config.orientation;
+            if(singleApp) {
+                autoRead=false;
+                zoom=1;
+                centerX=centerY=.5f;
+            }
+            awaitAppViewportLayout();
+        }
     }
 
     @Override protected void onPause() {
@@ -2494,6 +2542,8 @@ public final class Main extends Activity {
         backgroundSound=false;
         clearAppHandoff();
         clearRetry();
+        clearAppViewportLayout();
+        stage.removeCallbacks(updateViewportMode);
         keyboard.close();
         pad.release();
         if (dialog!=null) {dialog.dismiss(); dialog=null;}
@@ -2925,7 +2975,8 @@ public final class Main extends Activity {
             }
             AppReturn target=desktopApp;
             desktopApp=null;
-            singleApp=autoRead=true;
+            singleApp=true;
+            autoRead=false;
             appCatalogScan=target.scan;
             appAccount=target.account;
             appLaunch=target.catalog;
@@ -2941,6 +2992,7 @@ public final class Main extends Activity {
             pad.pointer.direct=prefs.getBoolean("appDirect"+target.origin,true);
             setWatch(true);
             foldRail();
+            resetZoom();
             return;
         }
         if(s.startsWith("app-catalog ")) {
@@ -3161,6 +3213,7 @@ public final class Main extends Activity {
             c.restore();
         }
         @Override public boolean onTouchEvent(MotionEvent e) {
+            if(singleApp && (!appViewportLayoutReady || video.isLayoutRequested())) return true;
             boolean remoteInput=acceptsInput();
             boolean localOnly=singleApp && foreground && resumed && ready && !paused && !remoteInput;
             if(!remoteInput && !localOnly) return true;

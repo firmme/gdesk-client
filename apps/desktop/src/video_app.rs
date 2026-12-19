@@ -436,6 +436,16 @@ fn mode_for_window(mode: Settings, target: &AppWindow) -> Settings {
     }
 }
 
+fn limit_app_viewport(mut mode: Settings, viewport: Option<Viewport>) -> Settings {
+    if let Some([width, height]) = viewport.and_then(Viewport::physical)
+        && let Some(fit) = mode.fit
+    {
+        mode.fit = Some(Fit::viewport([width, height])
+            .for_source(u32::from(fit.width), u32::from(fit.height)));
+    }
+    mode
+}
+
 pub(super) fn handoff_desktop_state() -> DesktopState {
     let state = app_desktop_state();
     #[cfg(windows)]
@@ -949,6 +959,7 @@ async fn host_scoped_mac(
             let fit = original.fit.unwrap_or_else(|| original.preset(original.size).fit.unwrap());
             mode.fit = Some(fit.for_source(active.width * 2, active.height * 2));
         }
+        mode = limit_app_viewport(mode, sizes.applied);
         let (delay, mut samples) = watch::channel(0u64);
         let decoded = AtomicU64::new(0);
         let captured = AtomicBool::new(false);
@@ -1030,7 +1041,7 @@ async fn host_scoped_windows(
     let activation = root.clone();
     let (first, mut layout) = tokio::task::spawn_blocking(move || {
         let mut layout = windows::AppLayout::default();
-        let active = windows::restore_and_activate(&activation);
+        let active = layout.activate(&activation);
         if active.as_ref().is_none_or(|w| w.id == activation.id) {
             layout.start(&activation, viewport);
         }
@@ -1049,13 +1060,13 @@ async fn host_scoped_windows(
     crate::audit::opened(p).await;
 
     let mut epoch = 1u64;
-    let (target, mut requests) = watch::channel(first.clone().map(|w| (epoch, w)));
+    let (target, mut requests) = watch::channel(first.clone().map(|w| (epoch, w, viewport)));
     let (delay, mut samples) = watch::channel(0u64);
     let decoded = AtomicU64::new(0);
     let video = async {
         loop {
             let request = requests.borrow_and_update().clone();
-            if let Some((generation, active)) = request {
+            if let Some((generation, active, current_viewport)) = request {
                 let send_video = async {
                     let mode = Settings {
                         app_epoch: Some(generation),
@@ -1065,6 +1076,7 @@ async fn host_scoped_windows(
                             width: active.width, height: active.height,
                         })
                     };
+                    let mode = limit_app_viewport(mode, current_viewport);
                     let (w, h, fps, rate) = profile(mode);
                     let (frames, mut receiver) = watch::channel((Instant::now(), Arc::new(Vec::new())));
                     let (done, mut worker) = tokio::sync::oneshot::channel();
@@ -1148,13 +1160,13 @@ async fn host_scoped_windows(
             }
             if recover {
                 if let Some(current) = scoped.as_mut() { current.release(); }
-                let initial = root.clone();
-                let _ = tokio::task::spawn_blocking(move || windows::restore_and_activate(&initial)).await?;
+                let _ = tokio::task::block_in_place(|| layout.activate(&root));
             }
             anyhow::ensure!(app_desktop_state() == DesktopState::Ready, "用户桌面不可用");
             let mut foreground = windows::scoped_foreground(&root);
-            if foreground.as_ref().is_some_and(|w| w.id == root.id)
-                && let Some(size) = sizes.take()
+            let resized = foreground.as_ref().is_some_and(|w| w.id == root.id)
+                .then(|| sizes.take()).flatten();
+            if let Some(size) = resized
             {
                 if let Some(current) = scoped.as_mut() { current.release(); }
                 tokio::task::block_in_place(|| layout.fit(&root, size));
@@ -1164,13 +1176,13 @@ async fn host_scoped_windows(
             had_focus = foreground.is_some();
             let refreshed = if recover && foreground.is_none() { windows::refresh_root(&root) } else { None };
             if let Some(active) = foreground.as_ref().or(refreshed.as_ref())
-                && (recover || regained || scoped.as_ref().is_none_or(|old| !old.target.same_target(active)))
+                && (resized.is_some() || recover || regained || scoped.as_ref().is_none_or(|old| !old.target.same_target(active)))
             {
                 if let Some(old) = scoped.as_mut() { old.release(); }
                 epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
                 clicked = None;
                 scoped = Some(WindowInput::new(active.clone()));
-                target.send_replace(Some((epoch, active.clone())));
+                target.send_replace(Some((epoch, active.clone(), sizes.applied)));
             }
             let denied = decoded.load(Ordering::Acquire) != epoch
                 || scoped.as_ref().zip(foreground.as_ref())
@@ -1419,14 +1431,27 @@ mod tests {
     }
 
     #[test]
+    fn phone_viewport_caps_encoded_size_without_distorting_app() {
+        let mode = Settings { fit: Some(Fit::viewport([1200, 2400])), ..Settings::default() };
+        let legacy = Viewport::logical(360, 720);
+        let phone = Viewport { width_px: Some(720), height_px: Some(1440),
+            density_dpi: Some(320), ..legacy };
+        assert_eq!(limit_app_viewport(mode, Some(legacy)).fit, mode.fit);
+        let output = limit_app_viewport(mode, Some(phone)).fit.unwrap();
+        assert_eq!((output.width, output.height), (720, 1440));
+        let small = Settings { fit: Some(Fit::viewport([400, 800])), ..mode };
+        assert_eq!(limit_app_viewport(small, Some(phone)).fit, small.fit);
+    }
+
+    #[test]
     fn viewport_changes_are_negotiated_bounded_and_coalesced() {
-        let portrait = Viewport { width: 360, height: 740 };
-        let landscape = Viewport { width: 740, height: 360 };
+        let portrait = Viewport::logical(360, 740);
+        let landscape = Viewport::logical(740, 360);
         let mut legacy = ViewportChanges::new(None);
         legacy.queue(portrait);
         assert_eq!(legacy.take(), None);
         let mut changes = ViewportChanges::new(Some(portrait));
-        changes.queue(Viewport { width: 0, height: u16::MAX });
+        changes.queue(Viewport::logical(0, u16::MAX));
         assert_eq!(changes.take(), None);
         changes.queue(landscape);
         changes.queue(portrait);

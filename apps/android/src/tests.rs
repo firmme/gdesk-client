@@ -811,14 +811,15 @@ async fn unlock_reuses_connection_and_resumes_only_the_requested_app() -> Result
     let (_server, _client, host, viewer) = pair().await?;
     let (tx, actions) = mpsc::channel(16);
     let app = "c".repeat(64);
-    let viewport = json!({"width":360,"height":740});
+    let viewport = json!({"width":360,"height":740,"width_px":1080,"height_px":2220,"density_dpi":480});
     let events = RefCell::new(Vec::new());
     let on_event = |name: &str, _: &[u8]| -> Result<()> {
         events.borrow_mut().push(name.to_owned());
         if name == "app-wait-unlock" { tx.try_send("app-unlock".into())?; }
         if name.contains(r#""DesktopState":"ready""#) { tx.try_send("app-continue".into())?; }
         if name.starts_with("app-ready ") {
-            tx.try_send(r#"app-viewport {"width":740,"height":360}"#.into())?;
+            tx.try_send(r#"app-viewport {"width":740,"height":360,"width_px":2220,"height_px":1080,"density_dpi":0}"#.into())?;
+            tx.try_send(r#"app-viewport {"width":740,"height":360,"width_px":2220,"height_px":1080,"density_dpi":480}"#.into())?;
         }
         Ok(())
     };
@@ -846,7 +847,7 @@ async fn unlock_reuses_connection_and_resumes_only_the_requested_app() -> Result
         ensure!(next["catalog"] == first["catalog"] && next["viewport"] == viewport);
         ensure!(next.get("wait_for_unlock").is_none() && next["choose_on_open"] == true);
         write(&mut tx, r#"{"single_app":1,"title":"Notes","interactive":true,"viewport_updates":true}"#).await?;
-        ensure!(read(&mut rx).await? == json!({"AppViewport":{"width":740,"height":360}}));
+        ensure!(read(&mut rx).await? == json!({"AppViewport":{"width":740,"height":360,"width_px":2220,"height_px":1080,"density_dpi":480}}));
         ensure!(events.borrow().iter().filter(|e| e.as_str()=="app-parked").count()==1);
         Ok::<_,anyhow::Error>(())
     };

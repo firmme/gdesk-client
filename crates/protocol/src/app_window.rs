@@ -47,11 +47,39 @@ pub struct Hello<T> {
 pub struct Viewport {
     pub width: u16,
     pub height: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height_px: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub density_dpi: Option<u16>,
 }
 
 impl Viewport {
+    pub const fn logical(width: u16, height: u16) -> Self {
+        Self { width, height, width_px: None, height_px: None, density_dpi: None }
+    }
+
+    pub fn physical(self) -> Option<[u32; 2]> {
+        let [w, h] = [self.width_px?, self.height_px?].map(u32::from);
+        (w <= 8192 && h <= 8192 && w >= 160 && h >= 120).then_some([w, h])
+    }
+
     pub fn valid(&self) -> bool {
         (160..=2048).contains(&self.width) && (120..=2048).contains(&self.height)
+            && match (self.width_px, self.height_px, self.density_dpi) {
+                (None, None, None) => true,
+                (Some(_), Some(_), Some(dpi @ 72..=960)) => {
+                    self.physical().is_some_and(|[w, h]| {
+                        let dpi = u32::from(dpi);
+                        // Allow for rounding and legacy logical-size clamping.
+                        let logical = |px: u32, min: u32| ((px * 160 + dpi / 2) / dpi).clamp(min, 2048);
+                        logical(w, 160).abs_diff(u32::from(self.width)) <= 2
+                            && logical(h, 120).abs_diff(u32::from(self.height)) <= 2
+                    })
+                }
+                _ => false,
+            }
     }
 }
 
@@ -277,6 +305,22 @@ mod tests {
         let mut mixed = request;
         mixed.size = MARKER.into();
         assert!(!mixed.supported());
+    }
+
+    #[test]
+    fn viewport_preserves_legacy_shape_and_validates_phone_metrics() {
+        let legacy = Viewport::logical(360, 740);
+        let value = serde_json::json!({"width": 360, "height": 740});
+        assert_eq!(serde_json::from_value::<Viewport>(value.clone()).unwrap(), legacy);
+        assert_eq!(serde_json::to_value(legacy).unwrap(), value);
+        let phone = Viewport { width_px: Some(1080), height_px: Some(2220),
+            density_dpi: Some(480), ..legacy };
+        assert!(phone.valid());
+        assert_eq!(phone.physical(), Some([1080, 2220]));
+        assert!(!Viewport { density_dpi: Some(0), ..phone }.valid());
+        assert!(!Viewport { height_px: Some(9000), ..phone }.valid());
+        assert!(!Viewport { width_px: None, ..phone }.valid());
+        assert!(!Viewport { width_px: Some(2000), ..phone }.valid());
     }
 
     #[test]

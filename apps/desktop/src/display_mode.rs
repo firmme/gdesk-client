@@ -206,3 +206,18 @@ impl Session {
         expected
     }
 }
+
+pub(crate) fn fit_virtual_scale(device: &Name, desired: u32) -> Option<(u32, u32)> {
+    let current = scale(device)?;
+    let old = current.percent()?;
+    let last = current.max.checked_sub(current.min)? as usize;
+    let wanted = STEPS.iter().take(last.saturating_add(1))
+        .min_by_key(|&&step| (step > desired, step.abs_diff(desired))).copied()?;
+    (wanted != old && current.set(wanted)).then_some((old, wanted))
+}
+
+pub(crate) fn restore_virtual_scale(device: &Name, original: u32, applied: u32) {
+    if let Some(s) = scale(device) && s.percent() == Some(applied) {
+        s.set(original);
+    }
+}

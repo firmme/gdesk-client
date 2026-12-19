@@ -37,15 +37,25 @@ final class GestureMotion {
         return Math.min(2048,Math.max(minimum,Math.round(pixels/Math.max(.5f,density))));
     }
 
+    static String viewportJson(int w,int h,float density,int densityDpi) {
+        return "{\"width\":"+logicalSize(w,density,160)+",\"height\":"+logicalSize(h,density,120)
+                +",\"width_px\":"+w+",\"height_px\":"+h+",\"density_dpi\":"+densityDpi+"}";
+    }
+
+    static float fitScale(int w,int h,int sw,int sh) {
+        return w<=0 || h<=0 || sw<=0 || sh<=0 ? 0 : Math.min(sw/(float)w,sh/(float)h);
+    }
+
     static float maxZoom(int w,int h,int sw,int sh) {
-        float fit=Math.min(sw/(float)w,sh/(float)h);
+        float fit=fitScale(w,h,sw,sh);
         return Math.max(1,Math.min(12,8192f/(Math.max(w,h)*fit)));
     }
 
     // A Windows source pixel occupies 96/dpi logical units. Mac frames report
     // points. Keep roughly one phone dp per unit even for fixed-width windows.
     static float readableZoom(int w,int h,int sw,int sh,float density,int dpi) {
-        float fit=Math.min(sw/(float)w,sh/(float)h);
+        float fit=fitScale(w,h,sw,sh);
+        if(fit<=0) return 1;
         float natural=density*96f/Math.max(96,dpi);
         return Math.min(maxZoom(w,h,sw,sh),Math.max(1,natural/fit));
     }

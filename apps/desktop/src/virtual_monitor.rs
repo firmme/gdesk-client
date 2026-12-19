@@ -222,3 +222,484 @@ fn crop_requires_full_containment() {
     crop.left = u32::MAX;
     assert!(!crop.fits(1, 1));
 }
+
+type Target = (i32, u32, u32);
+type GdiName = [u16; 32];
+
+fn target(p: &DISPLAYCONFIG_PATH_INFO) -> Target {
+    let t = &p.targetInfo;
+    (t.adapterId.HighPart, t.adapterId.LowPart, t.id)
+}
+
+fn same_source(a: &DISPLAYCONFIG_PATH_INFO, b: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    let (a, b) = (&a.sourceInfo, &b.sourceInfo);
+    a.adapterId.HighPart == b.adapterId.HighPart
+        && a.adapterId.LowPart == b.adapterId.LowPart
+        && a.id == b.id
+}
+
+fn query(kind: u32) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    let flags = kind;
+    for _ in 0..3 {
+        let (mut n, mut m) = (0, 0);
+        unsafe {
+            if GetDisplayConfigBufferSizes(flags, &mut n, &mut m) != 0 {
+                return None;
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); n as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); m as usize];
+            match QueryDisplayConfig(
+                flags,
+                &mut n,
+                paths.as_mut_ptr(),
+                &mut m,
+                modes.as_mut_ptr(),
+                std::ptr::null_mut(),
+            ) {
+                0 => {
+                    paths.truncate(n as usize);
+                    modes.truncate(m as usize);
+                    return Some((paths, modes));
+                }
+                122 => continue, // topology changed between the two calls
+                _ => return None,
+            }
+        }
+    }
+    None
+}
+
+fn is_session_target(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+    let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        size: size_of_val(&info) as _,
+        adapterId: p.targetInfo.adapterId,
+        id: p.targetInfo.id,
+    };
+    // Exact monitor model from the supported MttVDD package. Other virtual
+    // adapters, stale paths and physical screen order are not candidates.
+    (unsafe { DisplayConfigGetDeviceInfo(&mut info.header) == 0 })
+        && name(&info.monitorDevicePath)
+            .to_ascii_uppercase()
+            .starts_with(r"\\?\DISPLAY#MTT1337#")
+}
+
+fn supported_adapter(p: &DISPLAYCONFIG_PATH_INFO, installed: &[String]) -> bool {
+    let mut info = DISPLAYCONFIG_ADAPTER_NAME::default();
+    info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+        size: size_of_val(&info) as _,
+        adapterId: p.targetInfo.adapterId,
+        id: 0,
+    };
+    if unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } != 0 {
+        return false;
+    }
+    let path = name(&info.adapterDevicePath).to_ascii_uppercase();
+    installed.iter().any(|prefix| path.starts_with(prefix))
+}
+
+fn non_primary_source(path: &DISPLAYCONFIG_PATH_INFO, modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx };
+    let Some(mode) = modes.get(index as usize) else {
+        return false;
+    };
+    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+        return false;
+    }
+    let pos = unsafe { mode.Anonymous.sourceMode.position };
+    pos.x != 0 || pos.y != 0
+}
+
+fn source_name(p: &DISPLAYCONFIG_PATH_INFO) -> Option<GdiName> {
+    let mut info = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+    info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+        size: size_of_val(&info) as _,
+        adapterId: p.sourceInfo.adapterId,
+        id: p.sourceInfo.id,
+    };
+    (unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } == 0).then_some(info.viewGdiDeviceName)
+}
+
+fn apply(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -> bool {
+    if paths.is_empty() {
+        return false;
+    }
+    let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG;
+    let set = |action| unsafe {
+        SetDisplayConfig(
+            paths.len() as u32,
+            paths.as_ptr(),
+            modes.len() as u32,
+            modes.as_ptr(),
+            flags | action,
+        )
+    };
+    // No ALLOW_CHANGES and no SAVE_TO_DATABASE: preserve other paths and
+    // leave Windows' saved topology alone. Best-mode fills only omitted modes.
+    let checked = set(SDC_VALIDATE);
+    if checked != 0 {
+        eprintln!("GDesk: virtual display validation failed ({checked})");
+        return false;
+    }
+    let applied = set(SDC_APPLY);
+    if applied != 0 {
+        eprintln!("GDesk: virtual display configuration failed ({applied})");
+    }
+    applied == 0
+}
+
+fn current_mode(device: &GdiName, index: u32) -> Option<DEVMODEW> {
+    let mut mode = DEVMODEW::default();
+    mode.dmSize = size_of_val(&mode) as _;
+    (unsafe { EnumDisplaySettingsW(device.as_ptr(), index, &mut mode) } != 0).then_some(mode)
+}
+
+fn independent_monitor(device: &GdiName) -> Option<HMONITOR> {
+    let _dpi = PhysicalDpi::enter().ok()?;
+    let pos = unsafe {
+        current_mode(device, ENUM_CURRENT_SETTINGS)?
+            .Anonymous1
+            .Anonymous2
+            .dmPosition
+    };
+    unsafe {
+        let monitor = MonitorFromPoint(POINT { x: pos.x, y: pos.y }, MONITOR_DEFAULTTONULL);
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of_val(&info) as _;
+        (!monitor.is_null()
+            && GetMonitorInfoW(monitor, &mut info.monitorInfo) != 0
+            && info.monitorInfo.dwFlags == 0
+            && name(&info.szDevice) == name(device))
+        .then_some(monitor)
+    }
+}
+
+struct SessionSlot(isize);
+
+impl SessionSlot {
+    fn acquire() -> Option<Self> {
+        use windows_sys::Win32::{
+            Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
+            System::Threading::CreateEventW,
+        };
+        let name: Vec<u16> = "Local\\GDesk-MttVDD-SingleApp-Session-v1\0"
+            .encode_utf16()
+            .collect();
+        unsafe {
+            let h = CreateEventW(std::ptr::null(), 1, 0, name.as_ptr());
+            if h.is_null() {
+                return None;
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return None;
+            }
+            Some(Self(h as isize))
+        }
+    }
+}
+
+impl Drop for SessionSlot {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::Foundation::CloseHandle(self.0 as _);
+        }
+    }
+}
+
+pub(crate) fn disconnect_idle_virtual_output() -> anyhow::Result<bool> {
+    let _slot = SessionSlot::acquire()
+        .ok_or_else(|| anyhow::anyhow!("虚拟屏正在使用，请先断开单应用会话。"))?;
+    let installed = crate::virtual_driver::adapter_interfaces()?;
+    let (mut active, modes) =
+        query(QDC_ONLY_ACTIVE_PATHS).ok_or_else(|| anyhow::anyhow!("无法读取当前屏幕配置。"))?;
+    let mut own = active
+        .iter()
+        .filter(|p| is_session_target(p) && supported_adapter(p, &installed));
+    let Some(path) = own.next() else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        own.next().is_none()
+            && non_primary_source(path, &modes)
+            && active.iter().filter(|p| same_source(p, path)).count() == 1,
+        "仅能断开一块独立的非主屏 MttVDD 虚拟屏。"
+    );
+    let key = target(path);
+    active.retain(|p| target(p) != key);
+    anyhow::ensure!(apply(&active, &modes), "Windows 未断开该虚拟屏。");
+    Ok(true)
+}
+
+pub(super) struct SessionOutput {
+    target: Target,
+    last_viewport: Option<protocol::app_window::Viewport>,
+    old_scale: Option<(GdiName, u32, u32)>,
+    _slot: SessionSlot,
+}
+
+impl SessionOutput {
+    pub fn open() -> Option<Self> {
+        let slot = SessionSlot::acquire()?;
+        let (mut active, modes) = query(QDC_ONLY_ACTIVE_PATHS)?;
+        if active.is_empty() || active.iter().any(is_session_target) {
+            return None;
+        }
+        let installed = crate::virtual_driver::adapter_interfaces().ok()?;
+        if installed.is_empty() {
+            return None;
+        }
+        let (all, _) = query(QDC_ALL_PATHS)?;
+        let mut candidates = all.into_iter().filter(|p| {
+            p.targetInfo.targetAvailable != 0
+                && !active.iter().any(|a| same_source(p, a))
+                && is_session_target(p)
+                && supported_adapter(p, &installed)
+        });
+        let mut path = candidates.next()?;
+        let key = target(&path);
+        if candidates.any(|other| target(&other) != key) {
+            return None;
+        }
+        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        path.sourceInfo.Anonymous.modeInfoIdx = u32::MAX;
+        path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
+        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
+        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        active.push(path);
+        if !apply(&active, &modes) {
+            return None;
+        }
+        let session = Self {
+            target: key,
+            last_viewport: None,
+            old_scale: None,
+            _slot: slot,
+        };
+        for attempt in 0..8 {
+            if attempt != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            if session.monitor().is_some() {
+                return Some(session);
+            }
+        }
+        None
+    }
+
+    fn device(&self) -> Option<GdiName> {
+        let (active, _) = query(QDC_ONLY_ACTIVE_PATHS)?;
+        let path = active
+            .iter()
+            .find(|p| target(p) == self.target && is_session_target(p))?;
+        if active.iter().filter(|p| same_source(p, path)).count() != 1 {
+            return None;
+        }
+        source_name(path)
+    }
+
+    pub fn monitor(&self) -> Option<HMONITOR> {
+        independent_monitor(&self.device()?)
+    }
+
+    pub fn fit(&mut self, viewport: protocol::app_window::Viewport) {
+        if !viewport.valid() || self.last_viewport == Some(viewport) {
+            return;
+        }
+        let Some(device) = self.device().filter(|d| independent_monitor(d).is_some()) else {
+            return;
+        };
+        let Some(current) = current_mode(&device, ENUM_CURRENT_SETTINGS) else {
+            return;
+        };
+        let [width, height] = viewport
+            .physical()
+            .unwrap_or([viewport.width.into(), viewport.height.into()]);
+        let orientation = unsafe { current.Anonymous1.Anonymous2.dmDisplayOrientation };
+        let mut modes = Vec::new();
+        for index in 0..1024 {
+            let Some(mode) = current_mode(&device, index) else {
+                break;
+            };
+            if mode.dmBitsPerPel != current.dmBitsPerPel
+                || mode.dmPelsWidth < 320
+                || mode.dmPelsHeight < 320
+                || mode.dmPelsWidth > 8192
+                || mode.dmPelsHeight > 8192
+            {
+                continue;
+            }
+            modes.push((mode.dmPelsWidth, mode.dmPelsHeight, orientation));
+            modes.push((mode.dmPelsHeight, mode.dmPelsWidth, (orientation + 1) % 4));
+        }
+        modes.sort_by_key(|&(w, h, o)| (mode_score([w, h], [width, height]), o != orientation));
+        modes.dedup();
+        self.last_viewport = Some(viewport);
+        let mut matched = false;
+        for (w, h, o) in modes.into_iter().take(24) {
+            if (w, h) == (current.dmPelsWidth, current.dmPelsHeight) {
+                matched = true;
+                break;
+            }
+            let mut mode = current;
+            mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
+            mode.dmPelsWidth = w;
+            mode.dmPelsHeight = h;
+            mode.Anonymous1.Anonymous2.dmDisplayOrientation = o;
+            let mut change = |flags| unsafe {
+                ChangeDisplaySettingsExW(
+                    device.as_ptr(),
+                    &mut mode,
+                    std::ptr::null_mut(),
+                    flags,
+                    std::ptr::null(),
+                ) == DISP_CHANGE_SUCCESSFUL
+            };
+            if change(CDS_TEST) && change(CDS_FULLSCREEN) {
+                matched = true;
+                break;
+            }
+        }
+        if matched {
+            self.fit_scale(device, viewport);
+        }
+    }
+
+    fn fit_scale(&mut self, device: GdiName, viewport: protocol::app_window::Viewport) {
+        let Some(mode) = current_mode(&device, ENUM_CURRENT_SETTINGS) else {
+            return;
+        };
+        let desired = (mode.dmPelsWidth * 100 / u32::from(viewport.width))
+            .min(mode.dmPelsHeight * 100 / u32::from(viewport.height));
+        let Some((old, applied)) = crate::video::display_mode::fit_virtual_scale(&device, desired)
+        else {
+            return;
+        };
+        let original = self.old_scale.map_or(old, |(_, original, _)| original);
+        self.old_scale = Some((device, original, applied));
+    }
+
+    fn close(&mut self) -> Option<()> {
+        if let Some((device, old, applied)) = self.old_scale.take()
+            && self.device() == Some(device)
+        {
+            crate::video::display_mode::restore_virtual_scale(&device, old, applied);
+        }
+        let (mut active, modes) = query(QDC_ONLY_ACTIVE_PATHS)?;
+        let Some(path) = active.iter().find(|p| target(p) == self.target) else {
+            return Some(());
+        };
+        // If the user took over the display as primary or cloned it, don't
+        // undo their topology. Never remove the last active path.
+        if !is_session_target(path)
+            || !non_primary_source(path, &modes)
+            || active.iter().filter(|p| same_source(p, path)).count() != 1
+        {
+            return None;
+        }
+        active.retain(|p| target(p) != self.target);
+        apply(&active, &modes).then_some(())
+    }
+}
+
+impl Drop for SessionOutput {
+    fn drop(&mut self) {
+        for attempt in 0..3 {
+            if attempt != 0 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if self.close().is_some() {
+                return;
+            }
+        }
+        eprintln!("GDesk: the single-app virtual output could not be removed safely");
+    }
+}
+
+fn mode_score([w, h]: [u32; 2], [wanted_w, wanted_h]: [u32; 2]) -> (bool, u64, u64) {
+    let (w, h, a, b) = (
+        u64::from(w),
+        u64::from(h),
+        u64::from(wanted_w),
+        u64::from(wanted_h),
+    );
+    // Exact mode first; prefer the correct orientation and closest shape.
+    // Equal-aspect candidates are ordered by their distance in pixels.
+    (
+        (w > h) != (a > b),
+        ((w * b).abs_diff(h * a) * 100 + h * b / 2) / (h * b),
+        w.abs_diff(a) + h.abs_diff(b),
+    )
+}
+
+#[test]
+fn session_mode_prefers_exact_then_orientation_and_aspect() {
+    let target = [1080, 2400];
+    assert!(mode_score(target, target) < mode_score([720, 1600], target));
+    assert!(mode_score([720, 1600], target) < mode_score([1080, 1920], target));
+    assert!(mode_score([1080, 1920], target) < mode_score([2400, 1080], target));
+    // Tiny aspect differences must not choose a much lower-resolution mode.
+    assert!(mode_score([1080, 1920], [1080, 2280]) < mode_score([768, 1366], [1080, 2280]));
+}
+
+#[test]
+#[ignore = "changes only the supported inactive MttVDD output on the interactive desktop"]
+fn native_session_output_lifecycle() -> anyhow::Result<()> {
+    use protocol::app_window::Viewport;
+    let (active, _) =
+        query(QDC_ONLY_ACTIVE_PATHS).ok_or_else(|| anyhow::anyhow!("no active topology"))?;
+    let before: Vec<_> = active.iter().map(target).collect();
+    let mode_of_primary = || -> Option<(u32, u32, u32)> {
+        let mode = current_mode(&source_name(active.first()?)?, ENUM_CURRENT_SETTINGS)?;
+        Some((mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency))
+    };
+    let primary = mode_of_primary();
+    anyhow::ensure!(
+        !active.iter().any(is_session_target),
+        "start with MttVDD disconnected"
+    );
+    {
+        let mut output = SessionOutput::open()
+            .ok_or_else(|| anyhow::anyhow!("could not start MttVDD session output"))?;
+        assert!(
+            SessionOutput::open().is_none(),
+            "a second session must not take over"
+        );
+        assert!(
+            disconnect_idle_virtual_output().is_err(),
+            "manual cleanup must not interrupt a session"
+        );
+        for [w, h] in [[1080, 1920], [1920, 1080], [1080, 2280]] {
+            output.fit(Viewport {
+                width: (w / 3) as u16,
+                height: (h / 3) as u16,
+                width_px: Some(w as u16),
+                height_px: Some(h as u16),
+                density_dpi: Some(480),
+            });
+            let device = output.device().unwrap();
+            let mode = current_mode(&device, ENUM_CURRENT_SETTINGS).unwrap();
+            eprintln!(
+                "requested {w}x{h}; actual {}x{}",
+                mode.dmPelsWidth, mode.dmPelsHeight
+            );
+            assert_eq!(mode_of_primary(), primary);
+            if h != 2280 {
+                assert_eq!([mode.dmPelsWidth, mode.dmPelsHeight], [w, h]);
+            } else {
+                assert!(mode.dmPelsHeight > mode.dmPelsWidth);
+            }
+        }
+    }
+    let (active, _) = query(QDC_ONLY_ACTIVE_PATHS)
+        .ok_or_else(|| anyhow::anyhow!("cannot read restored topology"))?;
+    assert_eq!(active.iter().map(target).collect::<Vec<_>>(), before);
+    assert_eq!(mode_of_primary(), primary);
+    assert!(!disconnect_idle_virtual_output()?);
+    Ok(())
+}

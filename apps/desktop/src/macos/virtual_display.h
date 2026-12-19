@@ -21,9 +21,34 @@ static bool gd_extended(CGDirectDisplayID display) {
         !CGDisplayIsInMirrorSet(display) && !CGDisplayIsAsleep(display);
 }
 
-void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t *display) {
+static bool gd_virtual_mode_valid(uint32_t width, uint32_t height) {
+    return width >= 320 && width <= 2304 && height >= 240 && height <= 2304;
+}
+
+static id gd_virtual_settings(uint32_t width, uint32_t height, bool hidpi) {
+    id settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
+    id mode = [(id<GDVirtualScreen>)[NSClassFromString(@"CGVirtualDisplayMode") alloc]
+                  initWithWidth:width height:height refreshRate:60.0];
+    if (!settings || !mode) return nil;
+    [settings setValue:@(hidpi) forKey:@"hiDPI"];
+    [settings setValue:@[mode] forKey:@"modes"];
+    return settings;
+}
+
+static bool gd_virtual_wait(CGDirectDisplayID display, uint32_t width, uint32_t height) {
+    for (int n = 0; n < 40; n++) {
+        if (gd_extended(display)) {
+            CGRect area = CGDisplayBounds(display);
+            if (area.size.width == width && area.size.height == height) return true;
+        }
+        usleep(25000);
+    }
+    return false;
+}
+
+void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t *display) {
     @autoreleasepool {
-        if (!gd_window_location() || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() ||
+        if (!display || !gd_virtual_mode_valid(width, height) || !gd_window_location() || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() ||
             !CGPreflightPostEventAccess() || uh_app_desktop_state() != 1) return NULL;
         // Adding an uncovered display would invalidate a parked privacy session.
         @synchronized(uh_privacy_lock()) {
@@ -31,37 +56,62 @@ void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t *display) {
         }
         @try {
             id descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
-            id settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
+            bool hidpi = !dpi || dpi >= 144;
+            double dpiValue = dpi >= 72 && dpi <= 1000 ? dpi : (hidpi ? 220 : 110);
+            double pixelsPerPoint = hidpi ? 2 : 1;
+            id settings = gd_virtual_settings(width, height, hidpi);
             if (!descriptor || !settings) return NULL;
             [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
             [descriptor setValue:@"GDesk" forKey:@"name"];
             [descriptor setValue:@(0x4744) forKey:@"vendorID"];
             [descriptor setValue:@1 forKey:@"productID"];
             [descriptor setValue:@(arc4random() | 1) forKey:@"serialNum"];
-            [descriptor setValue:@(width * 2) forKey:@"maxPixelsWide"];
-            [descriptor setValue:@(height * 2) forKey:@"maxPixelsHigh"];
-            [descriptor setValue:[NSValue valueWithSize:NSMakeSize(width * 0.23, height * 0.23)]
+            // Descriptor maxima are fixed for the lifetime of this display.
+            [descriptor setValue:@4608 forKey:@"maxPixelsWide"];
+            [descriptor setValue:@4608 forKey:@"maxPixelsHigh"];
+            double mmPerPoint = 25.4 * pixelsPerPoint / dpiValue;
+            [descriptor setValue:[NSValue valueWithSize:NSMakeSize(width * mmPerPoint, height * mmPerPoint)]
                           forKey:@"sizeInMillimeters"];
-            id mode = [(id<GDVirtualScreen>)[NSClassFromString(@"CGVirtualDisplayMode") alloc]
-                          initWithWidth:width height:height refreshRate:60.0];
-            if (!mode) return NULL;
-            [settings setValue:@YES forKey:@"hiDPI"];
-            [settings setValue:@[mode] forKey:@"modes"];
             id<GDVirtualScreen> screen = [(id<GDVirtualScreen>)[NSClassFromString(@"CGVirtualDisplay") alloc]
                                               initWithDescriptor:descriptor];
             if (!screen || ![screen applySettings:settings]) return NULL;
-            for (int n = 0; n < 40; n++) {
-                usleep(25000);
-                CGDirectDisplayID number = screen.displayID;
-                if (gd_extended(number) && CGDisplayBounds(number).size.width >= width) {
-                    *display = number;
-                    return (__bridge_retained void *)screen;
-                }
+            CGDirectDisplayID number = screen.displayID;
+            if (gd_virtual_wait(number, width, height)) {
+                *display = number;
+                return (__bridge_retained void *)screen;
             }
         } @catch (NSException *exception) {
             NSLog(@"GDesk virtual display unavailable: %@", exception.name);
         }
         return NULL;
+    }
+}
+
+static bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
+                              uint32_t width, uint32_t height, uint32_t dpi) {
+    @autoreleasepool {
+        if (!handle || !gd_virtual_mode_valid(width, height) || !gd_extended(display) ||
+            uh_app_desktop_state() != 1) return false;
+        @synchronized(uh_privacy_lock()) {
+            if (uh_privacy_window_ids().count) return false;
+        }
+        @try {
+            id<GDVirtualScreen> screen = (__bridge id<GDVirtualScreen>)handle;
+            if (screen.displayID != display) return false;
+            CGRect previous = CGDisplayBounds(display);
+            bool previousHidpi = CGDisplayPixelsWide(display) > previous.size.width;
+            id settings = gd_virtual_settings(width, height, !dpi || dpi >= 144);
+            if (settings && [screen applySettings:settings] && gd_virtual_wait(display, width, height)) return true;
+            if (gd_extended(display)) {
+                id rollback = gd_virtual_settings((uint32_t)previous.size.width,
+                                                  (uint32_t)previous.size.height, previousHidpi);
+                if (rollback && [screen applySettings:rollback])
+                    gd_virtual_wait(display, (uint32_t)previous.size.width, (uint32_t)previous.size.height);
+            }
+        } @catch (NSException *exception) {
+            NSLog(@"GDesk virtual display resize unavailable: %@", exception.name);
+        }
+        return false;
     }
 }
 

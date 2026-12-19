@@ -3,6 +3,17 @@ package fun.gblg.udphole;
 public final class GestureMotionTest {
     public static void main(String[] args) {
         assert GestureMotion.logicalSize(1080,3,160)==360;
+        assert GestureMotion.viewportJson(1080,2148,3,480).equals(
+                "{\"width\":360,\"height\":716,\"width_px\":1080,\"height_px\":2148,\"density_dpi\":480}");
+        assert GestureMotion.viewportJson(2148,1080,3,480).equals(
+                "{\"width\":716,\"height\":360,\"width_px\":2148,\"height_px\":1080,\"density_dpi\":480}");
+        assert GestureMotion.fitScale(1440,900,1080,2148)==.75f;
+        assert GestureMotion.fitScale(1440,900,2148,1080)==1.2f;
+        assert GestureMotion.fitScale(0,900,2148,1080)==0;
+        for(int[] v:new int[][]{{1080,2148},{2148,1080}}) {
+            float f=GestureMotion.fitScale(1440,900,v[0],v[1]);
+            assert Math.round(1440*f)<=v[0] && Math.round(900*f)<=v[1];
+        }
         assert GestureMotion.logicalSize(115,3,120)==120;
         assert GestureMotion.logicalSize(9000,2,160)==2048;
         assert GestureMotion.readableZoom(360,760,1080,2280,3,96)==1;

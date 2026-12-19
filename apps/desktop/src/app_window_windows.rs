@@ -4,6 +4,7 @@
 mod catalog;
 #[path = "virtual_monitor.rs"]
 mod monitor;
+pub(crate) use monitor::disconnect_idle_virtual_output;
 pub use monitor::virtual_monitor;
 use anyhow::{Result, anyhow, ensure};
 pub use catalog::{AmbiguousAppWindows, open_app, scan_catalog};
@@ -390,112 +391,267 @@ pub fn window_dpi(target: &Window) -> u32 {
     if (96..=768).contains(&dpi) { dpi } else { 96 }
 }
 
-// Keep the original normal bounds and maximized state for the lifetime of one
-// session. A local move or resize relinquishes ownership of the placement.
+struct SavedPlacement {
+    root: Window,
+    original: WINDOWPLACEMENT,
+    // None means Windows accepted an asynchronous mutation, but the target
+    // state was unavailable or unsettled. Cleanup still owes a restore.
+    expected: Option<WINDOWPLACEMENT>,
+}
+
+fn read_placement(root: &Window) -> Option<WINDOWPLACEMENT> {
+    let hwnd = root.id as usize as HWND;
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+    if thread != root.thread || pid != root.pid || process_start(pid) != Some(root.process_start) {
+        return None;
+    }
+    let mut placement = WINDOWPLACEMENT::default();
+    placement.length = size_of::<WINDOWPLACEMENT>() as u32;
+    (unsafe { GetWindowPlacement(hwnd, &mut placement) } != 0).then_some(placement)
+}
+
+fn placement_matches(a: &WINDOWPLACEMENT, b: &WINDOWPLACEMENT) -> bool {
+    a.showCmd == b.showCmd
+        && a.rcNormalPosition.left == b.rcNormalPosition.left
+        && a.rcNormalPosition.top == b.rcNormalPosition.top
+        && a.rcNormalPosition.right == b.rcNormalPosition.right
+        && a.rcNormalPosition.bottom == b.rcNormalPosition.bottom
+}
+
+// Own only a virtual output that this session brought online.
 #[derive(Default)]
 pub struct AppLayout {
-    saved: Option<(WINDOWPLACEMENT, Window)>,
+    saved: Option<SavedPlacement>,
     detached: bool,
-    virtual_screen: bool,
+    virtual_screen: Option<isize>,
+    virtual_initialized: bool,
+    own_output: Option<monitor::SessionOutput>,
 }
 
 impl AppLayout {
-    pub fn start(&mut self, root: &Window, viewport: Option<protocol::app_window::Viewport>) {
-        self.virtual_screen = virtual_monitor().is_some();
-        if let Some(size) = viewport {
-            let before = window_dpi(root);
-            self.fit(root, size);
-            // A WM_DPICHANGED on the destination can resize the window again.
-            if self.virtual_screen && before != window_dpi(root) {
-                self.fit(root, size);
+    fn prepare_virtual_output(&mut self) {
+        if !self.virtual_initialized {
+            self.own_output = monitor::SessionOutput::open();
+            self.virtual_screen = self.own_output.as_ref().and_then(|output| output.monitor())
+                .map(|monitor| monitor as isize);
+            self.virtual_initialized = true;
+        }
+    }
+    fn before_mutation(&mut self, root: &Window) -> Option<WINDOWPLACEMENT> {
+        if self.detached {
+            return None;
+        }
+        let current = read_placement(root)?;
+        if self.saved.as_ref().is_some_and(|saved| {
+            !saved.root.same_identity(root)
+                || saved.expected.as_ref().is_some_and(|last| !placement_matches(last, &current))
+        }) {
+            // A local resize, move or show-state change takes precedence.
+            self.saved = None;
+            self.detached = true;
+            return None;
+        }
+        Some(current)
+    }
+
+    fn track_mutation(&mut self, root: &Window, original: WINDOWPLACEMENT) {
+        self.saved.get_or_insert_with(|| SavedPlacement {
+            root: root.clone(),
+            original,
+            expected: None,
+        }).expected = None;
+    }
+
+    fn settle(&mut self, root: &Window, before: &WINDOWPLACEMENT) -> bool {
+        let mut last = None;
+        // Let both the asynchronous HWND operation and a consequent
+        // WM_DPICHANGED settle. Don't accept the first changed geometry.
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(15));
+            let Some(current) = read_placement(root) else { return false };
+            if !placement_matches(before, &current)
+                && last.as_ref().is_some_and(|last| placement_matches(last, &current))
+            {
+                if let Some(saved) = &mut self.saved {
+                    saved.expected = Some(current);
+                }
+                return true;
             }
-        } else if self.virtual_screen {
+            last = Some(current);
+        }
+        false
+    }
+
+    pub fn activate(&mut self, root: &Window) -> Option<Window> {
+        if !default_desktop() || !root_is_live(root) {
+            return None;
+        }
+        let _dpi = PhysicalDpi::enter().ok()?;
+        if unsafe { IsIconic(root.id as usize as HWND) } == 0 {
+            return restore_and_activate(root);
+        }
+        let before = self.before_mutation(root)?;
+        // restore_and_activate may have accepted ShowWindowAsync even when
+        // foreground activation fails; cleanup must still restore show state.
+        self.track_mutation(root, before);
+        let active = restore_and_activate(root);
+        if let Some(after) = read_placement(root).filter(|after| !placement_matches(&before, after)) {
+            if let Some(saved) = &mut self.saved {
+                saved.expected = Some(after);
+            }
+        }
+        active
+    }
+
+    pub fn start(&mut self, root: &Window, viewport: Option<protocol::app_window::Viewport>) {
+        if !default_desktop() || !root_is_live(root) { return; }
+        self.prepare_virtual_output();
+        if let Some(size) = viewport {
+            self.fit(root, size);
+        } else if self.virtual_screen.is_some() {
             let dpi = window_dpi(root).max(96);
-            self.fit(root, protocol::app_window::Viewport {
-                width: (root.width * 96 / dpi).clamp(160, 2048) as _,
-                height: (root.height * 96 / dpi).clamp(120, 2048) as _,
-            });
+            self.fit(root, protocol::app_window::Viewport::logical(
+                (root.width * 96 / dpi).clamp(160, 2048) as _,
+                (root.height * 96 / dpi).clamp(120, 2048) as _,
+            ));
         }
     }
 
     pub fn fit(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
+        if !viewport.valid() || !default_desktop() || !root_is_live(root) { return; }
+        if self.own_output.is_some() {
+            let Some(previous) = self.before_mutation(root) else { return; };
+            let output = self.own_output.as_mut().unwrap();
+            output.fit(viewport);
+            self.virtual_screen = output.monitor().map(|monitor| monitor as isize);
+            if let Some(after) = read_placement(root).filter(|p| !placement_matches(p, &previous)) {
+                // Rotation can move a window before we apply the new layout.
+                self.track_mutation(root, previous);
+                if let Some(saved) = &mut self.saved { saved.expected = Some(after); }
+            }
+        }
+        let before = window_dpi(root);
+        self.fit_once(root, viewport);
+        // After crossing displays, Windows may apply WM_DPICHANGED and resize
+        // the frame. Recompute from the window's actual destination DPI and
+        // borders, including when the first fit followed an owned dialog.
+        if self.virtual_screen.is_some() && before != window_dpi(root) {
+            self.fit_once(root, viewport);
+        }
+    }
+
+    fn fit_once(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
         use windows_sys::Win32::{
             Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromWindow, MONITOR_DEFAULTTONEAREST},
             UI::WindowsAndMessaging::*,
         };
-        if self.detached || !viewport.valid() { return; }
-        let Ok(_dpi) = PhysicalDpi::enter() else { return };
-        let Some(current) = refresh_root(root) else { return };
-        if self.saved.as_ref().is_some_and(|(_, last)| !last.same_target(&current)) {
-            self.saved = None;
-            self.detached = true;
+        if !viewport.valid() || !default_desktop() {
             return;
         }
+        let Ok(_dpi) = PhysicalDpi::enter() else { return };
+        let Some(before) = self.before_mutation(root) else { return };
+        let Some(mut current) = refresh_root(root) else { return };
         let hwnd = root.id as usize as HWND;
+        let destination = if let Some(pinned) = self.virtual_screen {
+            let Some(monitor) = self.own_output.as_ref().and_then(|output| output.monitor())
+                .filter(|&monitor| monitor as isize == pinned) else {
+                return;
+            };
+            Some(monitor)
+        } else {
+            None
+        };
         unsafe {
             let resizable = GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0;
-            let destination = self.virtual_screen.then(virtual_monitor).flatten();
-            if (!resizable && destination.is_none()) || (self.virtual_screen && destination.is_none())
-                || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0 { return; }
-            let mut info: MONITORINFO = std::mem::zeroed();
-            info.cbSize = size_of::<MONITORINFO>() as u32;
-            let mut original: WINDOWPLACEMENT = std::mem::zeroed();
-            original.length = size_of::<WINDOWPLACEMENT>() as u32;
-            if GetWindowPlacement(hwnd, &mut original) == 0
-                || GetMonitorInfoW(destination.unwrap_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)), &mut info) == 0 {
+            if (!resizable && destination.is_none())
+                || windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd) == 0
+            {
                 return;
             }
-            if IsZoomed(hwnd) != 0 {
-                if ShowWindowAsync(hwnd, SW_RESTORE) == 0 { return; }
-                for _ in 0..30 {
-                    if IsZoomed(hwnd) == 0 { break; }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                if IsZoomed(hwnd) != 0 { return; }
-                std::thread::sleep(Duration::from_millis(60));
+            let mut info = MONITORINFO::default();
+            info.cbSize = size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(destination.unwrap_or_else(|| MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)), &mut info) == 0 {
+                return;
             }
-            let Some(before) = refresh_root(root) else { return };
-            let (saved, _) = self.saved.get_or_insert((original, before.clone()));
-            saved.flags |= WPF_ASYNCWINDOWPLACEMENT;
-            let mut outer: RECT = std::mem::zeroed();
-            if GetWindowRect(hwnd, &mut outer) == 0 { return; }
             let area = info.rcWork;
-            // WGC uses the visible DWM frame. SetWindowPos includes invisible resize borders.
             let dpi = window_dpi(root) as i32;
             let width = ((i32::from(viewport.width) * dpi + 48) / 96).min(area.right - area.left);
             let height = ((i32::from(viewport.height) * dpi + 48) / 96).min(area.bottom - area.top);
-            if width < 64 || height < 64 || !default_desktop() || !root_is_live(root) { return; }
-            let (x, y) = if destination.is_some() { (area.left, area.top) } else {
-                (before.x.clamp(area.left, area.right - width), before.y.clamp(area.top, area.bottom - height))
-            };
-            if SetWindowPos(hwnd, std::ptr::null_mut(),
-                x + outer.left - before.x, y + outer.top - before.y,
-                width + outer.right - outer.left - before.width as i32,
-                height + outer.bottom - outer.top - before.height as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
-                    | if resizable { 0 } else { SWP_NOSIZE }) == 0 { return; }
-            // The application may enforce a larger minimum size.
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(15));
-                let Some(next) = refresh_root(root) else { return };
-                let stable = !before.same_target(&next) && self.saved.as_ref().unwrap().1.same_target(&next);
-                self.saved.as_mut().unwrap().1 = next;
-                if stable { break; }
+            if width < 64 || height < 64 {
+                return;
             }
+            let mut previous = before;
+            if IsZoomed(hwnd) != 0 {
+                if ShowWindowAsync(hwnd, SW_RESTORE) == 0 {
+                    return;
+                }
+                self.track_mutation(root, before);
+                if !self.settle(root, &before) || IsZoomed(hwnd) != 0 {
+                    return;
+                }
+                let Some(observed) = self.before_mutation(root) else { return };
+                previous = observed;
+                let Some(restored) = refresh_root(root) else { return };
+                current = restored;
+            }
+            let mut outer = RECT::default();
+            if GetWindowRect(hwnd, &mut outer) == 0 || !default_desktop() || !root_is_live(root) {
+                return;
+            }
+            let (x, y) = if destination.is_some() {
+                (area.left, area.top)
+            } else {
+                (current.x.clamp(area.left, area.right - width), current.y.clamp(area.top, area.bottom - height))
+            };
+            let (outer_x, outer_y) = (x + outer.left - current.x, y + outer.top - current.y);
+            let (outer_width, outer_height) = (
+                width + outer.right - outer.left - current.width as i32,
+                height + outer.bottom - outer.top - current.height as i32,
+            );
+            if outer_x == outer.left && outer_y == outer.top
+                && (!resizable || (outer_width == outer.right - outer.left
+                    && outer_height == outer.bottom - outer.top))
+            {
+                return;
+            }
+            if SetWindowPos(hwnd, std::ptr::null_mut(),
+                outer_x, outer_y, outer_width, outer_height,
+                SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
+                    | if resizable { 0 } else { SWP_NOSIZE }) == 0
+            {
+                return;
+            }
+            self.track_mutation(root, before);
+            self.settle(root, &previous);
         }
     }
 }
 
 impl Drop for AppLayout {
     fn drop(&mut self) {
-        let Some((saved, last)) = self.saved.take() else { return };
+        let Some(mut saved) = self.saved.take() else { return };
         let Ok(_dpi) = PhysicalDpi::enter() else { return };
-        if refresh_root(&last).is_some_and(|current| last.same_target(&current)) {
+        // Validate the HWND identity and show state without requiring the
+        // desktop to remain unlocked or the window to remain foreground.
+        if read_placement(&saved.root).is_some_and(|current| {
+            saved.expected.as_ref().is_none_or(|expected| placement_matches(expected, &current))
+        }) {
+            saved.original.flags |= windows_sys::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
             unsafe {
                 windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPlacement(
-                    last.id as usize as HWND, &saved);
+                    saved.root.id as usize as HWND, &saved.original);
+            }
+            if self.own_output.is_some() {
+                for _ in 0..20 {
+                    if read_placement(&saved.root).is_none_or(|p| placement_matches(&p, &saved.original)) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
             }
         }
+        // own_output drops after restoring the window, including early exits.
     }
 }
 
@@ -989,19 +1145,87 @@ mod tests {
     }
 
     #[test]
+    fn placement_tracking_compares_show_state_and_normal_bounds() {
+        let mut expected = WINDOWPLACEMENT::default();
+        expected.showCmd = windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL as _;
+        expected.rcNormalPosition = RECT { left: 100, top: 70, right: 600, bottom: 560 };
+        let mut current = expected;
+        current.flags |= windows_sys::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
+        assert!(placement_matches(&expected, &current));
+        current.showCmd = windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINIMIZED as _;
+        assert!(!placement_matches(&expected, &current));
+        current = expected;
+        current.rcNormalPosition.bottom += 10;
+        assert!(!placement_matches(&expected, &current));
+    }
+
+    #[test]
+    #[ignore = "uses a synthetic window on an unlocked interactive Windows desktop"]
+    fn native_layout_restores_initial_minimized_state() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, SW_SHOWMINIMIZED};
+        let (_helper, root) = spawn_test_window("layout")?;
+        let hwnd = root.id as usize as HWND;
+        ensure!(unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE) } != 0, "initial minimize failed");
+        for _ in 0..50 {
+            if unsafe { IsIconic(hwnd) } != 0 { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ensure!(unsafe { IsIconic(hwnd) } != 0, "fixture was not minimized");
+        let initial = read_placement(&root).ok_or_else(|| anyhow!("no initial placement"))?;
+        let mut layout = AppLayout::default();
+        layout.activate(&root);
+        ensure!(unsafe { IsIconic(hwnd) } == 0, "target was not restored");
+        layout.fit(&root, protocol::app_window::Viewport::logical(360, 590));
+        drop(layout);
+        for _ in 0..50 {
+            if read_placement(&root).is_some_and(|after| {
+                after.showCmd == SW_SHOWMINIMIZED as u32 && placement_matches(&initial, &after)
+            }) { return Ok(()); }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("original minimized placement was not restored")
+    }
+
+    #[test]
+    #[ignore = "uses a synthetic window on an unlocked interactive Windows desktop"]
+    fn native_layout_restores_initial_maximized_state() -> Result<()> {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE};
+        let (_helper, root) = spawn_test_window("layout")?;
+        let hwnd = root.id as usize as HWND;
+        ensure!(unsafe { ShowWindowAsync(hwnd, SW_MAXIMIZE) } != 0, "initial maximize failed");
+        for _ in 0..50 {
+            if unsafe { IsZoomed(hwnd) } != 0 { break; }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        ensure!(unsafe { IsZoomed(hwnd) } != 0, "fixture was not maximized");
+        let initial = read_placement(&root).ok_or_else(|| anyhow!("no initial placement"))?;
+        let mut layout = AppLayout::default();
+        layout.fit(&root, protocol::app_window::Viewport::logical(360, 590));
+        ensure!(unsafe { IsZoomed(hwnd) } == 0, "target was not resized");
+        drop(layout);
+        for _ in 0..50 {
+            if read_placement(&root).is_some_and(|after| placement_matches(&initial, &after)) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        anyhow::bail!("original maximized placement was not restored")
+    }
+
+    #[test]
     #[ignore = "opens a synthetic resizable window on an interactive Windows desktop"]
     fn native_phone_layout_restores_and_respects_fixed_windows() -> Result<()> {
         use protocol::app_window::Viewport;
         let (_owner, root) = spawn_test_window("layout")?;
         let (_other, fixed) = spawn_test_window("fixed")?;
-        let portrait = Viewport { width: 360, height: 590 };
+        let portrait = Viewport::logical(360, 590);
         let mut layout = AppLayout::default();
         layout.fit(&fixed, portrait);
         assert!(fixed.same_target(&refresh_root(&fixed).unwrap()));
         layout.fit(&root, portrait);
         let resized = refresh_root(&root).unwrap();
         assert!(resized.height > root.height && resized.height > resized.width);
-        layout.fit(&root, Viewport { width: 560, height: 310 });
+        layout.fit(&root, Viewport::logical(560, 310));
         let landscape = refresh_root(&root).unwrap();
         assert!(landscape.width > landscape.height);
         drop(layout);
@@ -1013,14 +1237,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires an extended MttVDD output and an unlocked Windows desktop"]
+    #[ignore = "requires an inactive MttVDD output and an unlocked Windows desktop"]
     fn virtual_app_moves_and_restores() -> Result<()> {
         let (_owner, root) = spawn_test_window("layout")?;
         ensure!(!on_virtual_monitor(&root), "fixture must start on a physical screen");
         let mut layout = AppLayout::default();
-        layout.start(&root, Some(protocol::app_window::Viewport { width: 390, height: 780 }));
+        layout.start(&root, Some(protocol::app_window::Viewport::logical(390, 780)));
         assert!(on_virtual_monitor(&root));
+        assert!(refresh_root(&root).is_some_and(|w| w.height > w.width));
+        layout.fit(&root, protocol::app_window::Viewport::logical(780, 390));
+        assert!(on_virtual_monitor(&root));
+        assert!(refresh_root(&root).is_some_and(|w| w.width > w.height));
         drop(layout);
+        assert!(virtual_monitor().is_none());
         for _ in 0..60 {
             if refresh_root(&root).is_some_and(|w| w.same_target(&root)) { return Ok(()); }
             std::thread::sleep(Duration::from_millis(25));
