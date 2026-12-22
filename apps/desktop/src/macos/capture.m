@@ -169,6 +169,74 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
 }
 @end
 
+static void uh_start_with_content(UHOutput *output, uint32_t display, size_t width, size_t height,
+                                  int fps, bool cursor, bool audio,
+                                  SCShareableContent *snapshot, NSError *snapErr, int attempt) {
+    @synchronized(output) {
+        if (output.stopped) return;
+        SCDisplay *target = nil;
+        for (SCDisplay *d in snapshot.displays) {
+            if (d.displayID == display) target = d;
+        }
+        if (snapErr || !target) { uh_failure(output.context); return; }
+        NSSet<NSNumber *> *excludedIds = nil;
+        @synchronized(uh_privacy_lock()) {
+            excludedIds = [uh_privacy_window_ids() copy];
+        }
+        NSArray<SCWindow *> *excluded = uh_excluded_windows(snapshot, excludedIds);
+        // A restart (audio, bitrate or display change) can receive a
+        // snapshot from before the overlay was created. Retry briefly
+        // instead of immediately failing capture with a partial exclusion.
+        if (excluded.count != excludedIds.count) {
+            if (attempt < 5) {
+                dispatch_after(
+                    dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                    dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                    ^{
+                        @synchronized(output) {
+                            if (output.stopped) return;
+                        }
+                        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                                   onScreenWindowsOnly:NO
+                          completionHandler:^(SCShareableContent *retryContent, NSError *retryErr) {
+                            uh_start_with_content(output, display, width, height, fps, cursor, audio,
+                                                  retryContent, retryErr, attempt + 1);
+                        }];
+                    });
+                return;
+            }
+            uh_failure(output.context);
+            return;
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
+        SCStreamConfiguration *cfg = [SCStreamConfiguration new];
+        cfg.width = width;
+        cfg.height = height;
+        cfg.scalesToFit = YES;
+        cfg.preservesAspectRatio = NO;
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
+        cfg.minimumFrameInterval = CMTimeMake(1, fps);
+        cfg.queueDepth = 3;
+        cfg.showsCursor = cursor;
+        cfg.capturesAudio = audio;
+        cfg.excludesCurrentProcessAudio = YES;
+        cfg.sampleRate = 48000;
+        cfg.channelCount = 2;
+        SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
+        dispatch_queue_t queue = dispatch_queue_create("fun.gblg.udphole.capture", DISPATCH_QUEUE_SERIAL);
+        if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL] ||
+            (audio && ![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:queue error:NULL])) {
+            uh_failure(output.context);
+            return;
+        }
+        output.stream = stream;
+        [stream startCaptureWithCompletionHandler:^(NSError *err) {
+            if (err) uh_failure(output.context);
+        }];
+    }
+}
+
 void *uh_start(void *context, uint32_t display, size_t width, size_t height,
                int fps, bool cursor, bool audio) {
     @autoreleasepool {
@@ -182,48 +250,7 @@ void *uh_start(void *context, uint32_t display, size_t width, size_t height,
         }
         [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
           completionHandler:^(SCShareableContent *content, NSError *error) {
-            @synchronized(output) {
-                if (output.stopped) return;
-                SCDisplay *target = nil;
-                for (SCDisplay *d in content.displays) {
-                    if (d.displayID == display) target = d;
-                }
-                if (error || !target) { uh_failure(context); return; }
-                NSSet<NSNumber *> *excludedIds = nil;
-                @synchronized(uh_privacy_lock()) {
-                    excludedIds = [uh_privacy_window_ids() copy];
-                }
-                NSArray<SCWindow *> *excluded = uh_excluded_windows(content, excludedIds);
-                // A restart (audio, bitrate or display change) can receive a
-                // snapshot from before the overlay was created. Retry capture
-                // instead of ever starting a stream with a partial exclusion.
-                if (excluded.count != excludedIds.count) { uh_failure(context); return; }
-                SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excluded];
-                SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-                cfg.width = width;
-                cfg.height = height;
-                cfg.scalesToFit = YES;
-                cfg.preservesAspectRatio = NO;
-                cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-                cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
-                cfg.minimumFrameInterval = CMTimeMake(1, fps);
-                cfg.showsCursor = cursor;
-                cfg.capturesAudio = audio;
-                cfg.excludesCurrentProcessAudio = YES;
-                cfg.sampleRate = 48000;
-                cfg.channelCount = 2;
-                SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
-                dispatch_queue_t queue = dispatch_queue_create("fun.gblg.udphole.capture", DISPATCH_QUEUE_SERIAL);
-                if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL] ||
-                    (audio && ![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:queue error:NULL])) {
-                    uh_failure(context);
-                    return;
-                }
-                output.stream = stream;
-                [stream startCaptureWithCompletionHandler:^(NSError *err) {
-                    if (err) uh_failure(output.context);
-                }];
-            }
+            uh_start_with_content(output, display, width, height, fps, cursor, audio, content, error, 0);
         }];
         return (__bridge_retained void *)output;
     }
@@ -235,6 +262,7 @@ void uh_stop(void *handle) {
         @synchronized(uh_privacy_lock()) {
             [uh_active_outputs() removeObjectIdenticalTo:output];
         }
+        SCStream *stream = nil;
         @synchronized(output) {
             output.stopped = YES;
             if (output.windowOnly) {
@@ -242,8 +270,22 @@ void uh_stop(void *handle) {
                 if (output.windowWatch) dispatch_source_cancel(output.windowWatch);
                 output.windowWatch = nil;
             }
-            [output.stream stopCaptureWithCompletionHandler:nil];
+            stream = output.stream;
             output.stream = nil;
+        }
+        if (stream) {
+            if ([NSThread isMainThread]) {
+                [stream stopCaptureWithCompletionHandler:nil];
+            } else {
+                // Wait briefly so an immediate restart on the same display does
+                // not collide with a still-stopping ScreenCaptureKit session.
+                dispatch_semaphore_t done = dispatch_semaphore_create(0);
+                [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+                    (void)err;
+                    dispatch_semaphore_signal(done);
+                }];
+                dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC));
+            }
         }
     }
 }
@@ -1319,41 +1361,107 @@ bool uh_accessibility(bool prompt) {
     });
 }
 
+typedef struct {
+    int32_t mode_id;
+    uint32_t logical_w;
+    uint32_t logical_h;
+    uint32_t pixel_w;
+    uint32_t pixel_h;
+    uint32_t refresh_milli_hz;
+    uint8_t usable_for_gui;
+    uint8_t native_mode;
+} GDDisplayModeInfo;
+
+static CFDictionaryRef gd_all_display_mode_options(void) {
+    return (__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES,
+    };
+}
+
+size_t gd_list_modes(uint32_t display, GDDisplayModeInfo *out, size_t max_count, int32_t *current_id) {
+    @autoreleasepool {
+        CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+        if (!current) return 0;
+        if (current_id) *current_id = CGDisplayModeGetIODisplayModeID(current);
+        CGDisplayModeRelease(current);
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, gd_all_display_mode_options());
+        if (!modes) return 0;
+        CFIndex count = CFArrayGetCount(modes);
+        size_t written = 0;
+        for (CFIndex i = 0; i < count && written < max_count; ++i) {
+            CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            double hz = CGDisplayModeGetRefreshRate(mode);
+            uint32_t io_flags = CGDisplayModeGetIOFlags(mode);
+            out[written].mode_id = CGDisplayModeGetIODisplayModeID(mode);
+            out[written].logical_w = (uint32_t)CGDisplayModeGetWidth(mode);
+            out[written].logical_h = (uint32_t)CGDisplayModeGetHeight(mode);
+            out[written].pixel_w = (uint32_t)CGDisplayModeGetPixelWidth(mode);
+            out[written].pixel_h = (uint32_t)CGDisplayModeGetPixelHeight(mode);
+            out[written].refresh_milli_hz = hz > 0.0 ? (uint32_t)llround(hz * 1000.0) : 0;
+            out[written].usable_for_gui = CGDisplayModeIsUsableForDesktopGUI(mode) ? 1 : 0;
+            out[written].native_mode = (io_flags & 0x02000000u) != 0 ? 1 : 0;
+            ++written;
+        }
+        CFRelease(modes);
+        return written;
+    }
+}
+
 // Keep copied mode objects alive until CoreGraphics finishes configuring the display.
-bool gd_mode(uint32_t display, uint32_t width, uint32_t height, uint32_t scale,
-             int32_t *original, int32_t *applied) {
-    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
-    if (!current) return false;
-    int32_t before = CGDisplayModeGetIODisplayModeID(current);
-    CGDisplayModeRelease(current);
-    bool restore = width == 0;
-    if (restore && before != *applied) return false;
-    CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
-    if (!modes) return false;
-    bool changed = false;
-    for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
-        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-        int32_t idMode = CGDisplayModeGetIODisplayModeID(mode);
-        if (restore) {
-            if (idMode != *original) continue;
-        } else if (CGDisplayModeGetPixelWidth(mode) != width ||
-                   CGDisplayModeGetPixelHeight(mode) != height ||
-                   CGDisplayModeGetWidth(mode) * scale != width * 100ULL ||
-                   CGDisplayModeGetHeight(mode) * scale != height * 100ULL) continue;
-        if (idMode == before) break;
-        CGDisplayConfigRef config;
-        if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) break;
-        if (CGConfigureDisplayWithDisplayMode(config, display, mode, NULL) != kCGErrorSuccess) {
-            CGCancelDisplayConfiguration(config);
+bool gd_set_mode_id(uint32_t display, int32_t target_id, bool restore,
+                    int32_t *original, int32_t *applied) {
+    @autoreleasepool {
+        CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+        if (!current) return false;
+        int32_t before = CGDisplayModeGetIODisplayModeID(current);
+        CGDisplayModeRelease(current);
+        if (restore && before != *applied) return false;
+        if (target_id == before) return false;
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, gd_all_display_mode_options());
+        if (!modes) return false;
+        bool changed = false;
+        for (CFIndex i = 0; i < CFArrayGetCount(modes); ++i) {
+            CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if (CGDisplayModeGetIODisplayModeID(mode) != target_id) continue;
+            CGDisplayConfigRef config;
+            if (CGBeginDisplayConfiguration(&config) != kCGErrorSuccess) break;
+            if (CGConfigureDisplayWithDisplayMode(config, display, mode, NULL) != kCGErrorSuccess) {
+                CGCancelDisplayConfiguration(config);
+                break;
+            }
+            changed = CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
+            if (changed) {
+                *original = before;
+                *applied = target_id;
+            }
             break;
         }
-        changed = CGCompleteDisplayConfiguration(config, kCGConfigureForAppOnly) == kCGErrorSuccess;
-        *original = before;
-        *applied = idMode;
-        break;
+        CFRelease(modes);
+        return changed;
     }
-    CFRelease(modes);
-    return changed;
+}
+
+uint32_t gd_display_at_point(double x, double y) {
+    CGDirectDisplayID display = 0;
+    uint32_t count = 0;
+    if (CGGetDisplaysWithPoint(CGPointMake(x, y), 1, &display, &count) == kCGErrorSuccess && count > 0) {
+        return display;
+    }
+    return CGMainDisplayID();
+}
+
+bool gd_display_current_metrics(uint32_t display, int32_t *mode_id,
+                                uint32_t *logical_w, uint32_t *logical_h,
+                                uint32_t *pixel_w, uint32_t *pixel_h) {
+    CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+    if (!current) return false;
+    if (mode_id) *mode_id = CGDisplayModeGetIODisplayModeID(current);
+    if (logical_w) *logical_w = (uint32_t)CGDisplayModeGetWidth(current);
+    if (logical_h) *logical_h = (uint32_t)CGDisplayModeGetHeight(current);
+    if (pixel_w) *pixel_w = (uint32_t)CGDisplayModeGetPixelWidth(current);
+    if (pixel_h) *pixel_h = (uint32_t)CGDisplayModeGetPixelHeight(current);
+    CGDisplayModeRelease(current);
+    return true;
 }
 
 static CFMachPortRef g_privacy_key_tap = NULL;

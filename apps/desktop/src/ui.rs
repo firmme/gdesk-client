@@ -421,8 +421,8 @@ fn toolbar_deadline(until: f64, now: f64, keep_open: bool) -> f64 {
     if keep_open { now + TOOLBAR_LINGER } else { until }
 }
 
-fn toolbar_visible(now: f64, until: f64, hidden: bool, grabbed: bool) -> bool {
-    !hidden && !grabbed && now < until
+fn toolbar_visible(now: f64, until: f64, hidden: bool, suppressed: bool) -> bool {
+    !hidden && !suppressed && now < until
 }
 
 fn compact_toolbar(width: f32) -> bool {
@@ -532,7 +532,7 @@ fn desktop_toolbar_floats_without_moving_picture_or_wrapping_disconnect() {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     let before = ui.cursor();
                     if pass != 0 {
-                        let overlay = view.floating_toolbar(ui, &mut panel, "特别长的一台远程电脑名", full);
+                        let overlay = view.floating_toolbar(ui, &mut panel, "特别长的一台远程电脑名", full, true);
                         let stop = overlay.inner;
                         if pass == 2 {
                             assert!(stop.right() <= width, "disconnect clipped at {width}: {stop:?}");
@@ -1629,14 +1629,24 @@ impl View {
         }
         stop.rect
     }
+    fn remote_dragging(&self) -> bool {
+        self.buttons.contains(&true) || self.finger.is_some()
+    }
+
     fn floating_toolbar(
-        &mut self, ui: &egui::Ui, p: &mut Panel, name: &str, full: bool,
+        &mut self,
+        ui: &egui::Ui,
+        p: &mut Panel,
+        name: &str,
+        full: bool,
+        interactable: bool,
     ) -> egui::InnerResponse<egui::Rect> {
         let width = (ui.max_rect().width() - 32.).clamp(0., 560.);
         egui::Area::new(ui.id().with("toolbar"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_TOP, egui::vec2(0., 8.))
             .movable(false)
+            .interactable(interactable)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
                     .fill(if cfg!(windows) {
@@ -1670,8 +1680,10 @@ impl View {
         // The user already chose this app. Retry a rejected park only on request.
         let mut send_switch = action.is_some() && !p.app_park_denied;
         let mut local_focus = false;
+        let dragging = self.remote_dragging();
         let bar = egui::TopBottomPanel::top("staged-app-switch").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!dragging, |ui| {
+                ui.horizontal_wrapped(|ui| {
                 let status = if p.app_park_denied {
                     "无法保留当前保护设置，已留在远程桌面"
                 } else if started && !p.app_handoff {
@@ -1727,10 +1739,12 @@ impl View {
                         self.sample = None;
                     }
                 }
+                });
             });
         });
-        self.app_switch_bar_active = local_focus || send_switch
-            || ctx.input(|i| i.pointer.hover_pos().is_some_and(|point| bar.response.rect.contains(point)));
+        self.app_switch_bar_active = !dragging
+            && (local_focus || send_switch
+                || ctx.input(|i| i.pointer.hover_pos().is_some_and(|point| bar.response.rect.contains(point))));
     }
 
     fn app_window(
@@ -1944,16 +1958,31 @@ impl View {
             egui::Popup::close_all(ui.ctx());
         }
         let bounds = ui.max_rect();
+        let remote_drag = self.remote_dragging();
         let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
-        let at_top = pointer.is_some_and(|p| p.y < bounds.top() + 12.);
+        // Never pop up or hand focus to the floating toolbar while a remote
+        // mouse/touch drag is in progress (e.g. dragging a remote window near the top edge).
+        let at_top = !remote_drag && pointer.is_some_and(|p| p.y < bounds.top() + 12.);
         self.toolbar_until = toolbar_deadline(
             self.toolbar_until, now,
             released || exited || hide || was_open || at_top || self.advanced_open,
         );
         let mut over_button = false;
-        if toolbar_visible(now, self.toolbar_until, self.hidden, self.game.grabbed) {
-            let bar = self.floating_toolbar(ui, p, name, full);
-            over_button = pointer.is_some_and(|p| bar.response.rect.contains(p));
+        let suppress_toolbar = self.game.grabbed || (remote_drag && !was_open && !self.advanced_open);
+        if toolbar_visible(now, self.toolbar_until, self.hidden, suppress_toolbar) {
+            let bar = self.floating_toolbar(ui, p, name, full, !remote_drag);
+            let started_outside_bar = ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(
+                        e,
+                        egui::Event::PointerButton { pos, pressed: true, .. }
+                        if !bar.response.rect.contains(*pos)
+                    )
+                })
+            });
+            over_button = !remote_drag
+                && !started_outside_bar
+                && pointer.is_some_and(|p| bar.response.rect.contains(p));
             self.toolbar_until = toolbar_deadline(self.toolbar_until, now, over_button);
             if !over_button && !was_open && !self.advanced_open {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64(self.toolbar_until - now));
@@ -2242,7 +2271,8 @@ impl View {
                 };
             }
             let size = rect.size().max(egui::Vec2::splat(1.));
-            let xy = self.surface.crop.map((pos - rect.min) / size) * 65535.;
+            let uv = ((pos - rect.min) / size).clamp(egui::Vec2::ZERO, egui::Vec2::ONE);
+            let xy = self.surface.crop.map(uv) * 65535.;
             tools::Position {
                 seq: self.seq,
                 relative: false,
@@ -2643,10 +2673,24 @@ fn window_recovery_repairs_strip_without_resizing_a_valid_window() {
 }
 
 fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {
+    #[cfg(target_os = "macos")]
+    {
+        let center = ctx.input(|i| {
+            let rect = i.viewport().outer_rect.or(i.viewport().inner_rect)?;
+            let zoom = ctx.zoom_factor().max(0.01);
+            let c = rect.center();
+            Some([f64::from(c.x * zoom), f64::from(c.y * zoom)])
+        });
+        if let Some(target) = video::display_mode::local_monitor_pixels(center) {
+            return Some(target);
+        }
+    }
+    let ppp = ctx.pixels_per_point();
     ctx.input(|i| {
         let scale = i.viewport().native_pixels_per_point?;
-        let size = i.viewport().monitor_size? * scale;
-        (size.x >= 320. && size.y >= 240. && scale > 0.).then_some([
+        // egui-winit divides physical monitor.size() by pixels_per_point (zoom_factor * scale).
+        let size = i.viewport().monitor_size? * ppp;
+        (size.x >= 320. && size.y >= 240. && scale > 0. && ppp > 0.).then_some([
             size.x.round() as u32,
             size.y.round() as u32,
             (scale * 100.).round() as u32,
@@ -2869,6 +2913,53 @@ mod game_tests {
         assert_eq!(view.modifiers, [false; 3]);
         assert_eq!(view.game.total, [0, 0]);
     }
+    #[test]
+    fn remote_drag_over_floating_toolbar_and_top_edge_keeps_drag_alive() {
+        let ctx = egui::Context::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut panel = Panel {
+            controls: Some(tx),
+            ..Default::default()
+        };
+        let mut view = View {
+            focused: true,
+            initialized: true,
+            toolbar_until: 10.0,
+            ..Default::default()
+        };
+        // Simulate an active remote window drag (primary mouse button held down).
+        view.buttons[0] = true;
+        let top_center = egui::pos2(450., 8.);
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 600.),
+                )),
+                time: Some(1.0),
+                focused: true,
+                events: vec![egui::Event::PointerMoved(top_center)],
+                ..Default::default()
+            },
+            |ctx| {
+                // Toolbar is suppressed during an active remote drag even when
+                // toolbar_until is still active and pointer enters the top edge.
+                let bounds = ctx.content_rect();
+                let remote_drag = view.remote_dragging();
+                let at_top = !remote_drag && top_center.y < bounds.top() + 12.;
+                assert!(remote_drag);
+                assert!(!at_top);
+                assert!(!toolbar_visible(1.0, view.toolbar_until, view.hidden, remote_drag));
+                // Passing over app_switch_bar while dragging must not mark it active.
+                panel.app_switch_intent = Some(AppIntent::Picker);
+                view.app_switch_bar(ctx, &mut panel);
+                assert!(!view.app_switch_bar_active);
+            },
+        );
+        assert!(view.buttons[0], "remote drag button must stay held");
+        assert!(rx.try_recv().is_err(), "must not emit Action::Release while dragging");
+    }
+
     #[test]
     fn preserves_full_distance_and_fractional_sensitivity() {
         let mut mouse = GameMouse::default();

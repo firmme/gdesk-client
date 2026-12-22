@@ -357,56 +357,158 @@ impl Drop for Input {
         self.apply(Action::Release, None);
     }
 }
-// Restart only after sustained congestion or long stable recovery. Each restart sends an IDR.
+fn is_lan_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        // Loopback is used by the local UDP/WS relay bridge, never direct LAN.
+        std::net::IpAddr::V4(v4) => v4.is_private(),
+        std::net::IpAddr::V6(v6) => {
+            !v6.is_loopback() && ((v6.segments()[0] & 0xfe00) == 0xfc00 || v6.is_unicast_link_local())
+        }
+    }
+}
+
+// Restart only after sustained congestion or stable recovery. Each restart sends an IDR.
 fn recovered_rate(rate: u32, max: u32, baseline: Duration) -> (u32, u32) {
-    // Changing the target restarts capture and forces a keyframe. Recover in
-    // fewer steps on low RTT paths after several seconds without congestion.
-    if !cfg!(windows) && baseline <= Duration::from_millis(10) {
-        (25, (rate + (rate / 2).max(2)).min(max))
+    // Low-RTT paths (including Wi-Fi LAN up to ~20 ms) recover in larger steps
+    // after 3 seconds without congestion instead of lingering blurry for 20+ seconds.
+    if baseline <= Duration::from_millis(20) {
+        (15, (rate + (rate / 2).max(2)).min(max))
     } else {
-        (100, (rate + 1).min(max))
+        (50, (rate + (rate / 4).max(1)).min(max))
+    }
+}
+
+struct RateControl {
+    rate: u32,
+    max: u32,
+    lan: bool,
+    baseline: Duration,
+    bad: u32,
+    good: u32,
+    saw_loss: bool,
+}
+
+impl RateControl {
+    fn new(rate: u32, max: u32, initial_rtt: Duration, lan: bool) -> Self {
+        Self {
+            rate,
+            max,
+            lan,
+            baseline: initial_rtt,
+            bad: 0,
+            good: 0,
+            saw_loss: false,
+        }
+    }
+
+    fn observe(&mut self, sent: u64, lost: u64, rtt: Duration) -> Option<u32> {
+        if sent > 0 && rtt > Duration::ZERO {
+            self.baseline = self.baseline.min(rtt);
+        }
+        // Only treat RTT inflation as congestion when packets are actively flying.
+        // On a quiet desktop QUIC's smoothed RTT stays stale until the next burst/keepalive.
+        let active_traffic = sent >= 8;
+        let loss_congestion = sent >= 10 && lost * 100 > sent * 4;
+        let severe_loss = sent >= 10 && lost * 100 > sent * 10;
+        let rtt_margin = if self.lan {
+            Duration::from_millis(85)
+        } else {
+            Duration::from_millis(65)
+        };
+        let rtt_congestion = active_traffic && rtt > self.baseline + rtt_margin;
+
+        if loss_congestion || rtt_congestion {
+            self.bad += if severe_loss { 2 } else { 1 };
+            self.good = 0;
+            self.saw_loss |= loss_congestion;
+        } else {
+            self.bad = 0;
+            self.good += 1;
+            if self.good >= 10 {
+                self.saw_loss = false;
+            }
+        }
+
+        let bad_limit = if self.lan { 8 } else { 6 };
+        if self.bad >= bad_limit && self.rate > 1 {
+            let target = if !self.saw_loss && self.lan {
+                // Transient LAN Wi-Fi jitter without packet loss steps down gently
+                // and keeps a legible floor instead of collapsing to 1 Mbps mush.
+                let floor = (self.max / 3).max(4).min(self.max);
+                (self.rate * 3 / 4).max(floor)
+            } else {
+                (self.rate * 2 / 3).max(1)
+            };
+            if target < self.rate {
+                return Some(target);
+            }
+            self.bad = 0;
+        }
+
+        let (threshold, target) = recovered_rate(self.rate, self.max, self.baseline);
+        if self.good >= threshold && self.rate < self.max {
+            return Some(target);
+        }
+        None
     }
 }
 
 #[test]
 fn low_latency_rate_recovery_is_bounded() {
-    if cfg!(windows) {
-        assert_eq!(recovered_rate(1, 30, Duration::ZERO), (100, 2));
-        assert_eq!(recovered_rate(20, 30, Duration::from_millis(4)), (100, 21));
-        assert_eq!(recovered_rate(29, 30, Duration::ZERO), (100, 30));
-    } else {
-        assert_eq!(recovered_rate(1, 30, Duration::ZERO), (25, 3));
-        assert_eq!(recovered_rate(20, 30, Duration::from_millis(4)), (25, 30));
-        assert_eq!(recovered_rate(29, 30, Duration::ZERO), (25, 30));
+    assert_eq!(recovered_rate(1, 30, Duration::ZERO), (15, 3));
+    assert_eq!(recovered_rate(20, 30, Duration::from_millis(4)), (15, 30));
+    assert_eq!(recovered_rate(10, 20, Duration::from_millis(16)), (15, 15));
+    assert_eq!(recovered_rate(29, 30, Duration::ZERO), (15, 30));
+    assert_eq!(recovered_rate(20, 30, Duration::from_millis(50)), (50, 25));
+    assert_eq!(recovered_rate(1, 30, Duration::from_millis(50)), (50, 2));
+}
+
+#[test]
+fn rate_control_ignores_idle_stale_rtt_and_brief_lan_jitter_but_reacts_to_real_loss() {
+    // Stale high RTT with no traffic must never slash bitrate on an idle desktop.
+    let mut idle = RateControl::new(10, 10, Duration::from_millis(3), true);
+    for _ in 0..20 {
+        assert_eq!(idle.observe(0, 0, Duration::from_millis(120)), None);
+        assert_eq!(idle.observe(2, 0, Duration::from_millis(120)), None);
     }
-    assert_eq!(recovered_rate(20, 30, Duration::from_millis(50)), (100, 21));
+
+    // Brief Mac Wi-Fi scan jitter (~70 ms, 0% loss) on LAN must not trigger a rate drop.
+    let mut wifi = RateControl::new(10, 10, Duration::from_millis(3), true);
+    for _ in 0..10 {
+        assert_eq!(wifi.observe(40, 0, Duration::from_millis(75)), None);
+    }
+
+    // Sustained real packet loss on LAN must still adapt downward smoothly.
+    let mut lossy = RateControl::new(10, 10, Duration::from_millis(3), true);
+    let mut dropped = None;
+    for _ in 0..8 {
+        dropped = lossy.observe(50, 8, Duration::from_millis(25));
+        if dropped.is_some() {
+            break;
+        }
+    }
+    assert_eq!(dropped, Some(6));
+
+    // And recovers promptly on healthy LAN once congestion clears.
+    let mut recover = RateControl::new(6, 10, Duration::from_millis(5), true);
+    let mut raised = None;
+    for _ in 0..15 {
+        raised = recover.observe(30, 0, Duration::from_millis(6));
+    }
+    assert_eq!(raised, Some(9));
 }
 
 async fn adapt(c: &Connection, rate: u32, max: u32) -> u32 {
     let mut previous = c.stats().path;
-    let mut baseline = c.rtt();
-    let mut bad = 0;
-    let mut good = 0;
+    let mut control = RateControl::new(rate, max, c.rtt(), is_lan_ip(c.remote_address().ip()));
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
         let now = c.stats().path;
         let sent = now.sent_packets.saturating_sub(previous.sent_packets);
         let lost = now.lost_packets.saturating_sub(previous.lost_packets);
-        baseline = baseline.min(c.rtt());
         previous = now;
-        if (sent > 10 && lost * 100 > sent * 3) || c.rtt() > baseline + Duration::from_millis(55) {
-            bad += 1;
-            good = 0
-        } else {
-            bad = 0;
-            good += 1;
-        }
-        if bad >= 6 && rate > 1 {
-            return (rate * 2 / 3).max(1);
-        }
-        let (threshold, target) = recovered_rate(rate, max, baseline);
-        if good >= threshold && rate < max {
-            return target;
+        if let Some(next) = control.observe(sent, lost, c.rtt()) {
+            return next;
         }
     }
 }
@@ -762,7 +864,99 @@ impl Drop for InputWorker {
 pub(crate) mod display_mode;
 #[cfg(target_os = "macos")]
 #[path = "macos/display_mode.rs"]
-mod display_mode;
+pub(crate) mod display_mode;
+
+const WINDOWS_DPI_STEPS: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// Given a concrete Windows resolution `[w, h]` and the controller's target
+/// `[req_w, req_h, req_pct]`, pick the standard Windows DPI step that best
+/// preserves the controller's logical workspace size.
+#[allow(dead_code)]
+pub(crate) fn ideal_windows_dpi_for_resolution(
+    [w, h]: [u32; 2],
+    [req_w, req_h, req_pct]: [u32; 3],
+) -> u32 {
+    let pct = req_pct.clamp(100, 500);
+    if w == req_w && h == req_h {
+        return WINDOWS_DPI_STEPS
+            .iter()
+            .copied()
+            .min_by_key(|&step| (step.abs_diff(pct), step))
+            .unwrap_or(100);
+    }
+    let req_lw = (req_w as f64 * 100.0) / pct as f64;
+    let req_lh = (req_h as f64 * 100.0) / pct as f64;
+    WINDOWS_DPI_STEPS
+        .iter()
+        .copied()
+        .filter(|&step| {
+            let lw = (w * 100) / step;
+            let lh = (h * 100) / step;
+            step == 100 || (lw >= 640 && lh >= 480) || (req_lw < 640.0 || req_lh < 480.0)
+        })
+        .min_by_key(|&step| {
+            let lw = (w as f64 * 100.0) / step as f64;
+            let lh = (h as f64 * 100.0) / step as f64;
+            let err =
+                (lw - req_lw).abs() / req_lw.max(1.0) + (lh - req_lh).abs() / req_lh.max(1.0);
+            ((err * 1_000_000.0).round() as u64, step.abs_diff(pct))
+        })
+        .unwrap_or(100)
+}
+
+/// Choose the best supported Windows `(resolution, dpi_percent)` pair for the
+/// controller's `[req_w, req_h, req_pct]`. Prefers exact physical resolution,
+/// otherwise matches aspect ratio first, then logical workspace size, then
+/// physical pixel closeness so cross-OS HiDPI devices never end up with giant
+/// or cramped scaling on an mismatched resolution.
+#[allow(dead_code)]
+pub(crate) fn choose_windows_display_mode(
+    modes: &[[u32; 2]],
+    current: [u32; 2],
+    [req_w, req_h, req_pct]: [u32; 3],
+) -> ([u32; 2], u32) {
+    let pct = req_pct.clamp(100, 500);
+    if modes.contains(&[req_w, req_h]) {
+        return (
+            [req_w, req_h],
+            ideal_windows_dpi_for_resolution([req_w, req_h], [req_w, req_h, pct]),
+        );
+    }
+    let req_lw = (req_w as f64 * 100.0) / pct as f64;
+    let req_lh = (req_h as f64 * 100.0) / pct as f64;
+    let req_aspect = req_lw / req_lh.max(1.0);
+
+    let candidates = if modes.is_empty() {
+        std::slice::from_ref(&current)
+    } else {
+        modes
+    };
+    let mut best = (current, ideal_windows_dpi_for_resolution(current, [req_w, req_h, pct]));
+    let mut best_score = u64::MAX;
+
+    for &[w, h] in candidates {
+        if w < 320 || h < 240 {
+            continue;
+        }
+        let aspect = w as f64 / h as f64;
+        let aspect_err = (aspect - req_aspect).abs() / req_aspect.max(0.01);
+        let step = ideal_windows_dpi_for_resolution([w, h], [req_w, req_h, pct]);
+        let lw = (w as f64 * 100.0) / step as f64;
+        let lh = (h as f64 * 100.0) / step as f64;
+        let logical_err =
+            (lw - req_lw).abs() / req_lw.max(1.0) + (lh - req_lh).abs() / req_lh.max(1.0);
+        let phys_err = ((w as f64 - req_w as f64).abs() / req_w as f64
+            + (h as f64 - req_h as f64).abs() / req_h as f64)
+            * 0.08;
+        let total = aspect_err * 3.0 + logical_err * 1.6 + phys_err;
+        let score = (total * 1_000_000.0).round() as u64;
+        if score < best_score {
+            best_score = score;
+            best = ([w, h], step);
+        }
+    }
+    best
+}
 #[cfg(windows)]
 fn displays() -> Result<Vec<Display>> {
     use windows::Win32::Graphics::Dxgi::*;
@@ -821,7 +1015,8 @@ async fn settle_display(
     previous: Display,
     expected: Option<[u32; 2]>,
 ) -> Option<Display> {
-    let deadline = Instant::now() + Duration::from_millis(500);
+    let wait = if expected.is_some() { 1200 } else { 500 };
+    let deadline = Instant::now() + Duration::from_millis(wait);
     loop {
         let found = displays()
             .ok()
@@ -844,6 +1039,59 @@ fn needs_restart(same_desktop: bool, follows_desktop: bool, failed_checks: u8) -
         failed_checks >= 2
     } else {
         !same_desktop && !follows_desktop
+    }
+}
+
+/// Decides when capture failures should show the full-screen "capture paused"
+/// notice vs silently retrying (e.g. while a display wakes, settles a mode
+/// switch, or cold-starts GPU/FFmpeg on initial connection).
+#[derive(Default)]
+struct PausePolicy {
+    delivered_frame: bool,
+    consecutive_failures: u8,
+    failing_since: Option<Instant>,
+}
+
+impl PausePolicy {
+    const STARTUP_GRACE: Duration = Duration::from_millis(4500);
+    const RECOVERY_GRACE: Duration = Duration::from_millis(1200);
+
+    fn awaiting_delivery(&self) -> bool {
+        !self.delivered_frame || self.consecutive_failures > 0
+    }
+
+    fn mark_delivered(&mut self) {
+        self.delivered_frame = true;
+        self.consecutive_failures = 0;
+        self.failing_since = None;
+    }
+
+    fn record_failure(&mut self, issue: CaptureIssue, now: Instant) -> (bool, Duration) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let since = *self.failing_since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        let backoff = if issue == CaptureIssue::DesktopChanged {
+            Duration::ZERO
+        } else if self.consecutive_failures == 1 {
+            Duration::from_millis(150)
+        } else {
+            Duration::from_millis(300)
+        };
+        let should_pause = match issue {
+            // Permission errors should surface quickly after confirming they are not a 1-tick wake glitch.
+            CaptureIssue::DesktopAccess => self.consecutive_failures >= 2,
+            CaptureIssue::DesktopChanged | CaptureIssue::Video => {
+                if !self.delivered_frame {
+                    // During initial connection startup, stay on "等待首帧…" while retrying
+                    // transient wake / mode-switch / cold encoder or decoder fallback hiccups.
+                    self.consecutive_failures >= 2 && elapsed >= Self::STARTUP_GRACE
+                } else {
+                    // Mid-session: tolerate one quick silent retry before flashing an interruption.
+                    self.consecutive_failures >= 2 || elapsed >= Self::RECOVERY_GRACE
+                }
+            }
+        };
+        (should_pause, backoff)
     }
 }
 
@@ -1126,7 +1374,7 @@ async fn capture_start<T>(
         },
         result = &mut fallback => match result {
             Ok(frame) => Ok(Some(frame)),
-            Err(e) => match timeout(Duration::from_millis(300), native).await {
+            Err(e) => match timeout(Duration::from_millis(2500), native).await {
                 Ok(Ok(())) => Ok(None),
                 _ => Err(e),
             }
@@ -1371,7 +1619,7 @@ async fn first_frame(
 }
 
 fn encoder_target_bitrate(encoder: &str, max_mbps: u32) -> String {
-    if encoder.ends_with("_nvenc") || encoder == "libx264" {
+    if encoder.ends_with("_nvenc") || encoder == "libx264" || encoder == "libx265" {
         "0".into()
     } else if cfg!(windows) && (encoder.ends_with("_qsv") || encoder.ends_with("_amf")) {
         // A target equal to maxrate selects CBR on QSV. Keep a distinct,
@@ -1383,6 +1631,17 @@ fn encoder_target_bitrate(encoder: &str, max_mbps: u32) -> String {
     }
 }
 
+/// Size the encoder VBV buffer generously enough that scene switches and rapid
+/// HiDPI scrolling do not starve VBV and collapse QP into multi-second blur,
+/// while still bounding long-term bitrate to the user/ABR cap.
+fn encoder_bufsize_kbps(encoder: &str, max_mbps: u32, lan: bool) -> u32 {
+    if encoder == "libx264" || encoder == "libx265" {
+        max_mbps * if lan { 1500 } else { 1000 }
+    } else {
+        max_mbps * if lan { 1000 } else { 500 }
+    }
+}
+
 #[test]
 fn windows_hardware_bitrate_target_is_below_the_ceiling() {
     let expected = if cfg!(windows) { "6000k" } else { "10M" };
@@ -1390,6 +1649,11 @@ fn windows_hardware_bitrate_target_is_below_the_ceiling() {
     assert_eq!(encoder_target_bitrate("hevc_amf", 10), expected);
     assert_eq!(encoder_target_bitrate("h264_nvenc", 10), "0");
     assert_eq!(encoder_target_bitrate("libx264", 10), "0");
+    assert_eq!(encoder_target_bitrate("libx265", 10), "0");
+    assert_eq!(encoder_bufsize_kbps("libx264", 10, true), 15000);
+    assert_eq!(encoder_bufsize_kbps("libx264", 10, false), 10000);
+    assert_eq!(encoder_bufsize_kbps("h264_nvenc", 10, true), 10000);
+    assert_eq!(encoder_bufsize_kbps("h264_nvenc", 10, false), 5000);
 }
 
 // On hybrid-GPU Windows systems (e.g. Intel iGPU as adapter 0 + NVIDIA/AMD dGPU),
@@ -1476,9 +1740,11 @@ async fn encode_observed(
     decoded_epoch: Option<&std::sync::atomic::AtomicU64>,
 ) -> Result<()> {
     let (w, h, fps, _) = profile(mode);
+    let lan = is_lan_ip(c.remote_address().ip());
     for enc in encoders {
         let enc = enc.as_str();
         let hevc = enc.starts_with("hevc_") || enc == "libx265";
+        let bufsize_kbps = encoder_bufsize_kbps(enc, rate, lan);
         let mut cmd = ffmpeg()?;
         let (input, mut writer) = frame_pipe()?;
         // Capture already produces BT.709 limited-range NV12. Declare it on
@@ -1505,13 +1771,16 @@ async fn encode_observed(
             &enc,
         ]);
         if enc == "libx265" {
+            let max_kbps = rate * 1000;
             cmd.args([
                 "-preset",
                 "ultrafast",
                 "-tune",
                 "zerolatency",
+                "-crf",
+                "22",
                 "-x265-params",
-                "log-level=error:frame-threads=1",
+                &format!("log-level=error:frame-threads=1:vbv-maxrate={max_kbps}:vbv-bufsize={bufsize_kbps}"),
             ]);
         }
         if enc.ends_with("_amf") {
@@ -1521,9 +1790,11 @@ async fn encode_observed(
             cmd.args(["-async_depth", "1", "-look_ahead", "0"]);
         }
         if enc == "libx264" {
+            // superfast enables CABAC + 8x8dct at nearly the same encode time as ultrafast,
+            // preventing sharp Retina/desktop text from collapsing under motion.
             cmd.args([
                 "-preset",
-                "ultrafast",
+                "superfast",
                 "-tune",
                 "zerolatency",
                 "-crf",
@@ -1562,12 +1833,18 @@ async fn encode_observed(
             &(fps * 30).to_string(),
             "-bf",
             "0",
-            "-b:v",
-            &average,
-            "-maxrate",
-            &format!("{rate}M"),
-            "-bufsize",
-            &format!("{}k", rate * 150),
+        ]);
+        if enc != "libx265" {
+            cmd.args([
+                "-b:v",
+                &average,
+                "-maxrate",
+                &format!("{rate}M"),
+                "-bufsize",
+                &format!("{bufsize_kbps}k"),
+            ]);
+        }
+        cmd.args([
             "-flush_packets",
             "1",
             "-f",
@@ -1587,8 +1864,8 @@ async fn encode_observed(
         // A driver can accept raw input and produce no output. Bound both
         // the initial pipe write and decode ACK with the same deadline.
         let first_budget = if cfg!(windows) && enc != "libx264" && enc != "libx265" {
-            // Quick Sync can take over a second just to initialize cold.
-            let init_ms = if enc.ends_with("_qsv") { 3000 } else { 1500 };
+            // Cold GPU / FFmpeg initialization plus client decoder cold start can take >1.5 s.
+            let init_ms = if enc.ends_with("_qsv") { 4000 } else { 3000 };
             Duration::from_millis(init_ms) + (c.rtt() * 4).min(Duration::from_secs(3))
         } else {
             Duration::from_secs(6)
@@ -1667,7 +1944,11 @@ async fn encode_observed(
         };
         tokio::select! {
             res = feed => { if c.close_reason().is_some() {return res;} },
-            res = tokio::io::copy(&mut output, &mut stream.0) => {res?;}
+            res = tokio::io::copy(&mut output, &mut stream.0) => {
+                if c.close_reason().is_some() {
+                    res?;
+                }
+            }
         }
     }
     anyhow::bail!("采集或编码失败")
@@ -1696,7 +1977,7 @@ impl FrameWindow {
         }
     }
     fn limit(&self, rtt: Duration, interval: Duration) -> usize {
-        if cfg!(windows) && rtt < interval && self.overloaded >= 3 {
+        if rtt < interval && self.overloaded >= 3 {
             // On LAN, stop feeding old frames while the codec is behind.
             // The watch channel will supply the newest capture after the ACK.
             1
@@ -1726,10 +2007,7 @@ fn frame_window_uses_decode_acks_and_bounds_backlog() {
     for _ in 0..4 {
         window.observe(frame * 4, frame);
     }
-    assert_eq!(
-        window.limit(Duration::ZERO, frame),
-        if cfg!(windows) { 1 } else { 2 }
-    );
+    assert_eq!(window.limit(Duration::ZERO, frame), 1);
     assert_eq!(window.limit(frame * 2, frame), 3);
     for _ in 0..3 {
         window.observe(frame, frame);
@@ -1881,14 +2159,27 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
 
         let last_packet = Mutex::new(Instant::now());
         let received = std::sync::atomic::AtomicU64::new(0);
+        let received_total = std::sync::atomic::AtomicU64::new(0);
+        let stream_ended = std::sync::atomic::AtomicBool::new(false);
+        let stdin_broken = std::sync::atomic::AtomicBool::new(false);
         let pump = async {
             let mut buf = vec![0; 65536];
-            while let Ok(Some(n)) = stream.read(&mut buf).await {
-                *last_packet.lock().unwrap() = Instant::now();
-                crate::trace("rx", n as u64);
-                received.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                if stdin.write_all(&buf[..n]).await.is_err() {
-                    break;
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(Some(n)) => {
+                        *last_packet.lock().unwrap() = Instant::now();
+                        crate::trace("rx", n as u64);
+                        received.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        received_total.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        if stdin.write_all(&buf[..n]).await.is_err() {
+                            stdin_broken.store(true, std::sync::atomic::Ordering::Release);
+                            break;
+                        }
+                    }
+                    Ok(None) | Err(_) => {
+                        stream_ended.store(true, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
                 }
             }
         };
@@ -1915,12 +2206,14 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
             }
         };
         let mut fallback = false;
+        let decoded_this_stream = std::sync::atomic::AtomicU64::new(0);
         let frames = async {
             let mut health = DecodeHealth::default();
             let mut bytes = vec![0; w * h * 3 / 2];
             while let Ok(pair) = read_frame(stdout, bytes).await {
                 (stdout, bytes) = pair;
                 let decoded_at = Instant::now();
+                decoded_this_stream.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::trace("decode", 0);
                 if !software
                     && health.observe(last_packet.lock().unwrap().elapsed(), fps)
@@ -1936,6 +2229,12 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                 let (old, repaint) = {
                     let mut panel = p.lock().unwrap();
                     panel.video.actual = mode;
+                    // A freshly decoded frame on an active stream supersedes any earlier
+                    // capture-paused notice without waiting for an out-of-order control reply.
+                    if panel.video.paused && !panel.app_parked {
+                        panel.video.paused = false;
+                        panel.video.pause_reason = None;
+                    }
                     panel.decoded += 1;
                     let old = panel.frame.replace(crate::renderer::Frame {
                         size: [w, h],
@@ -1957,21 +2256,42 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                     .unwrap_or_else(|| vec![0; w * h * 3 / 2]);
             }
         };
-        incoming = tokio::select! {
+        let mut trigger_cpu_fallback = false;
+        let next_stream = tokio::select! {
             _ = stats => unreachable!(),
-            next = c.accept_bi() => next?,
-            _ = pump => c.accept_bi().await?,
-            _ = frames => {
-                if !software && fallback {
-                    let refresh=p.lock().unwrap().controls.clone();
-                    if let Some(tx)=refresh {
-                        crate::trace("cpu",1);
-                        p.lock().unwrap().video.software=true;
-                        tx.send(Action::Refresh)?;
-                    }
+            next = c.accept_bi() => Some(next?),
+            _ = pump => {
+                // If local FFmpeg hardware decode died before producing any frame
+                // while the remote stream was still open, switch to CPU decoding.
+                if !software
+                    && stdin_broken.load(std::sync::atomic::Ordering::Acquire)
+                    && decoded_this_stream.load(std::sync::atomic::Ordering::Relaxed) == 0
+                {
+                    trigger_cpu_fallback = true;
                 }
-                c.accept_bi().await?
+                None
             },
+            _ = frames => {
+                let hw_init_failed = decoded_this_stream.load(std::sync::atomic::Ordering::Relaxed) == 0
+                    && received_total.load(std::sync::atomic::Ordering::Relaxed) > 0
+                    && !stream_ended.load(std::sync::atomic::Ordering::Acquire);
+                if !software && (fallback || hw_init_failed) {
+                    trigger_cpu_fallback = true;
+                }
+                None
+            },
+        };
+        if trigger_cpu_fallback {
+            let refresh = p.lock().unwrap().controls.clone();
+            if let Some(tx) = refresh {
+                crate::trace("cpu", 1);
+                p.lock().unwrap().video.software = true;
+                let _ = tx.send(Action::Refresh);
+            }
+        }
+        incoming = match next_stream {
+            Some(next) => next,
+            None => c.accept_bi().await?,
         };
     }
 }
@@ -2416,6 +2736,7 @@ pub async fn run(
         cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut paused = false;
         let mut reported = None;
+        let mut pause_policy = PausePolicy::default();
         let mut last_desktop_state = None;
         let mut ready_sample = false;
         let mut desktop_state_tick = tokio::time::interval(Duration::from_millis(500));
@@ -2474,7 +2795,14 @@ pub async fn run(
                 }
                 #[cfg(target_os = "macos")]
                 let mut audio = audio_rx.clone();
-                let desktop = input_name().inspect_err(|_| issue = CaptureIssue::DesktopAccess)?;
+                let desktop = match input_name() {
+                    Ok(d) => d,
+                    Err(_) => {
+                        // Tolerate a single transient desktop-open glitch while waking or switching.
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        input_name().inspect_err(|_| issue = CaptureIssue::DesktopAccess)?
+                    }
+                };
                 // Native duplication follows Winlogon in place. Only external
                 // grabbers and ScreenCaptureKit are tied to the original source.
                 let follows_desktop = std::sync::atomic::AtomicBool::new(false);
@@ -2491,6 +2819,11 @@ pub async fn run(
                             follows_desktop.load(std::sync::atomic::Ordering::Relaxed),
                             failures,
                         ) {
+                            if cfg!(target_os = "macos") && failures == 0 {
+                                // Main display topology changed (e.g. waking an external display);
+                                // restart silently without flashing a capture-interrupted screen.
+                                break None;
+                            }
                             break Some(if failures > 0 {
                                 CaptureIssue::DesktopAccess
                             } else {
@@ -2513,14 +2846,11 @@ pub async fn run(
                 let video = capture(c, mode, screen, color, &delay, &follows_desktop, &frame_tap_tx);
                 #[cfg(target_os = "macos")]
                 let video = async {
-                    let max = profile(mode).3;
-                    let mut rate = max;
                     loop {
                         let sender = audio.borrow_and_update().clone();
                         tokio::select! {
-                            result=capture(c,mode,screen,color,rate,&delay,sender)=>return result.map(|()| false),
+                            result=capture(c,mode,screen,color,&delay,sender)=>return result.map(|()| false),
                             res=audio.changed()=>res?,
-                            next=adapt(c,rate,max)=>rate=next,
                         }
                     }
                 };
@@ -2602,11 +2932,17 @@ pub async fn run(
                                 continue;
                             }
                             // Resume only after the viewer acknowledges a freshly decoded frame.
-                            ready=samples.changed(),if paused=>{
+                            ready=samples.changed(),if paused || pause_policy.awaiting_delivery()=>{
                                 ready?;
-                                paused=false;
-                                reported=None;
-                                write(&mut tx,&Reply::Paused(false)).await?;
+                                let ms = *samples.borrow_and_update();
+                                pause_policy.mark_delivered();
+                                if paused {
+                                    paused=false;
+                                    reported=None;
+                                    write(&mut tx,&Reply::Paused(false)).await?;
+                                } else {
+                                    write(&mut tx,&Reply::Delay(ms)).await?;
+                                }
                                 continue;
                             }
                             _=desktop_state_tick.tick(), if owner_desktop && (hello.desktop_state || privacy_deferred) => {
@@ -2845,18 +3181,26 @@ pub async fn run(
                     if matches!(res, Ok(true)) {
                         continue;
                     }
-                    // Capture loss is local to video. Keep the control stream and QUIC alive.
-                    worker.send(InputCmd::Action(Action::Release));
-                    retry=tokio::time::Instant::now()+if issue == CaptureIssue::DesktopChanged { Duration::ZERO } else { Duration::from_millis(300) };
-                    samples.borrow_and_update();
-                    if !paused {
-                        paused=true;
-                        write(&mut tx,&Reply::Paused(true)).await?;
+                    if let Err(e) = &res {
+                        eprintln!("画面采集中断 {e:#}");
                     }
-                    if reported!=Some(issue){
-                        if let Err(e)=res {eprintln!("画面采集中断 {e:#}");}
-                        reported=Some(issue);
-                        if hello.capture_issues {write(&mut tx,&Reply::CaptureIssue(issue)).await?;}
+                    // Capture loss is local to video. Keep the control stream and QUIC alive.
+                    let now = Instant::now();
+                    let (should_pause, backoff) = pause_policy.record_failure(issue, now);
+                    retry = tokio::time::Instant::now() + backoff;
+                    samples.borrow_and_update();
+                    if should_pause {
+                        worker.send(InputCmd::Action(Action::Release));
+                        if !paused {
+                            paused = true;
+                            write(&mut tx, &Reply::Paused(true)).await?;
+                        }
+                        if reported != Some(issue) {
+                            reported = Some(issue);
+                            if hello.capture_issues {
+                                write(&mut tx, &Reply::CaptureIssue(issue)).await?;
+                            }
+                        }
                     }
                 },
                 res=commands=>{
@@ -3197,7 +3541,7 @@ mod tests {
         for tier in [5, 8] {
             let (_a, _b, client, host) = crate::tests::pair().await?;
             let mode = Settings { fps: 30, ..Settings::default() }.preset(tier).for_screen(screen);
-            let (w, h, _, rate) = profile(mode);
+            let (w, h, _, _) = profile(mode);
             anyhow::ensure!(
                 w.min(h) > screen.w.min(screen.h) as usize,
                 "test display must have a HiDPI logical short edge smaller than the selected tier"
@@ -3216,7 +3560,7 @@ mod tests {
                 }
             };
             tokio::select! {
-                result = capture(&host,mode,screen,ColorMode::True,rate,&delay,None) => {
+                result = capture(&host,mode,screen,ColorMode::True,&delay,None) => {
                     result?;
                     anyhow::bail!("capture ended before a frame");
                 },
@@ -3752,6 +4096,80 @@ mod tests {
         assert_eq!(
             desktop_encoders(&[0x10de, 0x1002], mode, true, 16)[0],
             "h264_nvenc"
+        );
+    }
+
+    #[test]
+    fn pause_policy_absorbs_transient_startup_failures_but_reports_persistent_and_access_errors() {
+        let t0 = Instant::now();
+        let mut policy = PausePolicy::default();
+        assert!(policy.awaiting_delivery());
+        // Startup transient video failures retry silently within the grace window.
+        assert_eq!(policy.record_failure(CaptureIssue::Video, t0).0, false);
+        assert_eq!(
+            policy.record_failure(CaptureIssue::Video, t0 + Duration::from_secs(2)).0,
+            false
+        );
+        // Persistent failure past the startup grace window surfaces Paused.
+        assert_eq!(
+            policy.record_failure(CaptureIssue::Video, t0 + Duration::from_secs(5)).0,
+            true
+        );
+        // Once a frame is delivered, failure state resets.
+        policy.mark_delivered();
+        assert!(!policy.awaiting_delivery());
+        // Mid-session single glitch retries silently; 2nd consecutive failure surfaces Paused.
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(policy.record_failure(CaptureIssue::Video, t1).0, false);
+        assert!(policy.awaiting_delivery());
+        assert_eq!(
+            policy.record_failure(CaptureIssue::Video, t1 + Duration::from_millis(300)).0,
+            true
+        );
+        // DesktopAccess reports immediately on the 2nd check even during startup.
+        let mut access = PausePolicy::default();
+        assert_eq!(access.record_failure(CaptureIssue::DesktopAccess, t0).0, false);
+        assert_eq!(
+            access.record_failure(CaptureIssue::DesktopAccess, t0 + Duration::from_millis(200)).0,
+            true
+        );
+    }
+
+    #[test]
+    fn windows_display_mode_chooser_matches_controller_resolution_and_dpi() {
+        let modes_4k = [
+            [3840, 2160],
+            [2560, 1600],
+            [2560, 1440],
+            [1920, 1200],
+            [1920, 1080],
+        ];
+        // Exact match on both resolution and DPI
+        assert_eq!(
+            choose_windows_display_mode(&modes_4k, [3840, 2160], [1920, 1080, 125]),
+            ([1920, 1080], 125)
+        );
+        // Mac 4K scaled "looks like 2560x1440" (effective [3840, 2160, 150]) on Windows 4K host
+        assert_eq!(
+            choose_windows_display_mode(&modes_4k, [1920, 1080], [3840, 2160, 150]),
+            ([3840, 2160], 150)
+        );
+        // Windows 4K @ 150% (logical 2560x1440) controlling a Windows 2K host -> 2560x1440 @ 100%!
+        let modes_2k = [[2560, 1440], [1920, 1080]];
+        assert_eq!(
+            choose_windows_display_mode(&modes_2k, [2560, 1440], [3840, 2160, 150]),
+            ([2560, 1440], 100)
+        );
+        // M4 MacBook Air [2560, 1664, 150] (16:10-ish, logical 1707x1109) on Windows with 16:10 support
+        assert_eq!(
+            choose_windows_display_mode(&modes_4k, [3840, 2160], [2560, 1664, 150]),
+            ([2560, 1600], 150)
+        );
+        // MacBook Pro 14" [3024, 1964, 200] (logical 1512x982) on Windows 1080p-only monitor -> 1920x1080 @ 125% (NOT 200%!)
+        let modes_1080p = [[1920, 1080], [1600, 900], [1280, 720]];
+        assert_eq!(
+            choose_windows_display_mode(&modes_1080p, [1920, 1080], [3024, 1964, 200]),
+            ([1920, 1080], 125)
         );
     }
 

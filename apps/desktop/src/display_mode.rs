@@ -1,7 +1,10 @@
 //! Temporary Windows display changes scoped to a single remote session.
+use std::collections::BTreeMap;
 use std::mem::size_of;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::{Devices::Display::*, Graphics::Gdi::*};
 type Name = [u16; 32];
+
 fn name(index: u32) -> Option<Name> {
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
@@ -12,17 +15,54 @@ fn name(index: u32) -> Option<Name> {
         desc.AttachedToDesktop.as_bool().then_some(desc.DeviceName)
     }
 }
-fn current(device: &Name) -> Option<[u32; 2]> {
+
+fn current_mode(device: &Name) -> Option<([u32; 2], u32, u32)> {
     let mut m = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as _,
         ..Default::default()
     };
     unsafe {
         (EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut m) != 0)
-            .then_some([m.dmPelsWidth, m.dmPelsHeight])
+            .then_some(([m.dmPelsWidth, m.dmPelsHeight], m.dmBitsPerPel, m.dmDisplayFrequency))
     }
 }
-fn resize(device: &Name, [w, h]: [u32; 2]) -> bool {
+
+fn current(device: &Name) -> Option<[u32; 2]> {
+    current_mode(device).map(|(size, _, _)| size)
+}
+
+fn supported_modes(device: &Name, preferred_bpp: u32, preferred_hz: u32) -> Vec<([u32; 2], u32)> {
+    let mut best: BTreeMap<[u32; 2], u32> = BTreeMap::new();
+    for i in 0..4096u32 {
+        let mut m = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as _,
+            ..Default::default()
+        };
+        if unsafe { EnumDisplaySettingsW(device.as_ptr(), i, &mut m) } == 0 {
+            break;
+        }
+        if m.dmPelsWidth < 320 || m.dmPelsHeight < 240 {
+            continue;
+        }
+        if preferred_bpp > 0 && m.dmBitsPerPel != preferred_bpp {
+            continue;
+        }
+        let key = [m.dmPelsWidth, m.dmPelsHeight];
+        let hz = m.dmDisplayFrequency;
+        best.entry(key)
+            .and_modify(|cur| {
+                let keep_new = (hz == preferred_hz && *cur != preferred_hz)
+                    || (*cur != preferred_hz && hz > *cur);
+                if keep_new {
+                    *cur = hz;
+                }
+            })
+            .or_insert(hz);
+    }
+    best.into_iter().collect()
+}
+
+fn resize(device: &Name, [w, h]: [u32; 2], hz: Option<u32>) -> bool {
     let mut m = DEVMODEW {
         dmSize: size_of::<DEVMODEW>() as _,
         dmFields: DM_PELSWIDTH | DM_PELSHEIGHT,
@@ -30,19 +70,45 @@ fn resize(device: &Name, [w, h]: [u32; 2]) -> bool {
         dmPelsHeight: h,
         ..Default::default()
     };
+    if let Some(freq) = hz.filter(|&f| f >= 24) {
+        m.dmFields |= DM_DISPLAYFREQUENCY;
+        m.dmDisplayFrequency = freq;
+    }
     unsafe {
-        let mut change = |flags| {
+        let mut change = |dm: &mut DEVMODEW, flags| {
             ChangeDisplaySettingsExW(
                 device.as_ptr(),
-                &mut m,
+                dm,
                 std::ptr::null_mut(),
                 flags,
                 std::ptr::null(),
             ) == DISP_CHANGE_SUCCESSFUL
         };
-        change(CDS_TEST) && change(CDS_FULLSCREEN)
+        if change(&mut m, CDS_TEST) && change(&mut m, CDS_FULLSCREEN) {
+            return true;
+        }
+        // Retry without explicit refresh rate if the driver rejects the frequency flag.
+        if m.dmFields & DM_DISPLAYFREQUENCY != 0 {
+            m.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT;
+            m.dmDisplayFrequency = 0;
+            return change(&mut m, CDS_TEST) && change(&mut m, CDS_FULLSCREEN);
+        }
+        false
     }
 }
+
+fn wait_for_resolution(device: &Name, target: [u32; 2], timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if current(device) == Some(target) {
+            // Give DisplayConfig a brief beat to recompute per-mode DPI bounds.
+            std::thread::sleep(Duration::from_millis(40));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 // Match the DXGI output by GDI name, never assume path order or primary display.
 fn source(device: &Name) -> Option<DISPLAYCONFIG_DEVICE_INFO_HEADER> {
     unsafe {
@@ -117,6 +183,20 @@ impl Scale {
     fn percent(&self) -> Option<u32> {
         STEPS.get(self.now.checked_sub(self.min)? as usize).copied()
     }
+    fn available_steps(&self) -> &[u32] {
+        let count = self
+            .max
+            .checked_sub(self.min)
+            .map_or(0, |span| (span as usize).saturating_add(1))
+            .min(STEPS.len());
+        &STEPS[..count]
+    }
+    fn nearest(&self, desired: u32) -> Option<u32> {
+        self.available_steps()
+            .iter()
+            .copied()
+            .min_by_key(|&step| (step.abs_diff(desired), step))
+    }
     fn set(&self, pct: u32) -> bool {
         let Some(i) = STEPS.iter().position(|&v| v == pct) else {
             return false;
@@ -133,19 +213,25 @@ impl Scale {
 struct Restore {
     device: Name,
     original: [u32; 2],
+    original_hz: u32,
     changed: Option<[u32; 2]>,
     dpi: Option<(u32, u32)>,
 }
 impl Drop for Restore {
     fn drop(&mut self) {
+        // Restore resolution before DPI so DisplayConfig evaluates the original
+        // DPI step against the original resolution's valid step range.
+        if self.changed.is_some() && current(&self.device) == self.changed {
+            if resize(&self.device, self.original, Some(self.original_hz)) {
+                wait_for_resolution(&self.device, self.original, Duration::from_millis(250));
+            }
+        }
         if let Some((old, applied)) = self.dpi
             && let Some(s) = scale(&self.device)
-            && s.percent() == Some(applied)
+            && (self.changed.is_some() || s.percent() == Some(applied))
+            && s.percent() != Some(old)
         {
             s.set(old);
-        }
-        if self.changed.is_some() && current(&self.device) == self.changed {
-            resize(&self.device, self.original);
         }
     }
 }
@@ -173,35 +259,65 @@ impl Session {
         let Some([w, h, pct]) = target else {
             return expected;
         };
-        if !(320..=16384).contains(&w) || !(240..=16384).contains(&h) {
+        if !(320..=16384).contains(&w) || !(240..=16384).contains(&h) || pct == 0 {
             return expected;
         }
         let Some(device) = name(index) else {
             return expected;
         };
-        let Some(original) = current(&device) else {
+        let Some((original, original_bpp, original_hz)) = current_mode(&device) else {
             return expected;
         };
+        let original_dpi = scale(&device).and_then(|s| s.percent());
+        let modes = supported_modes(&device, original_bpp, original_hz);
+        let available_res: Vec<[u32; 2]> = if modes.is_empty() {
+            vec![original]
+        } else {
+            modes.iter().map(|&(size, _)| size).collect()
+        };
+        let (chosen_res, desired_dpi) =
+            super::choose_windows_display_mode(&available_res, original, [w, h, pct]);
+        let chosen_hz = modes
+            .iter()
+            .find(|&&(size, _)| size == chosen_res)
+            .map(|&(_, hz)| hz);
+
         let guard = self.restore.insert(Restore {
             device,
             original,
+            original_hz,
             changed: None,
             dpi: None,
         });
-        if original != [w, h] {
-            if resize(&device, [w, h]) {
-                guard.changed = Some([w, h]);
-                expected = Some([w, h]);
+        let mut actual_res = original;
+        if original != chosen_res {
+            if resize(&device, chosen_res, chosen_hz) {
+                guard.changed = Some(chosen_res);
+                expected = Some(chosen_res);
+                actual_res = chosen_res;
+                wait_for_resolution(&device, chosen_res, Duration::from_millis(300));
             } else {
-                eprintln!("显示器不支持 {w}×{h}，保留原分辨率");
+                eprintln!(
+                    "显示器不支持 {}×{}，保留原分辨率 {}×{}",
+                    chosen_res[0], chosen_res[1], original[0], original[1]
+                );
             }
         }
+        // Recompute the ideal DPI for the resolution that actually took effect
+        // so a failed mode switch never leaves giant mismatched scaling behind.
+        let target_dpi = if actual_res == chosen_res {
+            desired_dpi
+        } else {
+            super::ideal_windows_dpi_for_resolution(actual_res, [w, h, pct])
+        };
         if let Some(s) = scale(&device)
-            && let Some(old) = s.percent()
-            && old != pct
-            && s.set(pct)
+            && let Some(step) = s.nearest(target_dpi)
+            && s.percent() != Some(step)
+            && s.set(step)
         {
-            guard.dpi = Some((old, pct));
+            if let Some(old) = original_dpi.or_else(|| s.percent()) {
+                guard.dpi = Some((old, step));
+            }
         }
         expected
     }
@@ -211,8 +327,11 @@ pub(crate) fn fit_virtual_scale(device: &Name, desired: u32) -> Option<(u32, u32
     let current = scale(device)?;
     let old = current.percent()?;
     let last = current.max.checked_sub(current.min)? as usize;
-    let wanted = STEPS.iter().take(last.saturating_add(1))
-        .min_by_key(|&&step| (step > desired, step.abs_diff(desired))).copied()?;
+    let wanted = STEPS
+        .iter()
+        .take(last.saturating_add(1))
+        .min_by_key(|&&step| (step > desired, step.abs_diff(desired)))
+        .copied()?;
     (wanted != old && current.set(wanted)).then_some((old, wanted))
 }
 

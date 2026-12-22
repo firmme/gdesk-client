@@ -42,6 +42,7 @@ struct Output {
     frames: watch::Sender<Captured>,
     failed: watch::Sender<bool>,
     audio: Option<Arc<Mutex<crate::audio::Sender>>>,
+    scratch: Mutex<Vec<u8>>,
 }
 unsafe extern "C" {
     fn uh_start(
@@ -146,12 +147,29 @@ unsafe extern "C" fn uh_frame(
     if out.probe.is_some() || y.is_null() || uv.is_null() || ys < w || uvs < w {
         return;
     }
-    let mut frame = Vec::with_capacity(w * h * 3 / 2);
+    let total = w * h * 3 / 2;
+    let mut scratch = out.scratch.lock().unwrap_or_else(|e| e.into_inner());
+    let mut frame = std::mem::take(&mut *scratch);
+    frame.resize(total, 0);
+    let mut offset = 0;
     for (base, stride, rows) in [(y, ys, h), (uv, uvs, h / 2)] {
-        for row in 0..rows {
-            frame.extend_from_slice(unsafe {
-                std::slice::from_raw_parts(base.add(row * stride), w)
-            });
+        if stride == w {
+            let bytes = w * rows;
+            unsafe {
+                std::ptr::copy_nonoverlapping(base, frame.as_mut_ptr().add(offset), bytes);
+            }
+            offset += bytes;
+        } else {
+            for row in 0..rows {
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        base.add(row * stride),
+                        frame.as_mut_ptr().add(offset),
+                        w,
+                    );
+                }
+                offset += w;
+            }
         }
     }
     match out.color {
@@ -169,7 +187,10 @@ unsafe extern "C" fn uh_frame(
         }
     }
     if *out.frames.borrow().1 != frame {
-        out.frames.send_replace((Instant::now(), Arc::new(frame)));
+        let old = out.frames.send_replace((Instant::now(), Arc::new(frame))).1;
+        *scratch = Arc::try_unwrap(old).unwrap_or_default();
+    } else {
+        *scratch = frame;
     }
 }
 
@@ -178,11 +199,10 @@ pub(super) async fn capture(
     mode: Settings,
     screen: Display,
     color: ColorMode,
-    rate: u32,
     delay: &watch::Sender<u64>,
     audio: Option<Arc<Mutex<crate::audio::Sender>>>,
 ) -> Result<()> {
-    let (w, h, fps, _) = profile(mode);
+    let (w, h, fps, max) = profile(mode);
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
     let (failed, mut errors) = watch::channel(false);
     let sound = audio.is_some();
@@ -193,6 +213,7 @@ pub(super) async fn capture(
         frames,
         failed,
         audio,
+        scratch: Mutex::new(Vec::with_capacity(w * h * 3 / 2)),
     });
     let _stream = Stream(unsafe {
         uh_start(
@@ -205,17 +226,24 @@ pub(super) async fn capture(
             sound,
         )
     });
-    let encoder = if mode.hevc { "libx265" } else { "libx264" };
+    let encoders = if mode.hevc {
+        vec!["libx265".into(), "libx264".into()]
+    } else {
+        vec!["libx264".into()]
+    };
     tokio::select! {
         _=errors.changed()=>anyhow::bail!("屏幕采集中断"),
         result=async{
             timeout(Duration::from_secs(6),rx.changed()).await??;
-            let encoders = if encoder == "libx264" {
-                vec!["libx264".into()]
-            } else {
-                vec![encoder.into(), "libx264".into()]
-            };
-            encode(c,mode,rate,&encoders,rx,delay).await
+            // Keep SCStream continuously alive across bitrate adaptations so
+            // rate adjustments only restart the encoder, never ScreenCaptureKit.
+            let mut rate = max;
+            loop {
+                tokio::select! {
+                    res = encode(c, mode, rate, &encoders, rx.clone(), delay) => return res,
+                    next = adapt(c, rate, max) => rate = next,
+                }
+            }
         }=>result
     }
 }
@@ -493,6 +521,7 @@ pub(super) async fn capture_window(
         frames,
         failed,
         audio: None,
+        scratch: Mutex::new(Vec::with_capacity(w * h * 3 / 2)),
     });
     let _stream =
         Stream(unsafe { uh_start_window(Box::into_raw(ctx).cast(), id, pid, w, h, fps as _, display) });
@@ -672,6 +701,7 @@ pub fn test_sound() -> &'static str {
         frames: watch::channel((Instant::now(), Arc::new(vec![]))).0,
         size: (64, 64),
         color: ColorMode::True,
+        scratch: Mutex::new(Vec::new()),
     });
     let _stream = Stream(unsafe {
         uh_start(
@@ -803,6 +833,7 @@ mod tests {
             frames,
             failed,
             audio: None,
+            scratch: Mutex::new(Vec::new()),
         };
         let y = [16, 17, 18, 19, 0, 0, 20, 21, 22, 23, 0, 0];
         let uv = [110, 150, 120, 140, 0, 0];
@@ -831,6 +862,7 @@ mod tests {
             frames,
             failed,
             audio: Some(Arc::new(Mutex::new(crate::audio::Sender::new(host)?))),
+            scratch: Mutex::new(Vec::new()),
         };
         let l = [0.2; 480];
         let r = [0.0; 480];

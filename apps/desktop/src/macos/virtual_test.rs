@@ -126,6 +126,7 @@ int main(void) {
         frames,
         failed,
         audio: None,
+        scratch: Mutex::new(Vec::new()),
     });
     let stream = Stream(unsafe {
         uh_start_window(
