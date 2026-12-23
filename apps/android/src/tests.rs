@@ -153,6 +153,43 @@ async fn clipboard_bulk_starts_only_on_request_and_does_not_block_control() -> R
 }
 
 #[tokio::test]
+async fn clipboard_paste_waits_for_positive_host_ack() -> Result<()> {
+    // Inspect real framed clipboard jobs, not status strings. Only a positive host
+    // acknowledgement may instruct the UI to replay its pending paste shortcut.
+    for ack in [0, 2] {
+        let (_server,_client,host,viewer)=pair().await?;
+        let (jobs,rx)=mpsc::channel(1);
+        let (_cancel,stop)=tokio::sync::watch::channel(0);
+        let written=std::cell::Cell::new(0);
+        let event=|name:&str,_bytes:&[u8]| {
+            if name=="clip-written" { written.set(written.get()+1); }
+            Ok(())
+        };
+        let serve=async {
+            jobs.send((0,clipboard_bulk::Job::Inline(1,"粘贴".as_bytes().to_vec()))).await?;
+            let (mut hello,mut flags)=host.accept_bi().await?;
+            let mut magic=[0;4]; flags.read_exact(&mut magic).await?;
+            ensure!(&magic==b"CLP1"); hello.write_all(b"CLP1").await?;
+            let mut subscription=[0;6]; flags.read_exact(&mut subscription).await?;
+            let (mut result,mut input)=host.accept_bi().await?;
+            ensure!(input.read_u8().await?==1);
+            result.write_u8(1).await?;
+            ensure!(input.read_u8().await?==1 && input.read_u32().await?==6);
+            ensure!(input.read_to_end(6).await?=="粘贴".as_bytes());
+            ensure!(written.get()==0);
+            result.write_u8(ack).await?; result.finish()?; let _=result.stopped().await;
+            drop(jobs);
+            Ok::<_,anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5),async {
+            tokio::join!(serve,clipboard_bulk::run(&viewer,rx,stop,&event)).0
+        }).await??;
+        ensure!(written.get()==i32::from(ack==2));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn assistance_never_advertises_privacy_or_clipboard_bulk() -> Result<()> {
     let (_server, _client, host, viewer) = pair().await?;
     let (_tx, rx) = mpsc::channel(1);

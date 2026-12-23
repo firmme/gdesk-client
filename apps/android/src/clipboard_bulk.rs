@@ -101,7 +101,7 @@ async fn transfer(c: &quinn::Connection, job: Job, event: &Event<'_>) -> Result<
             }
             tx.finish()?;
             ensure!(timeout(IDLE, rx.read_u8()).await?? == 2);
-            event("media 6", "已发送剪贴板".as_bytes())?;
+            event("clip-written", &[])?;
         }
         Job::Files(files) => {
             ensure!((1..=128).contains(&files.len()));
@@ -140,7 +140,7 @@ async fn transfer(c: &quinn::Connection, job: Job, event: &Event<'_>) -> Result<
             timeout(IDLE, tx.write_all(MAGIC)).await??;
             tx.finish()?;
             ensure!(timeout(IDLE, rx.read_u8()).await?? == 2);
-            event("media 6", "已发送剪贴板文件".as_bytes())?;
+            event("clip-written", &[])?;
         }
     }
     Ok(())

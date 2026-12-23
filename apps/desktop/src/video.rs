@@ -17,7 +17,7 @@ use app::app_desktop_state;
 pub(crate) use app::{AppDesktopUnavailable, scan_app_catalog};
 use protocol::app_window::DesktopState;
 #[cfg(target_os = "macos")]
-pub use mac::test_sound;
+pub use mac::{test_screen, test_sound};
 #[cfg(target_os = "macos")]
 use mac::{capture, displays, frame_pipe};
 pub type Captured = (Instant, Arc<Vec<u8>>);
@@ -80,6 +80,8 @@ struct VideoHello {
     enhanced: bool,
     #[serde(default)]
     clipboard_bulk: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    clipboard_copy_gesture: bool,
     #[serde(default)]
     privacy_screen: bool,
     #[serde(default)]
@@ -101,6 +103,8 @@ enum Screens {
         clip_files: bool,
         #[serde(default)]
         clipboard_bulk: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clipboard_copy_gesture: bool,
         #[serde(default)]
         privacy_screen_supported: bool,
         #[serde(default)]
@@ -1063,6 +1067,12 @@ impl PausePolicy {
         let elapsed = now.saturating_duration_since(since);
         let backoff = if issue == CaptureIssue::DesktopChanged {
             Duration::ZERO
+        } else if cfg!(target_os = "macos") && issue == CaptureIssue::DesktopAccess {
+            match self.consecutive_failures {
+                1 => Duration::from_millis(500),
+                2 => Duration::from_secs(2),
+                _ => Duration::from_secs(5),
+            }
         } else if self.consecutive_failures == 1 {
             Duration::from_millis(150)
         } else {
@@ -2385,6 +2395,7 @@ pub async fn run(
                 capture_issues: true,
                 enhanced: true,
                 clipboard_bulk: owner_desktop,
+                clipboard_copy_gesture: owner_desktop,
                 privacy_screen: owner_desktop,
                 lock_on_disconnect_ack: owner_desktop,
                 desktop_state: owner_desktop,
@@ -2405,6 +2416,7 @@ pub async fn run(
                     mac,
                     clip_files,
                     clipboard_bulk,
+                    clipboard_copy_gesture,
                     privacy_screen_supported,
                     privacy_screen_allowed,
                     lock_on_disconnect_supported: _,
@@ -2414,6 +2426,7 @@ pub async fn run(
                     panel.app_handoff = owner_desktop && app_handoff;
                     panel.clip_files = clip_files;
                     panel.clip_bulk = owner_desktop && clipboard_bulk;
+                    panel.clip_copy.negotiated = panel.clip_bulk && clipboard_copy_gesture;
                     panel.enhanced = true;
                     panel.mac_host = mac;
                     panel.privacy_screen_supported = owner_desktop && privacy_screen_supported;
@@ -2599,7 +2612,8 @@ pub async fn run(
             // handoff. A reset mid-header must not tear down the connection
             // and trigger lock-on-disconnect. Keep both futures for rejection.
             let video = render(c, p);
-            let clips = crate::clipboard::run(c, p, true);
+            let staged = state.lock().unwrap().clipboard_staged.clone();
+            let clips = crate::clipboard::run(c, p, true, staged);
             tokio::pin!(video, clips);
             loop {
                 if *media_parked.borrow_and_update() {
@@ -2711,6 +2725,7 @@ pub async fn run(
                     mac: cfg!(target_os = "macos"),
                     clip_files: true,
                     clipboard_bulk: owner_desktop && hello.clipboard_bulk,
+                    clipboard_copy_gesture: owner_desktop && hello.clipboard_bulk && hello.clipboard_copy_gesture,
                     privacy_screen_supported: owner_desktop,
                     privacy_screen_allowed: owner_desktop,
                     lock_on_disconnect_supported: owner_desktop && hello.lock_on_disconnect_ack,
@@ -2722,6 +2737,7 @@ pub async fn run(
             let mut panel = p.lock().unwrap();
             panel.enhanced = true;
             panel.clip_bulk = owner_desktop && hello.clipboard_bulk;
+            panel.clip_copy.negotiated = panel.clip_bulk && hello.clipboard_copy_gesture;
         } else {
             write(&mut tx, &names).await?;
         }
@@ -2747,7 +2763,8 @@ pub async fn run(
             std::pin::pin!(futures_util::stream::unfold(b, |mut stream| async move {
                 Some((read::<Action>(&mut stream).await, stream))
             }));
-        let mut clips = Box::pin(crate::clipboard::run(c, p, false));
+        let staged = state.lock().unwrap().clipboard_staged.clone();
+        let mut clips = Box::pin(crate::clipboard::run(c, p, false, staged));
         let mut retry = tokio::time::Instant::now();
         let mut display_match = display_mode::Session::default();
         #[cfg(windows)]
@@ -2860,7 +2877,13 @@ pub async fn run(
                         }
                         None => Ok(true),
                     },
-                    res = video => res,
+                    res = video => {
+                        #[cfg(target_os = "macos")]
+                        if res.as_ref().is_err_and(|e| e.is::<mac::CapturePermissionDenied>()) {
+                            issue = CaptureIssue::DesktopAccess;
+                        }
+                        res
+                    },
                 }
             };
             let commands = async {
@@ -3135,6 +3158,13 @@ pub async fn run(
                                 worker.send(InputCmd::Action(Action::AppText(text)));
                             }
                         }
+                        Action::WatchClipboardCopy(ticket) => {
+                            // On the ordered input stream immediately before the normal Ctrl/Cmd+C.
+                            let mut panel = p.lock().unwrap();
+                            if owner_desktop && panel.clip_copy.negotiated && ticket != 0 {
+                                panel.clip_copy.watch(ticket, crate::clipboard::sequence());
+                            }
+                        }
                         Action::Clipboard(text) => {
                             if let Ok(mut cb) = arboard::Clipboard::new() {
                                 let _ = cb.set_text(text);
@@ -3203,7 +3233,7 @@ pub async fn run(
                 },
                 res=commands=>{
                     match res? {
-                        Some(next) => (mode, screen, color) = next,
+                        Some(next) => { (mode, screen, color) = next; retry = tokio::time::Instant::now(); },
                         None => break,
                     }
                 },
@@ -3392,6 +3422,7 @@ mod tests {
                 capture_issues: false,
                 enhanced: true,
                 clipboard_bulk: false,
+                clipboard_copy_gesture: false,
                 privacy_screen: false,
                 lock_on_disconnect_ack: false,
                 desktop_state: true,
@@ -4131,6 +4162,18 @@ mod tests {
             access.record_failure(CaptureIssue::DesktopAccess, t0 + Duration::from_millis(200)).0,
             true
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_permission_retries_back_off_and_recover_after_delivery() {
+        let now = Instant::now();
+        let mut policy = PausePolicy::default();
+        assert_eq!(policy.record_failure(CaptureIssue::DesktopAccess, now), (false, Duration::from_millis(500)));
+        assert_eq!(policy.record_failure(CaptureIssue::DesktopAccess, now + Duration::from_millis(500)), (true, Duration::from_secs(2)));
+        assert_eq!(policy.record_failure(CaptureIssue::DesktopAccess, now + Duration::from_secs(3)), (true, Duration::from_secs(5)));
+        policy.mark_delivered();
+        assert_eq!(policy.record_failure(CaptureIssue::DesktopAccess, now + Duration::from_secs(8)), (false, Duration::from_millis(500)));
     }
 
     #[test]

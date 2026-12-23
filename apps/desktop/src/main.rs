@@ -84,6 +84,7 @@ enum AppCatalogState {
 
 #[derive(Default)]
 struct Model {
+    clipboard_staged: clipboard::PublishedFiles,
     updates: updates::Updates,
     account_ready: bool,
     feature_permissions_supported: bool,

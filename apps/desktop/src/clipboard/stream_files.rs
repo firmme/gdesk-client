@@ -165,6 +165,17 @@ fn opened_windows_path_is(f: &File, path: &Path) -> Result<bool> {
         && actual.get(1..) == expected.get(1..))
 }
 
+/// Validate via the same handle-based rules as transmission; never follow an
+/// untrusted link or read file contents just to decide whether to prefetch.
+pub(super) fn larger_than(paths: &[PathBuf], threshold: u64) -> Result<bool> {
+    ensure!((1..=MAX_FILES).contains(&paths.len()), "请选择 1 到 128 个普通文件");
+    let mut total = 0;
+    for path in paths {
+        total = add_len(total, source(path)?.metadata()?.len())?;
+    }
+    Ok(total > threshold)
+}
+
 /// The caller must finish or shut down the transport's write side after success.
 pub(super) async fn send<T: AsyncWrite + Unpin>(
     writer: &mut T,

@@ -40,7 +40,8 @@ struct Output {
     size: (usize, usize),
     color: ColorMode,
     frames: watch::Sender<Captured>,
-    failed: watch::Sender<bool>,
+    failed: watch::Sender<Option<CaptureFailure>>,
+    verified: std::sync::atomic::AtomicBool,
     audio: Option<Arc<Mutex<crate::audio::Sender>>>,
     scratch: Mutex<Vec<u8>>,
 }
@@ -98,8 +99,41 @@ unsafe extern "C" fn uh_release(ctx: *mut Output) {
 }
 #[unsafe(no_mangle)]
 unsafe extern "C" fn uh_failure(ctx: *const Output) {
-    unsafe { &*ctx }.failed.send_replace(true);
+    unsafe { &*ctx }.failed.send_if_modified(|state| {
+        if state.is_some() { return false; }
+        *state = Some(CaptureFailure::Video);
+        true
+    });
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureFailure {
+    Video,
+    Permission,
+}
+
+#[derive(Debug)]
+pub(super) struct CapturePermissionDenied;
+impl std::fmt::Display for CapturePermissionDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("macOS 拒绝屏幕录制，请检查授权后重新打开 GDesk")
+    }
+}
+impl std::error::Error for CapturePermissionDenied {}
+
+fn capture_error(failure: Option<CaptureFailure>, fallback: &'static str) -> anyhow::Error {
+    if failure == Some(CaptureFailure::Permission) {
+        CapturePermissionDenied.into()
+    } else {
+        anyhow::anyhow!(fallback)
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn uh_permission_failure(ctx: *const Output) {
+    crate::service::record_screen_capture(false);
+    unsafe { &*ctx }.failed.send_replace(Some(CaptureFailure::Permission));
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn uh_audio(ctx: *const Output, l: *const f32, r: *const f32, n: usize) {
     let output = unsafe { &*ctx };
@@ -146,6 +180,9 @@ unsafe extern "C" fn uh_frame(
     let (w, h) = out.size;
     if out.probe.is_some() || y.is_null() || uv.is_null() || ys < w || uvs < w {
         return;
+    }
+    if !out.verified.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        crate::service::record_screen_capture(true);
     }
     let total = w * h * 3 / 2;
     let mut scratch = out.scratch.lock().unwrap_or_else(|e| e.into_inner());
@@ -221,7 +258,7 @@ pub(super) async fn capture(
 ) -> Result<()> {
     let (w, h, fps, max) = profile(mode);
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
-    let (failed, mut errors) = watch::channel(false);
+    let (failed, mut errors) = watch::channel(None);
     let sound = audio.is_some();
     let ctx = Box::new(Output {
         probe: None,
@@ -229,6 +266,7 @@ pub(super) async fn capture(
         color,
         frames,
         failed,
+        verified: Default::default(),
         audio,
         scratch: Mutex::new(Vec::with_capacity(w * h * 3 / 2)),
     });
@@ -245,7 +283,8 @@ pub(super) async fn capture(
     });
     let encoders = mac_interactive_encoders(mode.hevc);
     tokio::select! {
-        _=errors.changed()=>anyhow::bail!("屏幕采集中断"),
+        biased;
+        _=errors.changed()=>Err(capture_error(*errors.borrow(), "屏幕采集中断")),
         result=async{
             timeout(Duration::from_secs(6),rx.changed()).await??;
             // Keep SCStream continuously alive across bitrate adaptations so
@@ -526,13 +565,14 @@ pub(super) async fn capture_window(
 
     let (w, h, fps, _) = profile(mode);
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
-    let (failed, mut errors) = watch::channel(false);
+    let (failed, mut errors) = watch::channel(None);
     let ctx = Box::new(Output {
         probe: None,
         size: (w, h),
         color,
         frames,
         failed,
+        verified: Default::default(),
         audio: None,
         scratch: Mutex::new(Vec::with_capacity(w * h * 3 / 2)),
     });
@@ -540,7 +580,7 @@ pub(super) async fn capture_window(
         Stream(unsafe { uh_start_window(Box::into_raw(ctx).cast(), id, pid, w, h, fps as _, display) });
     tokio::select! {
         biased;
-        _ = errors.changed() => anyhow::bail!("Selected window is no longer available; select it again"),
+        _ = errors.changed() => Err(capture_error(*errors.borrow(), "Selected window is no longer available; select it again")),
         result = async {
             timeout(Duration::from_secs(6), rx.changed()).await??;
             captured.store(true, std::sync::atomic::Ordering::Release);
@@ -700,12 +740,46 @@ pub(super) async fn open_app(id: &str) -> Result<protocol::app_window::AppWindow
     .map_err(|_| anyhow::anyhow!("应用已打开，但没有出现可共享窗口"))?
 }
 
+pub fn test_screen() -> &'static str {
+    if !crate::service::screen_access() {
+        crate::service::record_screen_capture(false);
+        return "屏幕录制未授权";
+    }
+    let (frames, rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+    let (failed, errors) = watch::channel(None);
+    let ctx = Box::new(Output {
+        probe: None, size: (64, 64), color: ColorMode::True, frames, failed,
+        verified: Default::default(), audio: None, scratch: Mutex::new(Vec::new()),
+    });
+    let _stream = Stream(unsafe {
+        uh_start(Box::into_raw(ctx).cast(), CGDisplay::main().id, 64, 64, 5, false, false)
+    });
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Some(error) = *errors.borrow() {
+            if error != CaptureFailure::Permission { crate::service::record_screen_unverified(); }
+            return if error == CaptureFailure::Permission {
+                "系统拒绝实际屏幕采集，请重新授权并重启 GDesk"
+            } else {
+                "实际屏幕采集失败，请检查显示器或解锁后重试"
+            };
+        }
+        if !rx.borrow().1.is_empty() { return "实际屏幕采集成功"; }
+        if Instant::now() >= deadline {
+            crate::service::record_screen_unverified();
+            return "未收到画面，请解锁或唤醒显示器后重试";
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 pub fn test_sound() -> &'static str {
     let (probe, heard) = watch::channel(false);
-    let (failed, errors) = watch::channel(false);
+    let (failed, errors) = watch::channel(None);
     let ctx = Box::new(Output {
         probe: Some(probe),
         failed,
+        verified: Default::default(),
         audio: None,
         frames: watch::channel((Instant::now(), Arc::new(vec![]))).0,
         size: (64, 64),
@@ -726,7 +800,7 @@ pub fn test_sound() -> &'static str {
     std::thread::sleep(Duration::from_secs(5));
     if *heard.borrow() {
         "已检测到系统播放声音"
-    } else if *errors.borrow() {
+    } else if errors.borrow().is_some() {
         "采集失败，请检查录屏与系统音频权限"
     } else {
         "未检测到声音，请确认正在播放并检查系统音频权限"
@@ -832,15 +906,23 @@ mod tests {
     }
 
     #[test]
+    fn capture_error_preserves_permission_rejection() {
+        assert!(capture_error(Some(CaptureFailure::Permission), "fallback").is::<CapturePermissionDenied>());
+        assert!(!capture_error(Some(CaptureFailure::Video), "fallback").is::<CapturePermissionDenied>());
+        assert!(!capture_error(None, "fallback").is::<CapturePermissionDenied>());
+    }
+
+    #[test]
     fn nv12_strides_and_duplicate_frames() {
         let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(vec![])));
-        let (failed, _) = watch::channel(false);
+        let (failed, _) = watch::channel(None);
         let mut output = Output {
             probe: None,
             size: (4, 2),
             color: ColorMode::True,
             frames,
             failed,
+            verified: Default::default(),
             audio: None,
             scratch: Mutex::new(Vec::new()),
         };
@@ -863,13 +945,14 @@ mod tests {
     async fn planar_audio_to_opus() -> Result<()> {
         let (_a, _b, client, host) = crate::tests::pair().await?;
         let (frames, _) = watch::channel((Instant::now(), Arc::new(vec![])));
-        let (failed, _) = watch::channel(false);
+        let (failed, _) = watch::channel(None);
         let output = Output {
             probe: None,
             size: (4, 2),
             color: ColorMode::True,
             frames,
             failed,
+            verified: Default::default(),
             audio: Some(Arc::new(Mutex::new(crate::audio::Sender::new(host)?))),
             scratch: Mutex::new(Vec::new()),
         };

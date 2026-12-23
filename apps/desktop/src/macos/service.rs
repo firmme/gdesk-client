@@ -50,13 +50,35 @@ pub fn screen_access() -> bool {
     }
     let ok = core_graphics::access::ScreenCaptureAccess.preflight();
     *last = Some((Instant::now(), ok));
+    if !ok { record_screen_capture(false); }
     ok
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ScreenStatus { Denied, Unverified, Verified }
+
+static ACTUAL_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn record_screen_capture(success: bool) {
+    ACTUAL_CAPTURE.store(if success { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn record_screen_unverified() {
+    let _ = ACTUAL_CAPTURE.compare_exchange(1, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn screen_status() -> ScreenStatus {
+    if !screen_access() { return ScreenStatus::Denied; }
+    match ACTUAL_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => ScreenStatus::Verified,
+        2 => ScreenStatus::Denied,
+        _ => ScreenStatus::Unverified,
+    }
+}
+
 pub fn screen_settings(ui: &mut eframe::egui::Ui) {
-    if ui.button("打开屏幕录制设置").clicked()
-        && !core_graphics::access::ScreenCaptureAccess.request()
-    {
+    if ui.button("打开屏幕录制设置").clicked() {
+        if !screen_access() { let _ = core_graphics::access::ScreenCaptureAccess.request(); }
         let _ = std::process::Command::new("/usr/bin/open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
             .spawn();
@@ -76,6 +98,8 @@ pub struct Checks {
     open: bool,
     lan: String,
     sound: Option<std::thread::JoinHandle<&'static str>>,
+    screen_test: Option<std::thread::JoinHandle<&'static str>>,
+    screen_result: String,
     result: String,
     finder_error: String,
 }
@@ -147,16 +171,25 @@ impl Checks {
             }
         }
         ui.separator();
-        let screen = screen_access();
-        ui.label(if screen {
-            "✓ 屏幕录制已授权"
-        } else {
-            "屏幕录制未授权"
+        let screen = screen_status();
+        ui.label(match screen {
+            ScreenStatus::Verified => "✓ 屏幕录制已验证",
+            ScreenStatus::Unverified => "系统已授权 · 尚未验证实际采集",
+            ScreenStatus::Denied => "屏幕录制未授权或系统拒绝采集",
         });
-        if !screen {
+        if screen != ScreenStatus::Verified {
             screen_settings(ui);
             ui.label("请允许 GDesk 录制屏幕，按系统提示退出并重新打开应用。");
         }
+        if self.screen_test.as_ref().is_some_and(|t| t.is_finished()) {
+            self.screen_result = self.screen_test.take().unwrap().join().unwrap_or("测试失败").into();
+        }
+        if ui.add_enabled(self.screen_test.is_none(), egui::Button::new("测试屏幕采集")).clicked() {
+            self.screen_result = "正在检测…".into();
+            self.screen_test = Some(std::thread::spawn(crate::video::test_screen));
+        }
+        if !self.screen_result.is_empty() { ui.label(&self.screen_result); }
+        if self.screen_test.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
         ui.weak("播放声音后可测试系统音频采集（约 5 秒）。");
         if self.sound.as_ref().is_some_and(|t| t.is_finished()) {
             self.result = self
@@ -169,7 +202,7 @@ impl Checks {
         }
         if ui
             .add_enabled(
-                screen && self.sound.is_none(),
+                screen != ScreenStatus::Denied && self.sound.is_none(),
                 egui::Button::new("测试系统声音"),
             )
             .clicked()

@@ -1562,7 +1562,19 @@ impl View {
                 p.profile.clipboard_files_on_paste = p.clip_lazy;
             }
         }
-        ui.weak("文本自动同步，图片和文件在粘贴时按需传输。");
+        if enabled && p.clip_files && !p.clip_lazy && ui.button("将图片和文件纳入同步").clicked() {
+            p.clip_lazy = true;
+            p.clip_baseline = Some(clipboard::sequence());
+            if p.requested_kind == Some(Kind::Desktop) { p.profile.clipboard_files_on_paste = true; }
+        }
+        if p.clip_copy.negotiated && p.clip_lazy {
+            ui.weak("本机复制后，直接粘贴到远端。远端按复制快捷键后，可切回本机粘贴。");
+            if p.clip_copy.deferred && ui.button("立即取回大文件").clicked() {
+                p.clip_copy.local_target = true;
+            }
+        } else {
+            ui.weak("本机图片、文件在粘贴时发送；远端内容请点「获取到本机」。");
+        }
         if cfg!(target_os = "macos") || p.mac_host {
             ui.weak("Mac 需在系统设置中允许 GDesk 粘贴。");
         }
@@ -1580,8 +1592,8 @@ impl View {
         if p.enhanced {
             use clipboard::Request;
             for (label, request) in [
-                ("发送剪贴板", Request::Send),
-                ("获取剪贴板", Request::Fetch),
+                ("发送到远端", Request::Send),
+                ("获取到本机", Request::Fetch),
                 ("测试剪贴板", Request::Test),
             ] {
                 if ui.add_enabled(!p.clip_bulk_busy && (request == Request::Test || enabled), egui::Button::new(label)).clicked() {
@@ -2054,6 +2066,9 @@ impl View {
                     .iter()
                     .any(|e| matches!(e, egui::Event::WindowFocused(false)))
         });
+        if !focus && p.clip_copy.active.is_some() {
+            p.clip_copy.local_target = true;
+        }
         let active = focus
             && !over_button
             && !self.app_switch_bar_active
@@ -2097,9 +2112,11 @@ impl View {
                 }else if p.app_window {"所选窗口无法采集"}else{"画面采集中断，正在重试"};
                 ui.heading(egui::RichText::new(title).color(Color32::WHITE));
                 ui.colored_label(Color32::LIGHT_GRAY,match p.video.pause_reason {
-                    Some(video::CaptureIssue::DesktopAccess)=>"无权采集桌面。Mac 请检查屏幕录制权限，Windows 登录或 UAC 界面请改连服务。",
+                    Some(video::CaptureIssue::DesktopAccess) if p.mac_host=>"被控 Mac 拒绝屏幕录制。请在系统设置中重新授权，必要时重启 GDesk。",
+                    Some(video::CaptureIssue::DesktopAccess)=>"无权采集桌面。请检查被控端桌面访问权限。",
                     Some(video::CaptureIssue::DesktopChanged)=>"被控端正在切换桌面，收到新画面后自动恢复。",
                     Some(video::CaptureIssue::Video) if p.app_window => "无法采集所选窗口。可以点「恢复控制」重试；若窗口已关闭，请重新选择。",
+                    Some(video::CaptureIssue::Video) if p.mac_host=>"采集或编码失败，请检查被控 Mac 的显示器和 FFmpeg，解锁后可自动重试。",
                     Some(video::CaptureIssue::Video)=>"采集或编码失败，请检查被控端的 FFmpeg 和显示器，或重新安装 Windows 服务。",
                     None=>"请检查被控端采集权限和 FFmpeg。登录或 UAC 界面请连接 Windows 服务。",
                 });
@@ -2195,7 +2212,18 @@ impl View {
                 Color32::WHITE,
             );
         }
-        if p.paste_wait.is_some() {
+        let copy_notice = if p.clip_copy.deferred {
+            Some("远端文件已复制，切回本机后取回".to_owned())
+        } else if p.clip_copy.active.is_some() && p.clip_bulk_bytes > 0 {
+            Some(format!("正在取回到本机 · {:.1} MiB", p.clip_bulk_bytes as f64 / 1_048_576.))
+        } else {
+            p.clip_copy.notice.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
+                .map(|(message, _)| message.clone())
+        };
+        if let Some(message) = copy_notice {
+            ui.painter().text(rect.center_top() + egui::vec2(0., 54.),
+                egui::Align2::CENTER_TOP, message, egui::FontId::proportional(15.), Color32::WHITE);
+        } else if p.paste_wait.is_some() {
             ui.painter().text(
                 rect.center_top() + egui::vec2(0., 54.),
                 egui::Align2::CENTER_TOP,
@@ -2340,6 +2368,11 @@ impl View {
                 rect, cursor_rect: egui::Rect::from_min_size(anchor, egui::vec2(2., 18.)),
             }));
         }
+        if p.clip_copy.negotiated && p.clip_lazy && !p.app_window &&
+            ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) &&
+            let Some(ticket) = clipboard::begin_remote_copy(p, clipboard::sequence()) {
+            send(p, Action::WatchClipboardCopy(ticket));
+        }
         let ready = p.paste_ready.take();
         let mut deferred = None;
         ui.input(|i| {
@@ -2387,8 +2420,9 @@ impl View {
             let mut paste = || {
                 if pasted_this_frame { return; }
                 pasted_this_frame = true;
-                if p.clip_lazy && !p.clip_closed && clipboard::has_media() {
-                    deferred = Some(clipboard::sequence());
+                let local_seq = clipboard::sequence();
+                if p.clip_lazy && !p.clip_closed && !p.clip_copy.already_remote(local_seq) && clipboard::has_media() {
+                    deferred = Some(local_seq);
                 } else {
                     shortcut(86);
                 }
@@ -2564,6 +2598,9 @@ impl View {
                 }
             }
         });
+        if deferred.is_some() && p.clip_copy.active.is_some() {
+            clipboard::cancel_bulk(p);
+        }
         if let Some(seq) = deferred
             && p.clip_request.is_none()
             && !p.clip_bulk_busy

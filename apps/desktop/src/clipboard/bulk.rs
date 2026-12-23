@@ -7,6 +7,10 @@ use tokio::time::{sleep, timeout};
 
 const PUSH: u8 = 1;
 const PULL: u8 = 2;
+const PULL_COPY: u8 = 3;
+const NO_MEDIA: u8 = 3;
+const LARGE_FILES: u8 = 4;
+const COPY_LOOKAHEAD: u64 = 8 * 1024 * 1024;
 const READY: u8 = 1;
 const DONE: u8 = 2;
 const FAILED: u8 = 0;
@@ -30,6 +34,7 @@ pub fn cancel_bulk(p: &mut Panel) {
     p.clip_bulk_busy = false;
     p.paste_ready = None;
     p.paste_wait = None;
+    p.clip_copy.clear();
 }
 
 fn status(p: &PanelRef, message: String) {
@@ -133,7 +138,7 @@ async fn publish(
     value: Received,
     p: PanelRef,
     viewer_epoch: Option<u64>,
-) -> Result<()> {
+) -> Result<u32> {
     tokio::task::spawn_blocking(move || {
         {
             let panel = p.lock().unwrap();
@@ -150,12 +155,17 @@ async fn publish(
         }
         ensure!(board.count() == dst_seq, "本机剪贴板已改变，未覆盖");
         match value {
-            Received::Files(dir, paths) => board.publish_files(dir, &paths)?,
-            Received::Inline(kind, data) => board.write(kind, data)?,
-        };
-        Ok(())
+            Received::Files(dir, paths) => board.publish_files(dir, &paths),
+            Received::Inline(kind, data) => board.write(kind, data),
+        }
     })
     .await?
+}
+
+enum Completion {
+    Sent,
+    Fetched(u32),
+    NoMedia,
 }
 
 async fn viewer_one(
@@ -164,11 +174,10 @@ async fn viewer_one(
     p: &PanelRef,
     request: Request,
     epoch: u64,
-) -> Result<()> {
-    let baseline = if let Request::Paste(seq) = request {
-        seq
-    } else {
-        board.count()
+) -> Result<Completion> {
+    let baseline = match request {
+        Request::Paste(seq) | Request::CopySelection { local: seq, .. } => seq,
+        _ => board.count(),
     };
     let outgoing = match request {
         Request::Paste(_) | Request::Send => Some(
@@ -179,17 +188,45 @@ async fn viewer_one(
             )
             .await?,
         ),
-        Request::Fetch => None,
+        Request::Fetch | Request::CopySelection { .. } => None,
         Request::Test => unreachable!(),
     };
     let (mut tx, mut rx) = timeout(IDLE, c.open_bi()).await??;
     tx.set_priority(-8)?;
-    tx.write_u8(if outgoing.is_some() { PUSH } else { PULL })
-        .await?;
-    ensure!(
-        timeout(IDLE, rx.read_u8()).await?? == READY,
-        "对端未开启按需同步"
-    );
+    let copy = matches!(request, Request::CopySelection { .. });
+    if let Request::CopySelection { ticket, .. } = request {
+        tx.write_u8(PULL_COPY).await?;
+        tx.write_u64(ticket).await?;
+    } else {
+        tx.write_u8(if outgoing.is_some() { PUSH } else { PULL })
+            .await?;
+    }
+    match timeout(IDLE, rx.read_u8()).await?? {
+        READY => {}
+        NO_MEDIA if copy => {
+            tx.finish()?;
+            return Ok(Completion::NoMedia);
+        }
+        LARGE_FILES if copy => {
+            {
+                let mut panel = p.lock().unwrap();
+                ensure!(panel.clip_bulk_epoch == epoch && panel.clip_bulk_busy);
+                panel.clip_copy.deferred = true;
+            }
+            status(p, "远端文件已复制，切回本机时取回".into());
+            timeout(Time::from_secs(120), async {
+                while !p.lock().unwrap().clip_copy.local_target {
+                    sleep(Time::from_millis(40)).await;
+                }
+            })
+            .await
+            .context("等待取回已过期，请重新复制")?;
+            ensure!(board.count() == baseline, "本机剪贴板已改变，未覆盖");
+            tx.write_u8(READY).await?;
+            p.lock().unwrap().clip_copy.deferred = false;
+        }
+        _ => anyhow::bail!("对端未开启同步，或复制内容已改变"),
+    }
     let mut transmitted = 0;
     let mut next_update = tokio::time::Instant::now();
     let progress = |n: usize| {
@@ -217,12 +254,17 @@ async fn viewer_one(
             timeout(IDLE, rx.read_u8()).await?? == DONE,
             "对端未写入，可能已换剪贴板或取消"
         );
+        Ok(Completion::Sent)
     } else {
         tx.finish()?;
         let value = receive_source(&mut rx, progress).await?;
-        publish(board, baseline, value, p.clone(), Some(epoch)).await?;
+        ensure!(
+            !copy || !matches!(value, Received::Inline(TEXT, _)),
+            "远端复制格式已改变"
+        );
+        let seq = publish(board, baseline, value, p.clone(), Some(epoch)).await?;
+        Ok(Completion::Fetched(seq))
     }
-    Ok(())
 }
 
 async fn cancelled(p: &PanelRef, request: Request, epoch: u64) {
@@ -242,6 +284,46 @@ async fn cancelled(p: &PanelRef, request: Request, epoch: u64) {
     }
 }
 
+// Observe only a copy initiated on this session. Never pull an old clipboard if
+// the key was ignored or the selection was empty. Lookup on a dedicated stream
+// also keeps key releases and video independent of file IO and transfer time.
+async fn copied_source(
+    board: impl Board,
+    p: &PanelRef,
+    ticket: u64,
+) -> Result<Option<(u32, Payload, bool)>> {
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < Time::from_secs(3) {
+        let baseline = {
+            let panel = p.lock().unwrap();
+            ensure!(panel.clip_bulk_remote && panel.clip_copy.negotiated);
+            panel.clip_copy.watched(ticket)
+        };
+        if let Some(before) = baseline {
+            let seq = board.count();
+            if seq != before && seq != 0 && seq != board.last_write() && board.media() {
+                let value = read_source(board.clone(), seq, true).await?;
+                let large = match &value {
+                    Payload::Files(paths) => {
+                        let paths = paths.clone();
+                        tokio::task::spawn_blocking(move || {
+                            stream_files::larger_than(&paths, COPY_LOOKAHEAD)
+                        })
+                        .await??
+                    }
+                    Payload::Inline(..) => false,
+                };
+                return Ok(Some((seq, value, large)));
+            }
+            if seq != before && seq != 0 && !board.media() {
+                return Ok(None); // Text is already handled by CLP1.
+            }
+        }
+        sleep(Time::from_millis(20)).await;
+    }
+    Ok(None)
+}
+
 async fn host_one(
     board: impl Board,
     p: &PanelRef,
@@ -251,7 +333,7 @@ async fn host_one(
 ) -> Result<()> {
     tx.set_priority(-8)?;
     let command = timeout(IDLE, rx.read_u8()).await??;
-    ensure!(matches!(command, PUSH | PULL));
+    ensure!(matches!(command, PUSH | PULL | PULL_COPY));
     // CLP1 and this stream can arrive in either order when the switch was just enabled.
     for _ in 0..10 {
         if p.lock().unwrap().clip_bulk_remote {
@@ -260,6 +342,25 @@ async fn host_one(
         sleep(Time::from_millis(25)).await;
     }
     ensure!(p.lock().unwrap().clip_bulk_remote);
+    if command == PULL_COPY {
+        let ticket = timeout(IDLE, rx.read_u64()).await??;
+        let Some((seq, source, large)) = copied_source(board.clone(), p, ticket).await? else {
+            tx.write_u8(NO_MEDIA).await?;
+            tx.finish()?;
+            return Ok(());
+        };
+        if large {
+            tx.write_u8(LARGE_FILES).await?;
+            ensure!(timeout(Time::from_secs(125), rx.read_u8()).await?? == READY);
+        } else {
+            tx.write_u8(READY).await?;
+        }
+        ensure!(
+            p.lock().unwrap().clip_bulk_remote && board.count() == seq,
+            "复制内容已改变"
+        );
+        return send_source(tx, source, rate(c), |_| {}).await;
+    }
     let baseline = board.count();
     tx.write_u8(READY).await?;
     if command == PUSH {
@@ -301,6 +402,11 @@ pub(super) async fn run(
                     continue;
                 }
                 p.clip_bulk_busy = false;
+                p.clip_copy.active = None;
+                p.clip_copy.deferred = false;
+                if let Ok(Completion::Fetched(seq)) = &result {
+                    p.clip_copy.remote_origin = Some(*seq);
+                }
                 if let Request::Paste(seq) = request {
                     if result.is_ok() && p.clip_lazy && p.paste_wait == Some(seq) && !p.view_only {
                         p.paste_ready = Some(seq);
@@ -308,14 +414,14 @@ pub(super) async fn run(
                     p.paste_wait = None;
                 }
             }
-            status(
-                p,
-                match result {
-                    Ok(()) if request == Request::Fetch => "已获取，可在本机粘贴".into(),
-                    Ok(()) => "已发送剪贴板".into(),
-                    Err(e) => format!("剪贴板：{e}"),
-                },
-            );
+            let message = match result {
+                Ok(Completion::NoMedia) => continue,
+                Ok(Completion::Fetched(_)) => "已复制到本机，可以粘贴".into(),
+                Ok(Completion::Sent) => "已发送剪贴板".into(),
+                Err(e) => format!("剪贴板：{e}"),
+            };
+            p.lock().unwrap().clip_copy.notice = Some((message.clone(), std::time::Instant::now()));
+            status(p, message);
         }
     }
     loop {
@@ -369,6 +475,10 @@ mod tests {
     }
 
     impl Board for Mock {
+        fn media(&self) -> bool {
+            let b = self.0.lock().unwrap();
+            !b.paths.is_empty() || matches!(b.data, Some((IMAGE, _)))
+        }
         fn count(&self) -> u32 {
             self.0.lock().unwrap().seq
         }
@@ -529,6 +639,219 @@ mod tests {
             r = sync(viewer.clone(), &viewer_quic, &p, true, true) => Err(anyhow::anyhow!("viewer ended: {r:?}")),
             r = sync(host.clone(), &host_quic, &h, false, true) => Err(anyhow::anyhow!("host ended: {r:?}")),
         }
+    }
+
+    fn gesture_panels() -> (PanelRef, PanelRef) {
+        let p = PanelRef::default();
+        let h = PanelRef::default();
+        for item in [&p, &h] {
+            let mut q = item.lock().unwrap();
+            q.owner_desktop = true;
+            q.enhanced = true;
+            q.clip_bulk = true;
+            q.clip_copy.negotiated = true;
+        }
+        p.lock().unwrap().clip_lazy = true;
+        p.lock().unwrap().clipboard = TEXT;
+        (p, h)
+    }
+
+    fn dispatch_copy(p: &PanelRef, h: &PanelRef, local: u32, remote: u32) -> Result<()> {
+        let ticket =
+            begin_remote_copy(&mut p.lock().unwrap(), local).context("Copy not handled")?;
+        // Same ordering as a viewer Copy event: first watch, then the application's normal copy.
+        h.lock().unwrap().clip_copy.watch(ticket, remote);
+        Ok(())
+    }
+
+    async fn copied_media_scenario(
+        viewer: impl Board,
+        check_files: impl Fn() -> Result<Vec<PathBuf>>,
+    ) -> Result<()> {
+        let (_a, _b, c, d) = crate::tests::pair().await?;
+        let host = Mock::default();
+        let (p, h) = gesture_panels();
+        let src = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
+        let root = src.path().canonicalize()?;
+        #[cfg(not(target_os = "macos"))]
+        let root = src.path().to_path_buf();
+        let file = root.join("中文 fixture.txt");
+        std::fs::write(&file, b"GDesk paste fixture")?;
+        let png = encode(arboard::ImageData {
+            width: 2,
+            height: 1,
+            bytes: vec![255, 0, 0, 255, 0, 255, 0, 255].into(),
+        })?;
+        let check = async {
+            until(|| h.lock().unwrap().clip_bulk_remote).await?;
+            // Existing remote clipboard is not read simply by connecting or pressing Copy without any selection.
+            host.copy_files(vec![file.clone()]);
+            dispatch_copy(&p, &h, viewer.count(), host.count())?;
+            let before = viewer.count();
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            ensure!(viewer.count() == before);
+            dispatch_copy(&p, &h, viewer.count(), host.count())?;
+            host.copy_files(vec![file.clone()]);
+            until(|| p.lock().unwrap().clip_copy.remote_origin.is_some()).await?;
+            let received = check_files()?;
+            ensure!(received.len() == 1 && received[0].file_name() == file.file_name());
+            ensure!(std::fs::read(&received[0])? == b"GDesk paste fixture");
+            ensure!(p.lock().unwrap().clip_copy.already_remote(viewer.count()));
+            // Distinct source generation after a screenshot, even if text happens to be advertised too.
+            dispatch_copy(&p, &h, viewer.count(), host.count())?;
+            {
+                let mut b = host.0.lock().unwrap();
+                b.seq += 1;
+                b.paths.clear();
+                b.data = Some((IMAGE, png.clone()));
+            }
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            let bytes = viewer.read(IMAGE)?.1;
+            ensure!(decode(&bytes)?.bytes == decode(&png)?.bytes);
+            Ok(())
+        };
+        tokio::select! {
+            r=check=>r,
+            r=sync(viewer.clone(),&c,&p,true,true)=>r,
+            r=sync(host.clone(),&d,&h,false,true)=>r,
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_gesture_files_and_images_no_stale_or_echo() -> Result<()> {
+        let b = Mock::default();
+        copied_media_scenario(b.clone(), || b.paths()).await
+    }
+
+    #[tokio::test]
+    async fn large_remote_copy_waits_for_local_destination_and_preserves_newer_copy() -> Result<()>
+    {
+        let (_a, _b, c, d) = crate::tests::pair().await?;
+        let viewer = Mock::default();
+        let host = Mock::default();
+        let (p, h) = gesture_panels();
+        let src = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
+        let base = src.path().canonicalize()?;
+        #[cfg(not(target_os = "macos"))]
+        let base = src.path().to_path_buf();
+        let file = base.join("large.bin");
+        std::fs::File::create(&file)?.set_len(COPY_LOOKAHEAD + 1)?;
+        let check = async {
+            until(|| h.lock().unwrap().clip_bulk_remote).await?;
+            dispatch_copy(&p, &h, viewer.count(), host.count())?;
+            host.copy_files(vec![file.clone()]);
+            until(|| p.lock().unwrap().clip_copy.deferred).await?;
+            sleep(Time::from_millis(120)).await;
+            ensure!(p.lock().unwrap().clip_bulk_bytes == 0 && viewer.paths()?.is_empty());
+            viewer.copy_text("a newer local copy");
+            p.lock().unwrap().clip_copy.local_target = true;
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            ensure!(viewer.read(TEXT)?.1 == b"a newer local copy" && viewer.paths()?.is_empty());
+            until(|| {
+                host.read(TEXT)
+                    .is_ok_and(|(_, v)| v == b"a newer local copy")
+            })
+            .await?;
+            dispatch_copy(&p, &h, viewer.count(), host.count())?;
+            host.copy_files(vec![file]);
+            until(|| p.lock().unwrap().clip_copy.deferred).await?;
+            p.lock().unwrap().clip_copy.local_target = true;
+            timeout(Time::from_secs(40), async {
+                while p.lock().unwrap().clip_bulk_busy {
+                    sleep(Time::from_millis(20)).await;
+                }
+            })
+            .await?;
+            let files = viewer.paths()?;
+            ensure!(
+                files.len() == 1 && std::fs::metadata(&files[0])?.len() == COPY_LOOKAHEAD + 1,
+                "transfer did not finish: {}",
+                p.lock().unwrap().clip_status
+            );
+            Ok(())
+        };
+        tokio::select! { r=check=>r,r=sync(viewer.clone(),&c,&p,true,true)=>r,r=sync(host.clone(),&d,&h,false,true)=>r }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires its own process and an isolated, non-interactive window station"]
+    fn native_windows_clipboard_gesture_in_private_station() -> Result<()> {
+        ensure!(std::env::var("GDESK_ISOLATED_CLIP_TEST").as_deref() == Ok("1"));
+        use windows_sys::Win32::System::StationsAndDesktops::*;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WINSTA_ACCESSCLIPBOARD, WINSTA_CREATEDESKTOP, WINSTA_ENUMDESKTOPS,
+            WINSTA_READATTRIBUTES,
+        };
+        const STATION_RIGHTS: u32 = (WINSTA_ACCESSCLIPBOARD
+            | WINSTA_CREATEDESKTOP
+            | WINSTA_READATTRIBUTES
+            | WINSTA_ENUMDESKTOPS) as u32;
+        const DESKTOP_RIGHTS: u32 =
+            DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS;
+        let name: Vec<u16> = format!(
+            "GDeskClipFixture-{}-{}",
+            std::process::id(),
+            rand::random::<u64>()
+        )
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+        // Fail before accessing a clipboard unless this process is on a *different* station.
+        unsafe {
+            let original = GetProcessWindowStation();
+            let station = CreateWindowStationW(name.as_ptr(), 0, STATION_RIGHTS, std::ptr::null());
+            ensure!(
+                !station.is_null() && !original.is_null() && station != original,
+                "private station: {}",
+                std::io::Error::last_os_error()
+            );
+            ensure!(
+                SetProcessWindowStation(station) != 0 && GetProcessWindowStation() == station,
+                "switch station: {}",
+                std::io::Error::last_os_error()
+            );
+            let desk = CreateDesktopW(
+                windows_sys::w!("ClipFixture"),
+                std::ptr::null(),
+                std::ptr::null(),
+                0,
+                DESKTOP_RIGHTS,
+                std::ptr::null(),
+            );
+            ensure!(
+                !desk.is_null() && SetThreadDesktop(desk) != 0,
+                "private desktop: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let app_lease = PublishedFiles::default();
+        let board = SystemBoard {
+            staged: app_lease.clone(),
+            ..Default::default()
+        };
+        board.write(TEXT, b"synthetic isolated station".to_vec())?;
+        let mut staged = Vec::new();
+        rt.block_on(copied_media_scenario(board.clone(), || board.paths()))?;
+        // A published file survives a session board drop (which used to invalidate CF_HDROP).
+        let src = tempfile::tempdir()?;
+        let file = src.path().join("after-session-close.txt");
+        std::fs::write(&file, b"retained")?;
+        staged.push(file.clone());
+        board.publish_files(src, &staged)?;
+        drop(board);
+        ensure!(
+            arboard::Clipboard::new()?.get().file_list()? == staged
+                && std::fs::read(&file)? == b"retained"
+        );
+        drop(app_lease);
+        ensure!(!file.exists());
+        Ok(())
     }
 
     #[tokio::test]

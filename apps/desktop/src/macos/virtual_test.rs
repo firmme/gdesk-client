@@ -118,13 +118,14 @@ int main(void) {
     assert!(window.width >= 1001 && window.width <= width && window.height <= height);
     assert!(unsafe { gd_virtual_contains(display, window.id as _, pid as _) });
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
-    let (failed, mut error) = watch::channel(false);
+    let (failed, mut error) = watch::channel(None);
     let output = Box::new(Output {
         probe: None,
         size: (width as usize, height as usize),
         color: ColorMode::True,
         frames,
         failed,
+        verified: Default::default(),
         audio: None,
         scratch: Mutex::new(Vec::new()),
     });

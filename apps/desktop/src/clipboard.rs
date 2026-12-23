@@ -9,6 +9,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const MAX: usize = 32 * 1024 * 1024;
 const PIXELS: u64 = 24_000_000;
 mod bulk;
+mod copy_gesture;
+pub(crate) use copy_gesture::{CopyFlow, begin_remote_copy};
 mod files;
 mod stream_files;
 pub use bulk::{cancel_bulk, queue_bulk};
@@ -87,6 +89,7 @@ fn decode(bytes: &[u8]) -> Result<arboard::ImageData<'static>> {
 pub enum Request {
     Send,
     Paste(u32),
+    CopySelection { ticket: u64, local: u32 },
     Fetch,
     Test,
 }
@@ -175,6 +178,7 @@ trait Board: Clone + Send + Sync + 'static {
     fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)>;
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32>;
     fn test(&self) -> String;
+    fn media(&self) -> bool { false }
     fn last_write(&self) -> u32 {
         0
     }
@@ -215,9 +219,12 @@ impl WriteGate {
 }
 
 #[derive(Clone, Default)]
+pub(crate) struct PublishedFiles(std::sync::Arc<std::sync::Mutex<Option<tempfile::TempDir>>>);
+
+#[derive(Clone, Default)]
 struct SystemBoard {
+    staged: PublishedFiles,
     writes: WriteGate,
-    staged: std::sync::Arc<std::sync::Mutex<Option<tempfile::TempDir>>>,
     last_write: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 impl SystemBoard {
@@ -228,6 +235,7 @@ impl SystemBoard {
     }
 }
 impl Board for SystemBoard {
+    fn media(&self) -> bool { has_media() }
     fn paths(&self) -> Result<Vec<std::path::PathBuf>> {
         match arboard::Clipboard::new()?.get().file_list() {
             Ok(paths) => Ok(paths),
@@ -238,8 +246,11 @@ impl Board for SystemBoard {
 
     fn publish_files(&self, dir: tempfile::TempDir, paths: &[std::path::PathBuf]) -> Result<u32> {
         self.writes.write(|| {
+            // Clipboard file URLs outlive the viewer window. Keep the latest published
+            // directory until another file list is published or the GDesk process exits.
+            let mut staged = self.staged.0.lock().unwrap();
             arboard::Clipboard::new()?.set().file_list(paths)?;
-            *self.staged.lock().unwrap() = Some(dir);
+            *staged = Some(dir);
             Ok(self.mark_write(sequence()))
         })
     }
@@ -385,6 +396,7 @@ async fn control(
                 flags = data[0] & 3;
                 let mut panel = p.lock().unwrap();
                 panel.clip_bulk_remote = panel.clip_bulk && data[0] & FILES != 0;
+                if !panel.clip_bulk_remote { panel.clip_copy.clear(); }
                 last = board.count();
             } else if enhanced && !caller && kind == FETCH {
                 if let Some(error) = manual(
@@ -549,6 +561,7 @@ async fn control(
                                 }
                             }
                         }
+                        Request::CopySelection { .. } => continue, // negotiated bulk stream only
                         Request::Test => {
                             local = format!(
                                 "本机 · {}\n",
@@ -586,6 +599,15 @@ async fn control(
             if current == last || current == 0 || current == board.last_write() {
                 continue;
             }
+            // File/image owners can also advertise a filename or URL as text. A lazy
+            // session must not overwrite a media clipboard with that representation.
+            let media_session = { let panel = p.lock().unwrap();
+                if caller { panel.clip_lazy } else { panel.clip_bulk_remote }
+            };
+            if flags == TEXT && media_session && board.media() {
+                last = current;
+                continue;
+            }
             let result = tokio::task::spawn_blocking({
                 let board = board.clone();
                 move || board.read(flags)
@@ -620,8 +642,9 @@ async fn control(
         }
     }
 }
-pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool) {
+pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool, staged: PublishedFiles) {
     let board = SystemBoard {
+        staged,
         writes: p.lock().unwrap().clipboard_writes.clone(),
         ..Default::default()
     };

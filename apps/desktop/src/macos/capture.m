@@ -52,6 +52,21 @@ void uh_release_power(uint32_t id) {
 extern void uh_frame(void *, const uint8_t *, size_t, const uint8_t *, size_t);
 extern void uh_audio(void *, const float *, const float *, size_t);
 extern void uh_failure(void *);
+extern void uh_permission_failure(void *);
+
+static void uh_capture_error(void *context, NSError *error) {
+    NSError *cause = error;
+    for (int i = 0; cause && i < 4; i++) {
+        if ([cause.domain isEqualToString:SCStreamErrorDomain] &&
+            (cause.code == SCStreamErrorUserDeclined || cause.code == SCStreamErrorMissingEntitlements)) {
+            uh_permission_failure(context);
+            return;
+        }
+        cause = cause.userInfo[NSUnderlyingErrorKey];
+    }
+    if (error) NSLog(@"GDesk ScreenCaptureKit: %@ (%ld)", error.domain, (long)error.code);
+    uh_failure(context);
+}
 extern void uh_release(void *);
 
 @interface UHOutput : NSObject <SCStreamOutput, SCStreamDelegate>
@@ -119,7 +134,7 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    uh_failure(_context);
+    uh_capture_error(_context, error);
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
@@ -178,7 +193,7 @@ static void uh_start_with_content(UHOutput *output, uint32_t display, size_t wid
         for (SCDisplay *d in snapshot.displays) {
             if (d.displayID == display) target = d;
         }
-        if (snapErr || !target) { uh_failure(output.context); return; }
+        if (snapErr || !target) { uh_capture_error(output.context, snapErr); return; }
         NSSet<NSNumber *> *excludedIds = nil;
         @synchronized(uh_privacy_lock()) {
             excludedIds = [uh_privacy_window_ids() copy];
@@ -225,14 +240,15 @@ static void uh_start_with_content(UHOutput *output, uint32_t display, size_t wid
         cfg.channelCount = 2;
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
         dispatch_queue_t queue = dispatch_queue_create("fun.gblg.udphole.capture", DISPATCH_QUEUE_SERIAL);
-        if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL] ||
-            (audio && ![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:queue error:NULL])) {
-            uh_failure(output.context);
+        NSError *outputError = nil;
+        if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&outputError] ||
+            (audio && ![stream addStreamOutput:output type:SCStreamOutputTypeAudio sampleHandlerQueue:queue error:&outputError])) {
+            uh_capture_error(output.context, outputError);
             return;
         }
         output.stream = stream;
         [stream startCaptureWithCompletionHandler:^(NSError *err) {
-            if (err) uh_failure(output.context);
+            if (err) uh_capture_error(output.context, err);
         }];
     }
 }
@@ -997,7 +1013,7 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                     }
                 }
                 if (!target || !uh_window_still_valid(id, pid, target.frame.size)) {
-                    uh_failure(output.context);
+                    uh_capture_error(output.context, error);
                     return;
                 }
                 CGSize initial = target.frame.size;
@@ -1033,8 +1049,9 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                 cfg.capturesAudio = NO;
                 SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
                 dispatch_queue_t queue = dispatch_queue_create("fun.gblg.gdesk.capture.window", DISPATCH_QUEUE_SERIAL);
-                if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:NULL]) {
-                    uh_failure(output.context);
+                NSError *outputError = nil;
+                if (![stream addStreamOutput:output type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&outputError]) {
+                    uh_capture_error(output.context, outputError);
                     return;
                 }
                 output.stream = stream;
@@ -1057,7 +1074,10 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                 });
                 dispatch_resume(timer);
                 [stream startCaptureWithCompletionHandler:^(NSError *err) {
-                    if (err) [output invalidateWindow];
+                    if (err) {
+                        output.windowInvalid = YES;
+                        uh_capture_error(output.context, err);
+                    }
                 }];
             }
         }];

@@ -2231,16 +2231,19 @@ impl App {
                                     service::accessibility(),
                                 ));
                             }
-                            let (_, screen, input) = self.home.permissions.unwrap();
+                            let (_, _, input) = self.home.permissions.unwrap();
+                            let screen = service::screen_status();
                             (
-                                !screen,
-                                !input,
-                                (if !screen {
-                                    "屏幕录制未授权"
+                                screen == service::ScreenStatus::Denied,
+                                !input || screen == service::ScreenStatus::Unverified,
+                                (if screen == service::ScreenStatus::Denied {
+                                    "屏幕录制未授权或系统拒绝采集"
                                 } else if !input {
                                     "辅助功能未授权"
+                                } else if screen == service::ScreenStatus::Unverified {
+                                    "屏幕录制待验证"
                                 } else {
-                                    "屏幕录制与辅助功能已授权"
+                                    "屏幕录制与辅助功能已验证"
                                 })
                                 .to_string(),
                             )

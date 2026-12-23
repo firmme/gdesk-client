@@ -24,6 +24,7 @@ public final class Main extends Activity {
     private final HardwareKeys hardwareKeys=new HardwareKeys();
     private volatile boolean mediaBusy, mediaDiscard, mediaPreparing;
     private long clipFetchStamp, clipBytes;
+    private final PasteIntent pasteIntent=new PasteIntent();
     private Button clipAction;
     private final java.util.concurrent.atomic.AtomicReference<java.util.List<java.io.File>> stagedClipboard
             = new java.util.concurrent.atomic.AtomicReference<>();
@@ -2088,6 +2089,7 @@ public final class Main extends Activity {
     }
 
     private void cancelClipboard() {
+        pasteIntent.cancel();
         waitingCopy=false;
         if (!mediaBusy) return;
         mediaDiscard=true;
@@ -2104,6 +2106,7 @@ public final class Main extends Activity {
 
     private void finishClipboard(long id,String result,ClipData value) {
         if (id!=session || !mediaBusy) return;
+        pasteIntent.cancel();
         boolean valid=foreground && hasWindowFocus() && !viewOnly && !mediaDiscard && clipboardEnabled();
         mediaBusy=mediaPreparing=mediaDiscard=false;
         clearStagedClipboard();
@@ -2118,6 +2121,7 @@ public final class Main extends Activity {
     }
 
     private void beginClipboard(boolean prepare) {
+        pasteIntent.cancel();
         clipBytes=0;
         mediaDiscard=false;
         mediaPreparing=prepare;
@@ -2136,8 +2140,10 @@ public final class Main extends Activity {
             return;
         }
         long id=session;
-        choose("剪贴板",new String[]{mediaEnabled?"发送手机文本、图片或文件":"发送手机文本",
-                "从电脑读取到手机","输入文字并粘贴","关闭同步剪贴板"},i->
+        String[] actions=mediaBulk?new String[]{"粘贴到电脑","复制电脑剪贴板到手机","输入文字并粘贴",
+                "关闭同步剪贴板","按原文件粘贴到电脑","只发送，不粘贴"}:
+                new String[]{mediaEnabled?"发送到电脑剪贴板":"发送手机文本","复制电脑剪贴板到手机","输入文字并粘贴","关闭同步剪贴板"};
+        choose("剪贴板",actions,i->
                 sessionTimer.postDelayed(()->{if(id==session) clipboardChoice(id,i);},120));
     }
 
@@ -2171,19 +2177,28 @@ public final class Main extends Activity {
         if(data==null || data.getItemCount()==0){toast("手机剪贴板为空");return;}
         CharSequence text=data.getItemAt(0).getText();
         android.net.Uri uri=data.getItemAt(0).getUri();
+        boolean paste=mediaBulk && (choice==0 || choice==4);
         if(!mediaEnabled || uri==null){
-            if(text==null)toast("没有可发送的文本");
-            else sendText(text.toString(),false);
+            if(choice==4){toast("请先复制图片或文件");return;}
+            if(text==null){toast("没有可发送的文本");return;}
+            if(paste) {
+                byte[] utf8=text.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                if(utf8.length==0 || utf8.length>256*1024){toast("文本须为 1 至 256 KiB");return;}
+                beginClipboard(false);
+                pasteIntent.arm(id,clipboardStamp());
+                if(!queueClipboardBulk(id,1,utf8))finishClipboard(id,"剪贴板暂不可用",null);
+            } else sendText(text.toString(),false);
             return;
         }
         if(!"content".equals(uri.getScheme())){toast("不支持此文件来源");return;}
         boolean bulk=mediaBulk;
         if(!bulk && data.getItemCount()!=1){toast("对方版本仅支持一次发送一个文件");return;}
         beginClipboard(true);
+        if(paste) pasteIntent.arm(id,clipboardStamp());
         CLIPS.execute(()->{
             java.util.List<java.io.File> files=new java.util.ArrayList<>();
             try {
-                boolean image=data.getItemCount()==1 && ClipFiles.image(this,uri);
+                boolean image=choice!=4 && data.getItemCount()==1 && ClipFiles.image(this,uri);
                 byte[] payload=bulk && !image?ClipFiles.stageBulk(this,data,files,
                         ()->id!=session || mediaDiscard):ClipFiles.read(this,uri,image);
                 runOnUiThread(()->{
@@ -2211,6 +2226,7 @@ public final class Main extends Activity {
         command(session,event);
     }
     void chord(int... keys) {
+        pasteIntent.cancel();
         if (!canInput()) return;
         for (int k:keys) sendInput("{\"Key\":["+k+",true]}");
         for (int i=keys.length-1;i>=0;i--) sendInput("{\"Key\":["+keys[i]+",false]}");
@@ -2222,6 +2238,7 @@ public final class Main extends Activity {
         return true;
     }
     private void sendHardwareKey(int key,boolean down) {
+        if(down) pasteIntent.cancel();
         if(session!=0 && peer!=null) sendInput("{\"Key\":["+key+","+down+"]}");
     }
 
@@ -2566,6 +2583,7 @@ public final class Main extends Activity {
     }
 
     @Override protected void onPause() {
+        pasteIntent.cancel();
         releaseHardwareKeys();
         resumed=false;
         clearAppHandoff();
@@ -2616,7 +2634,7 @@ public final class Main extends Activity {
     }
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
-        if (!focus) { releaseHardwareKeys(); if(pad!=null) pad.release(); }
+        if (!focus) { pasteIntent.cancel(); releaseHardwareKeys(); if(pad!=null) pad.release(); }
         if (focus && remote!=null && remote.isShown()) immersive();
     }
     @Override public void onBackPressed() {
@@ -2830,6 +2848,17 @@ public final class Main extends Activity {
                         clipBytes=completed;
                         updateClipAction();
                     }
+                });
+            } else if(message.equals("clip-written")){
+                // Typed native acknowledgement, never infer a successful write from a translated status string.
+                runOnUiThread(()->{
+                    if(id!=session || !mediaBusy) return;
+                    boolean targetReady=!mediaDiscard && clipboardEnabled() && foreground && resumed
+                            && hasWindowFocus() && ready && !blocked && !paused && !parkingApp && !viewOnly
+                            && !singleApp && desktopApp==null;
+                    boolean paste=pasteIntent.take(id,targetReady?clipboardStamp():0,targetReady);
+                    finishClipboard(id,paste?"已发送粘贴快捷键":"已写入电脑剪贴板",null);
+                    if(paste) chord(mac?91:17,86);
                 });
             } else if(message.startsWith("media ")){
                 int kind=Integer.parseInt(message.substring(6));
@@ -3368,6 +3397,7 @@ public final class Main extends Activity {
             float x=px-videoLeft(),y=py-videoTop();
             switch(e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
+                    pasteIntent.cancel();
                     twoFingers=false;
                     if(remoteInput) {
                         pointer.down(px,py,x,y,video.getWidth(),video.getHeight(),e.getEventTime(),
