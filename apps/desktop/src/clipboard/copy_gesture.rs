@@ -6,6 +6,10 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(crate) struct CopyFlow {
     pub negotiated: bool,
+    pub offers: bool,
+    pub mirrored: Option<u32>,
+    pub viewer_focused: bool,
+    pub(super) offered: Option<u32>,
     serial: u64,
     watch: Option<(u64, u32, Instant)>,
     pub active: Option<u32>,
@@ -32,6 +36,8 @@ impl CopyFlow {
 
     pub(super) fn clear(&mut self) {
         self.active = None;
+        self.mirrored = None;
+        self.offered = None;
         self.watch = None;
         self.deferred = false;
         self.local_target = false;
@@ -40,8 +46,44 @@ impl CopyFlow {
     }
 }
 
+// Only new OS clipboard generations after consent enter this path. An explicit
+// user transfer wins over auto replication, and a newer copy replaces an old auto job.
+pub(super) fn queue_change(p: &mut Panel, local: u32, remote: Option<u32>) -> bool {
+    if !p.clip_copy.offers
+        || !p.owner_desktop
+        || !p.clip_bulk
+        || !p.clip_lazy
+        || p.clipboard & super::TEXT == 0
+        || p.clip_closed
+        || p.view_only
+        || p.app_window
+    {
+        return false;
+    }
+    if p.clip_bulk_busy {
+        if p.clip_copy.active.is_none() && p.clip_copy.mirrored.is_none() {
+            return false;
+        }
+        cancel_bulk(p);
+    }
+    let request = match remote {
+        Some(source) => Request::Changed { source, local },
+        None => Request::Mirror(local),
+    };
+    if !queue_bulk(p, request) {
+        return false;
+    }
+    p.clip_copy.active = remote.map(|_| local);
+    p.clip_copy.mirrored = remote.is_none().then_some(local);
+    p.clip_copy.remote_origin = None;
+    p.clip_copy.local_target = !p.clip_copy.viewer_focused;
+    p.clip_copy.notice = None;
+    true
+}
+
 pub(crate) fn begin_remote_copy(p: &mut Panel, local: u32) -> Option<u64> {
-    if !p.clip_copy.negotiated
+    if p.clip_copy.offers
+        || !p.clip_copy.negotiated
         || !p.clip_bulk
         || !p.clip_lazy
         || p.clipboard & super::TEXT == 0

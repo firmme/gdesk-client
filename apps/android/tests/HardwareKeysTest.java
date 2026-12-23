@@ -43,6 +43,28 @@ public final class HardwareKeysTest {
                 || HardwareKeys.virtualKey(KeyEvent.KEYCODE_F12,false)!=123
                 || HardwareKeys.virtualKey(KeyEvent.KEYCODE_VOLUME_UP,false)!=0)
             throw new AssertionError("key mapping");
+        // Passthrough keys are physical: Control remains Control even on Mac,
+        // Meta remains Meta even on Windows. Semantic toolbar shortcuts are
+        // separate; sharing the clipboard must not turn Ctrl+C/V into Cmd+C/V.
+        for(boolean mac:new boolean[]{false,true}) {
+            for(int[] modifier:new int[][]{
+                    {KeyEvent.KEYCODE_CTRL_LEFT,17}, {KeyEvent.KEYCODE_CTRL_RIGHT,17},
+                    {KeyEvent.KEYCODE_META_LEFT,91}, {KeyEvent.KEYCODE_META_RIGHT,91},
+                    {KeyEvent.KEYCODE_ALT_LEFT,18}, {KeyEvent.KEYCODE_ALT_RIGHT,18},
+                    {KeyEvent.KEYCODE_SHIFT_LEFT,16}, {KeyEvent.KEYCODE_SHIFT_RIGHT,16}}) {
+                for(int[] target:new int[][]{{KeyEvent.KEYCODE_C,67},{KeyEvent.KEYCODE_V,86}}) {
+                    int modKey=HardwareKeys.virtualKey(modifier[0],mac);
+                    int CHAR=HardwareKeys.virtualKey(target[0],mac);
+                    if(modKey!=modifier[1] || CHAR!=target[1])
+                        throw new AssertionError("physical chord mapping changed; mac="+mac);
+                    keys.event(1,modifier[0],modKey,true,0,sink);
+                    keys.event(1,target[0],CHAR,true,0,sink);
+                    keys.event(1,target[0],CHAR,false,0,sink);
+                    keys.event(1,modifier[0],modKey,false,0,sink);
+                    expect(log,modKey+" down",CHAR+" down",CHAR+" up",modKey+" up");
+                }
+            }
+        }
         System.out.println("HardwareKeysTest passed");
     }
 }

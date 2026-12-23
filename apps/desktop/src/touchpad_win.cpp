@@ -13,6 +13,95 @@
 namespace {
 constexpr UINT_PTR kSubclass = 0x47445054; // GDPT
 constexpr UINT_PTR kTimer = kSubclass;
+constexpr UINT_PTR kPasteSubclass = 0x47445043; // GDPC
+
+bool paste_chord(UINT key, bool ctrl, bool shift, bool alt, bool win) {
+    return !alt && !win && ((key == 'V' && ctrl && !shift) ||
+                            (key == VK_INSERT && shift && !ctrl));
+}
+
+// Independent of DirectManipulation and limited to this viewer HWND.
+// Winit consumes the paste key-down even when no text payload is available.
+struct ClipboardInput {
+    bool allowed = false;
+    bool swallowed_v = false, swallowed_insert = false, swallowed_delete = false;
+    unsigned events = 0;
+    unsigned char commands[16]{};
+    unsigned count = 0;
+    bool enqueue(unsigned char command, HWND hwnd) {
+        if (count == sizeof(commands)) return false;
+        commands[count++] = command;
+        InvalidateRect(hwnd, nullptr, FALSE);
+        return true;
+    }
+};
+LRESULT CALLBACK paste_route(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam,
+                            UINT_PTR id, DWORD_PTR data) {
+    auto* input = reinterpret_cast<ClipboardInput*>(data);
+    switch (msg) {
+    case WM_KEYDOWN: {
+        bool* swallowed = wparam == 'V' ? &input->swallowed_v :
+                         wparam == VK_INSERT ? &input->swallowed_insert :
+                         wparam == VK_DELETE ? &input->swallowed_delete : nullptr;
+        if (swallowed && *swallowed) return 0;
+        if (swallowed && !(lparam & (1LL << 30))) {
+            auto down = [](int key) { return GetKeyState(key) < 0; };
+            const bool ctrl = down(VK_CONTROL), shift = down(VK_SHIFT);
+            unsigned char command = 0;
+            if (!down(VK_MENU) && !down(VK_LWIN) && !down(VK_RWIN)) {
+                if (wparam == 'V' && ctrl && !shift) command = 1;
+                if (wparam == VK_INSERT && shift && !ctrl) command = 2;
+                if (wparam == VK_INSERT && ctrl && !shift) command = 4;
+                if (wparam == VK_DELETE && shift && !ctrl) command = 5;
+            }
+            if (command) {
+                // Only paste combinations enter paste-only diagnostic counters.
+                if (command <= 2) input->events |= 0x10;
+                if (input->allowed && GetFocus() == hwnd && input->enqueue(command, hwnd)) {
+                    *swallowed = true;
+                    if (command <= 2) input->events |= command == 2 ? 0x400 : 0x800;
+                    return 0;
+                }
+                if (command <= 2) input->events |= 0x80;
+            }
+        }
+        break;
+    }
+    case WM_PASTE:
+    case WM_APPCOMMAND:
+        if (msg == WM_PASTE || GET_APPCOMMAND_LPARAM(lparam) == APPCOMMAND_PASTE) {
+            input->events |= msg == WM_PASTE ? 0x100 : 0x200;
+            if (input->allowed && GetFocus() == hwnd && input->enqueue(3, hwnd)) {
+                return msg == WM_PASTE ? 0 : TRUE;
+            }
+            input->events |= 0x80;
+        }
+        break;
+    case WM_KEYUP: {
+        bool* swallowed = wparam == 'V' ? &input->swallowed_v :
+                         wparam == VK_INSERT ? &input->swallowed_insert :
+                         wparam == VK_DELETE ? &input->swallowed_delete : nullptr;
+        if (swallowed && *swallowed) {
+            *swallowed = false;
+            input->events |= 0x20;
+            return 0;
+        }
+        break;
+    }
+    case WM_KILLFOCUS:
+        if (input->count) input->events |= 0x40;
+        input->allowed = false;
+        input->count = 0;
+        input->swallowed_v = input->swallowed_insert = input->swallowed_delete = false;
+        break;
+    case WM_NCDESTROY:
+        RemoveWindowSubclass(hwnd, paste_route, id);
+        input->~ClipboardInput();
+        HeapFree(GetProcessHeap(), 0, input);
+        break;
+    }
+    return DefSubclassProc(hwnd, msg, wparam, lparam);
+}
 enum class Intent { Pending, Scroll, Pinch };
 
 struct Touchpad {
@@ -174,6 +263,41 @@ LRESULT CALLBACK route(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam,
     }
     return DefSubclassProc(hwnd, message, wparam, lparam);
 }
+}
+
+extern "C" bool gdesk_paste_chord(UINT key, bool ctrl, bool shift, bool alt, bool win) {
+    return paste_chord(key, ctrl, shift, alt, win);
+}
+
+// Low four bits are attachment state; other bits are paste-only diagnostics.
+// No key text, handle, clipboard contents or other keyboard events leave this window.
+extern "C" UINT gdesk_paste_take(HWND hwnd, bool allowed, unsigned char* commands, UINT capacity) {
+    DWORD_PTR data = 0;
+    if (!GetWindowSubclass(hwnd, paste_route, kPasteSubclass, &data)) {
+        if (!allowed) return 0;
+        void* storage = HeapAlloc(GetProcessHeap(), 0, sizeof(ClipboardInput));
+        if (!storage) return 8;
+        auto* input = new (storage) ClipboardInput();
+        if (!SetWindowSubclass(hwnd, paste_route, kPasteSubclass,
+                              reinterpret_cast<DWORD_PTR>(input))) {
+            input->~ClipboardInput();
+            HeapFree(GetProcessHeap(), 0, input);
+            return 8;
+        }
+        data = reinterpret_cast<DWORD_PTR>(input);
+    }
+    auto* input = reinterpret_cast<ClipboardInput*>(data);
+    input->allowed = allowed && GetFocus() == hwnd;
+    const bool pending = input->allowed && input->count != 0;
+    if (pending) {
+        const unsigned count = input->count < capacity ? input->count : capacity;
+        for (unsigned i = 0; i < count; ++i) commands[i] = input->commands[i];
+    }
+    const UINT state = 1 | (input->allowed ? 2 : 0) | (pending ? 4 : 0);
+    const UINT result = state | input->events;
+    input->count = 0;
+    input->events = 0;
+    return result;
 }
 
 extern "C" bool gdesk_touchpad_take(HWND hwnd, const RECT* area, bool allowed,

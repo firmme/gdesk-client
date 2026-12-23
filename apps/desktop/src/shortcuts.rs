@@ -4,8 +4,9 @@ use crate::tools::Action;
 #[cfg(windows)]
 use std::{
     cell::RefCell,
+    collections::VecDeque,
     sync::{
-        Arc, Weak,
+        Arc, Weak, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -63,6 +64,7 @@ impl Preferences {
 struct Route {
     window: usize,
     release: Weak<AtomicBool>,
+    clipboard_keys: Weak<Mutex<VecDeque<u16>>>,
     sender: WeakUnboundedSender<Action>,
     held: [bool; 3],
     forward: bool,
@@ -80,13 +82,18 @@ thread_local! {static HOOK:RefCell<Hook>=RefCell::default();}
 #[derive(Default)]
 pub struct Routing {
     release: Arc<AtomicBool>,
+    clipboard_keys: Arc<Mutex<VecDeque<u16>>>,
 }
 #[cfg(windows)]
 impl Routing {
     pub fn take_release(&self) -> bool {
         self.release.swap(false, Ordering::Relaxed)
     }
+    pub fn take_clipboard_keys(&self) -> Vec<u16> {
+        self.clipboard_keys.lock().unwrap().drain(..).collect()
+    }
     pub fn disable(&self) {
+        self.clipboard_keys.lock().unwrap().clear();
         HOOK.with_borrow_mut(|hook| {
             if hook
                 .route
@@ -134,6 +141,7 @@ impl Routing {
                 hook.route = Some(Route {
                     window: hwnd as usize,
                     release: Arc::downgrade(&self.release),
+                    clipboard_keys: Arc::downgrade(&self.clipboard_keys),
                     sender: sender.downgrade(),
                     held,
                     forward: prefs.policy.remote(full),
@@ -194,8 +202,23 @@ unsafe extern "system" fn callback(code: i32, msg: usize, data: isize) -> isize 
                             return false;
                         }
                         let down = |vk| GetAsyncKeyState(vk) < 0;
+                        let win = down(91) || down(92);
+                        if matches!(key, 67 | 86 | 88) && win && !down(18) && !down(16) && !down(17) {
+                            if let Some(pending) = r.clipboard_keys.upgrade() {
+                                if !hook.swallowed.contains(&key) {
+                                    let mut pending = pending.lock().unwrap();
+                                    if pending.len() >= 16 { return false; }
+                                    pending.push_back(key as u16);
+                                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                                        r.window as _, std::ptr::null(), 0);
+                                    hook.swallowed.push(key);
+                                }
+                                mask = true;
+                                return true;
+                            }
+                        }
                         let Some(mut mods) =
-                            chord(key, down(18), down(16), down(17), down(91) || down(92))
+                            chord(key, down(18), down(16), down(17), win)
                         else {
                             return false;
                         };

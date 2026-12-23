@@ -742,7 +742,7 @@ pub(super) async fn open_app(id: &str) -> Result<protocol::app_window::AppWindow
 
 pub fn test_screen() -> &'static str {
     if !crate::service::screen_access() {
-        crate::service::record_screen_capture(false);
+        crate::service::record_screen_unverified();
         return "屏幕录制未授权";
     }
     let (frames, rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));

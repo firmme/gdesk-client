@@ -14,6 +14,8 @@ use std::{
 const PREFIX: &str = ".gdesk-update-";
 const APPLY: &str = "--gdesk-apply-update";
 const STARTED: &str = "--gdesk-update-started";
+#[cfg(target_os = "macos")]
+const LAUNCH_SERVICES: &str = "--gdesk-launch-services";
 const MAX_ENTRY: u64 = 128 * 1024 * 1024;
 #[cfg(windows)]
 const PAYLOAD: &str = "GDesk.exe";
@@ -354,15 +356,46 @@ fn rollback(target: &Path, stage: &Path) -> Result<()> {
     swap(target, &stage.join(OLD))
 }
 
+#[cfg(windows)]
 fn executable(target: &Path) -> PathBuf {
+    target.to_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn mac_launch(target: &Path, stage: Option<&Path>, wait: bool) -> Command {
+    let mut command = quiet(Path::new("/usr/bin/open"));
+    if wait { command.arg("-W"); }
+    command.args(["-n", "-a"]).arg(target);
+    if let Some(stage) = stage {
+        command.args(["--args", STARTED]).arg(stage).arg(LAUNCH_SERVICES);
+    }
+    command
+}
+
+fn reopen(target: &Path) {
     #[cfg(windows)]
-    {
-        target.to_owned()
-    }
+    let _ = quiet(&executable(target)).spawn();
     #[cfg(target_os = "macos")]
-    {
-        target.join("Contents/MacOS/GDesk")
-    }
+    let _ = mac_launch(target, None, false).spawn();
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn relaunch_legacy_update(
+    ready_to_close: impl FnOnce() + Send + 'static,
+) {
+    if std::env::args_os().any(|arg| arg == LAUNCH_SERVICES) { return; }
+    let Ok(app) = target() else { return };
+    let parent = unsafe { libc::getppid() };
+    let pid = std::process::id();
+    thread::spawn(move || {
+        // Older updaters exec the binary directly. Let them acknowledge this
+        // startup before performing a single normal LaunchServices restart.
+        if parent > 1 && wait_for_parent(parent as u32).is_err() { return; }
+        let child = quiet(Path::new("/bin/sh"))
+            .args(["-c", r#"n=0; while kill -0 "$1" 2>/dev/null; do n=$((n+1)); [ "$n" -lt 200 ] || exit 1; sleep 0.1; done; exec /usr/bin/open -n -a "$2""#, "gdesk-relaunch"])
+            .arg(pid.to_string()).arg(app).spawn();
+        if child.is_ok() { ready_to_close(); }
+    });
 }
 
 fn failure_path() -> PathBuf {
@@ -423,26 +456,41 @@ pub fn helper_mode() -> bool {
             "暂存文件校验不一致"
         );
         wait_for_parent(pid)?;
-        let old_bin = executable(&dest);
         if let Err(e) = replace(&dest, &stage) {
             let _ = fs::write(failure_path(), format!("更新未安装 · {e}"));
-            let _ = quiet(&old_bin).spawn();
+            reopen(&dest);
             return Err(e);
         }
         let ready = stage.join("ready");
+        #[cfg(target_os = "macos")]
+        let mut rollback_safe = true;
         let started = (|| {
-            let mut child = quiet(&old_bin)
+            #[cfg(windows)]
+            let mut child = quiet(&executable(&dest))
                 .arg(STARTED)
                 .arg(&stage)
                 .spawn()
                 .context("新版程序无法启动")?;
+            #[cfg(target_os = "macos")]
+            let mut child = mac_launch(&dest, Some(&stage), true)
+                .spawn().context("新版程序无法通过 LaunchServices 启动")?;
+            #[cfg(target_os = "macos")]
+            { rollback_safe = false; }
             let deadline = Instant::now() + Duration::from_secs(22);
             loop {
-                if child.try_wait()?.is_some() {
-                    bail!("新版启动后退出");
-                }
                 if regular(&ready) {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Terminate the open -W waiter, not the launched app.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     return Ok(());
+                }
+                if child.try_wait()?.is_some() {
+                    #[cfg(target_os = "macos")]
+                    { rollback_safe = true; }
+                    bail!("新版启动后退出");
                 }
                 if Instant::now() >= deadline {
                     child.kill()?;
@@ -453,9 +501,16 @@ pub fn helper_mode() -> bool {
             }
         })();
         if let Err(e) = started {
+            #[cfg(target_os = "macos")]
+            if !rollback_safe {
+                // open -W may time out even while the new app is still
+                // starting. Do not swap out a potentially running bundle.
+                let _ = fs::write(failure_path(), format!("新版启动未确认，旧版仍保存在更新暂存目录 · {e}"));
+                return Err(e);
+            }
             rollback(&dest, &stage).context("启动失败且无法自动还原，旧版仍保存在更新暂存目录")?;
             let _ = fs::write(failure_path(), format!("更新失败，已还原旧版 · {e}"));
-            let _ = quiet(&old_bin).spawn();
+            reopen(&dest);
             return Err(e);
         }
         Ok(())
@@ -514,6 +569,15 @@ pub fn started() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn update_relaunch_uses_launchservices_and_marks_origin() {
+        let command = mac_launch(Path::new("/Applications/GDesk.app"), Some(Path::new("/Applications/.gdesk-update-test")), true);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(command.get_program(), "/usr/bin/open");
+        assert_eq!(args, ["-W", "-n", "-a", "/Applications/GDesk.app", "--args", STARTED, "/Applications/.gdesk-update-test", LAUNCH_SERVICES]);
+    }
+
     #[test]
     fn path_policy_blocks_zip_traversal() {
         for path in [

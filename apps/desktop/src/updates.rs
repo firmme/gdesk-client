@@ -271,6 +271,8 @@ pub fn start(state: &Shared) {
 }
 
 pub use install::{helper_mode, started, take_failure};
+#[cfg(target_os = "macos")]
+pub(crate) use install::relaunch_legacy_update;
 
 #[test]
 fn release_selection() {

@@ -8,6 +8,7 @@ use tokio::time::{sleep, timeout};
 const PUSH: u8 = 1;
 const PULL: u8 = 2;
 const PULL_COPY: u8 = 3;
+const PULL_OFFER: u8 = 5;
 const NO_MEDIA: u8 = 3;
 const LARGE_FILES: u8 = 4;
 const COPY_LOOKAHEAD: u64 = 8 * 1024 * 1024;
@@ -76,6 +77,17 @@ async fn read_source(board: impl Board, expected: u32, media_only: bool) -> Resu
         Ok(payload)
     })
     .await?
+}
+
+async fn large_batch(value: &Payload) -> Result<bool> {
+    match value {
+        Payload::Files(paths) => {
+            let paths = paths.clone();
+            tokio::task::spawn_blocking(move || stream_files::larger_than(&paths, COPY_LOOKAHEAD))
+                .await?
+        }
+        Payload::Inline(..) => Ok(false),
+    }
 }
 
 async fn send_source(
@@ -155,7 +167,7 @@ async fn publish(
         }
         ensure!(board.count() == dst_seq, "本机剪贴板已改变，未覆盖");
         match value {
-            Received::Files(dir, paths) => board.publish_files(dir, &paths),
+            Received::Files(dir, paths) => board.publish_files_at(dir, &paths, dst_seq),
             Received::Inline(kind, data) => board.write(kind, data),
         }
     })
@@ -176,27 +188,52 @@ async fn viewer_one(
     epoch: u64,
 ) -> Result<Completion> {
     let baseline = match request {
-        Request::Paste(seq) | Request::CopySelection { local: seq, .. } => seq,
+        Request::Paste(seq)
+        | Request::Mirror(seq)
+        | Request::Changed { local: seq, .. }
+        | Request::CopySelection { local: seq, .. } => seq,
         _ => board.count(),
     };
     let outgoing = match request {
-        Request::Paste(_) | Request::Send => Some(
+        Request::Paste(_) | Request::Mirror(_) | Request::Send => Some(
             read_source(
                 board.clone(),
                 baseline,
-                matches!(request, Request::Paste(_)),
+                matches!(request, Request::Paste(_) | Request::Mirror(_)),
             )
             .await?,
         ),
-        Request::Fetch | Request::CopySelection { .. } => None,
+        Request::Fetch | Request::Changed { .. } | Request::CopySelection { .. } => None,
         Request::Test => unreachable!(),
     };
+    if let (Request::Mirror(seq), Some(source)) = (request, &outgoing)
+        && large_batch(source).await?
+    {
+        // No network bytes until the controller returns to the destination window.
+        timeout(Time::from_secs(120), async {
+            while {
+                let q = p.lock().unwrap();
+                !q.clip_copy.viewer_focused && q.paste_wait != Some(seq)
+            } {
+                sleep(Time::from_millis(40)).await;
+            }
+        })
+        .await
+        .context("等待粘贴已过期")?;
+        ensure!(board.count() == seq, "本机剪贴板已改变");
+    }
     let (mut tx, mut rx) = timeout(IDLE, c.open_bi()).await??;
     tx.set_priority(-8)?;
-    let copy = matches!(request, Request::CopySelection { .. });
+    let copy = matches!(
+        request,
+        Request::CopySelection { .. } | Request::Changed { .. }
+    );
     if let Request::CopySelection { ticket, .. } = request {
         tx.write_u8(PULL_COPY).await?;
         tx.write_u64(ticket).await?;
+    } else if let Request::Changed { source, .. } = request {
+        tx.write_u8(PULL_OFFER).await?;
+        tx.write_u32(source).await?;
     } else {
         tx.write_u8(if outgoing.is_some() { PUSH } else { PULL })
             .await?;
@@ -303,16 +340,7 @@ async fn copied_source(
             let seq = board.count();
             if seq != before && seq != 0 && seq != board.last_write() && board.media() {
                 let value = read_source(board.clone(), seq, true).await?;
-                let large = match &value {
-                    Payload::Files(paths) => {
-                        let paths = paths.clone();
-                        tokio::task::spawn_blocking(move || {
-                            stream_files::larger_than(&paths, COPY_LOOKAHEAD)
-                        })
-                        .await??
-                    }
-                    Payload::Inline(..) => false,
-                };
+                let large = large_batch(&value).await?;
                 return Ok(Some((seq, value, large)));
             }
             if seq != before && seq != 0 && !board.media() {
@@ -333,7 +361,7 @@ async fn host_one(
 ) -> Result<()> {
     tx.set_priority(-8)?;
     let command = timeout(IDLE, rx.read_u8()).await??;
-    ensure!(matches!(command, PUSH | PULL | PULL_COPY));
+    ensure!(matches!(command, PUSH | PULL | PULL_COPY | PULL_OFFER));
     // CLP1 and this stream can arrive in either order when the switch was just enabled.
     for _ in 0..10 {
         if p.lock().unwrap().clip_bulk_remote {
@@ -342,9 +370,22 @@ async fn host_one(
         sleep(Time::from_millis(25)).await;
     }
     ensure!(p.lock().unwrap().clip_bulk_remote);
-    if command == PULL_COPY {
-        let ticket = timeout(IDLE, rx.read_u64()).await??;
-        let Some((seq, source, large)) = copied_source(board.clone(), p, ticket).await? else {
+    if command == PULL_COPY || command == PULL_OFFER {
+        let selected = if command == PULL_OFFER {
+            let seq = timeout(IDLE, rx.read_u32()).await??;
+            {
+                let q = p.lock().unwrap();
+                ensure!(q.owner_desktop && q.clip_copy.offers && q.clip_copy.offered == Some(seq));
+            }
+            ensure!(seq != 0 && seq == board.count() && seq != board.last_write() && board.media());
+            let source = read_source(board.clone(), seq, true).await?;
+            let large = large_batch(&source).await?;
+            Some((seq, source, large))
+        } else {
+            let ticket = timeout(IDLE, rx.read_u64()).await??;
+            copied_source(board.clone(), p, ticket).await?
+        };
+        let Some((seq, source, large)) = selected else {
             tx.write_u8(NO_MEDIA).await?;
             tx.finish()?;
             return Ok(());
@@ -403,11 +444,15 @@ pub(super) async fn run(
                 }
                 p.clip_bulk_busy = false;
                 p.clip_copy.active = None;
+                p.clip_copy.mirrored = None;
                 p.clip_copy.deferred = false;
                 if let Ok(Completion::Fetched(seq)) = &result {
                     p.clip_copy.remote_origin = Some(*seq);
                 }
-                if let Request::Paste(seq) = request {
+                if let Request::Paste(seq) | Request::Mirror(seq) = request {
+                    if result.is_ok() {
+                        p.clip_copy.remote_origin = Some(seq);
+                    }
                     if result.is_ok() && p.clip_lazy && p.paste_wait == Some(seq) && !p.view_only {
                         p.paste_ready = Some(seq);
                     }
@@ -417,7 +462,7 @@ pub(super) async fn run(
             let message = match result {
                 Ok(Completion::NoMedia) => continue,
                 Ok(Completion::Fetched(_)) => "已复制到本机，可以粘贴".into(),
-                Ok(Completion::Sent) => "已发送剪贴板".into(),
+                Ok(Completion::Sent) => "已写入远端剪贴板，可以粘贴".into(),
                 Err(e) => format!("剪贴板：{e}"),
             };
             p.lock().unwrap().clip_copy.notice = Some((message.clone(), std::time::Instant::now()));
@@ -775,6 +820,235 @@ mod tests {
         tokio::select! { r=check=>r,r=sync(viewer.clone(),&c,&p,true,true)=>r,r=sync(host.clone(),&d,&h,false,true)=>r }
     }
 
+    fn change_panels() -> (PanelRef, PanelRef) {
+        let (p, h) = gesture_panels();
+        for item in [&p, &h] {
+            item.lock().unwrap().clip_copy.offers = true;
+        }
+        (p, h)
+    }
+
+    impl Mock {
+        fn copy_image(&self, png: Vec<u8>) -> u32 {
+            let mut b = self.0.lock().unwrap();
+            b.seq += 1;
+            b.paths.clear();
+            b.data = Some((IMAGE, png));
+            b.seq
+        }
+    }
+
+    #[test]
+    fn clipboard_automatic_changes_require_owner_opt_in_and_full_desktop() {
+        let (p, _) = change_panels();
+        let mut p = p.lock().unwrap();
+        p.owner_desktop = false;
+        ensure_rejected(&mut p);
+        p.owner_desktop = true;
+        p.view_only = true;
+        ensure_rejected(&mut p);
+        p.view_only = false;
+        p.app_window = true;
+        ensure_rejected(&mut p);
+        p.app_window = false;
+        p.clipboard = 0;
+        ensure_rejected(&mut p);
+        p.clipboard = TEXT;
+        p.clip_copy.offers = false;
+        ensure_rejected(&mut p);
+    }
+
+    fn ensure_rejected(p: &mut Panel) {
+        assert!(!super::super::copy_gesture::queue_change(p, 1, Some(2)));
+        assert!(!super::super::copy_gesture::queue_change(p, 1, None));
+        assert!(!p.clip_bulk_busy && p.clip_bulk_request.is_none());
+    }
+
+    #[tokio::test]
+    async fn clipboard_changes_without_keyboard_or_manual_requests() -> Result<()> {
+        let (_a, _b, c, d) = crate::tests::pair().await?;
+        let (p, h) = change_panels();
+        let view = Mock::default();
+        let host = Mock::default();
+        let tmp = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
+        let root = tmp.path().canonicalize()?;
+        #[cfg(not(target_os = "macos"))]
+        let root = tmp.path().to_path_buf();
+        let left = root.join("local.txt");
+        let right = root.join("remote.txt");
+        std::fs::write(&left, b"local file fixture")?;
+        std::fs::write(&right, b"remote file fixture")?;
+        let p1 = encode(arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: vec![7, 33, 88, 255].into(),
+        })?;
+        let p2 = encode(arboard::ImageData {
+            width: 1,
+            height: 1,
+            bytes: vec![88, 33, 7, 255].into(),
+        })?;
+        let local_initial = view.copy_files(vec![left.clone()]);
+        let remote_initial = host.copy_files(vec![right.clone()]);
+        let check = async {
+            until(|| h.lock().unwrap().clip_bulk_remote).await?;
+            sleep(Time::from_millis(450)).await;
+            ensure!(
+                view.count() == local_initial && host.count() == remote_initial,
+                "pre-session clipboard was transferred"
+            );
+            let old = host.count();
+            view.copy_files(vec![left.clone()]);
+            until(|| host.count() != old).await?;
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            let files = host.paths()?;
+            ensure!(files.len() == 1 && files[0].file_name() == left.file_name());
+            ensure!(std::fs::read(&files[0])? == b"local file fixture");
+            let view_gen = view.count();
+            let host_gen = host.count();
+            sleep(Time::from_millis(500)).await;
+            ensure!(
+                view.count() == view_gen && host.count() == host_gen,
+                "file echo"
+            );
+            host.copy_files(vec![right.clone()]);
+            until(|| view.count() != view_gen).await?;
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            let files = view.paths()?;
+            ensure!(files.len() == 1 && files[0].file_name() == right.file_name());
+            ensure!(std::fs::read(&files[0])? == b"remote file fixture");
+            let seq = host.count();
+            view.copy_image(p1.clone());
+            until(|| host.count() != seq).await?;
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            ensure!(decode(&host.read(IMAGE)?.1)?.bytes == decode(&p1)?.bytes);
+            let seq = view.count();
+            host.copy_image(p2.clone());
+            until(|| view.count() != seq).await?;
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            ensure!(decode(&view.read(IMAGE)?.1)?.bytes == decode(&p2)?.bytes);
+            let (a, b) = (view.count(), host.count());
+            sleep(Time::from_millis(450)).await;
+            ensure!(view.count() == a && host.count() == b, "image echo");
+            p.lock().unwrap().clipboard = 0;
+            p.lock().unwrap().clip_lazy = false;
+            until(|| !h.lock().unwrap().clip_bulk_remote).await?;
+            view.copy_files(vec![left]);
+            host.copy_files(vec![right]);
+            let (a, b) = (view.count(), host.count());
+            sleep(Time::from_millis(450)).await;
+            ensure!(
+                view.count() == a && host.count() == b,
+                "disabled session copied media"
+            );
+            Ok(())
+        };
+        tokio::select! {
+            r=check=>r,
+            r=sync(view.clone(),&c,&p,true,true)=>Err(anyhow::anyhow!("viewer ended: {r:?}")),
+            r=sync(host.clone(),&d,&h,false,true)=>Err(anyhow::anyhow!("host ended: {r:?}")),
+        }
+    }
+
+    #[test]
+    fn clipboard_lookahead_threshold_is_total_batch_and_strictly_greater() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
+        let root = tmp.path().canonicalize()?;
+        #[cfg(not(target_os = "macos"))]
+        let root = tmp.path().to_path_buf();
+        let a = root.join("first.bin");
+        let b = root.join("second.bin");
+        std::fs::File::create(&a)?.set_len(COPY_LOOKAHEAD / 2)?;
+        std::fs::File::create(&b)?.set_len(COPY_LOOKAHEAD / 2)?;
+        assert!(!stream_files::larger_than(&[a.clone(), b.clone()], COPY_LOOKAHEAD)?);
+        std::fs::File::create(&b)?.set_len(COPY_LOOKAHEAD / 2 + 1)?;
+        assert!(stream_files::larger_than(&[a, b], COPY_LOOKAHEAD)?);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn clipboard_large_automatic_jobs_defer_and_ack_one_paste() -> Result<()> {
+        let (_a, _b, c, d) = crate::tests::pair().await?;
+        let (p, h) = change_panels();
+        let view = Mock::default();
+        let host = Mock::default();
+        let tmp = tempfile::tempdir()?;
+        #[cfg(target_os = "macos")]
+        let root = tmp.path().canonicalize()?;
+        #[cfg(not(target_os = "macos"))]
+        let root = tmp.path().to_path_buf();
+        let file = root.join("large.bin");
+        std::fs::File::create(&file)?.set_len(COPY_LOOKAHEAD + 1)?;
+        let check = async {
+            until(|| h.lock().unwrap().clip_bulk_remote).await?;
+            let seq = view.copy_files(vec![file.clone()]);
+            until(|| p.lock().unwrap().clip_copy.mirrored == Some(seq)).await?;
+            sleep(Time::from_millis(300)).await;
+            ensure!(p.lock().unwrap().clip_bulk_bytes == 0 && host.paths()?.is_empty());
+            {
+                let mut panel = p.lock().unwrap();
+                panel.paste_wait = Some(seq);
+                ensure!(panel.paste_ready.is_none());
+            }
+            sleep(Time::from_millis(350)).await;
+            ensure!(p.lock().unwrap().paste_ready.is_none() && host.paths()?.is_empty());
+            timeout(Time::from_secs(30), async {
+                while p.lock().unwrap().paste_ready != Some(seq) {
+                    sleep(Time::from_millis(20)).await;
+                }
+            })
+            .await?;
+            let paths = host.paths()?;
+            ensure!(paths.len() == 1 && std::fs::metadata(&paths[0])?.len() == COPY_LOOKAHEAD + 1);
+            {
+                let mut panel = p.lock().unwrap();
+                ensure!(panel.clip_copy.already_remote(seq) && !panel.clip_bulk_busy);
+                ensure!(panel.paste_ready.take() == Some(seq) && panel.paste_wait.is_none());
+                panel.clip_copy.viewer_focused = true;
+            }
+            sleep(Time::from_millis(450)).await;
+            ensure!(
+                p.lock().unwrap().paste_ready.is_none(),
+                "duplicate paste ack"
+            );
+            host.copy_files(vec![file]);
+            until(|| p.lock().unwrap().clip_copy.deferred).await?;
+            sleep(Time::from_millis(300)).await;
+            ensure!(p.lock().unwrap().clip_bulk_bytes == 0);
+            view.copy_text("newer local text cancels automatic download");
+            until(|| !p.lock().unwrap().clip_bulk_busy).await?;
+            until(|| {
+                host.read(TEXT)
+                    .is_ok_and(|(_, data)| data == b"newer local text cancels automatic download")
+            })
+            .await?;
+            ensure!(view.read(TEXT)?.1 == b"newer local text cancels automatic download");
+            let file = root.join("large.bin");
+            host.copy_files(vec![file]);
+            until(|| p.lock().unwrap().clip_copy.deferred).await?;
+            let old = view.count();
+            p.lock().unwrap().clip_copy.local_target = true;
+            timeout(Time::from_secs(30), async {
+                while p.lock().unwrap().clip_bulk_busy {
+                    sleep(Time::from_millis(20)).await;
+                }
+            })
+            .await?;
+            ensure!(
+                view.count() != old
+                    && std::fs::metadata(&view.paths()?[0])?.len() == COPY_LOOKAHEAD + 1
+            );
+            Ok(())
+        };
+        tokio::select! {
+            r=check=>r,
+            r=sync(view.clone(),&c,&p,true,true)=>Err(anyhow::anyhow!("viewer ended: {r:?}")),
+            r=sync(host.clone(),&d,&h,false,true)=>Err(anyhow::anyhow!("host ended: {r:?}")),
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     #[ignore = "Requires its own process and an isolated, non-interactive window station"]
@@ -843,7 +1117,14 @@ mod tests {
         let file = src.path().join("after-session-close.txt");
         std::fs::write(&file, b"retained")?;
         staged.push(file.clone());
-        board.publish_files(src, &staged)?;
+        // Real bitmap data first. Native file publish must replace all formats and
+        // invalidate the old OLE clipboard object, not merely add CF_HDROP.
+        arboard::Clipboard::new()?.set_image(arboard::ImageData {
+            width: 1, height: 1, bytes: vec![5, 20, 100, 255].into(),
+        })?;
+        let seq = board.publish_files(src, &staged)?;
+        ensure!(seq == board.count() && board.last_write() == seq);
+        super::super::windows_files::assert_native_file_drop()?;
         drop(board);
         ensure!(
             arboard::Clipboard::new()?.get().file_list()? == staged

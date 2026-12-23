@@ -50,7 +50,7 @@ pub fn screen_access() -> bool {
     }
     let ok = core_graphics::access::ScreenCaptureAccess.preflight();
     *last = Some((Instant::now(), ok));
-    if !ok { record_screen_capture(false); }
+    if !ok { record_screen_unverified(); }
     ok
 }
 

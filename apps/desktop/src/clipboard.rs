@@ -13,6 +13,8 @@ mod copy_gesture;
 pub(crate) use copy_gesture::{CopyFlow, begin_remote_copy};
 mod files;
 mod stream_files;
+#[cfg(windows)]
+mod windows_files;
 pub use bulk::{cancel_bulk, queue_bulk};
 const FILES: u8 = 32;
 const PASTE: u8 = 64;
@@ -89,6 +91,8 @@ fn decode(bytes: &[u8]) -> Result<arboard::ImageData<'static>> {
 pub enum Request {
     Send,
     Paste(u32),
+    Mirror(u32),
+    Changed { source: u32, local: u32 },
     CopySelection { ticket: u64, local: u32 },
     Fetch,
     Test,
@@ -99,6 +103,7 @@ const TEST: u8 = 5;
 const STATUS: u8 = 6;
 const MANUAL: u8 = 8;
 const NOTICE: u8 = 16;
+const MEDIA_OFFER: u8 = 17; // only a clipboard generation; no data or paths
 
 #[cfg(target_os = "macos")]
 fn snapshot(flags: u8) -> Result<(u8, Vec<u8>)> {
@@ -178,7 +183,9 @@ trait Board: Clone + Send + Sync + 'static {
     fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)>;
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32>;
     fn test(&self) -> String;
-    fn media(&self) -> bool { false }
+    fn media(&self) -> bool {
+        false
+    }
     fn last_write(&self) -> u32 {
         0
     }
@@ -187,6 +194,10 @@ trait Board: Clone + Send + Sync + 'static {
     }
     fn publish_files(&self, _dir: tempfile::TempDir, _paths: &[std::path::PathBuf]) -> Result<u32> {
         anyhow::bail!("不支持文件剪贴板")
+    }
+    fn publish_files_at(&self, dir: tempfile::TempDir, paths: &[std::path::PathBuf], expected: u32) -> Result<u32> {
+        anyhow::ensure!(self.count() == expected, "本机剪贴板已改变，未覆盖");
+        self.publish_files(dir, paths)
     }
 }
 #[derive(Clone, Default)]
@@ -200,7 +211,11 @@ struct WriteGateInner {
 
 impl WriteGate {
     fn write<T>(&self, write: impl FnOnce() -> Result<T>) -> Result<T> {
-        let _guard = self.0.writer.lock().map_err(|_| anyhow::anyhow!("剪贴板写入已停止"))?;
+        let _guard = self
+            .0
+            .writer
+            .lock()
+            .map_err(|_| anyhow::anyhow!("剪贴板写入已停止"))?;
         anyhow::ensure!(
             !self.0.closed.load(std::sync::atomic::Ordering::Acquire),
             "剪贴板写入已停止"
@@ -209,12 +224,21 @@ impl WriteGate {
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
-        self.0.closed.store(true, std::sync::atomic::Ordering::Release);
+        self.0
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
         let state = self.clone();
         tokio::task::spawn_blocking(move || {
-            drop(state.0.writer.lock().map_err(|_| anyhow::anyhow!("无法确认剪贴板写入已停止"))?);
+            drop(
+                state
+                    .0
+                    .writer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("无法确认剪贴板写入已停止"))?,
+            );
             Ok(())
-        }).await?
+        })
+        .await?
     }
 }
 
@@ -235,7 +259,9 @@ impl SystemBoard {
     }
 }
 impl Board for SystemBoard {
-    fn media(&self) -> bool { has_media() }
+    fn media(&self) -> bool {
+        has_media()
+    }
     fn paths(&self) -> Result<Vec<std::path::PathBuf>> {
         match arboard::Clipboard::new()?.get().file_list() {
             Ok(paths) => Ok(paths),
@@ -245,13 +271,23 @@ impl Board for SystemBoard {
     }
 
     fn publish_files(&self, dir: tempfile::TempDir, paths: &[std::path::PathBuf]) -> Result<u32> {
+        self.publish_files_at(dir, paths, sequence())
+    }
+    fn publish_files_at(&self, dir: tempfile::TempDir, paths: &[std::path::PathBuf], expected: u32) -> Result<u32> {
         self.writes.write(|| {
             // Clipboard file URLs outlive the viewer window. Keep the latest published
             // directory until another file list is published or the GDesk process exits.
             let mut staged = self.staged.0.lock().unwrap();
-            arboard::Clipboard::new()?.set().file_list(paths)?;
+            #[cfg(windows)]
+            let seq = windows_files::publish(paths, Some(expected), |seq| { self.mark_write(seq); })?;
+            #[cfg(not(windows))]
+            let seq = {
+                anyhow::ensure!(sequence() == expected, "本机剪贴板已改变，未覆盖");
+                arboard::Clipboard::new()?.set().file_list(paths)?;
+                self.mark_write(sequence())
+            };
             *staged = Some(dir);
-            Ok(self.mark_write(sequence()))
+            Ok(seq)
         })
     }
     fn count(&self) -> u32 {
@@ -271,7 +307,8 @@ impl Board for SystemBoard {
             let (dir, paths) = files::unpack(&data)?;
             return self.publish_files(dir, &paths);
         }
-        self.writes.write(|| apply(kind, data).map(|seq| self.mark_write(seq)))
+        self.writes
+            .write(|| apply(kind, data).map(|seq| self.mark_write(seq)))
     }
     fn last_write(&self) -> u32 {
         self.last_write.load(std::sync::atomic::Ordering::Relaxed)
@@ -396,8 +433,20 @@ async fn control(
                 flags = data[0] & 3;
                 let mut panel = p.lock().unwrap();
                 panel.clip_bulk_remote = panel.clip_bulk && data[0] & FILES != 0;
-                if !panel.clip_bulk_remote { panel.clip_copy.clear(); }
+                if !panel.clip_bulk_remote {
+                    panel.clip_copy.clear();
+                }
                 last = board.count();
+            } else if kind == MEDIA_OFFER {
+                if caller && data.len() == 4 {
+                    let seq = u32::from_be_bytes(data[..].try_into().unwrap());
+                    let local_seq = board.count();
+                    // If this side has just copied but the polling tick hasn't seen it
+                    // yet, prefer the local user's selection rather than overwriting it.
+                    if seq != 0 && (local_seq == last || local_seq == board.last_write()) {
+                        copy_gesture::queue_change(&mut p.lock().unwrap(), local_seq, Some(seq));
+                    }
+                }
             } else if enhanced && !caller && kind == FETCH {
                 if let Some(error) = manual(
                     board.clone(),
@@ -561,7 +610,9 @@ async fn control(
                                 }
                             }
                         }
-                        Request::CopySelection { .. } => continue, // negotiated bulk stream only
+                        Request::CopySelection { .. }
+                        | Request::Changed { .. }
+                        | Request::Mirror(_) => continue, // negotiated bulk stream only
                         Request::Test => {
                             local = format!(
                                 "本机 · {}\n",
@@ -601,12 +652,47 @@ async fn control(
             }
             // File/image owners can also advertise a filename or URL as text. A lazy
             // session must not overwrite a media clipboard with that representation.
-            let media_session = { let panel = p.lock().unwrap();
-                if caller { panel.clip_lazy } else { panel.clip_bulk_remote }
+            let media_session = {
+                let panel = p.lock().unwrap();
+                if caller {
+                    panel.clip_lazy
+                } else {
+                    panel.clip_bulk_remote
+                }
             };
             if flags == TEXT && media_session && board.media() {
+                let notify_host = {
+                    let mut panel = p.lock().unwrap();
+                    if caller {
+                        if panel.clip_copy.offers
+                            && panel.clip_copy.remote_origin != Some(current)
+                            && !copy_gesture::queue_change(&mut panel, current, None)
+                        {
+                            continue; // retry a fresh generation after an explicit transfer finishes
+                        }
+                        false
+                    } else {
+                        let enabled =
+                            panel.clip_copy.offers && panel.owner_desktop && panel.clip_bulk_remote;
+                        if enabled {
+                            panel.clip_copy.offered = Some(current);
+                        }
+                        enabled
+                    }
+                };
+                if notify_host {
+                    packet(&mut tx, MEDIA_OFFER, &current.to_be_bytes()).await?;
+                }
                 last = current;
                 continue;
+            }
+            if caller {
+                let mut panel = p.lock().unwrap();
+                if panel.clip_copy.offers
+                    && (panel.clip_copy.mirrored.is_some() || panel.clip_copy.active.is_some())
+                {
+                    cancel_bulk(&mut panel);
+                }
             }
             let result = tokio::task::spawn_blocking({
                 let board = board.clone();
@@ -664,11 +750,13 @@ async fn parking_waits_for_in_flight_clipboard_write_and_blocks_next() -> Result
     let (release, release_rx) = std::sync::mpsc::channel();
     let writing = {
         let gate = gate.clone();
-        tokio::task::spawn_blocking(move || gate.write(|| {
-            entered.send(()).unwrap();
-            release_rx.recv().unwrap();
-            Ok(())
-        }))
+        tokio::task::spawn_blocking(move || {
+            gate.write(|| {
+                entered.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Ok(())
+            })
+        })
     };
     entered_rx.await?;
     let mut closing = std::pin::pin!(gate.close());
@@ -677,7 +765,10 @@ async fn parking_waits_for_in_flight_clipboard_write_and_blocks_next() -> Result
     release.send(())?;
     writing.await??;
     closing.await?;
-    assert!(gate.write(|| -> Result<()> { panic!("accepted write after parking") }).is_err());
+    assert!(
+        gate.write(|| -> Result<()> { panic!("accepted write after parking") })
+            .is_err()
+    );
     Ok(())
 }
 

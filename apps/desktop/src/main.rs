@@ -172,7 +172,7 @@ fn trace(tag: &str, val: u64) {
     }) {
         let mut out = file.lock().unwrap();
         let _ = writeln!(out, "{},{},{}", start.elapsed().as_micros(), tag, val);
-        if matches!(tag, "delay" | "paused" | "blocked" | "cpu") {
+        if matches!(tag, "delay" | "paused" | "blocked" | "cpu") || tag.starts_with("clipboard-") {
             let _ = out.flush();
         }
     }

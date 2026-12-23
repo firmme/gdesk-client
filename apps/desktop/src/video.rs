@@ -82,6 +82,8 @@ struct VideoHello {
     clipboard_bulk: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     clipboard_copy_gesture: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    clipboard_changes: bool,
     #[serde(default)]
     privacy_screen: bool,
     #[serde(default)]
@@ -105,6 +107,8 @@ enum Screens {
         clipboard_bulk: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         clipboard_copy_gesture: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        clipboard_changes: bool,
         #[serde(default)]
         privacy_screen_supported: bool,
         #[serde(default)]
@@ -2396,6 +2400,7 @@ pub async fn run(
                 enhanced: true,
                 clipboard_bulk: owner_desktop,
                 clipboard_copy_gesture: owner_desktop,
+                clipboard_changes: owner_desktop,
                 privacy_screen: owner_desktop,
                 lock_on_disconnect_ack: owner_desktop,
                 desktop_state: owner_desktop,
@@ -2417,6 +2422,7 @@ pub async fn run(
                     clip_files,
                     clipboard_bulk,
                     clipboard_copy_gesture,
+                    clipboard_changes,
                     privacy_screen_supported,
                     privacy_screen_allowed,
                     lock_on_disconnect_supported: _,
@@ -2427,6 +2433,7 @@ pub async fn run(
                     panel.clip_files = clip_files;
                     panel.clip_bulk = owner_desktop && clipboard_bulk;
                     panel.clip_copy.negotiated = panel.clip_bulk && clipboard_copy_gesture;
+                    panel.clip_copy.offers = panel.clip_bulk && clipboard_changes;
                     panel.enhanced = true;
                     panel.mac_host = mac;
                     panel.privacy_screen_supported = owner_desktop && privacy_screen_supported;
@@ -2726,6 +2733,7 @@ pub async fn run(
                     clip_files: true,
                     clipboard_bulk: owner_desktop && hello.clipboard_bulk,
                     clipboard_copy_gesture: owner_desktop && hello.clipboard_bulk && hello.clipboard_copy_gesture,
+                    clipboard_changes: owner_desktop && hello.clipboard_bulk && hello.clipboard_changes,
                     privacy_screen_supported: owner_desktop,
                     privacy_screen_allowed: owner_desktop,
                     lock_on_disconnect_supported: owner_desktop && hello.lock_on_disconnect_ack,
@@ -2738,6 +2746,7 @@ pub async fn run(
             panel.enhanced = true;
             panel.clip_bulk = owner_desktop && hello.clipboard_bulk;
             panel.clip_copy.negotiated = panel.clip_bulk && hello.clipboard_copy_gesture;
+            panel.clip_copy.offers = panel.clip_bulk && hello.clipboard_changes;
         } else {
             write(&mut tx, &names).await?;
         }
@@ -3423,6 +3432,7 @@ mod tests {
                 enhanced: true,
                 clipboard_bulk: false,
                 clipboard_copy_gesture: false,
+                clipboard_changes: false,
                 privacy_screen: false,
                 lock_on_disconnect_ack: false,
                 desktop_state: true,

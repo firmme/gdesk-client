@@ -6,6 +6,9 @@ use windows_sys::Win32::{
 };
 
 unsafe extern "C" {
+    fn gdesk_paste_take(hwnd: HWND, allowed: bool, commands: *mut u8, capacity: u32) -> u32;
+    #[cfg(test)]
+    fn gdesk_paste_chord(key: u32, ctrl: bool, shift: bool, alt: bool, win: bool) -> bool;
     fn gdesk_touchpad_take(
         hwnd: HWND,
         area: *const RECT,
@@ -14,6 +17,14 @@ unsafe extern "C" {
         x: *mut f32,
         y: *mut f32,
     ) -> bool;
+}
+
+pub fn paste(allowed: bool) -> (u32,[u8;16]) {
+    let hwnd = unsafe { GetFocus() };
+    let mut commands = [0;16];
+    if hwnd.is_null() { return (0,commands); }
+    let state = unsafe { gdesk_paste_take(hwnd, allowed, commands.as_mut_ptr(), commands.len() as u32) };
+    (state,commands)
 }
 
 pub fn events(ui: &egui::Ui, rect: egui::Rect, focus: bool, allowed: bool) -> [Option<Event>; 2] {
@@ -56,6 +67,19 @@ fn translate(zoom: f32, x: f32, y: f32, ppp: f32) -> [Option<Event>; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_paste_intercepts_only_plain_clipboard_chords() {
+        let chord = |key, ctrl, shift, alt, win| unsafe { gdesk_paste_chord(key, ctrl, shift, alt, win) };
+        assert!(chord(86, true, false, false, false));
+        assert!(chord(45, false, true, false, false));
+        assert!(!chord(86, false, false, false, false));
+        assert!(!chord(86, true, true, false, false));
+        assert!(!chord(86, true, false, true, false));
+        assert!(!chord(86, true, false, false, true));
+        assert!(!chord(67, true, false, false, false));
+        assert!(!chord(45, true, true, false, false));
+    }
 
     #[test]
     fn native_scale_and_scroll_are_distinct_and_dpi_correct() {

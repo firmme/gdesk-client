@@ -236,6 +236,7 @@ impl Store {
                     overrides.clipboard_files_on_paste.unwrap_or_default(),
                 );
                 overrides.clipboard_flags = Some(if enabled { clipboard::TEXT } else { 0 });
+                overrides.clipboard_files_on_paste = Some(enabled);
             }
             overrides.gain = overrides.gain.filter(|g| (0.25..=4.).contains(g));
         }
@@ -308,12 +309,13 @@ fn normalize_profile(p: &mut Profile) {
         .mode
         .map(|m| m.with_monitor(None))
         .filter(|m| m.checked().is_ok());
-    // Retain opt-in, never resume automatic image uploads.
+    // Preserve per-device opt-in, including the legacy text-only preference.
     p.clipboard_flags = if opted_in(p.clipboard_flags, p.clipboard_files_on_paste) {
         clipboard::TEXT
     } else {
         0
     };
+    p.clipboard_files_on_paste = p.clipboard_flags != 0;
     p.gain = p.gain.filter(|g| (0.25..=4.).contains(g));
 }
 
@@ -376,6 +378,34 @@ mod tests {
         store.devices.remove("a");
         assert!(store.profile("a").sound);
         assert!(!store.profile("a").watch);
+    }
+
+    #[test]
+    fn migrate_clipboard_single_switch_preserves_device_consent() {
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "defaults": { "clipboard_flags": clipboard::TEXT },
+            "device_overrides": {
+                "text_only": { "clipboard_flags": clipboard::TEXT },
+                "explicit_off": { "clipboard_flags": 0, "clipboard_files_on_paste": false },
+                "legacy_files": { "clipboard_files_on_paste": true },
+                "unconfigured": { "watch": true }
+            },
+            "devices": {
+                "snapshot": { "clipboard_flags": clipboard::TEXT }
+            }
+        }))
+        .unwrap();
+        let store = reload(&Store::from_json(&bytes).unwrap());
+        for id in ["text_only", "legacy_files", "snapshot"] {
+            let profile = store.profile(id);
+            assert_eq!(profile.clipboard_flags, clipboard::TEXT, "{id}");
+            assert!(profile.clipboard_files_on_paste, "{id}");
+        }
+        for id in ["explicit_off", "unconfigured", "new_device"] {
+            let profile = store.profile(id);
+            assert_eq!(profile.clipboard_flags, 0, "{id}");
+            assert!(!profile.clipboard_files_on_paste, "{id}");
+        }
     }
 
     #[test]

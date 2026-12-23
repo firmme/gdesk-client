@@ -373,11 +373,143 @@ fn picker_texture(ctx: &egui::Context, value: &str, preview: bool) -> Option<egu
         [w as usize,h as usize], rgba.as_raw()), egui::TextureOptions::LINEAR))
 }
 
+// Physical modifier order: Shift, Ctrl, Alt/Option, Win/Command.
+const MODIFIERS: [u16; 4] = [16, 17, 18, 91];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ClipboardChord {
+    key: u16,
+    mods: [bool; 4],
+}
+
+impl ClipboardChord {
+    fn primary(key: u16, mac: bool) -> Self {
+        let mut mods = [false; 4];
+        mods[if mac { 3 } else { 1 }] = true;
+        Self { key, mods }
+    }
+
+    fn shift_insert() -> Self {
+        Self { key: 45, mods: [true, false, false, false] }
+    }
+
+    fn consumed(key: u16, mods: egui::Modifiers, local_mac: bool, alternate: Option<u16>) -> Self {
+        if let Some(key @ (45 | 46)) = alternate {
+            let physical = if key == 45 && mods.ctrl {
+                [false, true, false, false]
+            } else {
+                [true, false, false, false]
+            };
+            return Self { key, mods: physical };
+        }
+        let mut result = Self::primary(key, local_mac);
+        result.mods[0] = mods.shift;
+        result.mods[1] |= mods.ctrl;
+        result.mods[2] = mods.alt;
+        result.mods[3] |= mods.mac_cmd;
+        result
+    }
+
+    fn native_paste(self, host_mac: bool) -> bool {
+        self == Self::primary(86, host_mac) || (!host_mac && self == Self::shift_insert())
+    }
+    fn native_copy(self, host_mac: bool) -> bool {
+        self == Self::primary(67, host_mac)
+            || (!host_mac && self == Self { key: 45, mods: [false,true,false,false] })
+    }
+}
+
+fn send_clipboard_chord(p: &Panel, chord: ClipboardChord, held: [bool;4]) {
+    for (i,key) in MODIFIERS.into_iter().enumerate() {
+        if chord.mods[i] != held[i] { send(p, Action::Key(key, chord.mods[i])); }
+    }
+    let down = try_send_action(p, Action::Key(chord.key, true));
+    let up = try_send_action(p, Action::Key(chord.key, false));
+    if chord.native_paste(true) || chord.native_paste(false) {
+        crate::trace(if chord.key == 45 { "clipboard-send-shift-insert" }
+            else if chord.mods[3] { "clipboard-send-cmd-v" } else { "clipboard-send-ctrl-v" },
+            u64::from(down) | (u64::from(up) << 1));
+    }
+    for (i,key) in MODIFIERS.into_iter().enumerate().rev() {
+        if chord.mods[i] != held[i] { send(p, Action::Key(key, held[i])); }
+    }
+}
+
+#[derive(Default)]
+struct PasteGesture {
+    attempted: bool,
+    recent_command: Option<Instant>,
+    recent_shift: Option<Instant>,
+}
+
+impl PasteGesture {
+    fn observe(&mut self, mods: egui::Modifiers, now: Instant) {
+        if mods.command { self.recent_command = Some(now); }
+        if mods.shift { self.recent_shift = Some(now); }
+    }
+
+    // Winit consumes clipboard shortcut key-down even when it cannot read a
+    // text payload, but still delivers key-up. A normally routed V/Insert
+    // always has a held entry, and must never become a paste on release.
+    fn key(&mut self, key: Key, pressed: bool, repeat: bool, mods: egui::Modifiers,
+           held: bool, now: Instant) -> Option<bool> {
+        self.observe(mods, now);
+        if held { return None; }
+        let recent = |at: Option<Instant>| at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(350));
+        let is_shortcut = match key {
+            Key::V => mods.command || (!pressed && recent(self.recent_command)),
+            Key::Insert if cfg!(windows) => mods.shift || (!pressed && recent(self.recent_shift)),
+            Key::Paste => true,
+            _ => return None,
+        };
+        if pressed {
+            if !is_shortcut { return None; }
+            let paste = !repeat && !self.attempted;
+            self.attempted = true;
+            Some(paste)
+        } else if is_shortcut || self.attempted {
+            let paste = is_shortcut && !self.attempted;
+            self.attempted = false;
+            self.recent_command = None;
+            self.recent_shift = None;
+            Some(paste)
+        } else {
+            None
+        }
+    }
+}
+
+fn queue_remote_paste(p: &mut Panel, seq: u32) {
+    // A background offer for this exact sequence is already on its way.
+    // Wait for its acknowledgement rather than sending the clipboard twice.
+    if p.clip_bulk_busy && p.clip_copy.mirrored == Some(seq) {
+        p.paste_wait = Some(seq);
+        return;
+    }
+    if p.clip_copy.active.is_some() || p.clip_copy.mirrored.is_some() {
+        clipboard::cancel_bulk(p);
+    }
+    if p.clip_request.is_none() && !p.clip_bulk_busy && p.paste_wait != Some(seq) {
+        p.paste_wait = Some(seq);
+        let request = clipboard::Request::Paste(seq);
+        if !clipboard::queue_bulk(p, request) {
+            p.clip_request = Some(request);
+        }
+        p.clip_status = "正在发送，写入成功后粘贴…".into();
+    } else if p.paste_wait != Some(seq) {
+        p.clip_copy.notice = Some(("剪贴板正在传输其他内容，请稍后再粘贴".into(), Instant::now()));
+    }
+}
+
 #[derive(Default)]
 struct View {
     finger: Option<gestures::Finger>,
     scroll: gestures::Scroll,
-    pasted: bool,
+    paste_gesture: PasteGesture,
+    paste_route_state: Option<u64>,
+    deferred_chord: Option<(u32, ClipboardChord)>,
+    explicit_paste: bool,
+    ctrl_paste_down: bool,
     audio: bool,
     initialized: bool,
     lock_initialized: bool,
@@ -405,7 +537,7 @@ struct View {
     files_ui: crate::files_ui::FilesView,
     terminal_ui: crate::terminal_ui::TerminalView,
     port_ui: crate::port_forward_ui::PortForwardView,
-    modifiers: [bool; 3],
+    modifiers: [bool; 4],
     focused: bool,
     buttons: [bool; 5],
     view_only: bool,
@@ -413,7 +545,7 @@ struct View {
     #[cfg(windows)]
     routing: shortcuts::Routing,
     prefs: shortcuts::Preferences,
-    blocked_modifiers: [bool; 3],
+    blocked_modifiers: [bool; 4],
     held: std::collections::HashSet<u16>,
     #[cfg(windows)]
     hook_failed: bool,
@@ -552,18 +684,24 @@ fn desktop_toolbar_floats_without_moving_picture_or_wrapping_disconnect() {
 }
 
 fn send(p: &Panel, a: Action) {
+    let _ = try_send_action(p, a);
+}
+
+fn try_send_action(p: &Panel, a: Action) -> bool {
     let a = if p.app_focus_recovery
         && matches!(a, Action::Move(_) | Action::Button(..) | Action::Wheel(..) |
             Action::Scroll(..) | Action::Key(..) | Action::AppText(_) | Action::Release)
     {
-        let Some(epoch) = p.app_presented_epoch else { return; };
-        if p.video.blocked && !matches!(a, Action::Release) { return; }
+        let Some(epoch) = p.app_presented_epoch else { return false; };
+        if p.video.blocked && !matches!(a, Action::Release) { return false; }
         Action::AppScoped { epoch, action: Box::new(a) }
     } else { a };
     if let Some(tx) = &p.controls {
-        let _ = tx.send(a);
+        tx.send(a).is_ok()
     } else if let Some(tx) = &p.tx {
-        let _ = tx.try_send(a);
+        tx.try_send(a).is_ok()
+    } else {
+        false
     }
 }
 struct RestoreFocus {
@@ -632,6 +770,15 @@ impl eframe::App for App {
             return;
         }
         let _just_updated = updates::started();
+        #[cfg(target_os = "macos")]
+        if _just_updated {
+            let state = self.state.clone();
+            let ctx = ctx.clone();
+            updates::relaunch_legacy_update(move || {
+                state.lock().unwrap().updates.restart = true;
+                ctx.request_repaint();
+            });
+        }
         #[cfg(windows)]
         if _just_updated || (ctx.cumulative_frame_nr() == 0 && self.service_state.1.contains("版本待更新")) {
             service::start_automatic_update(ctx, self.state.clone());
@@ -1068,9 +1215,12 @@ impl View {
         self.finger = None;
         self.app_composing = false;
         self.scroll = Default::default();
-        self.pasted = false;
+        self.paste_gesture = Default::default();
+        self.ctrl_paste_down = false;
         self.focused = false;
-        self.modifiers = [false; 3];
+        self.modifiers = [false; 4];
+        self.deferred_chord = None;
+
         self.buttons = [false; 5];
         self.held.clear();
     }
@@ -1551,7 +1701,7 @@ impl View {
             return;
         }
         let mut enabled = p.clipboard & clipboard::TEXT != 0;
-        if ui.checkbox(&mut enabled, "同步剪贴板").changed() {
+        if ui.checkbox(&mut enabled, if p.clip_files { "同步剪贴板（文字、图片、文件）" } else { "同步剪贴板（文字）" }).changed() {
             p.clipboard = if enabled { clipboard::TEXT } else { 0 };
             p.clip_lazy = enabled && p.clip_files;
             p.clip_baseline = Some(clipboard::sequence());
@@ -1559,16 +1709,18 @@ impl View {
             clipboard::cancel_bulk(p);
             if p.requested_kind == Some(Kind::Desktop) {
                 p.profile.clipboard_flags = p.clipboard;
-                p.profile.clipboard_files_on_paste = p.clip_lazy;
+                p.profile.clipboard_files_on_paste = enabled;
             }
         }
-        if enabled && p.clip_files && !p.clip_lazy && ui.button("将图片和文件纳入同步").clicked() {
-            p.clip_lazy = true;
-            p.clip_baseline = Some(clipboard::sequence());
-            if p.requested_kind == Some(Kind::Desktop) { p.profile.clipboard_files_on_paste = true; }
-        }
-        if p.clip_copy.negotiated && p.clip_lazy {
-            ui.weak("本机复制后，直接粘贴到远端。远端按复制快捷键后，可切回本机粘贴。");
+        if !enabled {
+            ui.weak("开启后，双方可以共享剪贴板。");
+        } else if p.clip_copy.offers && p.clip_lazy {
+            ui.weak("支持双方复制和粘贴，包括右键菜单。大文件切换到目标端后传输，完成再粘贴。");
+            if p.clip_copy.deferred && p.clip_copy.active.is_some() && ui.button("立即取回大文件").clicked() {
+                p.clip_copy.local_target = true;
+            }
+        } else if p.clip_copy.negotiated && p.clip_lazy {
+            ui.weak("对端版本较旧。远端右键复制后请点「获取到本机」，更新两端后可自动同步。");
             if p.clip_copy.deferred && ui.button("立即取回大文件").clicked() {
                 p.clip_copy.local_target = true;
             }
@@ -1589,6 +1741,12 @@ impl View {
             ui.label(&p.clip_status);
         }
         ui.separator();
+        if p.owner_desktop && !p.app_window && !p.view_only
+            && ui.button(if p.mac_host { "远端粘贴（⌘V）" } else { "远端粘贴（Ctrl+V）" }).clicked()
+        {
+            self.explicit_paste = true;
+            ui.close();
+        }
         if p.enhanced {
             use clipboard::Request;
             for (label, request) in [
@@ -2066,6 +2224,7 @@ impl View {
                     .iter()
                     .any(|e| matches!(e, egui::Event::WindowFocused(false)))
         });
+        p.clip_copy.viewer_focused = focus;
         if !focus && p.clip_copy.active.is_some() {
             p.clip_copy.local_target = true;
         }
@@ -2079,6 +2238,29 @@ impl View {
             && !exited
             && !released
             && !toggle;
+        #[cfg(windows)]
+        let (native_paste_state, native_clipboard_keys) = touchpad_win::paste(focus && active && self.focused && !p.app_window
+            && p.owner_desktop && p.clip_lazy && !p.clip_closed && p.clipboard & clipboard::TEXT != 0);
+        #[cfg(not(windows))]
+        let (native_paste_state, native_clipboard_keys) = (0_u32,[0_u8;16]);
+
+        #[cfg(windows)]
+        let win_clipboard_keys = self.routing.take_clipboard_keys();
+        #[cfg(not(windows))]
+        let win_clipboard_keys: Vec<u16> = Vec::new();
+        if !focus { self.explicit_paste = false; }
+        let route_state = [focus, active, self.focused, over_button, menu_open, p.app_window,
+            p.owner_desktop, p.clip_lazy, p.clip_closed, p.clipboard & clipboard::TEXT != 0,
+            p.controls.is_some(), p.app_focus_recovery, p.video.paused, p.video.blocked, self.view_only]
+            .into_iter().enumerate().fold(0_u64, |n,(i,b)| n | (u64::from(b) << i))
+            | (u64::from(native_paste_state & 0x0b) << 16);
+        if self.paste_route_state != Some(route_state) {
+            self.paste_route_state = Some(route_state);
+            crate::trace("clipboard-route", route_state);
+        }
+        if native_paste_state & !0x0b != 0 {
+            crate::trace("clipboard-native-event", u64::from(native_paste_state));
+        }
         // Do not paste into another app or field after a slow transfer.
         if !active
             || !p.clip_lazy
@@ -2087,6 +2269,7 @@ impl View {
         {
             p.paste_wait = None;
             p.paste_ready = None;
+            self.deferred_chord = None;
         }
         if !active {
             self.release_input(ui, p);
@@ -2216,6 +2399,8 @@ impl View {
             Some("远端文件已复制，切回本机后取回".to_owned())
         } else if p.clip_copy.active.is_some() && p.clip_bulk_bytes > 0 {
             Some(format!("正在取回到本机 · {:.1} MiB", p.clip_bulk_bytes as f64 / 1_048_576.))
+        } else if p.clip_copy.mirrored.is_some() && p.paste_wait.is_none() {
+            Some(format!("正在同步到远端 · {:.1} MiB", p.clip_bulk_bytes as f64 / 1_048_576.))
         } else {
             p.clip_copy.notice.as_ref().filter(|(_, at)| at.elapsed() < Duration::from_secs(3))
                 .map(|(message, _)| message.clone())
@@ -2338,7 +2523,7 @@ impl View {
         if !self.focused {
             self.focused = true;
             self.blocked_modifiers =
-                ui.input(|i| [i.modifiers.shift, i.modifiers.ctrl, i.modifiers.alt]);
+                ui.input(|i| [i.modifiers.shift, i.modifiers.ctrl, i.modifiers.alt, i.modifiers.mac_cmd]);
             return;
         }
         let mut position = |pos: egui::Pos2, [x, y]: [u16; 2]| {
@@ -2368,18 +2553,34 @@ impl View {
                 rect, cursor_rect: egui::Rect::from_min_size(anchor, egui::vec2(2., 18.)),
             }));
         }
-        if p.clip_copy.negotiated && p.clip_lazy && !p.app_window &&
-            ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) &&
-            let Some(ticket) = clipboard::begin_remote_copy(p, clipboard::sequence()) {
+        // The protocol only watches genuine target copy shortcuts on older hosts;
+        // newer hosts detect clipboard generation changes themselves.
+        let local_mac = cfg!(target_os = "macos");
+        let copied = ui.input(|i| i.events.iter().any(|e| match e {
+            egui::Event::Copy => ClipboardChord::consumed(67, i.modifiers, local_mac, None).native_copy(p.mac_host),
+            egui::Event::Key { key: Key::C, pressed: true, modifiers, .. } =>
+                local_mac && !p.mac_host && modifiers.ctrl && !modifiers.mac_cmd
+                    && !modifiers.shift && !modifiers.alt,
+            _ => false,
+        })) || win_clipboard_keys.contains(&67) && p.mac_host
+            || native_clipboard_keys.contains(&4) && !p.mac_host;
+        if p.clip_copy.negotiated && p.clip_lazy && !p.app_window && copied
+            && let Some(ticket) = clipboard::begin_remote_copy(p, clipboard::sequence()) {
             send(p, Action::WatchClipboardCopy(ticket));
         }
         let ready = p.paste_ready.take();
+        let physical_ready = if ready.is_some() { self.deferred_chord.take().filter(|(seq,_)| ready == Some(*seq)) } else { None };
+        let explicit_paste = std::mem::take(&mut self.explicit_paste);
         let mut deferred = None;
+        let mut sync_off = false;
         ui.input(|i| {
+            let now = Instant::now();
+            self.paste_gesture.observe(i.modifiers, now);
             for (idx, (vk, v)) in [
                 (16, i.modifiers.shift),
                 (17, i.modifiers.ctrl),
                 (18, i.modifiers.alt),
+                (91, i.modifiers.mac_cmd && !p.app_window),
             ]
             .into_iter()
             .enumerate()
@@ -2393,40 +2594,56 @@ impl View {
                     self.modifiers[idx] = v;
                 }
             }
-            let shortcut = |vk| {
-                // egui consumes the key-down and emits Copy/Cut/Paste. Never send
-                // the payload of Paste: only explicit clipboard transfers carry data.
-                let modifier = if p.mac_host { 91 } else { 17 };
-                let ctrl = self.modifiers[1];
-                if ctrl && p.mac_host {
-                    send(p, Action::Key(17, false));
-                }
-                if !ctrl || p.mac_host {
-                    send(p, Action::Key(modifier, true));
-                }
-                send(p, Action::Key(vk, true));
-                send(p, Action::Key(vk, false));
-                if !ctrl || p.mac_host {
-                    send(p, Action::Key(modifier, false));
-                }
-                if ctrl && p.mac_host {
-                    send(p, Action::Key(17, true));
-                }
-            };
+            let route = |chord| send_clipboard_chord(p, chord, self.modifiers);
+            // Pinch is a semantic zoom gesture, not a physical keyboard chord.
+            let shortcut = |vk| route(ClipboardChord::primary(vk, p.mac_host));
             if ready.is_some_and(|seq| seq == clipboard::sequence()) {
-                shortcut(86);
+                crate::trace("clipboard-paste-ready", 1);
+                if let Some((_, chord)) = physical_ready { route(chord); }
+            } else if ready.is_some() {
+                crate::trace("clipboard-paste-ready", 0);
             }
             let mut pasted_this_frame = false;
-            let mut paste = || {
-                if pasted_this_frame { return; }
+            let mut paste = |chord: ClipboardChord| {
+                if pasted_this_frame {
+                    crate::trace("clipboard-paste-decision", 0);
+                    return;
+                }
                 pasted_this_frame = true;
                 let local_seq = clipboard::sequence();
-                if p.clip_lazy && !p.clip_closed && !p.clip_copy.already_remote(local_seq) && clipboard::has_media() {
-                    deferred = Some(local_seq);
+                if chord.native_paste(p.mac_host) && p.clip_lazy && !p.clip_closed && !p.clip_copy.already_remote(local_seq) && clipboard::has_media() {
+                    crate::trace("clipboard-paste-decision", 1);
+                    deferred = Some((local_seq, chord));
                 } else {
-                    shortcut(86);
+                    crate::trace("clipboard-paste-decision", 2);
+                    if chord.native_paste(p.mac_host) && !p.clip_closed && !p.clip_lazy && p.owner_desktop && p.clip_files
+                        && !p.app_window && clipboard::has_media() {
+                        sync_off = true;
+                    }
+                    route(chord);
                 }
             };
+            if explicit_paste { paste(ClipboardChord::primary(86, p.mac_host)); }
+            for key in native_clipboard_keys.into_iter().take_while(|key| *key != 0) {
+                match key {
+                    1..=3 => {
+                        crate::trace("clipboard-ui-paste", 1);
+                        let chord = match key {
+                            1 => ClipboardChord::primary(86, false),
+                            2 => ClipboardChord::shift_insert(),
+                            _ => ClipboardChord::primary(86, p.mac_host),
+                        };
+                        paste(chord);
+                    }
+                    4 => route(ClipboardChord { key: 45, mods: [false,true,false,false] }),
+                    5 => route(ClipboardChord { key: 46, mods: [true,false,false,false] }),
+                    _ => {}
+                }
+            }
+            for key in win_clipboard_keys {
+                let chord = ClipboardChord::primary(key, true);
+                if key == 86 { paste(chord); } else { route(chord); }
+            }
             let touch_frame = self.finger.is_some()
                 || i.events
                     .iter()
@@ -2453,32 +2670,16 @@ impl View {
                         }
                     }
                     Key { pressed: true, .. } if app_ime && self.app_composing => {}
-                    Copy => shortcut(67),
-                    Cut => shortcut(88),
+                    Copy => route(ClipboardChord::consumed(67, i.modifiers, local_mac, None)),
+                    Cut => route(ClipboardChord::consumed(88, i.modifiers, local_mac,
+                        (!local_mac && i.modifiers.shift && !i.modifiers.ctrl).then_some(46))),
                     Paste(_) => {
-                        self.pasted = true;
-                        paste();
-                    }
-                    // Media-only clipboard owners may not produce an egui Paste event.
-                    Key {
-                        key: egui::Key::V,
-                        pressed,
-                        repeat,
-                        modifiers,
-                        ..
-                    } if !self.held.contains(&86)
-                        && (modifiers.command || (!*pressed && self.pasted)) => {
-                        if *pressed {
-                            if !*repeat && !self.pasted {
-                                self.pasted = true;
-                                paste();
-                            }
-                        } else {
-                            if !self.pasted && modifiers.command {
-                                paste();
-                            }
-                            self.pasted = false;
-                        }
+                        crate::trace("clipboard-ui-paste", 2);
+                        self.paste_gesture.attempted = true;
+                        let chord = if !local_mac && i.modifiers.shift && !i.modifiers.command {
+                            ClipboardChord::shift_insert()
+                        } else { ClipboardChord::consumed(86, i.modifiers, local_mac, None) };
+                        paste(chord);
                     }
                     Touch { id, phase, pos, .. } if !capture => {
                         if *phase == egui::TouchPhase::Start
@@ -2564,7 +2765,37 @@ impl View {
                         modifiers,
                         ..
                     } => {
-                        if let Some(vk) = vk(*key) {
+                        let code = vk(*key);
+                        // macOS Control+V reaches us as a raw Key event rather than
+                        // egui Paste. Only a Windows target treats it as clipboard paste.
+                        if local_mac && !p.mac_host && *key == egui::Key::V {
+                            if !*pressed && self.ctrl_paste_down {
+                                self.ctrl_paste_down = false;
+                                continue;
+                            }
+                            if *pressed && modifiers.ctrl && !modifiers.mac_cmd
+                                && !modifiers.shift && !modifiers.alt {
+                                if !*repeat && !self.ctrl_paste_down {
+                                    self.ctrl_paste_down = true;
+                                    paste(ClipboardChord::primary(86, false));
+                                }
+                                continue;
+                            }
+                        }
+                        if let Some(do_paste) = self.paste_gesture.key(
+                            *key, *pressed, *repeat, *modifiers,
+                            code.is_some_and(|vk| self.held.contains(&vk)), now,
+                        ) {
+                            if do_paste {
+                                crate::trace("clipboard-ui-paste", 3);
+                                let chord = if *key == egui::Key::Insert { ClipboardChord::shift_insert() }
+                                    else if *key == egui::Key::Paste { ClipboardChord::primary(86, p.mac_host) }
+                                    else { ClipboardChord::consumed(86, *modifiers, local_mac, None) };
+                                paste(chord);
+                            }
+                            continue;
+                        }
+                        if let Some(vk) = code {
                             if *pressed {
                                 if (!*repeat
                                     && modifiers.is_none()
@@ -2574,7 +2805,7 @@ impl View {
                                     || (modifiers.alt && matches!(vk, 9 | 115))
                                     || (modifiers.ctrl && vk == 27)
                                     || (modifiers.ctrl && modifiers.alt && vk == 46)
-                                    || modifiers.mac_cmd
+                                    || (modifiers.mac_cmd && p.app_window)
                                 {
                                     continue;
                                 }
@@ -2598,24 +2829,15 @@ impl View {
                 }
             }
         });
-        if deferred.is_some() && p.clip_copy.active.is_some() {
-            clipboard::cancel_bulk(p);
-        }
-        if let Some(seq) = deferred
-            && p.clip_request.is_none()
-            && !p.clip_bulk_busy
-            && p.paste_wait != Some(seq)
-        {
-            p.paste_wait = Some(seq);
-            let request = clipboard::Request::Paste(seq);
-            if !clipboard::queue_bulk(p, request) {
-                p.clip_request = Some(request);
-            }
-            p.clip_status = "正在发送，写入成功后粘贴…".into();
+        if let Some((seq,chord)) = deferred {
+            self.deferred_chord = Some((seq,chord));
+            queue_remote_paste(p, seq);
+        } else if sync_off {
+            p.clip_copy.notice = Some(("本机剪贴板同步未开启，请在「剪贴板」开启同步".into(), Instant::now()));
         }
         #[cfg(windows)]
         if !p.app_window {
-            self.hook_failed = !self.routing.enable(p, self.prefs, full, self.modifiers);
+            self.hook_failed = !self.routing.enable(p, self.prefs, full, self.modifiers[..3].try_into().unwrap());
         }
     }
 }
@@ -2896,6 +3118,7 @@ fn vk(k: Key) -> Option<u16> {
         Key::ArrowRight => 39,
         Key::ArrowDown => 40,
         Key::Delete => 46,
+        Key::Insert => 45,
         Key::Home => 36,
         Key::End => 35,
         Key::PageUp => 33,
@@ -2917,6 +3140,91 @@ fn vk(k: Key) -> Option<u16> {
 #[cfg(test)]
 mod game_tests {
     use super::*;
+
+    #[test]
+    fn clipboard_physical_chords_keep_ctrl_and_meta_distinct() {
+        let none = egui::Modifiers::NONE;
+        let ctrl = ClipboardChord::consumed(86, none, false, None);
+        let meta = ClipboardChord::consumed(86, none, true, None);
+        assert_eq!(ctrl.mods, [false,true,false,false]);
+        assert_eq!(meta.mods, [false,false,false,true]);
+        assert!(ctrl.native_paste(false));
+        assert!(!ctrl.native_paste(true));
+        assert!(meta.native_paste(true));
+        assert!(!meta.native_paste(false));
+        assert!(ClipboardChord::shift_insert().native_paste(false));
+        assert!(!ClipboardChord::shift_insert().native_paste(true));
+        let shifted = ClipboardChord::consumed(86, egui::Modifiers { shift: true, ..none }, false, None);
+        assert!(!shifted.native_paste(false));
+        assert!(ClipboardChord::primary(67, true).native_copy(true));
+        assert!(!ClipboardChord::primary(67, false).native_copy(true));
+
+        // Actual control-channel action sequence, not only chord classification.
+        for (host_mac, chord, modifier) in [(true, ctrl, 17), (false, meta, 91)] {
+            for already_down in [false,true] {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+                let panel = Panel { mac_host: host_mac, controls: Some(tx), ..Default::default() };
+                let mut held = [false;4];
+                held[if modifier == 17 { 1 } else { 3 }] = already_down;
+                send_clipboard_chord(&panel, chord, held);
+                if !already_down { assert!(matches!(rx.try_recv(), Ok(Action::Key(k,true)) if k == modifier)); }
+                assert!(matches!(rx.try_recv(), Ok(Action::Key(86,true))));
+                assert!(matches!(rx.try_recv(), Ok(Action::Key(86,false))));
+                if !already_down { assert!(matches!(rx.try_recv(), Ok(Action::Key(k,false)) if k == modifier)); }
+                assert!(rx.try_recv().is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn clipboard_media_only_paste_handles_release_order_and_normal_keys() {
+        let now = Instant::now();
+        let cmd = egui::Modifiers { command: true, ..Default::default() };
+        let none = egui::Modifiers::default();
+        let mut g = PasteGesture::default();
+        // Media-only winit shortcut: down is swallowed, modifiers may release first.
+        g.observe(cmd, now);
+        assert_eq!(g.key(Key::V, false, false, none, false, now + Duration::from_millis(30)), Some(true));
+
+        // Native Paste event already requested the paste; its release is not a second one.
+        g.observe(cmd, now);
+        g.attempted = true;
+        assert_eq!(g.key(Key::V, false, false, none, false, now + Duration::from_millis(30)), Some(false));
+
+        g.observe(cmd, now);
+        assert_eq!(g.key(Key::V, true, false, none, false, now), None);
+        assert_eq!(g.key(Key::V, false, false, none, true, now), None);
+        assert_eq!(g.key(Key::V, false, false, none, false, now + Duration::from_secs(1)), None);
+
+        // Losing focus resets observations before another viewport receives key-up.
+        let mut g = PasteGesture::default();
+        assert_eq!(g.key(Key::V, false, false, none, false, now), None);
+
+        if cfg!(windows) {
+            let shift = egui::Modifiers { shift: true, ..Default::default() };
+            g.observe(shift, now);
+            assert_eq!(g.key(Key::Insert, false, false, none, false, now + Duration::from_millis(20)), Some(true));
+            assert_eq!(vk(Key::Insert), Some(45));
+        }
+    }
+
+    #[test]
+    fn clipboard_paste_waits_for_matching_background_transfer() {
+        use clipboard::Request;
+        let mut p = Panel { clip_bulk: true, clip_lazy: true, ..Default::default() };
+        assert!(clipboard::queue_bulk(&mut p, Request::Mirror(42)));
+        p.clip_copy.mirrored = Some(42);
+        let epoch = p.clip_bulk_epoch;
+        queue_remote_paste(&mut p, 42);
+        assert_eq!(p.paste_wait, Some(42));
+        assert!(matches!(p.clip_bulk_request, Some(Request::Mirror(42))));
+        assert_eq!(p.clip_bulk_epoch, epoch);
+        assert_eq!(p.paste_ready, None);
+        queue_remote_paste(&mut p, 43);
+        assert_eq!(p.paste_wait, Some(43));
+        assert!(matches!(p.clip_bulk_request, Some(Request::Paste(43))));
+        assert_ne!(p.clip_bulk_epoch, epoch);
+    }
 
     #[test]
     fn login_defers_privacy_until_ready_and_keeps_disconnect_lock() {
@@ -3017,7 +3325,7 @@ mod game_tests {
         assert!(rx.try_recv().is_err());
         assert!(!view.focused && !view.game.grabbed && view.held.is_empty());
         assert_eq!(view.buttons, [false; 5]);
-        assert_eq!(view.modifiers, [false; 3]);
+        assert_eq!(view.modifiers, [false; 4]);
         assert_eq!(view.game.total, [0, 0]);
     }
     #[test]
