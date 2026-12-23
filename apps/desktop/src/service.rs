@@ -523,6 +523,11 @@ fn install() -> Result<()> {
         }
         CloseServiceHandle(svc);
         CloseServiceHandle(scm);
+        if result.is_err()
+            && let Some(dir) = exe.parent()
+        {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         result
     }
 }
@@ -644,14 +649,15 @@ pub fn maintenance_helper() {
     std::process::exit(0);
 }
 
-static MAINTENANCE_UI: std::sync::Mutex<(bool, String)> = std::sync::Mutex::new((false, String::new()));
+static MAINTENANCE_UI: std::sync::Mutex<(bool, String, Option<Maintenance>)> =
+    std::sync::Mutex::new((false, String::new(), None));
 
 pub fn maintenance_controls(ui: &mut eframe::egui::Ui, status: &str, has_sessions: bool) {
     let local = crate::virtual_driver::maintenance_available(has_sessions);
     let running = status.starts_with("运行中") || status == "已暂停";
     let stopped = status == "已停止";
     let mut state = MAINTENANCE_UI.lock().unwrap();
-    let mut action = None;
+    let mut confirmed_action = None;
     ui.horizontal_wrapped(|ui| {
         for (candidate, shown) in [
             (Maintenance::Start, stopped),
@@ -659,14 +665,26 @@ pub fn maintenance_controls(ui: &mut eframe::egui::Ui, status: &str, has_session
             (Maintenance::Uninstall, running || stopped),
         ] {
             if shown && ui.add_enabled(local && !state.0, eframe::egui::Button::new(candidate.label())).clicked() {
-                action = Some(candidate);
+                state.2 = Some(candidate);
             }
         }
     });
-    if (running || stopped) && !local {
-        ui.weak("断开本窗口中的会话后，在本机操作。");
+    if let Some(pending) = state.2 {
+        ui.colored_label(eframe::egui::Color32::from_rgb(162, 61, 31), pending.warning());
+        ui.horizontal(|ui| {
+            if ui.button("确认执行").clicked() {
+                confirmed_action = Some(pending);
+                state.2 = None;
+            }
+            if ui.button("取消").clicked() {
+                state.2 = None;
+            }
+        });
     }
-    if let Some(action) = action.filter(|action| crate::virtual_driver::confirm_maintenance(action.warning())) {
+    if (running || stopped) && !local {
+        ui.weak("断开当前会话后可在本机操作服务。");
+    }
+    if let Some(action) = confirmed_action {
         state.0 = true;
         state.1 = "请在本机确认管理员提示。".into();
         let ctx = ui.ctx().clone();
@@ -678,10 +696,13 @@ pub fn maintenance_controls(ui: &mut eframe::egui::Ui, status: &str, has_session
                 Ok(_) => format!("{}未完成，请查看管理员提示。", action.label()),
                 Err(e) => format!("{e:#}"),
             };
-            *MAINTENANCE_UI.lock().unwrap() = (false, message);
+            let mut st = MAINTENANCE_UI.lock().unwrap();
+            st.0 = false;
+            st.1 = message;
             ctx.request_repaint();
         }) {
-            *state = (false, format!("无法启动服务操作：{error}"));
+            state.0 = false;
+            state.1 = format!("无法启动服务操作：{error}");
         }
     }
     if !state.1.is_empty() {
@@ -854,7 +875,11 @@ pub fn start_automatic_update(ctx: &eframe::egui::Context, shared: crate::Shared
         }
         Ok(true) => {}
     }
-    *MAINTENANCE_UI.lock().unwrap() = (true, "客户端已更新。请确认 Windows 管理员提示；同意后将更新现有服务，正在使用服务的连接会断开。".into());
+    *MAINTENANCE_UI.lock().unwrap() = (
+        true,
+        "客户端已更新。请确认 Windows 管理员提示；同意后将更新现有服务，正在使用服务的连接会断开。".into(),
+        None,
+    );
     let ctx = ctx.clone();
     let status = shared.clone();
     if let Err(error) = std::thread::Builder::new().name("gdesk-service-auto-update".into()).spawn(move || {
@@ -868,12 +893,12 @@ pub fn start_automatic_update(ctx: &eframe::egui::Context, shared: crate::Shared
                 format!("已取消管理员授权。{AUTO_UPDATE_FALLBACK}"),
             Ok(_) | Err(_) => format!("Windows 服务未自动更新。{AUTO_UPDATE_FALLBACK}"),
         };
-        *MAINTENANCE_UI.lock().unwrap() = (false, message.clone());
+        *MAINTENANCE_UI.lock().unwrap() = (false, message.clone(), None);
         crate::note(&shared, message);
         ctx.request_repaint();
     }) {
         let message = format!("无法启动自动服务更新：{error}。{AUTO_UPDATE_FALLBACK}");
-        *MAINTENANCE_UI.lock().unwrap() = (false, message.clone());
+        *MAINTENANCE_UI.lock().unwrap() = (false, message.clone(), None);
         crate::note(&status, message);
     }
 }

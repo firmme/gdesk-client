@@ -57,7 +57,15 @@ pub fn home() -> PathBuf {
             if crate::service::is_service_mode() {
                 crate::service::data_dir()
             } else {
-                PathBuf::from(std::env::var_os("APPDATA").unwrap()).join("UDPHole")
+                std::env::var_os("APPDATA")
+                    .or_else(|| std::env::var_os("LOCALAPPDATA"))
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("USERPROFILE")
+                            .map(|p| PathBuf::from(p).join("AppData").join("Roaming"))
+                    })
+                    .unwrap_or_else(std::env::temp_dir)
+                    .join("UDPHole")
             }
         })
 }
@@ -106,6 +114,12 @@ fn load_from(dir: &Path, url: &str) -> Result<SigningKey> {
     let path = dir.join("auth.json");
     if path.try_exists()? {
         let v: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+        if let Some(saved) = v["server"].as_str() {
+            anyhow::ensure!(
+                protocol::endpoints::same_identity_namespace(saved, url),
+                "本地身份属于其他服务器，请检查配置目录"
+            );
+        }
         let k = SigningKey::from_bytes(
             &protect(&hex::decode(v["protected"].as_str().unwrap_or(""))?, false)?
                 .try_into()

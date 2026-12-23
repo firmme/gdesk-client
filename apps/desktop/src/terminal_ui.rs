@@ -1,6 +1,9 @@
 //! Interactive multi-tab terminal emulator UI with ANSI colors, CJK/IME, resize, and copy/paste.
-use crate::terminal::{TabStatus, TermCmd, TermSessionState};
-use eframe::egui::{self, Color32, Event, FontId, Key, Pos2, Rect, RichText, Sense, Stroke, vec2};
+use crate::{
+    terminal::{TabStatus, TermCmd, TermSessionState},
+    ui::theme::{self, stroke},
+};
+use eframe::egui::{self, Color32, Event, FontId, Key, Pos2, Rect, RichText, Sense, vec2};
 use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -10,10 +13,6 @@ const BG_DEFAULT: Color32 = Color32::from_rgb(20, 24, 31);
 const FG_DEFAULT: Color32 = Color32::from_rgb(228, 234, 242);
 const SEL_BG: Color32 = Color32::from_rgb(56, 104, 168);
 const CURSOR_COLOR: Color32 = Color32::from_rgb(96, 185, 255);
-
-fn stroke(w: f32, color: Color32) -> Stroke {
-    Stroke::new(w, color)
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CellPos {
@@ -93,9 +92,9 @@ impl TerminalView {
             ui.heading(format!(
                 "远程终端{}",
                 match remote_platform.as_str() {
-                    "windows" => " · Windows ConPTY",
-                    "macos" => " · macOS PTY",
-                    "unix" => " · PTY",
+                    "windows" => " · Windows",
+                    "macos" => " · macOS",
+                    "unix" => " · Unix",
                     _ => "",
                 }
             ));
@@ -165,10 +164,17 @@ impl TerminalView {
                 && let Ok(text) = crate::clipboard::legacy_read()
                 && !text.is_empty()
             {
-                let _ = tx.send(TermCmd::Input {
-                    tab_id,
-                    bytes: text.into_bytes(),
-                });
+                let bracketed = session
+                    .lock()
+                    .unwrap()
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .is_some_and(|t| t.parser.lock().unwrap().screen().bracketed_paste());
+                let mut bytes = Vec::new();
+                append_paste(&mut bytes, &text, bracketed);
+                self.scrollback = 0;
+                let _ = tx.send(TermCmd::Input { tab_id, bytes });
             }
             if ui.small_button("A-").on_hover_text("缩小字号").clicked() {
                 self.font_size = (self.font_size - 1.0).clamp(11.0, 22.0);
@@ -187,26 +193,12 @@ impl TerminalView {
         });
 
         if let Some(msg) = &incompatible {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(255, 236, 236))
-                .stroke(stroke(1.0, Color32::from_rgb(209, 67, 67)))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(160, 28, 28), msg);
-                });
+            theme::error_banner(ui, msg);
             return;
         }
 
         if let Some(msg) = &disconnected {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(255, 244, 229))
-                .stroke(stroke(1.0, Color32::from_rgb(214, 145, 44)))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(143, 86, 0), msg);
-                });
+            theme::warn_banner(ui, msg);
         } else if !ready {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -312,16 +304,10 @@ impl TerminalView {
                 });
             }
             TabStatus::Exited(code) => {
-                ui.colored_label(
-                    Color32::from_rgb(155, 86, 0),
-                    format!("终端进程已退出（退出码 {code}），当前标签为只读状态。"),
-                );
+                ui.colored_label(theme::WARNING, format!("进程已退出（退出码 {code}）"));
             }
             TabStatus::Disconnected(reason) => {
-                ui.colored_label(
-                    Color32::from_rgb(175, 42, 42),
-                    format!("已断线：{reason}（不会自动重放命令）"),
-                );
+                ui.colored_label(theme::DANGER, format!("连接已断开：{reason}"));
             }
             TabStatus::Running => {}
         }
@@ -436,6 +422,7 @@ impl TerminalView {
 
         let mut outgoing = Vec::<u8>::new();
         let mut copy_requested = false;
+        let mut copy_from_ctrl_c = false;
         let mut paste_requested = false;
 
         if focused {
@@ -444,6 +431,10 @@ impl TerminalView {
                 match ev {
                     Event::Copy => {
                         copy_requested = true;
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            copy_from_ctrl_c = true;
+                        }
                     }
                     Event::Paste(text) if status == TabStatus::Running => {
                         if !text.is_empty() {
@@ -508,6 +499,10 @@ impl TerminalView {
             if let Some(text) = self.extract_selected_text(&parser) {
                 ui.ctx().copy_text(text);
                 self.toast("已复制选中内容");
+            } else if copy_from_ctrl_c && status == TabStatus::Running {
+                // On Windows/Linux, egui maps Ctrl+C to Event::Copy; without a selection,
+                // send SIGINT (0x03) as users expect in a terminal.
+                outgoing.push(0x03);
             }
         }
         if paste_requested && status == TabStatus::Running {
@@ -626,17 +621,49 @@ impl TerminalView {
                 if y > inner.bottom() {
                     break;
                 }
+                let mut bg_run: Option<(u16, u16, Color32)> = None;
+                let mut row_job = egui::text::LayoutJob::default();
+                let mut text_run = String::new();
+                let mut run_fg = Color32::TRANSPARENT;
+                let mut run_start_col: Option<u16> = None;
+                let flush_text = |painter: &egui::Painter,
+                                      job: &mut egui::text::LayoutJob,
+                                      buf: &mut String,
+                                      fg: Color32,
+                                      start_col: &mut Option<u16>| {
+                    if !buf.is_empty() {
+                        job.append(
+                            buf,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: font.clone(),
+                                color: fg,
+                                ..Default::default()
+                            },
+                        );
+                        buf.clear();
+                    }
+                    if let Some(sc) = start_col.take()
+                        && !job.is_empty()
+                    {
+                        let galley = painter.layout_job(std::mem::take(job));
+                        let sx = inner.left() + sc as f32 * cell_w;
+                        painter.galley(
+                            Pos2::new(sx, y + (cell_h - galley.size().y) * 0.5),
+                            galley,
+                            Color32::WHITE,
+                        );
+                    }
+                };
                 for c in 0..cols {
                     let Some(cell) = screen.cell(r, c) else {
+                        flush_text(&painter, &mut row_job, &mut text_run, run_fg, &mut run_start_col);
                         continue;
                     };
                     if cell.is_wide_continuation() {
                         continue;
                     }
-                    let span = if cell.is_wide() { 2.0 } else { 1.0 };
-                    let x = inner.left() + c as f32 * cell_w;
-                    let cell_rect = Rect::from_min_size(Pos2::new(x, y), vec2(cell_w * span, cell_h));
-
+                    let span_cols: u16 = if cell.is_wide() { 2 } else { 1 };
                     let mut fg = map_color(cell.fgcolor(), true, cell.bold());
                     let mut bg = map_color(cell.bgcolor(), false, false);
                     if cell.inverse() {
@@ -650,28 +677,92 @@ impl TerminalView {
                         bg = SEL_BG;
                     }
                     if bg != BG_DEFAULT {
-                        painter.rect_filled(cell_rect, 0.0, bg);
-                    }
-                    let contents = cell.contents();
-                    if !contents.is_empty() && contents != " " {
-                        painter.text(
-                            Pos2::new(x, y + cell_h * 0.5),
-                            egui::Align2::LEFT_CENTER,
-                            contents,
-                            font.clone(),
-                            fg,
+                        if let Some((bs, be, bc)) = bg_run
+                            && bc == bg
+                            && be == c
+                        {
+                            bg_run = Some((bs, c + span_cols, bc));
+                        } else {
+                            if let Some((bs, be, bc)) = bg_run.take() {
+                                painter.rect_filled(
+                                    Rect::from_min_size(
+                                        Pos2::new(inner.left() + bs as f32 * cell_w, y),
+                                        vec2((be - bs) as f32 * cell_w, cell_h),
+                                    ),
+                                    0.0,
+                                    bc,
+                                );
+                            }
+                            bg_run = Some((c, c + span_cols, bg));
+                        }
+                    } else if let Some((bs, be, bc)) = bg_run.take() {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(inner.left() + bs as f32 * cell_w, y),
+                                vec2((be - bs) as f32 * cell_w, cell_h),
+                            ),
+                            0.0,
+                            bc,
                         );
                     }
+                    let contents = cell.contents();
+                    if cell.is_wide() {
+                        flush_text(&painter, &mut row_job, &mut text_run, run_fg, &mut run_start_col);
+                        if !contents.is_empty() && contents != " " {
+                            painter.text(
+                                Pos2::new(inner.left() + c as f32 * cell_w, y + cell_h * 0.5),
+                                egui::Align2::LEFT_CENTER,
+                                contents,
+                                font.clone(),
+                                fg,
+                            );
+                        }
+                    } else if !contents.is_empty() && contents != " " {
+                        if run_start_col.is_none() {
+                            run_start_col = Some(c);
+                            run_fg = fg;
+                        } else if fg != run_fg {
+                            if !text_run.is_empty() {
+                                row_job.append(
+                                    &text_run,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font.clone(),
+                                        color: run_fg,
+                                        ..Default::default()
+                                    },
+                                );
+                                text_run.clear();
+                            }
+                            run_fg = fg;
+                        }
+                        text_run.push_str(contents);
+                    } else if run_start_col.is_some() {
+                        // Keep runs contiguous across single spaces to avoid fragmenting LayoutJobs.
+                        text_run.push(' ');
+                    }
                     if cell.underline() {
+                        let x = inner.left() + c as f32 * cell_w;
                         painter.line_segment(
                             [
-                                Pos2::new(cell_rect.left(), cell_rect.bottom() - 1.5),
-                                Pos2::new(cell_rect.right(), cell_rect.bottom() - 1.5),
+                                Pos2::new(x, y + cell_h - 1.5),
+                                Pos2::new(x + span_cols as f32 * cell_w, y + cell_h - 1.5),
                             ],
                             stroke(1.0, fg),
                         );
                     }
                 }
+                if let Some((bs, be, bc)) = bg_run.take() {
+                    painter.rect_filled(
+                        Rect::from_min_size(
+                            Pos2::new(inner.left() + bs as f32 * cell_w, y),
+                            vec2((be - bs) as f32 * cell_w, cell_h),
+                        ),
+                        0.0,
+                        bc,
+                    );
+                }
+                flush_text(&painter, &mut row_job, &mut text_run, run_fg, &mut run_start_col);
             }
 
             let (cr, cc) = screen.cursor_position();
@@ -724,20 +815,29 @@ impl TerminalView {
             });
         }
 
-        // Scrollback indicator overlay
+        // Clickable scrollback indicator overlay
         if self.scrollback > 0 {
             let pill = Rect::from_min_size(
-                Pos2::new(rect.right() - 148.0, rect.top() + 8.0),
-                vec2(140.0, 22.0),
+                Pos2::new(rect.right() - 156.0, rect.top() + 8.0),
+                vec2(148.0, 24.0),
             );
-            painter.rect_filled(pill, 4.0, Color32::from_rgba_unmultiplied(35, 95, 175, 220));
+            let pill_resp = ui.interact(pill, id.with("scrollback-pill"), Sense::click());
+            let fill = if pill_resp.hovered() {
+                Color32::from_rgba_unmultiplied(45, 118, 212, 240)
+            } else {
+                Color32::from_rgba_unmultiplied(35, 95, 175, 220)
+            };
+            painter.rect_filled(pill, 4.0, fill);
             painter.text(
                 pill.center(),
                 egui::Align2::CENTER_CENTER,
-                format!("历史回滚 +{} 行", self.scrollback),
+                format!("↓ 回到最新 (+{} 行)", self.scrollback),
                 FontId::proportional(11.5),
                 Color32::WHITE,
             );
+            if pill_resp.on_hover_text("点击回到底部最新输出").clicked() {
+                self.scrollback = 0;
+            }
         }
     }
 
@@ -792,7 +892,7 @@ fn append_paste(out: &mut Vec<u8>, text: &str, bracketed: bool) {
 
 pub fn encode_key(key: Key, mods: egui::Modifiers, app_cursor: bool) -> Option<Vec<u8>> {
     // Ctrl+A .. Ctrl+Z (without Shift/Alt/Cmd)
-    if mods.ctrl && !mods.alt && !mods.mac_cmd {
+    if mods.ctrl && !mods.shift && !mods.alt && !mods.mac_cmd {
         let ctrl_byte = match key {
             Key::A => Some(0x01),
             Key::B => Some(0x02),
@@ -827,6 +927,22 @@ pub fn encode_key(key: Key, mods: egui::Modifiers, app_cursor: bool) -> Option<V
         };
         if let Some(b) = ctrl_byte {
             return Some(vec![b]);
+        }
+    }
+
+    // Alt+<key> for readline navigation (ESC + char / ESC + 0x7f)
+    if mods.alt && !mods.ctrl && !mods.mac_cmd {
+        if key == Key::Backspace {
+            return Some(vec![0x1b, 0x7f]);
+        }
+        let name = key.name();
+        if name.len() == 1 && name.as_bytes()[0].is_ascii_alphanumeric() {
+            let b = if mods.shift {
+                name.as_bytes()[0].to_ascii_uppercase()
+            } else {
+                name.as_bytes()[0].to_ascii_lowercase()
+            };
+            return Some(vec![0x1b, b]);
         }
     }
 
@@ -925,4 +1041,31 @@ fn ansi_256(idx: u8) -> Color32 {
     }
     let v = 8 + (idx - 232) * 10;
     Color32::from_rgb(v, v, v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_key_handles_ctrl_shift_and_alt() {
+        let ctrl = egui::Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(Key::C, ctrl, false), Some(vec![0x03]));
+
+        let ctrl_shift = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(Key::C, ctrl_shift, false), None);
+
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(encode_key(Key::B, alt, false), Some(vec![0x1b, b'b']));
+    }
 }

@@ -1,17 +1,30 @@
 //! WinSCP-style dual-pane file manager UI (local + remote, built-in icons, resizable columns, transfer queue).
-use crate::files::{
-    self, ConflictDecision, ConflictMode, DEFAULT_PAGE_SIZE, FileCategory, FileCmd, FileEntry,
-    FileSessionState, FileUiPrefs, SortColumn, SortSpec, TransferDirection, TransferStatus,
+use crate::{
+    files::{
+        self, ConflictDecision, ConflictMode, DEFAULT_PAGE_SIZE, FileCategory, FileCmd, FileEntry,
+        FileSessionState, FileUiPrefs, SortColumn, SortSpec, TransferDirection, TransferStatus,
+    },
+    ui::theme::{self, stroke},
 };
 use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2, vec2};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, mpsc},
+    time::{Duration, Instant},
 };
 
-fn stroke(w: f32, color: Color32) -> Stroke {
-    Stroke::new(w, color)
+enum LocalBgEvent {
+    RootsLoaded(Vec<String>),
+    Listed {
+        seq: u64,
+        append: bool,
+        result: Result<files::PageResponse, String>,
+    },
+    Deleted {
+        ok: usize,
+        err: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,18 +93,24 @@ pub struct FilesView {
     prefs: FileUiPrefs,
     local_dir: String,
     local_input: String,
-    local_entries: Vec<FileEntry>,
+    local_entries: Arc<Vec<FileEntry>>,
     local_total: usize,
     local_has_more: bool,
+    local_loading: bool,
+    local_seq: u64,
+    local_load_more_offset: Option<usize>,
     local_error: Option<String>,
     local_roots: Vec<String>,
     local_history: NavHistory,
     local_selected: HashSet<String>,
     local_anchor: Option<usize>,
     local_refresh_seen: u64,
+    local_bg_tx: mpsc::Sender<LocalBgEvent>,
+    local_bg_rx: mpsc::Receiver<LocalBgEvent>,
 
     remote_input: String,
     remote_synced_dir: String,
+    remote_load_more_offset: Option<usize>,
     remote_history: NavHistory,
     remote_selected: HashSet<String>,
     remote_anchor: Option<usize>,
@@ -102,6 +121,7 @@ pub struct FilesView {
     conflict_job_seen: Option<u64>,
     conflict_apply_all: bool,
     local_status: String,
+    local_status_until: Option<Instant>,
     initialized: bool,
 }
 
@@ -123,23 +143,29 @@ fn home_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
 impl Default for FilesView {
     fn default() -> Self {
         let prefs = FileUiPrefs::load();
-        let roots = files::local_roots();
-        let initial_dir = files::initial_browse_directory(&files::local_home(), files::local_platform(), &roots);
+        let initial_dir = files::local_home();
+        let (local_bg_tx, local_bg_rx) = mpsc::channel();
         Self {
             prefs,
             local_dir: initial_dir.clone(),
             local_input: initial_dir,
-            local_entries: Vec::new(),
+            local_entries: Arc::new(Vec::new()),
             local_total: 0,
             local_has_more: false,
+            local_loading: false,
+            local_seq: 0,
+            local_load_more_offset: None,
             local_error: None,
-            local_roots: roots,
+            local_roots: Vec::new(),
             local_history: NavHistory::default(),
             local_selected: HashSet::new(),
             local_anchor: None,
             local_refresh_seen: 0,
+            local_bg_tx,
+            local_bg_rx,
             remote_input: String::new(),
             remote_synced_dir: String::new(),
+            remote_load_more_offset: None,
             remote_history: NavHistory::default(),
             remote_selected: HashSet::new(),
             remote_anchor: None,
@@ -149,45 +175,49 @@ impl Default for FilesView {
             conflict_job_seen: None,
             conflict_apply_all: false,
             local_status: String::new(),
+            local_status_until: None,
             initialized: false,
         }
     }
 }
 
 impl FilesView {
-    fn reload_local(&mut self, append: bool) {
-        let offset = if append { self.local_entries.len() } else { 0 };
-        match files::list_directory_page(
-            &self.local_dir,
-            self.prefs.local_sort,
-            offset,
-            DEFAULT_PAGE_SIZE,
-        ) {
-            Ok(page) => {
-                self.local_error = None;
-                self.local_total = page.total;
-                self.local_has_more = page.has_more;
-                if append {
-                    self.local_entries.extend(page.entries);
-                } else {
-                    self.local_entries = page.entries;
-                    self.local_selected.clear();
-                    self.local_anchor = None;
-                }
-            }
-            Err(e) => {
-                self.local_error = Some(e.to_string());
-            }
-        }
+    fn set_local_status(&mut self, msg: impl Into<String>) {
+        self.local_status = msg.into();
+        self.local_status_until = Some(Instant::now() + Duration::from_secs(4));
     }
 
-    fn navigate_local(&mut self, next: String, record_history: bool) {
+    fn reload_local(&mut self, ctx: &egui::Context, append: bool) {
+        let offset = if append { self.local_entries.len() } else { 0 };
+        self.local_seq = self.local_seq.wrapping_add(1);
+        let seq = self.local_seq;
+        self.local_loading = true;
+        if !append {
+            self.local_load_more_offset = None;
+        }
+        let dir = self.local_dir.clone();
+        let sort = self.prefs.local_sort;
+        let tx = self.local_bg_tx.clone();
+        let repaint = ctx.clone();
+        std::thread::spawn(move || {
+            let result = files::list_directory_page(&dir, sort, offset, DEFAULT_PAGE_SIZE)
+                .map_err(|e| e.to_string());
+            let _ = tx.send(LocalBgEvent::Listed {
+                seq,
+                append,
+                result,
+            });
+            repaint.request_repaint();
+        });
+    }
+
+    fn navigate_local(&mut self, ctx: &egui::Context, next: String, record_history: bool) {
         if record_history {
             self.local_history.visit(&self.local_dir, &next);
         }
         self.local_dir = next.clone();
         self.local_input = next;
-        self.reload_local(false);
+        self.reload_local(ctx, false);
     }
 
     fn navigate_remote(
@@ -200,6 +230,7 @@ impl FilesView {
             self.remote_history.visit(&self.remote_synced_dir, &next);
         }
         self.remote_input = next.clone();
+        self.remote_load_more_offset = None;
         self.remote_selected.clear();
         self.remote_anchor = None;
         if let Some(tx) = cmd_tx {
@@ -214,9 +245,83 @@ impl FilesView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, session: &Arc<Mutex<FileSessionState>>) {
+        if let Some(until) = self.local_status_until {
+            let now = Instant::now();
+            if now >= until {
+                self.local_status.clear();
+                self.local_status_until = None;
+            } else {
+                ui.ctx().request_repaint_after(until - now);
+            }
+        }
+
+        while let Ok(ev) = self.local_bg_rx.try_recv() {
+            match ev {
+                LocalBgEvent::RootsLoaded(roots) => {
+                    let initial = files::initial_browse_directory(
+                        &files::local_home(),
+                        files::local_platform(),
+                        &roots,
+                    );
+                    self.local_roots = roots;
+                    if !initial.is_empty()
+                        && initial != self.local_dir
+                        && self.local_history.back.is_empty()
+                        && self.local_error.is_some()
+                    {
+                        self.local_dir = initial.clone();
+                        self.local_input = initial;
+                        self.reload_local(ui.ctx(), false);
+                    }
+                }
+                LocalBgEvent::Listed {
+                    seq,
+                    append,
+                    result,
+                } => {
+                    if seq != self.local_seq {
+                        continue;
+                    }
+                    self.local_loading = false;
+                    self.local_load_more_offset = None;
+                    match result {
+                        Ok(page) => {
+                            self.local_error = None;
+                            self.local_total = page.total;
+                            self.local_has_more = page.has_more;
+                            if append {
+                                Arc::make_mut(&mut self.local_entries).extend(page.entries);
+                            } else {
+                                self.local_entries = Arc::new(page.entries);
+                                self.local_selected.clear();
+                                self.local_anchor = None;
+                            }
+                        }
+                        Err(e) => {
+                            self.local_error = Some(e);
+                        }
+                    }
+                }
+                LocalBgEvent::Deleted { ok, err } => {
+                    self.reload_local(ui.ctx(), false);
+                    self.set_local_status(match err {
+                        None => format!("已删除本机 {ok} 项"),
+                        Some(e) => format!("已删除 {ok} 项，部分失败：{e}"),
+                    });
+                }
+            }
+        }
+
         if !self.initialized {
             self.initialized = true;
-            self.reload_local(false);
+            let tx = self.local_bg_tx.clone();
+            let repaint = ui.ctx().clone();
+            std::thread::spawn(move || {
+                let roots = files::local_roots();
+                let _ = tx.send(LocalBgEvent::RootsLoaded(roots));
+                repaint.request_repaint();
+            });
+            self.reload_local(ui.ctx(), false);
         }
 
         let dropped: Vec<PathBuf> = ui.input(|i| {
@@ -268,12 +373,21 @@ impl FilesView {
 
         if local_refresh_nonce != self.local_refresh_seen {
             self.local_refresh_seen = local_refresh_nonce;
-            self.reload_local(false);
+            self.reload_local(ui.ctx(), false);
         }
 
         if !remote_dir.is_empty() && remote_dir != self.remote_synced_dir {
             self.remote_synced_dir = remote_dir.clone();
             self.remote_input = remote_dir.clone();
+            self.remote_load_more_offset = None;
+        }
+        if !remote_loading
+            && (!remote_has_more
+                || self
+                    .remote_load_more_offset
+                    .is_some_and(|off| off != remote_entries.len()))
+        {
+            self.remote_load_more_offset = None;
         }
 
         if !dropped.is_empty() && ready && !remote_dir.is_empty() {
@@ -347,24 +461,10 @@ impl FilesView {
         });
 
         if let Some(msg) = &incompatible {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(255, 236, 236))
-                .stroke(stroke(1.0, Color32::from_rgb(209, 67, 67)))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(160, 28, 28), msg);
-                });
+            theme::error_banner(ui, msg);
             ui.add_space(4.0);
         } else if let Some(msg) = &disconnected {
-            egui::Frame::new()
-                .fill(Color32::from_rgb(255, 244, 229))
-                .stroke(stroke(1.0, Color32::from_rgb(214, 145, 44)))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(143, 86, 0), msg);
-                });
+            theme::warn_banner(ui, msg);
             ui.add_space(4.0);
         } else if !ready {
             ui.horizontal(|ui| {
@@ -377,7 +477,7 @@ impl FilesView {
 
         let total_height = ui.available_height().max(260.0);
         let queue_height = if transfers.is_empty() {
-            92.0
+            32.0
         } else {
             (total_height * 0.28).clamp(130.0, 230.0)
         };
@@ -497,6 +597,9 @@ impl FilesView {
                         format!(" · 已选 {}", self.local_selected.len())
                     }
                 ));
+                if self.local_loading {
+                    ui.spinner();
+                }
             });
 
             let mut nav_target: Option<(String, bool)> = None;
@@ -567,9 +670,9 @@ impl FilesView {
             });
 
             if let Some((dir, rec)) = nav_target {
-                self.navigate_local(dir, rec);
+                self.navigate_local(ui.ctx(), dir, rec);
             } else if do_refresh {
-                self.reload_local(false);
+                self.reload_local(ui.ctx(), false);
             }
 
             if let Some(err) = &self.local_error {
@@ -581,10 +684,12 @@ impl FilesView {
             if sort_changed {
                 self.prefs.local_sort = sort;
                 self.prefs.save();
-                self.reload_local(false);
+                self.reload_local(ui.ctx(), false);
             }
 
-            let entries = self.local_entries.clone();
+            let entries = Arc::clone(&self.local_entries);
+            let local_loading = self.local_loading
+                || self.local_load_more_offset == Some(entries.len());
             let action = self.render_file_list(
                 ui,
                 PaneSide::Local,
@@ -593,7 +698,7 @@ impl FilesView {
                 &entries,
                 self.local_total,
                 self.local_has_more,
-                false,
+                local_loading,
                 remote_ready && !remote_dir.is_empty(),
             );
             self.apply_pane_action(
@@ -761,6 +866,8 @@ impl FilesView {
                 }
             }
 
+            let remote_load_busy = remote_loading
+                || self.remote_load_more_offset == Some(remote_entries.len());
             let action = self.render_file_list(
                 ui,
                 PaneSide::Remote,
@@ -769,7 +876,7 @@ impl FilesView {
                 remote_entries,
                 remote_total,
                 remote_has_more,
-                remote_loading,
+                remote_load_busy,
                 ready && !self.local_dir.is_empty(),
             );
             self.apply_pane_action(
@@ -974,15 +1081,62 @@ impl FilesView {
         if self.active_pane == side
             && self.modal.is_none()
             && !ui.ctx().wants_keyboard_input()
-            && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A))
         {
-            let sel = match side {
-                PaneSide::Local => &mut self.local_selected,
-                PaneSide::Remote => &mut self.remote_selected,
-            };
-            sel.clear();
-            for e in entries {
-                sel.insert(e.name.clone());
+            if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) {
+                let sel = match side {
+                    PaneSide::Local => &mut self.local_selected,
+                    PaneSide::Remote => &mut self.remote_selected,
+                };
+                sel.clear();
+                for e in entries {
+                    sel.insert(e.name.clone());
+                }
+            } else if ui.input(|i| i.key_pressed(egui::Key::F5)) {
+                action = Some(PaneAction::Refresh);
+            } else if ui.input(|i| i.key_pressed(egui::Key::Backspace)) {
+                if let Some(parent) = files::path_parent_for_platform(current_dir, platform) {
+                    action = Some(PaneAction::EnterDir(parent));
+                }
+            } else if ui.input(|i| i.key_pressed(egui::Key::Delete)) {
+                let has_sel = match side {
+                    PaneSide::Local => !self.local_selected.is_empty(),
+                    PaneSide::Remote => !self.remote_selected.is_empty(),
+                };
+                if has_sel {
+                    action = Some(PaneAction::OpenDelete);
+                }
+            } else if ui.input(|i| i.key_pressed(egui::Key::F2)) {
+                let single = match side {
+                    PaneSide::Local if self.local_selected.len() == 1 => {
+                        self.local_selected.iter().next().cloned()
+                    }
+                    PaneSide::Remote if self.remote_selected.len() == 1 => {
+                        self.remote_selected.iter().next().cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(name) = single {
+                    action = Some(PaneAction::OpenRename(name));
+                }
+            } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                let single = match side {
+                    PaneSide::Local if self.local_selected.len() == 1 => {
+                        self.local_selected.iter().next().cloned()
+                    }
+                    PaneSide::Remote if self.remote_selected.len() == 1 => {
+                        self.remote_selected.iter().next().cloned()
+                    }
+                    _ => None,
+                };
+                if let Some(name) = single
+                    && entries.iter().any(|e| e.is_dir && e.name == name)
+                {
+                    action = Some(PaneAction::EnterDir(files::path_join_for_platform(
+                        current_dir,
+                        &name,
+                        platform,
+                    )));
+                }
             }
         }
 
@@ -1266,15 +1420,16 @@ impl FilesView {
         };
         match action {
             PaneAction::EnterDir(dir) => match side {
-                PaneSide::Local => self.navigate_local(dir, true),
+                PaneSide::Local => self.navigate_local(ctx, dir, true),
                 PaneSide::Remote => self.navigate_remote(cmd_tx, dir, true),
             },
             PaneAction::Refresh => match side {
-                PaneSide::Local => self.reload_local(false),
+                PaneSide::Local => self.reload_local(ctx, false),
                 PaneSide::Remote => {
                     if let Some(tx) = cmd_tx
                         && !remote_dir.is_empty()
                     {
+                        self.remote_load_more_offset = None;
                         let _ = tx.send(FileCmd::ListPage {
                             dir: remote_dir.to_owned(),
                             sort: self.prefs.remote_sort,
@@ -1286,11 +1441,18 @@ impl FilesView {
                 }
             },
             PaneAction::LoadMore => match side {
-                PaneSide::Local => self.reload_local(true),
+                PaneSide::Local => {
+                    if self.local_load_more_offset != Some(entries.len()) {
+                        self.local_load_more_offset = Some(entries.len());
+                        self.reload_local(ctx, true);
+                    }
+                }
                 PaneSide::Remote => {
                     if let Some(tx) = cmd_tx
                         && !remote_dir.is_empty()
+                        && self.remote_load_more_offset != Some(entries.len())
                     {
+                        self.remote_load_more_offset = Some(entries.len());
                         let _ = tx.send(FileCmd::ListPage {
                             dir: remote_dir.to_owned(),
                             sort: self.prefs.remote_sort,
@@ -1351,7 +1513,7 @@ impl FilesView {
                     .collect();
                 if !joined.is_empty() {
                     ctx.copy_text(joined.join("\n"));
-                    self.local_status = format!("已复制 {} 条路径", joined.len());
+                    self.set_local_status(format!("已复制 {} 条路径", joined.len()));
                 }
             }
             PaneAction::CopyCurrentDir => {
@@ -1360,7 +1522,7 @@ impl FilesView {
                     PaneSide::Remote => remote_dir,
                 };
                 ctx.copy_text(dir.to_owned());
-                self.local_status = "已复制目录路径".into();
+                self.set_local_status("已复制目录路径");
             }
         }
     }
@@ -1446,6 +1608,14 @@ impl FilesView {
             .filter(|j| matches!(j.status, TransferStatus::Failed(_) | TransferStatus::Cancelled))
             .count();
 
+        if transfers.is_empty() {
+            ui.horizontal(|ui| {
+                ui.strong("传输队列");
+                ui.weak("暂无任务 · 拖入文件或右键上传/下载");
+            });
+            return;
+        }
+
         ui.horizontal(|ui| {
             ui.strong("传输队列");
             ui.weak(format!(
@@ -1461,11 +1631,6 @@ impl FilesView {
                 }
             });
         });
-
-        if transfers.is_empty() {
-            ui.weak("暂无传输任务。可双击目录浏览、右键上传/下载，或直接将本地文件/文件夹拖入此窗口。");
-            return;
-        }
 
         egui::ScrollArea::vertical()
             .id_salt("transfer_queue")
@@ -1608,8 +1773,8 @@ impl FilesView {
                                     let p = Path::new(&self.local_dir).join(trimmed);
                                     match std::fs::create_dir(&p) {
                                         Ok(()) => {
-                                            self.reload_local(false);
-                                            self.local_status = "已新建本机文件夹".into();
+                                            self.reload_local(ctx, false);
+                                            self.set_local_status("已新建本机文件夹");
                                             keep = false;
                                         }
                                         Err(e) => *error = Some(e.to_string()),
@@ -1687,8 +1852,8 @@ impl FilesView {
                                     } else {
                                         match std::fs::rename(&src, &dst) {
                                             Ok(()) => {
-                                                self.reload_local(false);
-                                                self.local_status = "本机重命名成功".into();
+                                                self.reload_local(ctx, false);
+                                                self.set_local_status("本机重命名成功");
                                                 keep = false;
                                             }
                                             Err(e) => *error = Some(e.to_string()),
@@ -1759,32 +1924,37 @@ impl FilesView {
                         {
                             match side {
                                 PaneSide::Local => {
-                                    let mut ok = 0usize;
-                                    let mut err = None;
-                                    for name in names.iter() {
-                                        let p = Path::new(&self.local_dir).join(name);
-                                        let res = match std::fs::symlink_metadata(&p) {
-                                            Ok(m) if m.file_type().is_symlink() => {
-                                                if cfg!(windows) && m.is_dir() {
-                                                    std::fs::remove_dir(&p)
-                                                } else {
-                                                    std::fs::remove_file(&p)
+                                    let dir = PathBuf::from(&self.local_dir);
+                                    let items = names.clone();
+                                    let tx = self.local_bg_tx.clone();
+                                    let repaint = ctx.clone();
+                                    self.local_selected.clear();
+                                    self.set_local_status(format!("正在删除本机 {} 项…", items.len()));
+                                    std::thread::spawn(move || {
+                                        let mut ok = 0usize;
+                                        let mut err = None;
+                                        for name in items {
+                                            let p = dir.join(&name);
+                                            let res = match std::fs::symlink_metadata(&p) {
+                                                Ok(m) if m.file_type().is_symlink() => {
+                                                    if cfg!(windows) && m.is_dir() {
+                                                        std::fs::remove_dir(&p)
+                                                    } else {
+                                                        std::fs::remove_file(&p)
+                                                    }
                                                 }
+                                                Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
+                                                Ok(_) => std::fs::remove_file(&p),
+                                                Err(e) => Err(e),
+                                            };
+                                            match res {
+                                                Ok(()) => ok += 1,
+                                                Err(e) => err = Some(e.to_string()),
                                             }
-                                            Ok(m) if m.is_dir() => std::fs::remove_dir_all(&p),
-                                            Ok(_) => std::fs::remove_file(&p),
-                                            Err(e) => Err(e),
-                                        };
-                                        match res {
-                                            Ok(()) => ok += 1,
-                                            Err(e) => err = Some(e.to_string()),
                                         }
-                                    }
-                                    self.reload_local(false);
-                                    self.local_status = match err {
-                                        None => format!("已删除本机 {ok} 项"),
-                                        Some(e) => format!("已删除 {ok} 项，部分失败：{e}"),
-                                    };
+                                        let _ = tx.send(LocalBgEvent::Deleted { ok, err });
+                                        repaint.request_repaint();
+                                    });
                                 }
                                 PaneSide::Remote => {
                                     if let Some(tx) = cmd_tx {

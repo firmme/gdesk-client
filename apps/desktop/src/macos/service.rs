@@ -141,7 +141,7 @@ impl Checks {
                         self.finder_error=show_app().err().map(|e|e.to_string()).unwrap_or_default();
                     }
                 });
-            ui.label("先申请，再在设置里启用 GDesk。列表中没有时点「＋」，选择访达中的 GDesk.app。返回后自动复查。");
+            ui.weak("先申请权限，再在系统设置中勾选 GDesk，返回后自动复查。");
             if !self.finder_error.is_empty() {
                 ui.label(&self.finder_error);
             }
@@ -157,7 +157,7 @@ impl Checks {
             screen_settings(ui);
             ui.label("请允许 GDesk 录制屏幕，按系统提示退出并重新打开应用。");
         }
-        ui.label("声音来自系统播放，无需麦克风。请在其他应用播放声音后测试，采样 5 秒，仅在本机检测音量。");
+        ui.weak("播放声音后可测试系统音频采集（约 5 秒）。");
         if self.sound.as_ref().is_some_and(|t| t.is_finished()) {
             self.result = self
                 .sound
@@ -184,8 +184,7 @@ impl Checks {
         ui.heading("局域网访问 · 直连");
         let supported = local_network_setting_supported();
         if supported {
-            ui.label("需在参与局域网直连的 Mac 上允许 GDesk。未授权时可试用中继。");
-            ui.label("系统设置 → 隐私与安全性 → 本地网络 → GDesk");
+            ui.weak("局域网直连需开启「系统设置 → 隐私与安全性 → 本地网络 → GDesk」。");
             ui.horizontal_wrapped(|ui| {
                 if ui.button("打开系统设置").clicked()
                     && let Err(e) = std::process::Command::new("/usr/bin/open")
@@ -199,28 +198,18 @@ impl Checks {
                     "https://support.apple.com/guide/mac-help/mchla4f49138/mac",
                 );
             });
-            ui.weak("如果列表没有 GDesk，可先点击下方测试，允许系统提示。");
         } else {
-            ui.label("macOS 15 以下没有单独的「本地网络」开关。");
+            ui.weak("macOS 15 以下无需单独授权本地网络。");
         }
-        ui.weak("只在测试按钮点击后发送一次本地组播，用于触发可能的授权提示。");
         if ui.button("测试局域网").clicked() {
             self.lan = match lan_test() {
-                Ok(()) => "本机已提交测试包；不代表系统已授权，也不代表对端可达。".into(),
-                Err(e) => format!("测试未通（{e}），请检查局域网连接和系统设置。"),
+                Ok(()) => "已发送局域网探测包，若弹出权限提示请允许。".into(),
+                Err(e) => format!("测试失败：{e}"),
             };
         }
-        ui.label(if self.lan.is_empty() {
-            if supported {
-                "权限状态：请以系统设置为准"
-            } else {
-                "尚未测试"
-            }
-        } else {
-            &self.lan
-        });
-        ui.separator();
-        ui.label("剪贴板同步可选，无需辅助功能。连接后在「剪贴板」菜单中测试，系统可能单独询问粘贴权限。");
+        if !self.lan.is_empty() {
+            ui.weak(&self.lan);
+        }
     }
 
     pub fn button(&mut self, ui: &mut eframe::egui::Ui) {

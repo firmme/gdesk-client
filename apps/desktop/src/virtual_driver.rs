@@ -340,13 +340,6 @@ pub(crate) fn maintenance_available(has_sessions: bool) -> bool {
         && unsafe { GetSystemMetrics(SM_REMOTESESSION) } == 0
 }
 
-pub(crate) fn confirm_maintenance(message: &str) -> bool {
-    unsafe {
-        MessageBoxW(null_mut(), wide(message).as_ptr(), wide("GDesk").as_ptr(),
-            MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_SETFOREGROUND) == IDYES
-    }
-}
-
 fn request_uninstall() -> Result<String> {
     match run_elevated(&std::env::current_exe()?, UNINSTALL)? {
         0 => Ok("MttVDD 虚拟屏驱动已卸载。".into()),
@@ -384,16 +377,26 @@ fn launch_control() -> Result<String> {
     Ok("Virtual Driver Control 已退出。".into())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingDriverAction {
+    Disconnect,
+    Uninstall,
+}
+
 #[derive(Default)]
 struct Status {
     busy: bool,
+    probing: bool,
     message: String,
     detected: Option<(std::time::Instant, bool, bool, bool)>,
+    pending_confirm: Option<PendingDriverAction>,
 }
 static STATUS: Mutex<Status> = Mutex::new(Status {
     busy: false,
+    probing: false,
     message: String::new(),
     detected: None,
+    pending_confirm: None,
 });
 
 pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
@@ -405,26 +408,39 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
         return;
     }
     let mut state = STATUS.lock().unwrap();
-    if state
-        .detected
-        .is_none_or(|(time, ..)| time.elapsed() > Duration::from_secs(3))
+    if !state.probing
+        && state
+            .detected
+            .is_none_or(|(time, ..)| time.elapsed() > Duration::from_secs(3))
     {
-        state.detected = Some((
-            std::time::Instant::now(),
-            installed().unwrap_or(false),
-            crate::app_window_windows::virtual_monitor().is_some(),
-            crate::app_window_windows::spare_virtual_output(),
-        ));
+        state.probing = true;
+        let ctx = ui.ctx().clone();
+        let _ = std::thread::Builder::new()
+            .name("gdesk-vdd-probe".into())
+            .spawn(move || {
+                let res = (
+                    std::time::Instant::now(),
+                    installed().unwrap_or(false),
+                    crate::app_window_windows::virtual_monitor().is_some(),
+                    crate::app_window_windows::spare_virtual_output(),
+                );
+                let mut st = STATUS.lock().unwrap();
+                st.detected = Some(res);
+                st.probing = false;
+                ctx.request_repaint();
+            });
     }
-    let (_, present, active, spare) = state.detected.unwrap();
-    ui.label(if spare {
-        "已检测到可用的独立虚拟屏，单应用连接时会尝试启用。"
+    let (_, present, active, spare) = state.detected.unwrap_or((std::time::Instant::now(), false, false, false));
+    ui.label(if state.detected.is_none() {
+        "正在检测虚拟屏驱动状态…"
+    } else if spare {
+        "虚拟屏已就绪，远程应用将自动使用。"
     } else if active {
-        "虚拟屏已开启。若不是单应用会话正在使用，可断开闲置虚拟屏。"
+        "虚拟屏已开启，可断开闲置虚拟屏。"
     } else if present {
-        "驱动已安装，但没有可独立启用的虚拟屏。若虚拟屏是主屏，请在驱动中增加一块虚拟屏并断开新增的扩展屏。"
+        "虚拟屏当前为主屏，无法单独用于远程应用。请在驱动工具中新增一块副屏。"
     } else {
-        "未检测到虚拟屏，将使用原窗口。安装需确认 UAC，屏幕可能短暂闪烁。"
+        "未安装虚拟屏驱动（单应用将回退原窗口模式）。"
     });
     let install = ui
         .add_enabled(
@@ -435,23 +451,45 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     let manage = ui
         .add_enabled(
             !state.busy,
-            Button::new("下载并打开 Virtual Driver Control · x64 便携版"),
+            Button::new("打开虚拟屏管理工具"),
         )
         .clicked();
     let local = maintenance_available(has_sessions);
-    let disconnect = ui.add_enabled(
-        !state.busy && active && local,
-        Button::new("断开闲置虚拟屏"),
-    ).clicked() && confirm_maintenance("只断开闲置的扩展虚拟屏，不卸载驱动。虚拟屏上的窗口会挪到其他屏幕。继续？");
-    let uninstall = ui
-        .add_enabled(
-            !state.busy && present && local,
-            Button::new("卸载 MttVDD 虚拟屏驱动"),
-        )
+    let mut disconnect = false;
+    let mut uninstall = false;
+    if ui
+        .add_enabled(!state.busy && active && local, Button::new("断开闲置虚拟屏"))
         .clicked()
-        && confirm_maintenance("仅卸载 MttVDD 虚拟屏驱动。卸载会关闭虚拟屏，并可能改动窗口位置或中断正在使用虚拟屏的连接（包括后台服务会话）。请确认本机仍有可用的实体显示器。继续卸载？");
+    {
+        state.pending_confirm = Some(PendingDriverAction::Disconnect);
+    }
+    if ui
+        .add_enabled(!state.busy && present && local, Button::new("卸载虚拟屏驱动"))
+        .clicked()
+    {
+        state.pending_confirm = Some(PendingDriverAction::Uninstall);
+    }
+    if let Some(pending) = state.pending_confirm {
+        let prompt = match pending {
+            PendingDriverAction::Disconnect => "断开闲置扩展虚拟屏？（窗口将移回主屏，不卸载驱动）",
+            PendingDriverAction::Uninstall => "确认卸载 MttVDD 虚拟屏驱动？（可能中断当前虚拟屏连接，请确保仍有实体显示器）",
+        };
+        ui.colored_label(eframe::egui::Color32::from_rgb(162, 61, 31), prompt);
+        ui.horizontal(|ui| {
+            if ui.button("确认").clicked() {
+                match pending {
+                    PendingDriverAction::Disconnect => disconnect = true,
+                    PendingDriverAction::Uninstall => uninstall = true,
+                }
+                state.pending_confirm = None;
+            }
+            if ui.button("取消").clicked() {
+                state.pending_confirm = None;
+            }
+        });
+    }
     if present && !local {
-        ui.weak("断开本窗口中的会话后，在本机卸载驱动。");
+        ui.weak("断开当前会话后可在本机操作驱动。");
     }
     if install || manage || uninstall || disconnect {
         state.busy = true;

@@ -118,7 +118,40 @@ pub async fn exchange(
             return Ok(false);
         }
         let bytes = c.accept_uni().await?.read_to_end(64).await?;
-        state.lock().unwrap().assist.verify(&bytes)
+        let fixed_hash = {
+            let mut m = state.lock().unwrap();
+            let a = &mut m.assist;
+            anyhow::ensure!(a.enabled(), "远程协助已关闭");
+            if bytes.is_empty() {
+                return Ok(false);
+            }
+            a.failures.retain(|t| t.elapsed().as_secs() < 60);
+            anyhow::ensure!(a.failures.len() < 5, "协助验证频繁");
+            if let Some(hash) = a.config.fixed.clone() {
+                Some(hash)
+            } else {
+                let valid = blake3::hash(a.current().0.as_bytes()) == blake3::hash(&bytes);
+                if !valid {
+                    a.failures.push(Instant::now());
+                    anyhow::bail!("协助验证码错误");
+                }
+                a.rotate();
+                return Ok(true);
+            }
+        };
+        if let Some(hash) = fixed_hash {
+            let valid = tokio::task::spawn_blocking(move || {
+                PasswordHash::new(&hash)
+                    .is_ok_and(|h| Argon2::default().verify_password(&bytes, &h).is_ok())
+            })
+            .await?;
+            if !valid {
+                state.lock().unwrap().assist.failures.push(Instant::now());
+                anyhow::bail!("协助验证码错误");
+            }
+            return Ok(true);
+        }
+        Ok(false)
     })
     .await?
 }

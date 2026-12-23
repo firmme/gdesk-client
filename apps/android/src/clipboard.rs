@@ -11,33 +11,38 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_sendMedia(
     kind: i32,
     data: JByteArray,
 ) -> u8 {
-    if !matches!(kind, 2 | 32) || !matches!(env.get_array_length(&data), Ok(1..=8388608)) {
-        return 0;
-    }
-    let Ok(data) = env.convert_byte_array(&data) else {
-        return 0;
-    };
-    let active = ACTIVE.lock().unwrap();
-    let Some((generation, tx)) = &*active else {
-        return 0;
-    };
-    if *generation != id {
-        return 0;
-    }
-    let mut out = OUT.lock().unwrap();
-    *out = Some((id, kind as u8, data));
-    if tx.try_send(format!("clip-send {id}")).is_err() {
-        *out = None;
-        return 0;
-    }
-    1
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !matches!(kind, 2 | 32) || !matches!(env.get_array_length(&data), Ok(1..=8388608)) {
+            return 0;
+        }
+        let Ok(data) = env.convert_byte_array(&data) else {
+            return 0;
+        };
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((generation, tx)) = &*active else {
+            return 0;
+        };
+        if *generation != id {
+            return 0;
+        }
+        let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+        *out = Some((id, kind as u8, data));
+        if tx.try_send(format!("clip-send {id}")).is_err() {
+            *out = None;
+            return 0;
+        }
+        1
+    }))
+    .unwrap_or(0)
 }
 pub(super) fn clear(id: i64) {
-    OUT.lock().unwrap().take_if(|entry| entry.0 == id);
+    OUT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|entry| entry.0 == id);
 }
 pub(super) fn take(id: i64) -> Option<(u8, Vec<u8>)> {
     OUT.lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .take_if(|entry| entry.0 == id)
         .map(|(_, kind, data)| (8 | kind, data))
 }

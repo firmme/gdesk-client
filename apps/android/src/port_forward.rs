@@ -45,7 +45,18 @@ impl Default for RuleMetrics {
 struct ActiveGuard(Arc<RuleMetrics>);
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
+        let mut cur = self.0.active.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.0.active.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 }
 
@@ -128,9 +139,46 @@ async fn forward_counted(
     Ok(())
 }
 
-fn emit_rules(rules: &Arc<Mutex<HashMap<String, RuleEntry>>>, ev_tx: &mpsc::UnboundedSender<String>) {
+fn format_rules_event(rules: &Arc<Mutex<HashMap<String, RuleEntry>>>) -> String {
     let list: Vec<Value> = rules.lock().unwrap().values().map(RuleEntry::to_json).collect();
-    let _ = ev_tx.send(format!("portState {}", Value::Array(list)));
+    format!("portState {}", Value::Array(list))
+}
+
+fn emit_rules(rules: &Arc<Mutex<HashMap<String, RuleEntry>>>, ev_tx: &mpsc::UnboundedSender<String>) {
+    let _ = ev_tx.send(format_rules_event(rules));
+}
+
+fn resp_rule_id(v: &Value) -> Option<&str> {
+    v.get("Authorized")
+        .or_else(|| v.get("Denied"))
+        .or_else(|| v.get("Revoked"))
+        .and_then(|obj| obj.get("rule_id"))
+        .and_then(Value::as_str)
+}
+
+async fn wait_for_rule_resp(
+    ctrl_rx: &mut mpsc::Receiver<Result<Value>>,
+    expected_id: &str,
+    limit: Duration,
+) -> std::result::Result<Result<Value>, tokio::time::error::Elapsed> {
+    timeout(limit, async {
+        loop {
+            match ctrl_rx.recv().await {
+                Some(Ok(v)) => {
+                    if let Some(id) = resp_rule_id(&v) {
+                        if id == expected_id {
+                            return Ok(v);
+                        }
+                        continue;
+                    }
+                    return Ok(v);
+                }
+                Some(Err(e)) => return Err(e),
+                None => bail!("控制流已关闭"),
+            }
+        }
+    })
+    .await
 }
 
 pub async fn run(
@@ -172,7 +220,7 @@ pub async fn run(
             }
             event(
                 &format!(
-                    "portIncompatible 对端客户端版本较旧或不兼容，不支持新版端口映射协议（v{PF_PROTOCOL_VERSION}），请升级对端 GDesk。"
+                    "portIncompatible 对端客户端版本较旧，不支持端口映射（需 v{PF_PROTOCOL_VERSION}），请更新对端 GDesk。"
                 ),
                 &[],
             )?;
@@ -181,7 +229,7 @@ pub async fn run(
         Err(_) => {
             event(
                 &format!(
-                    "portIncompatible 对端未响应新版端口映射握手（v{PF_PROTOCOL_VERSION}），请升级对端 GDesk。"
+                    "portIncompatible 对端未响应端口映射握手，请更新对端 GDesk。"
                 ),
                 &[],
             )?;
@@ -189,16 +237,36 @@ pub async fn run(
         }
     };
 
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<Result<Value>>(32);
+    let ctrl_reader = tokio::spawn(async move {
+        loop {
+            let res = read(&mut ctrl_b).await;
+            let stop = res.is_err();
+            if ctrl_tx.send(res).await.is_err() || stop {
+                break;
+            }
+        }
+    });
+
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
     let rules: Arc<Mutex<HashMap<String, RuleEntry>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut listeners: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
     let mut telemetry_tick = tokio::time::interval(Duration::from_millis(600));
+    let mut last_sent_state = String::new();
 
     let res: Result<()> = loop {
         tokio::select! {
             biased;
             reason = c.closed() => break Err(reason.into()),
-            Some(msg) = ev_rx.recv() => event(&msg, &[])?,
+            Some(msg) = ev_rx.recv() => {
+                if msg.starts_with("portState ") {
+                    if msg == last_sent_state {
+                        continue;
+                    }
+                    last_sent_state = msg.clone();
+                }
+                event(&msg, &[])?;
+            }
             _ = telemetry_tick.tick(), if !listeners.is_empty() => {
                 emit_rules(&rules, &ev_tx);
             }
@@ -213,11 +281,11 @@ pub async fn run(
                             let _ = h.await;
                         }
                         let _ = write(&mut ctrl_s, &json!({"RevokeRule": {"rule_id": id}}).to_string()).await;
-                        let _ = timeout(Duration::from_secs(2), read(&mut ctrl_b)).await;
+                        let _ = wait_for_rule_resp(&mut ctrl_rx, &id, Duration::from_secs(2)).await;
                         if let Some(r) = rules.lock().unwrap().get_mut(&id) {
                             r.status = "stopped".into();
                             r.effective_port = 0;
-                            r.metrics.active.store(0, Ordering::Relaxed);
+                            r.metrics = Arc::new(RuleMetrics::default());
                         }
                         emit_rules(&rules, &ev_tx);
                     }
@@ -308,7 +376,7 @@ pub async fn run(
                             continue;
                         }
 
-                        match timeout(Duration::from_secs(70), read(&mut ctrl_b)).await {
+                        match wait_for_rule_resp(&mut ctrl_rx, &id, Duration::from_secs(70)).await {
                             Ok(Ok(reply)) if reply.get("Authorized").is_some() => {
                                 if let Some(r) = rules.lock().unwrap().get_mut(&id) {
                                     r.status = "running".into();
@@ -363,6 +431,7 @@ pub async fn run(
         }
     };
 
+    ctrl_reader.abort();
     // Immediately abort and drop ALL listeners so local loopback ports are released now!
     for (_, handle) in listeners.drain() {
         handle.abort();
@@ -371,15 +440,15 @@ pub async fn run(
     {
         let mut map = rules.lock().unwrap();
         for r in map.values_mut() {
-            r.metrics.active.store(0, Ordering::Relaxed);
+            r.metrics = Arc::new(RuleMetrics::default());
             if r.status == "running" || r.status == "authorizing" {
                 r.status = "disconnected".into();
                 r.effective_port = 0;
             }
         }
     }
-    emit_rules(&rules, &ev_tx);
-    let _ = event("portDisconnected 端口映射会话已断开，本地监听已关闭（不会静默恢复）", &[]);
+    let _ = event(&format_rules_event(&rules), &[]);
+    let _ = event("portDisconnected 端口映射已断开，本地端口已释放", &[]);
     res
 }
 

@@ -45,7 +45,7 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
         WindowsAndMessaging::{
-            EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetCursorPos,
+            EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor,
             GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowLongW,
             GetWindowTextW,
             GetWindowPlacement, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
@@ -226,17 +226,6 @@ fn list_windows(minimized: bool) -> Result<Vec<Window>> {
         "unable to enumerate the user desktop"
     );
     Ok(windows)
-}
-
-pub fn resolve(id: u64, pid: u32) -> Result<Window> {
-    ensure!(
-        default_desktop(),
-        "single-window capture requires the normal user desktop"
-    );
-    let _dpi = PhysicalDpi::enter()?;
-    snapshot_window(id as usize as HWND, true, false, true)
-        .filter(|w| w.pid == pid)
-        .ok_or_else(|| anyhow!("selected window is no longer available"))
 }
 
 impl Window {
@@ -752,11 +741,6 @@ impl Drop for AppLayout {
     }
 }
 
-/// Best-effort focus for an explicitly selected window; respect Windows foreground policy.
-pub fn try_activate(target: &Window) -> bool {
-    restore_and_activate(target).is_some_and(|w| w.same_target(target))
-}
-
 /// No input into covered content or a different foreground window. Check this
 /// at injection time, on the input thread. It is not an input-isolation boundary.
 pub fn allows_scoped_input(root: &Window, target: &Window, at: Option<(i32, i32)>) -> bool {
@@ -859,15 +843,6 @@ pub fn post_scoped_text(scope: &Window, target: &Window, text: &str) -> bool {
         }
     }
     true
-}
-
-/// Use for a wheel/button operation when the protocol omits its physical point.
-pub fn allows_pointer_at_cursor(target: &Window) -> bool {
-    let Ok(_dpi) = PhysicalDpi::enter() else {
-        return false;
-    };
-    let mut p = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut p) != 0 && allows_input(target, Some((p.x, p.y))) }
 }
 
 struct Apartment;

@@ -51,6 +51,10 @@ final class Decoder implements AutoCloseable {
     }
 
     private void start(MediaCodec decoder) {
+        if (surface == null || !surface.isValid()) {
+            decoder.release();
+            throw new IllegalStateException("视频渲染表面未就绪");
+        }
         codec = decoder;
         running = true;
         try {
@@ -90,16 +94,23 @@ final class Decoder implements AutoCloseable {
     // The sender deliberately waits for one real decode ACK before feeding
     // more frames. Some codecs buffer an entire reorder window despite low-latency.
     void push(byte[] frame) throws Exception {
+        if (!running || codec == null) return;
         queue(frame);
         if (pts != 33333 || first.await(600, TimeUnit.MILLISECONDS)) return;
+        String currentName = codec != null ? codec.getName() : "";
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
-            if (info.isEncoder() || info.getName().equals(codec.getName())) continue;
+            if (info.isEncoder() || info.getName().equals(currentName)) continue;
             boolean software = android.os.Build.VERSION.SDK_INT >= 29 ? info.isSoftwareOnly()
                     : info.getName().startsWith("OMX.google.");
             if (!software || !Arrays.asList(info.getSupportedTypes()).contains("video/avc")) continue;
             close();
             if (android.os.Build.VERSION.SDK_INT >= 29) format.removeKey("low-latency");
-            start(MediaCodec.createByCodecName(info.getName()));
+            try {
+                start(MediaCodec.createByCodecName(info.getName()));
+            } catch (Exception ignored) {
+                close();
+                continue;
+            }
             pts = 0;
             // A late hardware output already delivered the first ACK. Decode
             // the keyframe again to prime the new reference chain without a second ACK.
@@ -122,21 +133,27 @@ final class Decoder implements AutoCloseable {
     private volatile boolean replay;
 
     private void queue(byte[] frame) {
-        int index = codec.dequeueInputBuffer(250000);
+        MediaCodec current = codec;
+        if (!running || current == null) return;
+        int index = current.dequeueInputBuffer(250000);
         if (index < 0) throw new IllegalStateException("视频解码超时");
-        ByteBuffer buffer = codec.getInputBuffer(index);
+        ByteBuffer buffer = current.getInputBuffer(index);
+        if (buffer == null) throw new IllegalStateException("解码缓冲区不可用");
+        if (frame.length > buffer.capacity()) throw new IllegalStateException("视频帧超出解码缓冲区");
         buffer.clear();
         buffer.put(frame);
-        codec.queueInputBuffer(index, 0, frame.length, pts, 0);
+        current.queueInputBuffer(index, 0, frame.length, pts, 0);
         pts += 33333;
     }
 
     public void close() {
         running = false;
-        if (codec == null) return;
-        try { if (drain != null) drain.join(); }
+        MediaCodec current = codec;
+        if (current == null) return;
+        try { if (drain != null && drain != Thread.currentThread()) drain.join(1000); }
         catch (InterruptedException ex) { Thread.currentThread().interrupt(); }
-        codec.release();
+        try { current.stop(); } catch (Throwable ignored) {}
+        try { current.release(); } catch (Throwable ignored) {}
         codec = null;
     }
 }

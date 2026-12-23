@@ -9,8 +9,8 @@ const MAX_PIN_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Default)]
 pub(super) struct Shelf {
-    pins: HashMap<String, Vec<CatalogApp>>,
-    textures: HashMap<(String, String), Option<egui::TextureHandle>>,
+    pins: HashMap<String, Arc<[CatalogApp]>>,
+    textures: HashMap<(String, u64), Option<egui::TextureHandle>>,
     chooser: Option<Chooser>,
     texture_frame: Option<u64>,
 }
@@ -42,7 +42,10 @@ impl Shelf {
             .filter(|m| m.is_file() && m.len() <= MAX_PIN_FILE_BYTES)
             .and_then(|_| std::fs::read(path).ok())
             .and_then(|b| serde_json::from_slice::<HashMap<String, Vec<CatalogApp>>>(&b).ok())
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(k, v)| (k, Arc::<[CatalogApp]>::from(v)))
+            .collect();
         Self {
             pins,
             ..Default::default()
@@ -54,7 +57,11 @@ impl Shelf {
         device: &str,
         update: impl FnOnce(&mut Vec<CatalogApp>),
     ) -> Result<()> {
-        let mut draft = self.pins.clone();
+        let mut draft: HashMap<String, Vec<CatalogApp>> = self
+            .pins
+            .iter()
+            .map(|(k, v)| (k.clone(), v.to_vec()))
+            .collect();
         let pins = draft.entry(device.to_owned()).or_default();
         update(pins);
         anyhow::ensure!(pins.len() <= MAX_APPS, "该设备的应用收藏已满");
@@ -73,7 +80,10 @@ impl Shelf {
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(&bytes)?;
         file.persist(path)?;
-        self.pins = draft;
+        self.pins = draft
+            .into_iter()
+            .map(|(k, v)| (k, Arc::<[CatalogApp]>::from(v)))
+            .collect();
         Ok(())
     }
 
@@ -89,32 +99,36 @@ impl Shelf {
                 self.textures.clear();
             }
         }
-        self.textures
-            .entry((app.id.clone(), icon.clone()))
-            .or_insert_with(|| {
-                let bytes = hex::decode(icon).ok()?;
-                let reader = image::ImageReader::with_format(
-                    std::io::Cursor::new(&bytes),
-                    image::ImageFormat::Png,
-                );
-                let (w, h) = reader.into_dimensions().ok()?;
-                if !(1..=64).contains(&w) || !(1..=64).contains(&h) {
-                    return None;
-                }
-                let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-                    .ok()?
-                    .to_rgba8();
-                Some(ctx.load_texture(
-                    format!("remote-app-{}", app.id),
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [w as usize, h as usize],
-                        img.as_raw(),
-                    ),
-                    egui::TextureOptions::LINEAR,
-                ))
-            })
-            .as_ref()
-            .map(egui::TextureHandle::id)
+        let mut hash = 0xcbf29ce484222325u64;
+        for b in icon.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let key = (app.id.clone(), hash);
+        if let Some(cached) = self.textures.get(&key) {
+            return cached.as_ref().map(egui::TextureHandle::id);
+        }
+        let loaded = (|| {
+            let bytes = hex::decode(icon).ok()?;
+            let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+                .ok()?
+                .to_rgba8();
+            let (w, h) = img.dimensions();
+            if !(1..=64).contains(&w) || !(1..=64).contains(&h) {
+                return None;
+            }
+            Some(ctx.load_texture(
+                format!("remote-app-{}", app.id),
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [w as usize, h as usize],
+                    img.as_raw(),
+                ),
+                egui::TextureOptions::LINEAR,
+            ))
+        })();
+        let id = loaded.as_ref().map(egui::TextureHandle::id);
+        self.textures.insert(key, loaded);
+        id
     }
 }
 
@@ -229,7 +243,13 @@ impl App {
                 );
             }
         });
-        let pins = self.home.apps.pins.get(device).cloned().unwrap_or_default();
+        let pins: Arc<[CatalogApp]> = self
+            .home
+            .apps
+            .pins
+            .get(device)
+            .cloned()
+            .unwrap_or_else(|| Arc::from([]));
         let mut action = None;
         let (cols, width) = columns(ui.available_width());
         egui::Grid::new(("remote-app-shelf", device))
@@ -401,16 +421,17 @@ impl App {
             .pins
             .get(&chooser.device)
             .into_iter()
-            .flatten()
+            .flat_map(|slice| slice.iter())
             .map(|a| a.id.clone())
             .collect();
         let mut selected = None;
         let mut cancel = false;
+        let mut rescan = false;
         let available_pins = MAX_APPS.saturating_sub(pinned.len());
         let modal = egui::Modal::new("gdesk-app-catalog".into()).show(ctx, |ui| {
             ui.set_width(ui.ctx().content_rect().width().clamp(250., 485.) - 12.);
             ui.heading("添加远程应用");
-            ui.weak("扫描被控设备可用的应用，选中的应用会保存在这台主控设备。");
+            ui.weak("选择常用应用固定到设备页，点击即可直达。");
             ui.add_space(6.);
             match state {
                 AppCatalogState::Loading => {
@@ -418,14 +439,27 @@ impl App {
                         ui.spinner();
                         ui.label("正在扫描被控端应用…");
                     });
+                    ui.add_space(8.);
+                    if ui.button("取消").clicked() {
+                        cancel = true;
+                    }
                 }
                 AppCatalogState::Error(message) => {
-                    ui.colored_label(Color32::from_rgb(157, 52, 43), message);
+                    ui.colored_label(super::theme::DANGER, message);
                     ui.weak("也可返回设备页，选择对端已打开的窗口。");
+                    ui.add_space(8.);
+                    ui.horizontal(|ui| {
+                        if ui.button("重新扫描").clicked() {
+                            rescan = true;
+                        }
+                        if ui.button("关闭").clicked() {
+                            cancel = true;
+                        }
+                    });
                 }
                 AppCatalogState::Ready { apps, truncated } => {
                     if truncated {
-                        ui.weak(format!("本次扫描返回 {} 项，仍有更多应用。旧版被控端最多返回 96 项。", apps.len()));
+                        ui.weak(format!("已显示前 {} 项应用", apps.len()));
                     }
                     edit_menu(
                         ui,
@@ -482,26 +516,51 @@ impl App {
                     if chooser.selected.len() >= available_pins {
                         ui.weak("该设备的应用收藏已到上限。");
                     }
-                    if ui
-                        .add_enabled(
-                            !chooser.selected.is_empty(),
-                            egui::Button::new(format!("添加所选 ({})", chooser.selected.len())),
-                        )
-                        .clicked()
-                    {
-                        selected = Some(
-                            apps.iter()
-                                .filter(|a| chooser.selected.contains(&a.id))
-                                .cloned()
-                                .collect::<Vec<_>>(),
-                        );
-                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !chooser.selected.is_empty(),
+                                super::theme::primary_button(&format!(
+                                    "添加所选 ({})",
+                                    chooser.selected.len()
+                                )),
+                            )
+                            .clicked()
+                        {
+                            selected = Some(
+                                apps.iter()
+                                    .filter(|a| chooser.selected.contains(&a.id))
+                                    .cloned()
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                    });
                 }
             }
-            if ui.button("取消").clicked() {
-                cancel = true;
-            }
         });
+        if rescan {
+            chooser.error = None;
+            chooser.selected.clear();
+            let sent = self.connect_mode(
+                ctx,
+                &chooser.peer,
+                Kind::Desktop,
+                vec![],
+                Some(AppIntent::Scan),
+            );
+            if !sent {
+                chooser.error = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .failure
+                    .clone()
+                    .or_else(|| Some("已有连接请求在处理中，请稍后重试。".into()));
+            }
+        }
         if let Some(apps) = selected {
             let saved = self.home.apps.update_pins(&chooser.device, |pins| {
                 let mut ids: HashSet<_> = pins.iter().map(|a| a.id.clone()).collect();

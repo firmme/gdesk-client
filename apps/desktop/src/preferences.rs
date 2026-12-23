@@ -2,14 +2,27 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 pub fn save(name: &str, value: &impl Serialize) -> Result<()> {
-    let path = identity::home().join(name);
-    let tmp = path.with_extension(format!("{}.tmp", token()));
-    std::fs::write(&tmp, serde_json::to_vec(value)?)?;
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(tmp);
-        return Err(e.into());
+    use std::io::Write;
+    let dir = identity::home();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(name);
+    let tmp = path.with_file_name(format!(".{name}-{}.tmp", token()));
+    let bytes = serde_json::to_vec(value)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    Ok(())
+    let mut file = options.open(&tmp)?;
+    let written = file.write_all(&bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = written.and_then(|_| std::fs::rename(&tmp, &path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(result?)
 }
 
 #[derive(Default, Copy, Clone, PartialEq, Serialize, Deserialize)]

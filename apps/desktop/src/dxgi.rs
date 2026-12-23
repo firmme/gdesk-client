@@ -198,15 +198,61 @@ impl GpuPipeline {
 
 type CaptureRect = (i32, i32, i32, i32);
 
+pub fn enumerate_attached_outputs() -> Result<Vec<(u32, DXGI_OUTPUT_DESC)>> {
+    let mut out = Vec::new();
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut global_index = 0u32;
+        for adapter_idx in 0..16u32 {
+            let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
+                break;
+            };
+            for output_idx in 0..32u32 {
+                let Ok(output) = adapter.EnumOutputs(output_idx) else {
+                    break;
+                };
+                let mut desc = DXGI_OUTPUT_DESC::default();
+                if output.GetDesc(&mut desc).is_ok() && desc.AttachedToDesktop.as_bool() {
+                    out.push((global_index, desc));
+                }
+                global_index += 1;
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn enumerate_output(target_index: u32) -> Result<(IDXGIAdapter1, IDXGIOutput1, DXGI_OUTPUT_DESC)> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut global_index = 0u32;
+        for adapter_idx in 0..16u32 {
+            let Ok(adapter) = factory.EnumAdapters1(adapter_idx) else {
+                break;
+            };
+            for output_idx in 0..32u32 {
+                let Ok(output) = adapter.EnumOutputs(output_idx) else {
+                    break;
+                };
+                if global_index == target_index {
+                    let output1: IDXGIOutput1 = output.cast()?;
+                    let mut desc = DXGI_OUTPUT_DESC::default();
+                    output1.GetDesc(&mut desc)?;
+                    return Ok((adapter, output1, desc));
+                }
+                global_index += 1;
+            }
+        }
+    }
+    anyhow::bail!("找不到指定的显示器输出 #{target_index}")
+}
+
 unsafe fn open_duplication(
     index: u32,
     device: &ID3D11Device,
 ) -> Result<(IDXGIOutputDuplication, DXGI_OUTDUPL_DESC, CaptureRect)> {
     unsafe {
-        let adapter = CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0)?;
-        let output: IDXGIOutput1 = adapter.EnumOutputs(index)?.cast()?;
-        let mut out_desc = DXGI_OUTPUT_DESC::default();
-        output.GetDesc(&mut out_desc)?;
+        let (_adapter, output, out_desc) = enumerate_output(index)?;
         let r = out_desc.DesktopCoordinates;
         let rect = (r.left, r.top, r.right - r.left, r.bottom - r.top);
         let desktop = output.DuplicateOutput(device)?;
@@ -374,7 +420,9 @@ pub fn run(
         let mut due = Instant::now();
         let interval = Duration::from_secs_f64(1. / fps as f64);
 
-        let adapter = CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0)?;
+        let adapter = enumerate_output(index)
+            .map(|(a, _, _)| a)
+            .or_else(|_| CreateDXGIFactory1::<IDXGIFactory1>()?.EnumAdapters1(0).map_err(anyhow::Error::from))?;
         let mut pipeline = GpuPipeline::new(&adapter, w, h, color)?;
         let mut last_rect = expected_rect;
         let mut dxgi_failures = 0u32;

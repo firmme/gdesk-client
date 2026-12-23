@@ -148,7 +148,7 @@ impl TcpHostPolicy {
         }
         if self.allow_lan
             && let Ok(IpAddr::V4(v4)) = h.parse::<IpAddr>()
-            && (v4.is_private() || v4.is_link_local())
+            && v4.is_private()
         {
             return Ok(());
         }
@@ -519,169 +519,200 @@ async fn serve_v2_host(
         Arc::new(Mutex::new(HashMap::new()));
     let mut data_jobs = tokio::task::JoinSet::new();
 
-    let res: Result<()> = loop {
-        tokio::select! {
-            biased;
-            reason = c.closed() => break Err(reason.into()),
-            req = tools::read::<ControlReq>(&mut ctrl_b) => {
-                let req = match req {
-                    Ok(v) => v,
-                    Err(_) => break Ok(()),
-                };
-                match req {
-                    ControlReq::AuthorizeRule { rule_id, name, target_host, target_port } => {
-                        let policy_check = policy.check_target(&target_host, target_port);
-                        if let Err(e) = policy_check {
-                            let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
+    // Run control-stream authorization concurrently with data-stream accept_bi so a
+    // 60s user confirmation prompt never starves already-authorized port mappings.
+    let auth_ctrl = authorized.clone();
+    let control_loop = async {
+        while let Ok(req) = tools::read::<ControlReq>(&mut ctrl_b).await {
+            match req {
+                ControlReq::AuthorizeRule {
+                    rule_id,
+                    name,
+                    target_host,
+                    target_port,
+                } => {
+                    let policy_check = policy.check_target(&target_host, target_port);
+                    if let Err(e) = policy_check {
+                        let _ = tools::write(
+                            &mut ctrl_s,
+                            &ControlResp::Denied {
                                 rule_id,
                                 reason: e.to_string(),
-                            }).await;
-                            continue;
+                            },
+                        )
+                        .await;
+                        continue;
+                    }
+                    match &access {
+                        #[cfg(windows)]
+                        PortAccess::Worker { ports, trusted } => {
+                            let allowed = match ports {
+                                Some(ports) => ports.contains(&target_port),
+                                None if *trusted => true,
+                                None => {
+                                    crate::service::app_worker::confirm(format!(
+                                        "允许同账号设备在本次连接中访问 {target_host}:{target_port}？"
+                                    ))
+                                    .await
+                                }
+                            };
+                            if !allowed {
+                                tools::write(
+                                    &mut ctrl_s,
+                                    &ControlResp::Denied {
+                                        rule_id,
+                                        reason: format!("未授权目标端口 {target_port}"),
+                                    },
+                                )
+                                .await?;
+                                continue;
+                            }
                         }
-                        match &access {
-                            #[cfg(windows)]
-                            PortAccess::Worker { ports, trusted } => {
-                                let allowed = match ports {
-                                    Some(ports) => ports.contains(&target_port),
-                                    None if *trusted => true,
-                                    None => crate::service::app_worker::confirm(
-                                        format!("允许同账号设备在本次连接中访问 {target_host}:{target_port}？")
-                                    ).await,
+                        PortAccess::Interactive(state, request) => {
+                            let trusted = trusted_tool_peer(&state.lock().unwrap(), request);
+                            if !trusted {
+                                let label = if name.trim().is_empty() {
+                                    format!("{target_host}:{target_port}")
+                                } else {
+                                    format!("{target_host}:{target_port}（{name}）")
                                 };
-                                if !allowed {
-                                    tools::write(&mut ctrl_s, &ControlResp::Denied {
-                                        rule_id, reason: format!("未授权目标端口 {target_port}"),
-                                    }).await?;
+                                let lock = admin::DESKTOP.try_lock();
+                                let auth_res = match lock {
+                                    Ok(_guard) => {
+                                        admin::authorize_port_target(
+                                            state,
+                                            &request.peer,
+                                            Kind::Tcp,
+                                            c,
+                                            Some(target_port),
+                                            Some(label),
+                                        )
+                                        .await
+                                    }
+                                    Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
+                                };
+                                if let Err(e) = auth_res {
+                                    let _ = tools::write(
+                                        &mut ctrl_s,
+                                        &ControlResp::Denied {
+                                            rule_id,
+                                            reason: e.to_string(),
+                                        },
+                                    )
+                                    .await;
                                     continue;
                                 }
                             }
-                            PortAccess::Interactive(state, request) => {
-                                let trusted = trusted_tool_peer(&state.lock().unwrap(), request);
-                                if !trusted {
-                                    let label = if name.trim().is_empty() {
-                                        format!("{target_host}:{target_port}")
-                                    } else {
-                                        format!("{target_host}:{target_port}（{name}）")
-                                    };
-                                    let lock = admin::DESKTOP.try_lock();
-                                    let auth_res = match lock {
-                                        Ok(_guard) => {
-                                            admin::authorize_port_target(
-                                                state,
-                                                &request.peer,
-                                                Kind::Tcp,
-                                                c,
-                                                Some(target_port),
-                                                Some(label),
-                                            ).await
-                                        }
-                                        Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
-                                    };
-                                    if let Err(e) = auth_res {
-                                        let _ = tools::write(&mut ctrl_s, &ControlResp::Denied {
-                                            rule_id,
-                                            reason: e.to_string(),
-                                        }).await;
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                        let entry = (target_host, target_port);
-                        let previous = authorized.lock().unwrap().insert(rule_id.clone(), entry.clone());
-                        crate::audit::opened(p).await;
-                        tools::write(&mut ctrl_s, &ControlResp::Authorized { rule_id }).await?;
-                        if previous.as_ref() != Some(&entry) {
-                            crate::port_notice::opened(&entry.0, entry.1);
                         }
                     }
-                    ControlReq::RevokeRule { rule_id } => {
-                        authorized.lock().unwrap().remove(&rule_id);
-                        tools::write(&mut ctrl_s, &ControlResp::Revoked { rule_id }).await?;
+                    let entry = (target_host, target_port);
+                    let previous = auth_ctrl
+                        .lock()
+                        .unwrap()
+                        .insert(rule_id.clone(), entry.clone());
+                    crate::audit::opened(p).await;
+                    tools::write(&mut ctrl_s, &ControlResp::Authorized { rule_id }).await?;
+                    if previous.as_ref() != Some(&entry) {
+                        crate::port_notice::opened(&entry.0, entry.1);
                     }
-                    ControlReq::Hello { .. } => {}
                 }
+                ControlReq::RevokeRule { rule_id } => {
+                    auth_ctrl.lock().unwrap().remove(&rule_id);
+                    tools::write(&mut ctrl_s, &ControlResp::Revoked { rule_id }).await?;
+                }
+                ControlReq::Hello { .. } => {}
             }
-            accepted = c.accept_bi() => {
-                let (mut tx, mut rx) = match accepted {
-                    Ok(pair) => pair,
-                    Err(e) => break Err(e.into()),
-                };
-                while data_jobs.try_join_next().is_some() {}
-                if data_jobs.len() >= MAX_CONNS_PER_RULE * 4 {
-                    let _ = tx.reset(1u32.into());
-                    continue;
+        }
+        Ok::<(), anyhow::Error>(())
+    };
+
+    let data_loop = async {
+        loop {
+            let (mut tx, mut rx) = c.accept_bi().await?;
+            while data_jobs.try_join_next().is_some() {}
+            if data_jobs.len() >= MAX_CONNS_PER_RULE * 4 {
+                let _ = tx.reset(1u32.into());
+                continue;
+            }
+            let auth_map = authorized.clone();
+            data_jobs.spawn(async move {
+                let mut magic = [0u8; 4];
+                if rx.read_exact(&mut magic).await.is_err() || &magic != MAGIC_DATA {
+                    return;
                 }
-                let auth_map = authorized.clone();
-                data_jobs.spawn(async move {
-                    let mut magic = [0u8; 4];
-                    if rx.read_exact(&mut magic).await.is_err() || &magic != MAGIC_DATA {
-                        return;
+                let Ok(req) = tools::read::<DataConnectReq>(&mut rx).await else {
+                    return;
+                };
+                let target = auth_map.lock().unwrap().get(&req.rule_id).cloned();
+                let Some((host, port)) = target else {
+                    let _ = tools::write(
+                        &mut tx,
+                        &DataConnectResp::PolicyDenied("映射规则未授权或已停止".into()),
+                    )
+                    .await;
+                    let _ = tx.finish();
+                    return;
+                };
+                let dial = timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await;
+                match dial {
+                    Ok(Ok(stream)) => {
+                        if tools::write(&mut tx, &DataConnectResp::Connected)
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let _ = forward_counted(stream, tx, rx, None).await;
                     }
-                    let Ok(req) = tools::read::<DataConnectReq>(&mut rx).await else {
-                        return;
-                    };
-                    let target = auth_map.lock().unwrap().get(&req.rule_id).cloned();
-                    let Some((host, port)) = target else {
+                    Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
                         let _ = tools::write(
                             &mut tx,
-                            &DataConnectResp::PolicyDenied("映射规则未授权或已停止".into()),
+                            &DataConnectResp::ConnectionRefused(format!(
+                                "远端目标 {host}:{port} 拒绝连接（目标服务未启动或未监听）"
+                            )),
                         )
                         .await;
                         let _ = tx.finish();
-                        return;
-                    };
-                    let dial = timeout(connect_timeout, TcpStream::connect((host.as_str(), port))).await;
-                    match dial {
-                        Ok(Ok(stream)) => {
-                            if tools::write(&mut tx, &DataConnectResp::Connected).await.is_err() {
-                                return;
-                            }
-                            let _ = forward_counted(stream, tx, rx, None).await;
-                        }
-                        Ok(Err(e)) if e.kind() == ErrorKind::ConnectionRefused => {
-                            let _ = tools::write(
-                                &mut tx,
-                                &DataConnectResp::ConnectionRefused(format!(
-                                    "远端目标 {host}:{port} 拒绝连接（目标服务未启动或未监听）"
-                                )),
-                            )
-                            .await;
-                            let _ = tx.finish();
-                        }
-                        Ok(Err(e)) if e.kind() == ErrorKind::TimedOut => {
-                            let _ = tools::write(
-                                &mut tx,
-                                &DataConnectResp::Timeout(format!("连接远端目标 {host}:{port} 超时")),
-                            )
-                            .await;
-                            let _ = tx.finish();
-                        }
-                        Err(_) => {
-                            let _ = tools::write(
-                                &mut tx,
-                                &DataConnectResp::Timeout(format!(
-                                    "连接远端目标 {host}:{port} 超时（{} 秒）",
-                                    connect_timeout.as_secs()
-                                )),
-                            )
-                            .await;
-                            let _ = tx.finish();
-                        }
-                        Ok(Err(e)) => {
-                            let _ = tools::write(
-                                &mut tx,
-                                &DataConnectResp::OtherError(format!(
-                                    "连接远端目标 {host}:{port} 失败：{e}"
-                                )),
-                            )
-                            .await;
-                            let _ = tx.finish();
-                        }
                     }
-                });
-            }
+                    Ok(Err(e)) if e.kind() == ErrorKind::TimedOut => {
+                        let _ = tools::write(
+                            &mut tx,
+                            &DataConnectResp::Timeout(format!("连接远端目标 {host}:{port} 超时")),
+                        )
+                        .await;
+                        let _ = tx.finish();
+                    }
+                    Err(_) => {
+                        let _ = tools::write(
+                            &mut tx,
+                            &DataConnectResp::Timeout(format!(
+                                "连接远端目标 {host}:{port} 超时（{} 秒）",
+                                connect_timeout.as_secs()
+                            )),
+                        )
+                        .await;
+                        let _ = tx.finish();
+                    }
+                    Ok(Err(e)) => {
+                        let _ = tools::write(
+                            &mut tx,
+                            &DataConnectResp::OtherError(format!(
+                                "连接远端目标 {host}:{port} 失败：{e}"
+                            )),
+                        )
+                        .await;
+                        let _ = tx.finish();
+                    }
+                }
+            });
         }
+    };
+
+    let res: Result<()> = tokio::select! {
+        biased;
+        reason = c.closed() => Err(reason.into()),
+        r = control_loop => r,
+        r = data_loop => r,
     };
 
     data_jobs.abort_all();
@@ -761,6 +792,40 @@ pub(crate) async fn run_controller_with_presets(
         }
     };
 
+    // Dedicated cancel-safe control response reader so per-command timeouts never
+    // corrupt framing on ctrl_b and stale Revoked frames cannot desync StartRule.
+    let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<ControlResp>();
+    let reader_task = tokio::spawn(async move {
+        while let Ok(resp) = tools::read::<ControlResp>(&mut ctrl_b).await {
+            if resp_tx.send(resp).is_err() {
+                break;
+            }
+        }
+    });
+
+    async fn wait_for_rule_resp(
+        resp_rx: &mut mpsc::UnboundedReceiver<ControlResp>,
+        rule_id: &str,
+        dur: Duration,
+    ) -> std::result::Result<Option<ControlResp>, tokio::time::error::Elapsed> {
+        timeout(dur, async {
+            while let Some(resp) = resp_rx.recv().await {
+                let matches_rule = match &resp {
+                    ControlResp::Authorized { rule_id: id }
+                    | ControlResp::Denied { rule_id: id, .. }
+                    | ControlResp::Revoked { rule_id: id } => id == rule_id,
+                    ControlResp::Error(_) => true,
+                    ControlResp::Welcome { .. } => false,
+                };
+                if matches_rule {
+                    return Some(resp);
+                }
+            }
+            None
+        })
+        .await
+    }
+
     let mut listeners: HashMap<String, tokio::task::JoinHandle<()>> = HashMap::new();
 
     let res: Result<()> = loop {
@@ -799,7 +864,7 @@ pub(crate) async fn run_controller_with_presets(
                         if let Some(handle) = listeners.remove(&rule_id) {
                             handle.abort();
                             let _ = tools::write(&mut ctrl_s, &ControlReq::RevokeRule { rule_id: rule_id.clone() }).await;
-                            let _ = timeout(Duration::from_secs(2), tools::read::<ControlResp>(&mut ctrl_b)).await;
+                            let _ = wait_for_rule_resp(&mut resp_rx, &rule_id, Duration::from_secs(2)).await;
                         }
                         let mut st = state.lock().unwrap();
                         st.rules.retain(|x| x.preset.id != rule_id);
@@ -818,11 +883,13 @@ pub(crate) async fn run_controller_with_presets(
                             let _ = handle.await;
                         }
                         let _ = tools::write(&mut ctrl_s, &ControlReq::RevokeRule { rule_id: rule_id.clone() }).await;
-                        let _ = timeout(Duration::from_secs(2), tools::read::<ControlResp>(&mut ctrl_b)).await;
+                        let _ = wait_for_rule_resp(&mut resp_rx, &rule_id, Duration::from_secs(2)).await;
                         let mut st = state.lock().unwrap();
                         if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
                             rule.status = RuleStatus::Stopped;
-                            rule.metrics.active_conns.store(0, Ordering::Relaxed);
+                            // Allocate fresh metrics so late ActiveConnGuard drops on the aborted
+                            // listener never race or underflow active_conns.
+                            rule.metrics = Arc::new(RuleMetrics::default());
                         }
                     }
                     PortCmd::StartRule { rule_id } => {
@@ -836,6 +903,7 @@ pub(crate) async fn run_controller_with_presets(
                             };
                             rule.last_conn_error = None;
                             rule.status = RuleStatus::Authorizing;
+                            rule.metrics = Arc::new(RuleMetrics::default());
                             (rule.preset.clone(), rule.metrics.clone())
                         };
                         let (preset, metrics) = preset_and_metrics;
@@ -899,13 +967,15 @@ pub(crate) async fn run_controller_with_presets(
                             continue;
                         }
 
-                        let auth_reply = timeout(
+                        let auth_reply = wait_for_rule_resp(
+                            &mut resp_rx,
+                            &rule_id,
                             Duration::from_secs(70),
-                            tools::read::<ControlResp>(&mut ctrl_b),
-                        ).await;
+                        )
+                        .await;
 
                         match auth_reply {
-                            Ok(Ok(ControlResp::Authorized { rule_id: authorized_id })) if authorized_id == rule_id => {
+                            Ok(Some(ControlResp::Authorized { rule_id: authorized_id })) if authorized_id == rule_id => {
                                 {
                                     let mut st = state.lock().unwrap();
                                     if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -920,7 +990,7 @@ pub(crate) async fn run_controller_with_presets(
                                 });
                                 listeners.insert(rule_id, handle);
                             }
-                            Ok(Ok(ControlResp::Denied { reason, .. })) => {
+                            Ok(Some(ControlResp::Denied { reason, .. })) => {
                                 drop(listener);
                                 let mut st = state.lock().unwrap();
                                 if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -940,7 +1010,7 @@ pub(crate) async fn run_controller_with_presets(
                                     });
                                 }
                             }
-                            Ok(Err(_)) | Ok(Ok(_)) => {
+                            Ok(None) | Ok(Some(_)) => {
                                 drop(listener);
                                 let mut st = state.lock().unwrap();
                                 if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -957,6 +1027,7 @@ pub(crate) async fn run_controller_with_presets(
         }
     };
 
+    reader_task.abort();
     // Disconnect or authorization revocation -> immediately abort EVERY listener and await drop so local ports are released NOW!
     for (_, handle) in listeners.drain() {
         handle.abort();
@@ -964,9 +1035,9 @@ pub(crate) async fn run_controller_with_presets(
     }
     {
         let mut st = state.lock().unwrap();
-        st.disconnected = Some("端口映射会话已断开，所有本地监听已关闭（不会静默恢复）".into());
+        st.disconnected = Some("端口映射已断开，本地监听已关闭".into());
         for rule in &mut st.rules {
-            rule.metrics.active_conns.store(0, Ordering::Relaxed);
+            rule.metrics = Arc::new(RuleMetrics::default());
             if matches!(
                 rule.status,
                 RuleStatus::Running { .. } | RuleStatus::Authorizing
@@ -981,7 +1052,18 @@ pub(crate) async fn run_controller_with_presets(
 struct ActiveConnGuard(Arc<RuleMetrics>);
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
-        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+        let mut cur = self.0.active_conns.load(Ordering::Relaxed);
+        while cur > 0 {
+            match self.0.active_conns.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(next) => cur = next,
+            }
+        }
     }
 }
 
@@ -1477,4 +1559,31 @@ fn listener_scope_defaults_to_loopback_and_rejects_unknown_values() {
     );
     json["listen_scope"] = serde_json::json!("192.0.2.1");
     assert!(serde_json::from_value::<PortPreset>(json).is_err());
+}
+
+#[test]
+fn link_local_metadata_ip_is_blocked_even_when_lan_allowed() {
+    let lan = TcpHostPolicy {
+        allow_lan: true,
+        ..Default::default()
+    };
+    let strict = TcpHostPolicy::default();
+    assert!(lan.check_target("169.254.169.254", 80).is_err());
+    assert!(lan.check_target("169.254.1.1", 80).is_err());
+    assert!(lan.check_target("192.168.1.10", 80).is_ok());
+    assert!(strict.check_target("192.168.1.10", 80).is_err());
+}
+
+#[test]
+fn active_conn_guard_saturates_at_zero() {
+    let metrics = Arc::new(RuleMetrics::default());
+    {
+        let _guard = ActiveConnGuard(metrics.clone());
+    }
+    assert_eq!(metrics.active_conns.load(Ordering::Relaxed), 0);
+    metrics.active_conns.store(1, Ordering::Relaxed);
+    {
+        let _guard = ActiveConnGuard(metrics.clone());
+    }
+    assert_eq!(metrics.active_conns.load(Ordering::Relaxed), 0);
 }

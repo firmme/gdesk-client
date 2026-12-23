@@ -75,8 +75,49 @@ fn display_size_hint_requires_real_dimensions() {
 pub fn token() -> String {
     hex::encode(rand::random::<[u8; 32]>())
 }
+pub fn hello_proof(nonce: &str, name: &str) -> String {
+    format!("udphole/1/{nonce}/{name}")
+}
 pub fn sign(k: &SigningKey, msg: &str) -> String {
     hex::encode(k.sign(msg.as_bytes()).to_bytes())
+}
+
+/// Validate a single path segment (leaf filename) against path traversal and OS-reserved names.
+pub fn validate_leaf_name(name: &str, windows_rules: bool) -> Result<()> {
+    anyhow::ensure!(!name.is_empty(), "名称不能为空");
+    anyhow::ensure!(name != "." && name != "..", "无效名称");
+    anyhow::ensure!(name.len() <= 255, "文件名过长");
+    anyhow::ensure!(!name.contains(['/', '\\']), "名称不能包含路径分隔符");
+    anyhow::ensure!(!name.chars().any(char::is_control), "名称包含非法控制字符");
+    if windows_rules {
+        anyhow::ensure!(
+            !name.contains([':', '*', '?', '"', '<', '>', '|']),
+            "Windows 文件名不能包含 : * ? \" < > |"
+        );
+        anyhow::ensure!(!name.ends_with(['.', ' ']), "Windows 文件名不能以空格或点结尾");
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_uppercase();
+        let reserved = matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        ) || ["COM", "LPT"].iter().any(|p| {
+            stem.strip_prefix(p).is_some_and(|n| {
+                (n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+                    || matches!(n, "¹" | "²" | "³")
+            })
+        });
+        anyhow::ensure!(!reserved, "文件名属于 Windows 系统保留名称");
+    }
+    Ok(())
+}
+
+/// Cross-platform strict check for clipboard flat filenames.
+pub fn is_safe_clipboard_filename(name: &str) -> bool {
+    validate_leaf_name(name, true).is_ok()
 }
 pub fn verify(id: &str, msg: &str, sig: &str) -> Result<()> {
     let mut bytes = [0; 32];
@@ -397,6 +438,20 @@ mod tests {
         let sig = sign(&k, "a");
         assert!(verify(&id, "a", &sig).is_ok());
         assert!(verify(&id, "b", &sig).is_err());
+    }
+
+    #[test]
+    fn leaf_name_validation_blocks_traversal_and_reserved_names() {
+        assert!(validate_leaf_name("报告 2026.pdf", true).is_ok());
+        for bad in [
+            "", ".", "..", "a/b", "a\\b", "../x", "/etc/passwd", "a\0b",
+            "a:b", "CON", "con.txt", "NUL", "LPT1", "COM¹.txt", "LPT³", "a.", "a ",
+        ] {
+            assert!(validate_leaf_name(bad, true).is_err(), "accepted: {bad:?}");
+        }
+        assert!(validate_leaf_name("a:b", false).is_ok());
+        assert!(validate_leaf_name("../x", false).is_err());
+        assert!(validate_leaf_name("/abs", false).is_err());
     }
 }
 

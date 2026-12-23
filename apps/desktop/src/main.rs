@@ -128,18 +128,34 @@ struct Model {
 }
 const REVOKED: &str = "此设备的访问权限已被管理员撤销，已停止自动重连。请联系管理员核对设备 ID。";
 type Shared = Arc<Mutex<Model>>;
+pub(crate) fn observed_peer_ip(state: &Shared, peer: &str) -> Option<std::net::IpAddr> {
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .peers
+        .iter()
+        .find(|d| d.online && d.id == peer)
+        .and_then(|d| d.last_ip.as_ref()?.parse().ok())
+}
 fn note(state: &Shared, text: impl Into<String>) {
     let text = text.into();
     eprintln!("{text}");
-    let mut s = state.lock().unwrap();
-    s.log.push(text);
-    if s.log.len() > 40 {
-        s.log.remove(0);
-    }
-    if std::env::args().any(|x| x == "--diagnostic") {
-        let _ = std::fs::write(identity::home().join("diagnostic.log"), s.log.join("\n"));
-    } else if service::is_host() {
-        let _ = std::fs::write(identity::home().join("service.log"), s.log.join("\n"));
+    let dump = {
+        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        s.log.push(text);
+        if s.log.len() > 40 {
+            s.log.remove(0);
+        }
+        if std::env::args().any(|x| x == "--diagnostic") {
+            Some(("diagnostic.log", s.log.join("\n")))
+        } else if service::is_host() {
+            Some(("service.log", s.log.join("\n")))
+        } else {
+            None
+        }
+    };
+    if let Some((file, content)) = dump {
+        let _ = std::fs::write(identity::home().join(file), content);
     }
 }
 fn trace(tag: &str, val: u64) {
@@ -535,7 +551,19 @@ async fn run(
         Some(m)=outgoing.recv()=>m,
         Some(_)=tasks.0.join_next()=>continue,
         frame=ws.next()=>{
-        let Some(Ok(Message::Text(t)))=frame else{anyhow::bail!("连接关闭")};
+        let t = match frame {
+            Some(Ok(Message::Text(t))) => t,
+            Some(Ok(Message::Ping(payload))) => {
+                last = Instant::now();
+                let _ = timeout(Duration::from_secs(2), ws.send(Message::Pong(payload))).await;
+                continue;
+            }
+            Some(Ok(Message::Pong(_))) => {
+                last = Instant::now();
+                continue;
+            }
+            _ => anyhow::bail!("连接关闭"),
+        };
         last=Instant::now();
         match serde_json::from_str::<Msg>(&t)?{
         Msg::Challenge(nonce)=>{
@@ -773,7 +801,21 @@ async fn run(
         }
         Msg::Error(e)=>{
             let mut v=state.lock().unwrap();
-            v.pending.clear();v.pending_kind.clear();v.codes.clear();
+            v.pending.clear();
+            v.pending_kind.clear();
+            v.desktop_request_pending.clear();
+            let pending_apps: Vec<_> = v.app_window_pending.drain().collect();
+            for (peer, intent) in pending_apps {
+                if intent == AppIntent::Scan
+                    && matches!(v.app_catalogs.get(&peer), Some(AppCatalogState::Loading))
+                {
+                    v.app_catalogs.insert(
+                        peer,
+                        AppCatalogState::Error("扫描应用请求失败，请重试。".into()),
+                    );
+                }
+            }
+            v.codes.clear();
             v.failure=Some(match e.as_str(){
                 "等待旧桌面断开超时"=>"切换超时，请在原被控端断开桌面并检查网络后重试。".into(),
                 "客户端版本不兼容"=>"请先更新双方客户端再使用远程协助或端口映射。".into(),

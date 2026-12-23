@@ -44,6 +44,72 @@ impl Audio {
         Self { _stop: tx }
     }
 }
+fn convert_from_48k_stereo(src: &[f32], dst_rate: u32, dst_ch: usize, out: &mut Vec<f32>) {
+    out.clear();
+    let src_frames = src.len() / 2;
+    if src_frames == 0 || dst_ch == 0 || dst_rate == 0 {
+        return;
+    }
+    if dst_rate == 48_000 && dst_ch == 2 {
+        out.extend_from_slice(&src[..src_frames * 2]);
+        return;
+    }
+    let dst_frames = ((src_frames as u64 * dst_rate as u64 + 24_000) / 48_000).max(1) as usize;
+    out.reserve(dst_frames * dst_ch);
+    let ratio = 48_000.0 / dst_rate as f64;
+    for i in 0..dst_frames {
+        let pos = i as f64 * ratio;
+        let idx = (pos as usize).min(src_frames - 1);
+        let next = (idx + 1).min(src_frames - 1);
+        let frac = (pos - idx as f64) as f32;
+        let l = src[idx * 2] * (1.0 - frac) + src[next * 2] * frac;
+        let r = src[idx * 2 + 1] * (1.0 - frac) + src[next * 2 + 1] * frac;
+        if dst_ch == 1 {
+            out.push(0.5 * (l + r));
+        } else {
+            out.push(l);
+            out.push(r);
+            for _ in 2..dst_ch {
+                out.push(0.0);
+            }
+        }
+    }
+}
+
+fn convert_to_48k_stereo(src: &[f32], src_rate: u32, src_ch: usize, out: &mut Vec<f32>) {
+    out.clear();
+    if src_ch == 0 || src_rate == 0 {
+        return;
+    }
+    let src_frames = src.len() / src_ch;
+    if src_frames == 0 {
+        return;
+    }
+    if src_rate == 48_000 && src_ch == 2 {
+        out.extend_from_slice(&src[..src_frames * 2]);
+        return;
+    }
+    let dst_frames =
+        ((src_frames as u64 * 48_000 + src_rate as u64 / 2) / src_rate as u64).max(1) as usize;
+    out.reserve(dst_frames * 2);
+    let ratio = src_rate as f64 / 48_000.0;
+    for i in 0..dst_frames {
+        let pos = i as f64 * ratio;
+        let idx = (pos as usize).min(src_frames - 1);
+        let next = (idx + 1).min(src_frames - 1);
+        let frac = (pos - idx as f64) as f32;
+        let sample = |frame: usize, ch: usize| src[frame * src_ch + ch];
+        let l = sample(idx, 0) * (1.0 - frac) + sample(next, 0) * frac;
+        let r = if src_ch >= 2 {
+            sample(idx, 1) * (1.0 - frac) + sample(next, 1) * frac
+        } else {
+            l
+        };
+        out.push(l);
+        out.push(r);
+    }
+}
+
 fn open(
     c: Connection,
     play: bool,
@@ -52,16 +118,23 @@ fn open(
     let dev = cpal::default_host()
         .default_output_device()
         .ok_or_else(|| anyhow::anyhow!("无音频设备"))?;
+    let (channels, sample_rate) = dev
+        .default_output_config()
+        .map(|d| (d.channels().clamp(1, 8), d.sample_rate().0.clamp(8_000, 192_000)))
+        .unwrap_or((2, 48_000));
     let cfg = cpal::StreamConfig {
-        channels: 2,
-        sample_rate: cpal::SampleRate(48000),
+        channels,
+        sample_rate: cpal::SampleRate(sample_rate),
         buffer_size: cpal::BufferSize::Default,
     };
     let onerr = move |_| {
         let _ = failed.send(());
     };
     if play {
-        let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(960 * 10)));
+        let block_samples = ((sample_rate as usize / 100).max(1)) * channels as usize;
+        let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
+            block_samples * 10,
+        )));
         let samples = queue.clone();
         let mut primed = false;
         let stream = dev.build_output_stream(
@@ -69,7 +142,7 @@ fn open(
             move |out: &mut [f32], _| {
                 out.fill(0.);
                 if let Ok(mut q) = samples.try_lock() {
-                    if !primed && q.len() < 960 {
+                    if !primed && q.len() < block_samples {
                         return;
                     }
                     primed = true;
@@ -87,34 +160,54 @@ fn open(
             None,
         )?;
         let mut decoder = Decoder::new(48000, Channels::Stereo)?;
+        let dst_ch = channels as usize;
         let task = tokio::spawn(async move {
             let mut pcm = [0f32; 960];
-            let mut previous = None;
+            let mut converted = Vec::with_capacity(block_samples * 2);
+            let mut previous: Option<u32> = None;
             while let Ok(bytes) = c.read_datagram().await {
                 if bytes.len() < 5 {
                     continue;
                 }
                 let seq = u32::from_be_bytes(bytes[..4].try_into().unwrap());
-                if previous.is_some_and(|x| seq <= x) {
+                if previous.is_some_and(|x| {
+                    let diff = seq.wrapping_sub(x);
+                    diff == 0 || diff >= 0x8000_0000
+                }) {
                     continue;
                 }
                 previous = Some(seq);
                 if let Ok(n) = decoder.decode_float(&bytes[4..], &mut pcm, false) {
+                    convert_from_48k_stereo(&pcm[..n * 2], sample_rate, dst_ch, &mut converted);
                     let mut q = queue.lock().unwrap();
-                    // Discard stale whole stereo blocks before playback falls behind.
-                    while q.len() > 960 * 3 {
-                        q.drain(..960);
+                    // Discard stale whole blocks before playback falls behind.
+                    while q.len() > block_samples * 3 {
+                        let drop_n = block_samples.min(q.len());
+                        q.drain(..drop_n);
                     }
-                    q.extend(&pcm[..n * 2]);
+                    q.extend(&converted);
                 }
             }
         });
         Ok((stream, Some(task)))
     } else {
         let mut sender = Sender::new(c)?;
+        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(16);
+        let src_ch = channels as usize;
+        let _ = std::thread::Builder::new()
+            .name("gdesk-audio-enc".into())
+            .spawn(move || {
+                let mut converted = Vec::with_capacity(1920);
+                while let Ok(chunk) = pcm_rx.recv() {
+                    convert_to_48k_stereo(&chunk, sample_rate, src_ch, &mut converted);
+                    sender.push(&converted);
+                }
+            });
         let stream = dev.build_input_stream(
             &cfg,
-            move |samples: &[f32], _| sender.push(samples),
+            move |samples: &[f32], _| {
+                let _ = pcm_tx.try_send(samples.to_vec());
+            },
             onerr,
             None,
         )?;
@@ -131,6 +224,20 @@ fn opus_roundtrip() {
         dec.decode_float(&data[..n], &mut [0.; 960], false).unwrap(),
         480
     );
+}
+
+#[test]
+fn audio_channel_and_rate_conversion() {
+    let mut out = Vec::new();
+    let mono_44k = vec![0.5f32; 441];
+    convert_to_48k_stereo(&mono_44k, 44_100, 1, &mut out);
+    assert_eq!(out.len(), 960);
+    assert!((out[0] - 0.5).abs() < 1e-4 && (out[1] - 0.5).abs() < 1e-4);
+
+    let mut back = Vec::new();
+    convert_from_48k_stereo(&out, 44_100, 1, &mut back);
+    assert_eq!(back.len(), 441);
+    assert!((back[0] - 0.5).abs() < 1e-4);
 }
 
 pub struct Sender {

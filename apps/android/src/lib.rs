@@ -35,6 +35,9 @@ mod terminal;
 use protocol::endpoints::{COORDINATOR as URL, HOST};
 type Shared = ();
 fn note(_: &Shared, _: impl Into<String>) {}
+pub(crate) fn observed_peer_ip(_: &Shared, _: &str) -> Option<std::net::IpAddr> {
+    None
+}
 
 // One foreground controller. A generation prevents stale Activities from sending input.
 static ACTIVE: Mutex<Option<(i64, mpsc::Sender<String>)>> = Mutex::new(None);
@@ -45,25 +48,32 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_command(
     id: i64,
     cmd: JString,
 ) {
-    let Ok(cmd) = env.get_string(&cmd) else {
-        return;
-    };
-    let cmd: String = cmd.into();
-    let mut active = ACTIVE.lock().unwrap();
-    if cmd.starts_with("repeat-key ") {
-        if let Some((generation, tx)) = &*active
-            && *generation == id && tx.capacity() > tx.max_capacity() - 4
-        {
-            let _ = tx.try_send(cmd);
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(cmd) = env.get_string(&cmd) else {
+            return;
+        };
+        let cmd: String = cmd.into();
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if cmd.starts_with("repeat-key ") {
+            if let Some((generation, tx)) = &*active
+                && *generation == id
+                && tx.capacity() > tx.max_capacity() - 4
+            {
+                let _ = tx.try_send(cmd);
+            }
+            return;
         }
-        return;
-    }
-    if let Some((generation, tx)) = &*active
-        && *generation == id
-        && (cmd == "stop" || tx.try_send(cmd).is_err())
-    {
-        *active = None;
-    }
+        if let Some((generation, tx)) = &*active
+            && *generation == id
+        {
+            if cmd == "stop" {
+                let _ = tx.try_send(cmd);
+                *active = None;
+            } else if matches!(tx.try_send(cmd), Err(mpsc::error::TrySendError::Closed(_))) {
+                *active = None;
+            }
+        }
+    }));
 }
 type Event<'a> = dyn Fn(&str, &[u8]) -> Result<()> + 'a;
 #[unsafe(no_mangle)]
@@ -73,47 +83,56 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_runClient(
     id: i64,
     seed: JByteArray,
 ) {
-    let Ok(bytes) = env.convert_byte_array(seed) else {
-        return;
-    };
-    let Ok(seed) = <[u8; 32]>::try_from(bytes) else {
-        return;
-    };
-    let key = Arc::new(SigningKey::from_bytes(&seed));
-    let (tx, rx) = mpsc::channel(256);
-    *ACTIVE.lock().unwrap() = Some((id, tx));
-    let env = RefCell::new(env);
-    let event = |text: &str, bytes: &[u8]| -> Result<()> {
-        let mut env = env.borrow_mut();
-        env.with_local_frame(8, |env| -> Result<()> {
-            let s = env.new_string(text)?;
-            let b = env.byte_array_from_slice(bytes)?;
-            env.call_method(
-                &obj,
-                "event",
-                "(JLjava/lang/String;[B)V",
-                &[JValue::Long(id), JValue::Object(&s), JValue::Object(&b)],
-            )?;
-            Ok(())
-        })
-    };
-    let result = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(anyhow::Error::from)
-        .and_then(|rt| rt.block_on(coordinate(key, rx, &event)));
-    if let Err(e) = result {
-        let _ = event(&format!("error {}", friendly_error(&e)), &[]);
-    }
-    clipboard::clear(id);
-    clipboard_bulk::clear(id);
-    let mut active = ACTIVE.lock().unwrap();
-    if active
-        .as_ref()
-        .is_some_and(|(generation, _)| *generation == id)
-    {
-        *active = None;
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(bytes) = env.convert_byte_array(seed) else {
+            return;
+        };
+        let Ok(seed) = <[u8; 32]>::try_from(bytes) else {
+            return;
+        };
+        let key = Arc::new(SigningKey::from_bytes(&seed));
+        let (tx, rx) = mpsc::channel(256);
+        *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some((id, tx));
+        let env = RefCell::new(env);
+        let event = |text: &str, bytes: &[u8]| -> Result<()> {
+            let mut env = env.borrow_mut();
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            let res = env.with_local_frame(8, |env| -> Result<()> {
+                let s = env.new_string(text)?;
+                let b = env.byte_array_from_slice(bytes)?;
+                env.call_method(
+                    &obj,
+                    "event",
+                    "(JLjava/lang/String;[B)V",
+                    &[JValue::Long(id), JValue::Object(&s), JValue::Object(&b)],
+                )?;
+                Ok(())
+            });
+            if res.is_err() && env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            res
+        };
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(anyhow::Error::from)
+            .and_then(|rt| rt.block_on(coordinate(key, rx, &event)));
+        if let Err(e) = result {
+            let _ = event(&format!("error {}", friendly_error(&e)), &[]);
+        }
+        clipboard::clear(id);
+        clipboard_bulk::clear(id);
+        let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|(generation, _)| *generation == id)
+        {
+            *active = None;
+        }
+    }));
 }
 
 async fn coordinate(
@@ -194,15 +213,23 @@ async fn coordinate(
                     else if kind==Kind::Desktop {Msg::Connect{peer,replace:vec![]}} else {Msg::Open{peer,kind}}
                 } else if cmd=="confirm" {
                     let Some(replace)=pending.take() else {continue};
-                    Msg::Connect{peer:requested.clone().unwrap(),replace}
+                    let Some(peer)=requested.clone() else {continue};
+                    Msg::Connect{peer,replace}
                 } else {
                     if session.is_some() {
                         if cmd.starts_with("repeat-key ") {
                             if input.capacity() > input.max_capacity() - 4 {
                                 let _ = input.try_send(cmd);
                             }
+                        } else if cmd.starts_with("{\"Move\":")
+                            || cmd.starts_with("{\"Wheel\":")
+                            || cmd.starts_with("{\"Scroll\":")
+                        {
+                            if input.capacity() > 32 {
+                                let _ = input.try_send(cmd);
+                            }
                         } else {
-                            input.try_send(cmd)?;
+                            let _ = input.try_send(cmd);
                         }
                     }
                     continue
@@ -214,7 +241,19 @@ async fn coordinate(
                 return Ok(())
             },
             frame=ws.next()=>{
-                let Some(Ok(Message::Text(t)))=frame else{bail!("协调连接已关闭")};
+                let t = match frame {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Ping(p))) => {
+                        last = Instant::now();
+                        let _ = timeout(Duration::from_secs(4), ws.send(Message::Pong(p))).await;
+                        continue;
+                    }
+                    Some(Ok(Message::Pong(_))) | Some(Ok(Message::Binary(_))) => {
+                        last = Instant::now();
+                        continue;
+                    }
+                    _ => bail!("协调连接已关闭"),
+                };
                 last=Instant::now();
                 match serde_json::from_str::<Msg>(&t)?{
                     Msg::Challenge(nonce)=>{
@@ -293,7 +332,7 @@ async fn coordinate(
                     Msg::Prepare{sid,..}=>Msg::Closed(sid),
                     Msg::Stop(id) if id==sid=>bail!("会话已结束"),
                     m@Msg::Route{..}|m@Msg::Start(_)=>{
-                        if matches!(&m,Msg::Route{sid:s,..}|Msg::Start(s) if *s==sid){route.try_send(m)?;}
+                        if matches!(&m,Msg::Route{sid:s,..}|Msg::Start(s) if *s==sid){let _ = route.try_send(m);}
                         continue
                     }
                     Msg::Error(e)=>bail!("{e}"),
@@ -521,7 +560,9 @@ async fn control(
         unlock, false, &mut generation).await;
     if !unlock && owner_desktop && result.as_ref().is_err_and(|e| e.is::<RemoteUnlock>()) {
         let mut options = json!({});
-        let fields = mode.as_object_mut().unwrap();
+        let fields = mode
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("应用参数无效"))?;
         fields.remove("single_app");
         for key in ["app_launch", "viewport"] {
             if let Some(value) = fields.remove(key) { options[key] = value; }
@@ -566,7 +607,9 @@ async fn control_phase(
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
     let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates) = if single_app {
         use protocol::app_window::{Catalog, Hello, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
-        let options = hello.as_object_mut().unwrap();
+        let options = hello
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("应用参数无效"))?;
         options.remove("single_app");
         let scan = options.remove("app_catalog").is_some_and(|v| v == true);
         if scan {
@@ -669,7 +712,7 @@ async fn control_phase(
             }
             if single_app {
                 if s.starts_with("ack ") {
-                    acks.try_send(s)?;
+                    let _ = acks.try_send(s);
                 } else if interactive && app_input(&s, text_input, app_epoch.get()) {
                     write(&mut tx, &s).await?;
                 }
@@ -697,7 +740,7 @@ async fn control_phase(
                     }
                 }
             } else if s.starts_with("ack ") {
-                acks.try_send(s)?;
+                let _ = acks.try_send(s);
             } else {
                 if s.starts_with("{\"Screen\":")
                     && let Ok(value) = serde_json::from_str::<Value>(&s)
@@ -747,7 +790,10 @@ async fn control_phase(
                 continue;
             }
             let seq = u32::from_be_bytes(packet[..4].try_into().unwrap());
-            if previous.is_some_and(|p| seq <= p) {
+            if previous.is_some_and(|p| {
+                let diff = seq.wrapping_sub(p);
+                diff == 0 || diff >= 0x8000_0000
+            }) {
                 continue;
             }
             previous = Some(seq);

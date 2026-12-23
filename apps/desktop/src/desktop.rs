@@ -147,9 +147,9 @@ unsafe fn desktop_name(desk: HDESK) -> String {
 /// privilege or SoftwareSASGeneration policy on Windows.
 pub fn send_sas() -> bool {
     type SendSasFn = unsafe extern "system" fn(i32);
-    let dll: Vec<u16> = "sas.dll\0".encode_utf16().collect();
+    let dll = wide("sas.dll");
     unsafe {
-        let module = LoadLibraryW(dll.as_ptr());
+        let module = LoadLibraryExW(dll.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
         if module.is_null() {
             return false;
         }
@@ -184,7 +184,8 @@ pub fn is_system() -> bool {
             CloseHandle(token);
             return false;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
         let ok = GetTokenInformation(
             token,
             TokenUser,

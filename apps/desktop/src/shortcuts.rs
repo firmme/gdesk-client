@@ -49,10 +49,7 @@ impl Preferences {
             .unwrap_or_default()
     }
     pub fn save(&self) {
-        let _ = std::fs::write(
-            crate::identity::home().join("shortcuts.json"),
-            serde_json::to_vec(self).unwrap(),
-        );
+        let _ = crate::preferences::save("shortcuts.json", self);
     }
     pub fn label(&self, index: usize) -> String {
         match self.bindings[index] {

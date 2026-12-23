@@ -6,6 +6,12 @@ import android.graphics.drawable.Drawable;
 // 24-unit monochrome icons for the session controls.
 final class Symbol extends Drawable {
     enum Kind { USER, FOLDER, TERMINAL, ROUTE, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP }
+    private static final Path EYE_PATH = new Path();
+    static {
+        EYE_PATH.moveTo(1, 12);
+        EYE_PATH.quadTo(12, -3, 23, 12);
+        EYE_PATH.quadTo(12, 27, 1, 12);
+    }
     private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Kind kind;
     Symbol(Kind kind,int size) {
@@ -52,10 +58,10 @@ final class Symbol extends Drawable {
                 line(c,7,3,17,3,9,3,8,11,15,3,16,11,8,11,5,15,16,11,19,15,5,15,19,15,12,15,12,22);
                 break;
             case SETTINGS:
-                for(int y:new int[]{7,17}) {
-                    c.drawRoundRect(2,y-3,22,y+3,3,3,p);
-                    c.drawCircle(y==7?6:18,y,1,p);
-                }
+                c.drawRoundRect(2,4,22,10,3,3,p);
+                c.drawCircle(6,7,1,p);
+                c.drawRoundRect(2,14,22,20,3,3,p);
+                c.drawCircle(18,17,1,p);
                 break;
             case KEYBOARD:
                 c.drawRoundRect(1,5,23,19,2,2,p);
@@ -82,12 +88,11 @@ final class Symbol extends Drawable {
                 break;
             case SOUND:
                 line(c,2,9,6,9,6,9,12,4,12,4,12,20,12,20,6,15,6,15,2,15,2,15,2,9);
-                for(int r:new int[]{5,9}) c.drawArc(12-r,12-r,12+r,12+r,-45,90,false,p);
+                c.drawArc(7,7,17,17,-45,90,false,p);
+                c.drawArc(3,3,21,21,-45,90,false,p);
                 break;
             case EYE:
-                Path eye=new Path();
-                eye.moveTo(1,12); eye.quadTo(12,-3,23,12); eye.quadTo(12,27,1,12);
-                c.drawPath(eye,p); c.drawCircle(12,12,3,p);
+                c.drawPath(EYE_PATH,p); c.drawCircle(12,12,3,p);
                 break;
             case CLIP:
                 c.drawRoundRect(4,4,20,22,2,2,p);

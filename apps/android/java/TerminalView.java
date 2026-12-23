@@ -269,6 +269,9 @@ final class TerminalView extends View {
         return s.substring(0, end);
     }
 
+    private float badgeLeft, badgeTop, badgeRight, badgeBottom;
+    private boolean badgeHitDown;
+
     @Override
     protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
@@ -311,16 +314,20 @@ final class TerminalView extends View {
             canvas.drawText(composing, cx + 4f, cy + baselineOffset, textPaint);
         }
 
-        // Scrollback pill badge
+        // Clickable scrollback pill badge
         if (scrollback > 0) {
-            String badge = "历史 +" + scrollback + " 行";
-            float bw = badgePaint.measureText(badge) + 24f;
-            float bh = cellH * 1.05f;
-            float bx = getWidth() - bw - padPx;
-            float by = padPx;
+            String badge = "↓ 回到最新 (+" + scrollback + ")";
+            float bw = badgePaint.measureText(badge) + 28f;
+            float bh = Math.max(cellH * 1.15f, 36f);
+            badgeLeft = getWidth() - bw - padPx;
+            badgeTop = padPx;
+            badgeRight = badgeLeft + bw;
+            badgeBottom = badgeTop + bh;
             fillPaint.setColor(0xDD235FAF);
-            canvas.drawRoundRect(bx, by, bx + bw, by + bh, 12f, 12f, fillPaint);
-            canvas.drawText(badge, bx + 12f, by + bh * 0.7f, badgePaint);
+            canvas.drawRoundRect(badgeLeft, badgeTop, badgeRight, badgeBottom, 12f, 12f, fillPaint);
+            canvas.drawText(badge, badgeLeft + 14f, badgeTop + bh * 0.68f, badgePaint);
+        } else {
+            badgeLeft = badgeTop = badgeRight = badgeBottom = 0f;
         }
     }
 
@@ -334,6 +341,9 @@ final class TerminalView extends View {
                 lastTouchY = e.getY();
                 draggingScroll = false;
                 scrollAccum = 0f;
+                badgeHitDown = scrollback > 0
+                        && touchStartX >= badgeLeft && touchStartX <= badgeRight
+                        && touchStartY >= badgeTop && touchStartY <= badgeBottom;
                 return true;
             case MotionEvent.ACTION_MOVE:
                 float dy = e.getY() - lastTouchY;
@@ -341,6 +351,7 @@ final class TerminalView extends View {
                 if (!draggingScroll && Math.abs(e.getY() - touchStartY) > cellH * 0.8f
                         && Math.abs(e.getY() - touchStartY) > Math.abs(e.getX() - touchStartX)) {
                     draggingScroll = true;
+                    badgeHitDown = false;
                 }
                 if (draggingScroll) {
                     scrollAccum += dy;
@@ -356,7 +367,18 @@ final class TerminalView extends View {
                 }
                 return true;
             case MotionEvent.ACTION_UP:
+                if (badgeHitDown && !draggingScroll && scrollback > 0
+                        && e.getX() >= badgeLeft && e.getX() <= badgeRight
+                        && e.getY() >= badgeTop && e.getY() <= badgeBottom) {
+                    scrollback = 0;
+                    listener.onScroll(0);
+                    invalidate();
+                }
+                badgeHitDown = false;
+                draggingScroll = false;
+                return true;
             case MotionEvent.ACTION_CANCEL:
+                badgeHitDown = false;
                 draggingScroll = false;
                 return true;
         }
@@ -411,7 +433,8 @@ final class TerminalView extends View {
                     invalidate();
                     return true;
                 }
-                int count = Math.max(1, beforeLength);
+                if (beforeLength <= 0) return true;
+                int count = Math.min(beforeLength, 64);
                 byte[] dels = new byte[count];
                 Arrays.fill(dels, (byte) 0x7F);
                 listener.onInputBytes(dels);

@@ -51,7 +51,36 @@ final class Updates {
         parent.addView(automatic);
         app.lightButton(parent,"检查更新",()->check(CheckSource.MANUAL));
         status=app.label(parent,"",14,Main.SUB);
+        cleanOldApks();
         if(automatic.isChecked()) check(CheckSource.STARTUP);
+    }
+
+    private void cleanOldApks() {
+        final File cacheDir = app.getCacheDir();
+        final String pkg = app.getPackageName();
+        new Thread(() -> {
+            try {
+                File[] files = cacheDir.listFiles();
+                if (files != null) {
+                    long cutoff = System.currentTimeMillis() - 86_400_000L;
+                    for (File f : files) {
+                        String n = f.getName();
+                        if (n.startsWith("gdesk-update-") && n.endsWith(".apk") && f.lastModified() < cutoff) {
+                            f.delete();
+                        }
+                    }
+                }
+                File cached = new File(cacheDir, APK);
+                if (cached.isFile()) {
+                    PackageManager pm = app.getPackageManager();
+                    PackageInfo installed = pm.getPackageInfo(pkg, 0);
+                    PackageInfo next = pm.getPackageArchiveInfo(cached.getAbsolutePath(), 0);
+                    if (next == null || next.getLongVersionCode() <= installed.getLongVersionCode()) {
+                        cached.delete();
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }, "GDesk-update-clean").start();
     }
 
     private boolean alive() { return !app.isFinishing() && !app.isDestroyed(); }

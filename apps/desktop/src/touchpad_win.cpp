@@ -184,7 +184,11 @@ extern "C" bool gdesk_touchpad_take(HWND hwnd, const RECT* area, bool allowed,
         void* storage = HeapAlloc(GetProcessHeap(), 0, sizeof(Touchpad));
         if (!storage) return false;
         auto* p = new (storage) Touchpad(hwnd);
-        p->ready = p->init();
+        if (!p->init()) {
+            destroy_touchpad(p);
+            return false;
+        }
+        p->ready = true;
         if (!SetWindowSubclass(hwnd, route, kSubclass,
                                              reinterpret_cast<DWORD_PTR>(p))) {
             destroy_touchpad(p);

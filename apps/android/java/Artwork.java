@@ -109,7 +109,10 @@ final class Artwork extends View {
                 break;
             case WINDOWS:
                 p.setStyle(Paint.Style.FILL);
-                for(int x:new int[]{2,13}) for(int y:new int[]{2,13}) c.drawRect(x,y,x+9,y+9,p);
+                c.drawRect(2,2,11,11,p);
+                c.drawRect(13,2,22,11,p);
+                c.drawRect(2,13,11,22,p);
+                c.drawRect(13,13,22,22,p);
                 break;
             case APPLE:
                 appleMark(c);

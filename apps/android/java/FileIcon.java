@@ -84,6 +84,13 @@ final class FileIcon extends Drawable {
         }
     }
 
+    private static final Path PLAY_PATH = new Path();
+    static {
+        PLAY_PATH.moveTo(9.5f, 8);
+        PLAY_PATH.lineTo(9.5f, 16);
+        PLAY_PATH.lineTo(16.5f, 12);
+        PLAY_PATH.close();
+    }
     private final Category category;
     private final boolean symlink;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -132,9 +139,7 @@ final class FileIcon extends Drawable {
             case VIDEO:
                 drawCard(c, 0xFFF1E8FF, 0xFF7A44C6);
                 fill.setColor(0xFF7A44C6);
-                Path tri = new Path();
-                tri.moveTo(9.5f, 8); tri.lineTo(9.5f, 16); tri.lineTo(16.5f, 12); tri.close();
-                c.drawPath(tri, fill);
+                c.drawPath(PLAY_PATH, fill);
                 break;
             case AUDIO:
                 drawCard(c, 0xFFFEEAF5, 0xFFCE3480);

@@ -81,8 +81,10 @@ final class Workbench {
     private boolean fileConflictApplyAll = false;
     private File stagingRoot;
     private final List<JSONObject> pendingDownloadsToSave = new ArrayList<>();
+    private final Deque<JSONObject> singleDownloadQueue = new ArrayDeque<>();
     private JSONObject singleDownloadToSave = null;
     private Uri savedDownloadTreeUri = null;
+    private String lastFileQueueJson = "";
 
     private boolean portReady = false;
     private boolean portDisconnected = false;
@@ -90,6 +92,7 @@ final class Workbench {
     private LinearLayout portListBox;
     private final List<JSONObject> portPresets = new ArrayList<>();
     private final Map<String, JSONObject> portStates = new HashMap<>();
+    private String lastPortRenderKey = "";
 
     Workbench(Main a, FrameLayout root) {
         app = a;
@@ -99,6 +102,20 @@ final class Workbench {
         page.setBackgroundColor(Main.PAPER);
         page.setVisibility(View.GONE);
         root.addView(page);
+        final File cacheDir = a.getCacheDir();
+        IO.execute(() -> cleanStaleStaging(cacheDir));
+    }
+
+    private static void cleanStaleStaging(File cacheDir) {
+        if (cacheDir == null || !cacheDir.isDirectory()) return;
+        File[] items = cacheDir.listFiles();
+        if (items == null) return;
+        long cutoff = System.currentTimeMillis() - 2L * 3600_000L;
+        for (File f : items) {
+            if (f.getName().startsWith("gdesk-xfer-") && f.lastModified() < cutoff) {
+                deleteRecursively(f);
+            }
+        }
     }
 
     boolean active() {
@@ -138,8 +155,10 @@ final class Workbench {
         fileBack.clear();
         fileForward.clear();
         pendingDownloadsToSave.clear();
+        singleDownloadQueue.clear();
         singleDownloadToSave = null;
         savedDownloadTreeUri = null;
+        lastFileQueueJson = "";
         activeConflictJobId = -1;
         fileMultiSelect = false;
         fileListView = null;
@@ -150,6 +169,7 @@ final class Workbench {
         portDisconnected = false;
         portPresets.clear();
         portStates.clear();
+        lastPortRenderKey = "";
         portListBox = null;
         portPolicyView = null;
 
@@ -160,9 +180,10 @@ final class Workbench {
     }
 
     private void cleanupStaging() {
-        if (stagingRoot != null) {
-            deleteRecursively(stagingRoot);
-            stagingRoot = null;
+        final File old = stagingRoot;
+        stagingRoot = null;
+        if (old != null) {
+            IO.execute(() -> deleteRecursively(old));
         }
     }
 
@@ -194,7 +215,7 @@ final class Workbench {
 
         LinearLayout top = app.row(page);
         String title = tool.equals("Files") ? "文件管理"
-                : tool.equals("Terminal") ? "交互终端"
+                : tool.equals("Terminal") ? "远程终端"
                 : tool.equals("Tcp") ? "端口映射"
                 : "上传测速";
         TextView heading = app.label(top, title, 22, Main.TEXT);
@@ -516,6 +537,12 @@ final class Workbench {
         });
         android.graphics.drawable.Drawable homeIcon = new android.graphics.drawable.Drawable() {
             private final android.graphics.Paint paint = new android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG);
+            private final android.graphics.Path path = new android.graphics.Path();
+            {
+                path.moveTo(1, 8); path.lineTo(8, 2); path.lineTo(15, 8);
+                path.moveTo(3.5f, 6.5f); path.lineTo(3.5f, 14);
+                path.lineTo(12.5f, 14); path.lineTo(12.5f, 6.5f);
+            }
             @Override public void draw(android.graphics.Canvas canvas) {
                 int save = canvas.save();
                 canvas.translate(getBounds().left, getBounds().top);
@@ -524,10 +551,6 @@ final class Workbench {
                 paint.setStrokeWidth(1.4f);
                 paint.setStyle(android.graphics.Paint.Style.STROKE);
                 paint.setStrokeJoin(android.graphics.Paint.Join.ROUND);
-                android.graphics.Path path = new android.graphics.Path();
-                path.moveTo(1, 8); path.lineTo(8, 2); path.lineTo(15, 8);
-                path.moveTo(3.5f, 6.5f); path.lineTo(3.5f, 14);
-                path.lineTo(12.5f, 14); path.lineTo(12.5f, 6.5f);
                 canvas.drawPath(path, paint);
                 canvas.restoreToCount(save);
             }
@@ -545,9 +568,10 @@ final class Workbench {
         toolButton(nav, "↑", this::up).setContentDescription("返回上级目录");
         toolButton(nav, "⟳", () -> requestFilePage(fileDir, 0, false)).setContentDescription("刷新目录");
         toolButton(nav, "更多", () -> showFileMenu(
-                new String[]{"常用位置", "前往目录", "排序", "显示字段"},
+                new String[]{"常用位置", "前往目录", "排序方式", "显示字段", "上传文件夹"},
                 new Runnable[]{this::showFileRootsDialog, this::promptGoToDir,
-                        this::showSortDialog, this::showFieldToggleDialog}));
+                        this::showSortDialog, this::showFieldToggleDialog,
+                        () -> startPicker(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_UPLOAD_TREE)}));
 
         LinearLayout ops = hstrip(page);
         primaryButton(ops, "上传文件", () -> {
@@ -557,10 +581,7 @@ final class Workbench {
             i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
             startPicker(i, REQ_UPLOAD_FILES);
         });
-        toolButton(ops, "更多操作", () -> showFileMenu(
-                new String[]{"上传文件夹", "新建文件夹"},
-                new Runnable[]{() -> startPicker(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_UPLOAD_TREE),
-                        this::promptMkdir}));
+        toolButton(ops, "新建文件夹", this::promptMkdir);
         toolButton(ops, "多选", () -> {
             fileMultiSelect = !fileMultiSelect;
             if (!fileMultiSelect) fileSelected.clear();
@@ -1070,6 +1091,17 @@ final class Workbench {
         } catch (JSONException ignored) {}
     }
 
+    private static final class FileRowHolder {
+        final ImageView icon;
+        final TextView title;
+        final TextView meta;
+        FileRowHolder(ImageView icon, TextView title, TextView meta) {
+            this.icon = icon;
+            this.title = title;
+            this.meta = meta;
+        }
+    }
+
     private final class FileAdapter extends BaseAdapter {
         @Override public int getCount() { return fileEntries.size(); }
         @Override public Object getItem(int i) { return fileEntries.get(i); }
@@ -1077,11 +1109,41 @@ final class Workbench {
 
         @Override
         public View getView(int pos, View convert, ViewGroup parent) {
-            LinearLayout row = convert instanceof LinearLayout ? (LinearLayout) convert : new LinearLayout(app);
-            row.removeAllViews();
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setPadding(app.dp(8), app.dp(8), app.dp(8), app.dp(8));
+            LinearLayout row;
+            FileRowHolder holder;
+            if (convert instanceof LinearLayout && convert.getTag() instanceof FileRowHolder) {
+                row = (LinearLayout) convert;
+                holder = (FileRowHolder) convert.getTag();
+            } else {
+                row = new LinearLayout(app);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(app.dp(8), app.dp(8), app.dp(8), app.dp(8));
+
+                ImageView icon = new ImageView(app);
+                LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(app.dp(26), app.dp(26));
+                ilp.setMarginEnd(app.dp(10));
+                row.addView(icon, ilp);
+
+                LinearLayout col = app.column();
+                TextView title = new TextView(app);
+                title.setTextColor(Main.TEXT);
+                title.setTextSize(14.5f);
+                title.setSingleLine();
+                title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                col.addView(title);
+
+                TextView meta = new TextView(app);
+                meta.setTextColor(Main.SUB);
+                meta.setTextSize(11.5f);
+                meta.setMaxLines(2);
+                meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                col.addView(meta);
+                row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+
+                holder = new FileRowHolder(icon, title, meta);
+                row.setTag(holder);
+            }
 
             JSONObject e = fileEntries.get(pos);
             String name = e.optString("name");
@@ -1091,20 +1153,8 @@ final class Workbench {
             row.setBackgroundColor(sel ? ACTION_BG : Color.WHITE);
 
             FileIcon.Category cat = FileIcon.classify(isDir, name);
-            ImageView icon = new ImageView(app);
-            icon.setImageDrawable(new FileIcon(cat, isLink, app.dp(24)));
-            LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(app.dp(26), app.dp(26));
-            ilp.setMarginEnd(app.dp(10));
-            row.addView(icon, ilp);
-
-            LinearLayout col = app.column();
-            TextView title = new TextView(app);
-            title.setText(name);
-            title.setTextColor(Main.TEXT);
-            title.setTextSize(14.5f);
-            title.setSingleLine();
-            title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            col.addView(title);
+            holder.icon.setImageDrawable(new FileIcon(cat, isLink, app.dp(24)));
+            holder.title.setText(name);
 
             String sizeStr = e.isNull("size") ? "—" : formatBytes(e.optLong("size"));
             String kindStr = isLink ? cat.label + " (链接)" : cat.label;
@@ -1118,14 +1168,7 @@ final class Workbench {
                 String crStr = e.isNull("created") ? "—" : TIME_FMT.format(new Date(e.optLong("created") * 1000L));
                 sub.append(" · 创建:").append(crStr);
             }
-            TextView meta = new TextView(app);
-            meta.setText(sub.toString());
-            meta.setTextColor(Main.SUB);
-            meta.setTextSize(11.5f);
-            meta.setMaxLines(2);
-            meta.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            col.addView(meta);
-            row.addView(col, new LinearLayout.LayoutParams(0, -2, 1));
+            holder.meta.setText(sub.toString());
             return row;
         }
     }
@@ -1147,10 +1190,15 @@ final class Workbench {
         }
         picking = false;
         if (result != Activity.RESULT_OK || data == null) {
-            singleDownloadToSave = null;
+            if (request == REQ_SAVE_FILE) {
+                singleDownloadToSave = null;
+                launchNextSingleDownload();
+            }
             return;
         }
         final int gen = generation;
+        final String targetDir = fileDir;
+        final String targetPlatform = filePlatform;
         if (request == REQ_UPLOAD_FILES) {
             List<Uri> uris = new ArrayList<>();
             if (data.getClipData() != null) {
@@ -1164,18 +1212,20 @@ final class Workbench {
             }
             if (uris.isEmpty()) return;
             status.setText("正在准备 " + uris.size() + " 个上传文件…");
-            IO.execute(() -> stageAndEnqueueFiles(gen, uris));
+            IO.execute(() -> stageAndEnqueueFiles(gen, uris, targetDir, targetPlatform));
         } else if (request == REQ_UPLOAD_TREE) {
             Uri treeUri = data.getData();
             if (treeUri == null) return;
             status.setText("正在扫描所选本地目录…");
-            IO.execute(() -> stageAndEnqueueTree(gen, treeUri));
+            IO.execute(() -> stageAndEnqueueTree(gen, treeUri, targetDir, targetPlatform));
         } else if (request == REQ_SAVE_FILE) {
             Uri destUri = data.getData();
             JSONObject item = singleDownloadToSave;
             singleDownloadToSave = null;
-            if (destUri == null || item == null) return;
-            IO.execute(() -> writeSingleDownloadToUri(gen, item, destUri));
+            if (destUri != null && item != null) {
+                IO.execute(() -> writeSingleDownloadToUri(gen, item, destUri));
+            }
+            launchNextSingleDownload();
         } else if (request == REQ_SAVE_TREE) {
             Uri treeUri = data.getData();
             if (treeUri == null) return;
@@ -1184,7 +1234,7 @@ final class Workbench {
         }
     }
 
-    private void stageAndEnqueueFiles(int gen, List<Uri> uris) {
+    private void stageAndEnqueueFiles(int gen, List<Uri> uris, String targetDir, String targetPlatform) {
         try {
             File stageDir = new File(ensureStagingDir(), "up-" + System.currentTimeMillis());
             stageDir.mkdirs();
@@ -1199,7 +1249,7 @@ final class Workbench {
                 }
                 items.put(new JSONObject()
                         .put("local", local.getAbsolutePath())
-                        .put("remote", remoteJoin(fileDir, name, filePlatform))
+                        .put("remote", remoteJoin(targetDir, name, targetPlatform))
                         .put("name", name));
             }
             if (items.length() == 0) return;
@@ -1217,7 +1267,7 @@ final class Workbench {
         }
     }
 
-    private void stageAndEnqueueTree(int gen, Uri treeUri) {
+    private void stageAndEnqueueTree(int gen, Uri treeUri, String targetDir, String targetPlatform) {
         try {
             File stageDir = new File(ensureStagingDir(), "uptree-" + System.currentTimeMillis());
             stageDir.mkdirs();
@@ -1229,7 +1279,7 @@ final class Workbench {
 
             JSONArray mkdirs = new JSONArray();
             JSONArray items = new JSONArray();
-            String remoteRoot = remoteJoin(fileDir, rootName, filePlatform);
+            String remoteRoot = remoteJoin(targetDir, rootName, targetPlatform);
             mkdirs.put(remoteRoot);
 
             Deque<String[]> stack = new ArrayDeque<>();
@@ -1248,7 +1298,7 @@ final class Workbench {
                         String name = c.getString(1);
                         String mime = c.getString(2);
                         if (!validLeaf(name)) continue;
-                        String rPath = remoteJoin(cur[1], name, filePlatform);
+                        String rPath = remoteJoin(cur[1], name, targetPlatform);
                         String display = cur[2] + "/" + name;
                         if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                             mkdirs.put(rPath);
@@ -1291,13 +1341,21 @@ final class Workbench {
                 startPicker(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), REQ_SAVE_TREE);
             }
         } else {
-            singleDownloadToSave = info;
-            Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-            save.addCategory(Intent.CATEGORY_OPENABLE);
-            save.setType("*/*");
-            save.putExtra(Intent.EXTRA_TITLE, info.optString("display_name", "download"));
-            startPicker(save, REQ_SAVE_FILE);
+            singleDownloadQueue.addLast(info);
+            launchNextSingleDownload();
         }
+    }
+
+    private void launchNextSingleDownload() {
+        if (picking || singleDownloadToSave != null || singleDownloadQueue.isEmpty()) return;
+        JSONObject info = singleDownloadQueue.pollFirst();
+        if (info == null) return;
+        singleDownloadToSave = info;
+        Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        save.addCategory(Intent.CATEGORY_OPENABLE);
+        save.setType("*/*");
+        save.putExtra(Intent.EXTRA_TITLE, info.optString("display_name", "download"));
+        startPicker(save, REQ_SAVE_FILE);
     }
 
     private void writeSingleDownloadToUri(int gen, JSONObject item, Uri destUri) {
@@ -1330,13 +1388,23 @@ final class Workbench {
                 try {
                     String rel = item.optString("rel_path", item.optString("display_name"));
                     String[] segs = rel.split("[/\\\\]");
+                    List<String> clean = new ArrayList<>();
+                    boolean safe = true;
+                    for (String seg : segs) {
+                        if (seg.isEmpty()) continue;
+                        if (!validLeaf(seg)) { safe = false; break; }
+                        clean.add(seg);
+                    }
+                    if (!safe || clean.isEmpty()) {
+                        src.delete();
+                        continue;
+                    }
                     Uri parentUri = DocumentsContract.buildDocumentUriUsingTree(
                             treeUri, DocumentsContract.getTreeDocumentId(treeUri));
-                    for (int i = 0; i < segs.length - 1; i++) {
-                        if (segs[i].isEmpty()) continue;
-                        parentUri = findOrCreateSubdir(cr, treeUri, parentUri, segs[i]);
+                    for (int i = 0; i < clean.size() - 1; i++) {
+                        parentUri = findOrCreateSubdir(cr, treeUri, parentUri, clean.get(i));
                     }
-                    String leaf = segs[segs.length - 1];
+                    String leaf = clean.get(clean.size() - 1);
                     Uri fileUri = DocumentsContract.createDocument(cr, parentUri, "application/octet-stream", leaf);
                     if (fileUri != null) {
                         try (InputStream in = new FileInputStream(src);
@@ -1597,6 +1665,18 @@ final class Workbench {
 
     private void renderPortRules() {
         if (portListBox == null) return;
+        StringBuilder keyBuilder = new StringBuilder();
+        keyBuilder.append(portReady).append('|').append(portDisconnected).append('|');
+        for (JSONObject p : portPresets) {
+            String pid = p.optString("id");
+            keyBuilder.append(p.toString()).append('=');
+            JSONObject st = portStates.get(pid);
+            if (st != null) keyBuilder.append(st.toString());
+            keyBuilder.append(';');
+        }
+        String renderKey = keyBuilder.toString();
+        if (renderKey.equals(lastPortRenderKey)) return;
+        lastPortRenderKey = renderKey;
         portListBox.removeAllViews();
         if (portPresets.isEmpty()) {
             app.label(portListBox, "暂无预设。点击「+ 新建预设」配置本地端口与被控端目标。", 13, Main.SUB);
@@ -1636,8 +1716,7 @@ final class Workbench {
                 long tot = st.optLong("total_conns", 0);
                 long tx = st.optLong("bytes_tx", 0);
                 long rx = st.optLong("bytes_rx", 0);
-                app.label(card, "生效端口:" + (effPort > 0 ? effPort : "—")
-                        + " · 连接 " + act + "/" + tot
+                app.label(card, "连接 " + act + "/" + tot
                         + " · ↑" + formatBytes(tx) + " ↓" + formatBytes(rx), 12, Main.SUB);
 
                 if ("error".equals(stateStr) && !st.isNull("error_msg")) {
@@ -1654,22 +1733,32 @@ final class Workbench {
                 if (running && effPort > 0) {
                     final String addr = "127.0.0.1:" + effPort;
                     toolButton(btns, "复制地址", () -> copyTextToClipboard(addr, "已复制 " + addr));
-                    toolButton(btns, "浏览器打开", () -> {
-                        try {
-                            app.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("http://" + addr)));
-                        } catch (Exception e) {
-                            app.toast("无法打开浏览器");
-                        }
-                    });
+                    if (isWebPort(preset.optString("name"), preset.optInt("remote_port", 0))) {
+                        toolButton(btns, "浏览器打开", () -> {
+                            try {
+                                String scheme = preset.optInt("remote_port", 0) == 443 ? "https://" : "http://";
+                                app.startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(scheme + addr)));
+                            } catch (Exception e) {
+                                app.toast("无法打开浏览器");
+                            }
+                        });
+                    }
                 }
             } else {
                 primaryButton(btns, "启动", () -> startPortRule(preset));
                 toolButton(btns, "编辑", () -> showPortPresetDialog(preset));
                 toolButton(btns, "删除", () -> {
-                    portPresets.remove(preset);
-                    portStates.remove(id);
-                    savePortPresets();
-                    renderPortRules();
+                    app.dialog = new AlertDialog.Builder(app)
+                            .setTitle("删除映射预设？")
+                            .setMessage("确认删除「" + preset.optString("name") + "」？")
+                            .setPositiveButton("删除", (d, i) -> {
+                                portPresets.remove(preset);
+                                portStates.remove(id);
+                                savePortPresets();
+                                renderPortRules();
+                            })
+                            .setNegativeButton("取消", null)
+                            .show();
                 });
             }
         }
@@ -1688,7 +1777,7 @@ final class Workbench {
             if (arr != null) {
                 for (int i = 0; i < arr.length(); i++) termShells.add(arr.getJSONObject(i));
             }
-            status.setText("已连接 · " + w.optString("platform", ""));
+            status.setText("已连接 · " + platformLabel(w.optString("platform", "")));
             refreshTermTabStrip();
             return true;
         }
@@ -1755,7 +1844,7 @@ final class Workbench {
             if (r != null) {
                 for (int i = 0; i < r.length(); i++) fileRoots.add(r.getString(i));
             }
-            status.setText("已连接 · " + filePlatform);
+            status.setText("已连接 · " + platformLabel(filePlatform));
             return true;
         }
         if (s.startsWith("fileIncompatible ") && "Files".equals(kind)) {
@@ -1782,7 +1871,7 @@ final class Workbench {
                 for (int i = 0; i < arr.length(); i++) fileEntries.add(arr.getJSONObject(i));
             }
             if (filePathView != null) filePathView.setText(fileDir);
-            status.setText("共 " + fileTotal + " 项（已加载 " + fileEntries.size() + " 项） · 排序:" + fileSortCol + (fileSortAsc ? " ▲" : " ▼"));
+            status.setText("共 " + fileTotal + " 项（已加载 " + fileEntries.size() + "）· 按" + sortLabel(fileSortCol) + (fileSortAsc ? " ▲" : " ▼"));
             if (fileLoadMoreBtn != null) {
                 fileLoadMoreBtn.setVisibility(fileHasMore ? View.VISIBLE : View.GONE);
                 fileLoadMoreBtn.setText("加载更多 (" + fileEntries.size() + " / " + fileTotal + ")");
@@ -1791,7 +1880,10 @@ final class Workbench {
             return true;
         }
         if (s.startsWith("fileTransfers ") && "Files".equals(kind)) {
-            JSONArray arr = new JSONArray(s.substring(14));
+            String payload = s.substring(14);
+            if (payload.equals(lastFileQueueJson)) return true;
+            lastFileQueueJson = payload;
+            JSONArray arr = new JSONArray(payload);
             fileTransfers.clear();
             for (int i = 0; i < arr.length(); i++) fileTransfers.add(arr.getJSONObject(i));
             renderFileQueue();
@@ -1815,7 +1907,7 @@ final class Workbench {
         if (s.startsWith("portReady ") && "Tcp".equals(kind)) {
             JSONObject w = new JSONObject(s.substring(10));
             portReady = true;
-            status.setText("已连接 · " + w.optString("platform", ""));
+            status.setText("已连接 · " + platformLabel(w.optString("platform", "")));
             if (portPolicyView != null && w.has("policy_summary")) {
                 portPolicyView.setText(w.optString("policy_summary"));
             }
@@ -1849,6 +1941,31 @@ final class Workbench {
             return true;
         }
         return false;
+    }
+
+    private static String platformLabel(String p) {
+        if ("windows".equalsIgnoreCase(p)) return "Windows";
+        if ("macos".equalsIgnoreCase(p)) return "macOS";
+        if ("unix".equalsIgnoreCase(p) || "linux".equalsIgnoreCase(p)) return "Unix";
+        return p == null || p.isEmpty() ? "远端" : p;
+    }
+
+    private static String sortLabel(String col) {
+        if ("Size".equals(col)) return "大小";
+        if ("Kind".equals(col)) return "类型";
+        if ("Modified".equals(col)) return "修改时间";
+        if ("Extension".equals(col)) return "扩展名";
+        if ("Created".equals(col)) return "创建时间";
+        return "名称";
+    }
+
+    private static boolean isWebPort(String name, int port) {
+        if (port == 80 || port == 443 || port == 3000 || port == 5173
+                || port == 8000 || port == 8080 || port == 8443 || port == 8888 || port == 9000) {
+            return true;
+        }
+        String lower = name == null ? "" : name.toLowerCase(Locale.ROOT);
+        return lower.contains("http") || lower.contains("web");
     }
 
     private static String formatBytes(long bytes) {

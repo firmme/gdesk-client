@@ -1007,7 +1007,12 @@ mod win {
                         }
                     }
 
-                    std::thread::sleep(Duration::from_millis(16));
+                    let wait_ms = if KEYS.get().escape.is_some() {
+                        50
+                    } else {
+                        500u32.saturating_sub(last_check.elapsed().as_millis().min(500) as u32)
+                    };
+                    MsgWaitForMultipleObjects(0, null(), 0, wait_ms.max(1), QS_ALLINPUT);
                 }
 
                 destroy_all(&mut state.overlays, &mut state.exit_notice);

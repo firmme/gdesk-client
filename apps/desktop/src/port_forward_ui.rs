@@ -2,13 +2,10 @@
 use crate::{
     files,
     port_forward::{ListenScope, PortCmd, PortPreset, PortSessionState, RuleStatus},
+    ui::theme::{self, stroke},
 };
-use eframe::egui::{self, Color32, RichText, Stroke};
+use eframe::egui::{self, Color32};
 use std::sync::{Arc, Mutex, atomic::Ordering};
-
-fn stroke(w: f32, color: Color32) -> Stroke {
-    Stroke::new(w, color)
-}
 
 const COMMON_PRESETS: [(&str, u16, u16); 7] = [
     ("SSH", 2222, 22),
@@ -22,6 +19,8 @@ const COMMON_PRESETS: [(&str, u16, u16); 7] = [
 
 pub struct PortForwardView {
     editing_id: Option<String>,
+    show_form: bool,
+    confirm_delete: Option<String>,
     name: String,
     local_port: String,
     listen_scope: ListenScope,
@@ -36,6 +35,8 @@ impl Default for PortForwardView {
     fn default() -> Self {
         Self {
             editing_id: None,
+            show_form: false,
+            confirm_delete: None,
             name: String::new(),
             local_port: String::new(),
             listen_scope: ListenScope::Loopback,
@@ -51,6 +52,7 @@ impl Default for PortForwardView {
 impl PortForwardView {
     fn reset_form(&mut self) {
         self.editing_id = None;
+        self.show_form = false;
         self.name.clear();
         self.local_port.clear();
         self.listen_scope = ListenScope::Loopback;
@@ -141,27 +143,13 @@ impl PortForwardView {
 
         if let Some(msg) = &incompatible {
             ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(Color32::from_rgb(255, 236, 236))
-                .stroke(stroke(1.0, Color32::from_rgb(209, 67, 67)))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(160, 28, 28), msg);
-                });
+            theme::error_banner(ui, msg);
             return;
         }
 
         if let Some(msg) = &disconnected {
             ui.add_space(6.0);
-            egui::Frame::new()
-                .fill(Color32::from_rgb(255, 244, 229))
-                .stroke(stroke(1.0, Color32::from_rgb(214, 145, 44)))
-                .corner_radius(6.0)
-                .inner_margin(8.0)
-                .show(ui, |ui| {
-                    ui.colored_label(Color32::from_rgb(143, 86, 0), msg);
-                });
+            theme::warn_banner(ui, msg);
         } else if !ready {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -172,121 +160,157 @@ impl PortForwardView {
 
         ui.separator();
 
-        // Preset Editor Card
-        egui::Frame::new()
-            .fill(Color32::from_rgb(246, 249, 253))
-            .stroke(stroke(1.0, Color32::from_rgb(218, 226, 237)))
-            .corner_radius(8.0)
-            .inner_margin(10.0)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong(if self.editing_id.is_some() {
-                        "编辑映射预设"
-                    } else {
-                        "新建 TCP 正向映射预设"
-                    });
-                    if self.editing_id.is_none() {
-                        egui::ComboBox::from_id_salt("common_tcp_presets")
-                            .selected_text("常用预设")
-                            .show_ui(ui, |ui| {
-                                for preset @ (name, local_port, remote_port) in COMMON_PRESETS {
-                                    let label = format!("{name}  {local_port} → {remote_port}");
-                                    if ui.selectable_label(false, label).clicked() {
-                                        self.fill_common_preset(preset);
-                                        ui.close();
-                                    }
-                                }
-                            });
-                    }
-                });
-                ui.set_min_width(ui.available_width());
-                ui.add_space(4.);
-                egui::Grid::new("port_preset_form")
-                    .num_columns(2)
-                    .spacing([18., 8.])
-                    .min_col_width(72.)
-                    .show(ui, |ui| {
-                        ui.label("名称");
-                        crate::ui::edit_menu(ui,
-                            egui::TextEdit::singleline(&mut self.name)
-                                .desired_width(260.).hint_text("例如：远程 HTTP 服务"), false);
-                        ui.end_row();
+        let form_visible = self.show_form || self.editing_id.is_some() || rules.is_empty();
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(format!("映射列表 ({})", rules.len()));
+            if !form_visible && ui.add(theme::primary_button("+ 新建映射")).clicked() {
+                self.show_form = true;
+            }
+            if let Some(note) = &self.notice {
+                ui.weak(note);
+            }
+        });
 
-                        ui.label("本地监听");
-                        ui.horizontal(|ui| {
-                            ui.selectable_value(&mut self.listen_scope, ListenScope::Loopback, "本机");
-                            ui.selectable_value(&mut self.listen_scope, ListenScope::AllInterfaces, "所有网卡");
-                            ui.weak(format!("{}:", self.listen_scope.address()));
-                            crate::ui::edit_menu(ui, egui::TextEdit::singleline(&mut self.local_port)
-                                .desired_width(80.).hint_text("自动 (0)"), false);
-                        });
-                        ui.end_row();
-
-                        ui.label("远端目标");
-                        ui.horizontal(|ui| {
-                            crate::ui::edit_menu(ui, egui::TextEdit::singleline(&mut self.remote_host)
-                                .desired_width(168.).hint_text("127.0.0.1"), false);
-                            ui.label(":");
-                            crate::ui::edit_menu(ui, egui::TextEdit::singleline(&mut self.remote_port)
-                                .desired_width(80.).hint_text("目标端口"), false);
-                        });
-                        ui.end_row();
-                    });
-                ui.add_space(8.);
-                if self.listen_scope == ListenScope::AllInterfaces {
-                    ui.colored_label(
-                        Color32::from_rgb(148, 80, 0),
-                        "所有 IPv4 网卡均可接入。能访问本机端口的其他设备也可使用此映射，请确认网络可信。",
-                    );
-                }
-                ui.horizontal_wrapped(|ui| {
-                    let can_operate = ready && disconnected.is_none();
-                    if ui
-                        .add_enabled(can_operate, egui::Button::new("保存预设"))
-                        .clicked()
-                        && let Some(preset) = self.parse_form()
-                        && let Some(tx) = &cmd_tx
-                    {
-                        let _ = tx.send(PortCmd::UpsertPreset(preset));
-                        self.notice = Some("已保存预设（未自动启动）".into());
-                        self.reset_form();
-                    }
-                    if ui
-                        .add_enabled(
-                            can_operate,
-                            egui::Button::new(RichText::new("保存并启动").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(14, 100, 201)),
-                        )
-                        .clicked()
-                        && let Some(preset) = self.parse_form()
-                        && let Some(tx) = &cmd_tx
-                    {
-                        if preset.listen_scope == ListenScope::AllInterfaces {
-                            self.pending_start = Some((preset, true));
+        if form_visible {
+            ui.add_space(4.0);
+            // Preset Editor Card
+            egui::Frame::new()
+                .fill(theme::SURFACE_SUBTLE)
+                .stroke(stroke(1.0, theme::BORDER_SUBTLE))
+                .corner_radius(8.0)
+                .inner_margin(10.0)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(if self.editing_id.is_some() {
+                            "编辑映射预设"
                         } else {
-                            let id = preset.id.clone();
+                            "新建端口映射"
+                        });
+                        if self.editing_id.is_none() {
+                            egui::ComboBox::from_id_salt("common_tcp_presets")
+                                .selected_text("常用预设")
+                                .show_ui(ui, |ui| {
+                                    for preset @ (name, local_port, remote_port) in COMMON_PRESETS {
+                                        let label = format!("{name}  {local_port} → {remote_port}");
+                                        if ui.selectable_label(false, label).clicked() {
+                                            self.fill_common_preset(preset);
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        }
+                    });
+                    ui.set_min_width(ui.available_width());
+                    ui.add_space(4.);
+                    egui::Grid::new("port_preset_form")
+                        .num_columns(2)
+                        .spacing([18., 8.])
+                        .min_col_width(72.)
+                        .show(ui, |ui| {
+                            ui.label("名称");
+                            crate::ui::edit_menu(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.name)
+                                    .desired_width(260.)
+                                    .hint_text("例如：远程 HTTP 服务"),
+                                false,
+                            );
+                            ui.end_row();
+
+                            ui.label("本地监听");
+                            ui.horizontal(|ui| {
+                                ui.selectable_value(
+                                    &mut self.listen_scope,
+                                    ListenScope::Loopback,
+                                    "本机",
+                                );
+                                ui.selectable_value(
+                                    &mut self.listen_scope,
+                                    ListenScope::AllInterfaces,
+                                    "所有网卡",
+                                );
+                                ui.weak(format!("{}:", self.listen_scope.address()));
+                                crate::ui::edit_menu(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut self.local_port)
+                                        .desired_width(80.)
+                                        .hint_text("自动 (0)"),
+                                    false,
+                                );
+                            });
+                            ui.end_row();
+
+                            ui.label("远端目标");
+                            ui.horizontal(|ui| {
+                                crate::ui::edit_menu(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut self.remote_host)
+                                        .desired_width(168.)
+                                        .hint_text("127.0.0.1"),
+                                    false,
+                                );
+                                ui.label(":");
+                                crate::ui::edit_menu(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut self.remote_port)
+                                        .desired_width(80.)
+                                        .hint_text("目标端口"),
+                                    false,
+                                );
+                            });
+                            ui.end_row();
+                        });
+                    ui.add_space(8.);
+                    if self.listen_scope == ListenScope::AllInterfaces {
+                        ui.colored_label(
+                            theme::WARNING,
+                            "监听所有网卡后，局域网内其他设备也可访问此端口。",
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let can_operate = ready && disconnected.is_none();
+                        if ui
+                            .add_enabled(can_operate, egui::Button::new("保存预设"))
+                            .clicked()
+                            && let Some(preset) = self.parse_form()
+                            && let Some(tx) = &cmd_tx
+                        {
                             let _ = tx.send(PortCmd::UpsertPreset(preset));
-                            let _ = tx.send(PortCmd::StartRule { rule_id: id });
-                            self.notice = None;
+                            self.notice = Some("已保存预设".into());
                             self.reset_form();
                         }
-                    }
-                    if self.editing_id.is_some() && ui.button("取消编辑").clicked() {
-                        self.reset_form();
-                    }
-                    if let Some(err) = &self.form_error {
-                        ui.colored_label(Color32::from_rgb(185, 38, 48), err);
-                    } else if let Some(note) = &self.notice {
-                        ui.weak(note);
-                    }
+                        if ui
+                            .add_enabled(can_operate, theme::primary_button("保存并启动"))
+                            .clicked()
+                            && let Some(preset) = self.parse_form()
+                            && let Some(tx) = &cmd_tx
+                        {
+                            if preset.listen_scope == ListenScope::AllInterfaces {
+                                self.pending_start = Some((preset, true));
+                            } else {
+                                let id = preset.id.clone();
+                                let _ = tx.send(PortCmd::UpsertPreset(preset));
+                                let _ = tx.send(PortCmd::StartRule { rule_id: id });
+                                self.notice = None;
+                                self.reset_form();
+                            }
+                        }
+                        if (!rules.is_empty() || self.editing_id.is_some())
+                            && ui.button("取消").clicked()
+                        {
+                            self.reset_form();
+                        }
+                        if let Some(err) = &self.form_error {
+                            ui.colored_label(theme::DANGER, err);
+                        }
+                    });
                 });
-            });
+        }
 
         ui.add_space(8.0);
-        ui.strong(format!("映射列表与预设 ({})", rules.len()));
 
         if rules.is_empty() {
-            ui.weak("暂无保存的端口映射预设。请在上方填写本地端口与被控端目标后保存或启动。");
+            ui.weak("填写上方端口信息即可保存或启动映射。");
             return;
         }
 
@@ -326,7 +350,7 @@ impl PortForwardView {
                                         ("◌ 等待被控端确认…", Color32::from_rgb(180, 114, 0))
                                     }
                                     RuleStatus::Running { .. } => {
-                                        ("● 映射运行中", Color32::from_rgb(13, 126, 87))
+                                        ("● 映射运行中", theme::SUCCESS)
                                     }
                                     RuleStatus::Error(err) => {
                                         (err.label(), Color32::from_rgb(185, 38, 48))
@@ -349,14 +373,28 @@ impl PortForwardView {
                                                 });
                                             }
                                         } else {
-                                            if ui.small_button("删除").clicked()
-                                                && let Some(tx) = &cmd_tx
-                                            {
-                                                let _ = tx.send(PortCmd::DeletePreset {
-                                                    rule_id: rule.preset.id.clone(),
-                                                });
+                                            let confirming_del =
+                                                self.confirm_delete.as_deref() == Some(&rule.preset.id);
+                                            if confirming_del {
+                                                if ui.small_button("取消").clicked() {
+                                                    self.confirm_delete = None;
+                                                }
+                                                if ui
+                                                    .add(theme::danger_button("确认删除").small())
+                                                    .clicked()
+                                                    && let Some(tx) = &cmd_tx
+                                                {
+                                                    let _ = tx.send(PortCmd::DeletePreset {
+                                                        rule_id: rule.preset.id.clone(),
+                                                    });
+                                                    self.confirm_delete = None;
+                                                }
+                                            } else if ui.small_button("删除").clicked() {
+                                                self.confirm_delete = Some(rule.preset.id.clone());
                                             }
                                             if ui.small_button("编辑").clicked() {
+                                                self.confirm_delete = None;
+                                                self.show_form = true;
                                                 self.editing_id = Some(rule.preset.id.clone());
                                                 self.name = rule.preset.name.clone();
                                                 self.listen_scope = rule.preset.listen_scope;
@@ -405,7 +443,12 @@ impl PortForwardView {
                                 ));
                                 if let RuleStatus::Running { effective_port } = rule.status {
                                     let addr = format!("127.0.0.1:{effective_port}");
-                                    if ui.small_button("复制本地地址").clicked() {
+                                    let label = if rule.preset.listen_scope == ListenScope::AllInterfaces {
+                                        "复制本机地址"
+                                    } else {
+                                        "复制本地地址"
+                                    };
+                                    if ui.small_button(label).clicked() {
                                         ui.ctx().copy_text(addr.clone());
                                         self.notice = Some(format!("已复制 {addr}"));
                                     }
@@ -413,11 +456,7 @@ impl PortForwardView {
                             });
 
                             ui.horizontal_wrapped(|ui| {
-                                if let RuleStatus::Running { effective_port } = rule.status {
-                                    ui.weak(format!("生效端口：{effective_port}"));
-                                    ui.weak("·");
-                                }
-                                ui.weak(format!("活跃连接：{active_conns}（累计 {total_conns}）"));
+                                ui.weak(format!("连接：{active_conns} / 累计 {total_conns}"));
                                 ui.weak("·");
                                 ui.weak(format!(
                                     "流量：↑ {} / ↓ {}",
@@ -456,7 +495,15 @@ impl PortForwardView {
                 let response = egui::Modal::new(egui::Id::new("port-listen-all")).show(ui.ctx(), |ui| {
                     ui.heading("允许其他设备使用此映射？");
                     ui.label("监听所有网卡后，能访问主控端口的其他设备也能访问这个远端服务。");
-                    ui.monospace(format!("0.0.0.0:{} → {}:{}", preset.local_port, preset.remote_host, preset.remote_port));
+                    let local_port_str = if preset.local_port == 0 {
+                        "自动".to_owned()
+                    } else {
+                        preset.local_port.to_string()
+                    };
+                    ui.monospace(format!(
+                        "0.0.0.0:{local_port_str} → {}:{}",
+                        preset.remote_host, preset.remote_port
+                    ));
                     ui.horizontal(|ui| {
                         cancel = ui.button("取消").clicked();
                         confirm = ui.button("继续启动").clicked();

@@ -72,9 +72,9 @@ impl Background {
         }
         let mut enabled = self.enabled;
         let changed = ui
-            .checkbox(&mut enabled, "关闭主窗口后留在通知区域")
+            .checkbox(&mut enabled, "关闭主窗口后最小化到系统托盘")
             .changed();
-        ui.weak("继续响应自己的设备的远程应用连接。从托盘菜单点「退出」可彻底关闭。");
+        ui.weak("保持客户端在后台运行，右键托盘图标可退出。");
         if changed {
             crate::preferences::save(SETTINGS, &enabled)?;
             self.enabled = enabled;

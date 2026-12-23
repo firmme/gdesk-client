@@ -35,7 +35,8 @@ if ($DebugSigning) {
         throw "Cannot unlock the Android release key with this Windows account. No debug APK was generated."
     }
 }
-$key = (Resolve-Path -LiteralPath $key -ErrorAction SilentlyContinue)?.Path ?? $key
+if (Test-Path -LiteralPath $key) { $key = (Resolve-Path -LiteralPath $key).Path }
+if (Test-Path -LiteralPath "$work/classes") { Remove-Item -LiteralPath "$work/classes" -Recurse -Force }
 New-Item -ItemType Directory -Force "$work/lib/arm64-v8a","$work/classes","$root/dist","$HOME/.android" | Out-Null
 Push-Location $root
 try {
@@ -51,7 +52,8 @@ try {
     Copy-Item "$root/apps/desktop/assets/gdesk-original.png" res/drawable-nodpi/gdesk.png
     & "$bt/aapt2.exe" compile --dir res -o icons.zip
     & "$bt/aapt2.exe" link icons.zip -I $platform --manifest "$PSScriptRoot/AndroidManifest.xml" -o unsigned.apk
-    jar uf unsigned.apk classes.dex lib/arm64-v8a/libgdesk_android.so
+    jar uf unsigned.apk classes.dex
+    jar uf0 unsigned.apk lib/arm64-v8a/libgdesk_android.so
     & "$bt/zipalign.exe" -f -P 16 4 unsigned.apk aligned.apk
     if ($DebugSigning -and !(Test-Path -LiteralPath $key)) {
         keytool -genkeypair -keystore $key -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug"

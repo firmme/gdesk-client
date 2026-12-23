@@ -4,6 +4,7 @@ mod background_tray;
 #[cfg(windows)]
 mod ffmpeg_setup;
 mod home;
+pub mod theme;
 use eframe::egui::{self, Color32, Key};
 use tools::{Action, Panel};
 
@@ -194,7 +195,10 @@ pub fn show(
                 tx,
                 id,
                 views: HashMap::new(),
-                gpu: cc.wgpu_render_state.clone().unwrap(),
+                gpu: cc
+                    .wgpu_render_state
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("无法初始化图形渲染后端 (wgpu)"))?,
                 preview: std::env::args()
                     .skip_while(|s| s != "--preview-device")
                     .nth(1),
@@ -655,24 +659,25 @@ impl eframe::App for App {
         #[cfg(windows)]
         if self.ffmpeg_setup.tick(ctx, !revoked && self.notice.is_none() && self.preview.is_none()) {
             self.install_source = None;
+            self.home.invalidate_ffmpeg_cache();
         }
         #[cfg(windows)]
         if let Some(message) = self.notice.clone() {
             egui::Modal::new("service_offer".into()).show(ctx, |ui| {
                 ui.set_width(390.);
-                ui.heading("Windows 远程桌面服务");
-                ui.add_space(8.);
+                ui.heading("Windows 后台服务");
+                ui.add_space(6.);
                 ui.label(message);
-                ui.label("服务独立绑定至当前账号，关闭客户端后仍可访问锁屏和登录桌面。同账号设备可无人值守控制桌面。远程应用、文件、终端和端口映射使用安装时绑定的普通 Windows 用户权限，需要该用户登录并解锁。跨账号协助须逐次确认。");
-                ui.label("仅控制其他电脑时可以跳过。继续安装需要管理员权限。");
+                ui.weak("• 安装后可在锁屏和登录界面被控，支持同账号无人值守\n• 仅控制其他电脑可跳过；安装需要管理员权限");
+                ui.add_space(4.);
                 let source = self.install_source.get_or_insert_with(service::find_ffmpeg);
                 match source {
-                    Ok(path) => ui.label(format!("请确认 FFmpeg 来源可信，服务将使用其副本。\n{}",path.display())),
+                    Ok(path) => ui.weak(format!("FFmpeg：{}", path.display())),
                     Err(e) => {
-                        let response = ui.label(format!("{e}。也可在安装服务时手动选择文件。"));
+                        let response = ui.label(format!("{e}（也可安装时手动选择）"));
                         self.ffmpeg_setup.controls(ui);
                         response
-                    },
+                    }
                 };
                 ui.add_space(8.);
                 ui.horizontal(|ui| {
@@ -712,7 +717,13 @@ impl eframe::App for App {
             self.connect(ctx, id, Kind::Desktop, vec![]);
             self.preview = None;
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
+        ctx.request_repaint_after(Duration::from_millis(
+            if !sessions.is_empty() || !panels.is_empty() || self.home.needs_fast_repaint() {
+                250
+            } else {
+                500
+            },
+        ));
         #[cfg(target_os = "macos")]
         self.checks.show(ctx);
         let running_ports: std::collections::HashSet<_> = panels
@@ -824,11 +835,46 @@ impl eframe::App for App {
                     {
                         view.app_switch_bar(ctx, &mut p);
                     }
-                    ctx.request_repaint_after(Duration::from_millis(if kind == Kind::Desktop {
-                        250
-                    } else {
-                        33
-                    }));
+                    let repaint_ms = match kind {
+                        Kind::Desktop => 250,
+                        Kind::Terminal => {
+                            if ctx.input(|i| i.viewport().focused.unwrap_or(i.focused)) {
+                                50
+                            } else {
+                                250
+                            }
+                        }
+                        Kind::Files => {
+                            let active = p.files.as_ref().is_some_and(|s| {
+                                let st = s.lock().unwrap();
+                                st.remote_loading
+                                    || st.transfers.iter().any(|j| {
+                                        matches!(
+                                            j.status,
+                                            files::TransferStatus::Running
+                                                | files::TransferStatus::Queued
+                                                | files::TransferStatus::AwaitingConflict { .. }
+                                        )
+                                    })
+                            });
+                            if active { 80 } else { 300 }
+                        }
+                        Kind::Tcp => {
+                            let active = p.ports.as_ref().is_some_and(|s| {
+                                s.lock().unwrap().rules.iter().any(|r| {
+                                    matches!(
+                                        r.status,
+                                        port_forward::RuleStatus::Running { .. }
+                                            | port_forward::RuleStatus::Authorizing
+                                    )
+                                })
+                            });
+                            if active { 250 } else { 500 }
+                        }
+                        _ => 250,
+                    };
+                    p.repaint = Some((ctx.clone(), ctx.viewport_id()));
+                    ctx.request_repaint_after(Duration::from_millis(repaint_ms));
                     let mut central = egui::CentralPanel::default();
                     if kind == Kind::Desktop {
                         central = central.frame(egui::Frame::NONE.fill(Color32::BLACK));
@@ -1144,198 +1190,207 @@ impl View {
 
     fn advanced_panel(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         let viewport_id = ui.id();
-        let height = (ui.max_rect().height() - 100.).clamp(100., 340.);
+        let tab_id = viewport_id.with("advanced-tab");
+        let mut active_tab: u8 = ui.ctx().data_mut(|d| d.get_temp(tab_id).unwrap_or(0));
+        let height = (ui.max_rect().height() - 120.).clamp(140., 360.);
         let modal = egui::Modal::new(viewport_id.with("advanced-toolbar")).show(ui.ctx(), |ui| {
-            ui.set_width(280.);
-            ui.heading("高级设置");
+            ui.set_width(320.);
+            let mut done = false;
+            ui.horizontal(|ui| {
+                ui.heading("高级设置");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("完成").clicked() {
+                        done = true;
+                    }
+                });
+            });
+            ui.add_space(4.);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut active_tab, 0, "输入");
+                ui.selectable_value(&mut active_tab, 1, "画质");
+                ui.selectable_value(&mut active_tab, 2, "快捷键");
+            });
             ui.separator();
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
-                ui.strong("输入");
-                let mut mode = p.video.mode;
-                ui.menu_button("鼠标指针", |ui| {
-                    ui.set_width(248.);
-                    let mut selection = if mode.target_cursor {2} else {u8::from(self.local_arrow)};
-                    for (id,label) in [(0,"智能指针 · 低延迟"),(1,"本机箭头"),(2,"目标原始指针 · 随画面")] {
-                        if ui.selectable_value(&mut selection,id,label).clicked(){
-                            mode.target_cursor=id==2;
-                            self.local_arrow=id==1;
-                            ui.close();
+            let mut mode = p.video.mode;
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| match active_tab {
+                0 => {
+                    ui.strong("鼠标指针");
+                    let mut selection = if mode.target_cursor {
+                        2
+                    } else {
+                        u8::from(self.local_arrow)
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        for (id, label) in [(0, "智能指针"), (1, "本机箭头"), (2, "原始指针")] {
+                            if ui.selectable_value(&mut selection, id, label).changed() {
+                                mode.target_cursor = id == 2;
+                                self.local_arrow = id == 1;
+                            }
                         }
-                    }
-                    ui.separator();
-                    ui.weak("智能模式在本机即时移动，自动匹配远端手形、文本和缩放等系统指针。自定义指针可选原始模式。");
-                    if mode.target_cursor && !p.video.actual.target_cursor {
-                        ui.label("尚未生效，请确认被控端已更新。");
-                    }
-                });
-                ui.menu_button(format!("游戏鼠标{}", self.prefs.label(0)), |ui| {
-                    ui.set_width(250.);
-                    for (value, label) in [
-                        (MousePolicy::Auto, "自动 · 跟随远端指针显隐"),
-                        (MousePolicy::Game, "强制相对移动"),
-                        (MousePolicy::Desktop, "桌面定位"),
-                    ] {
-                        if ui
-                            .selectable_value(&mut self.game.policy, value, label)
-                            .clicked()
-                        {
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    ui.label("相对移动灵敏度");
-                    ui.add(
-                        egui::Slider::new(self.game.gain.get_or_insert(1.), 0.25..=4.)
-                            .step_by(0.05)
-                            .suffix(" ×"),
-                    );
-                    if ui.button("恢复 1∶1").clicked() {
-                        self.game.gain = None;
-                    }
-                    ui.weak("自动模式在远端隐藏指针时接管移动，显示指针时恢复桌面定位。");
-                });
-                ui.menu_button("触控板捏合", |ui| {
-                    ui.selectable_value(&mut self.remote_zoom, false, "放大本地画面");
-                    ui.add_enabled_ui(!self.view_only, |ui| {
-                        ui.selectable_value(&mut self.remote_zoom, true, "缩放远端内容");
                     });
-                    ui.weak("远端使用 Ctrl 或 ⌘ 与加减键，需要应用支持。");
-                });
-                ui.menu_button("系统快捷键与按键绑定", |ui| {
-                    #[cfg(windows)]
-                    {
-                        use shortcuts::Policy;
-                        ui.label("Pause 始终在本地释放输入");
-                        ui.label("Alt+Tab / Alt+Shift+Tab / Alt+F4");
-                        ui.label("Win+D/E/R / Ctrl+Esc");
-                        for (v, label) in [
-                            (Policy::Local, "始终本地"),
-                            (Policy::Full, "仅全屏发远端"),
-                            (Policy::Remote, "始终发远端"),
-                        ] {
-                            if ui.radio_value(&mut self.prefs.policy, v, label).changed() {
-                                self.prefs.save()
-                            }
+                    if mode.target_cursor && !p.video.actual.target_cursor {
+                        ui.colored_label(theme::WARNING, "原始指针尚未生效，请更新被控端。");
+                    }
+                    ui.add_space(6.);
+                    ui.strong(format!("游戏鼠标{}", self.prefs.label(0)));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut self.game.policy, MousePolicy::Auto, "自动");
+                        ui.selectable_value(&mut self.game.policy, MousePolicy::Game, "相对移动");
+                        ui.selectable_value(&mut self.game.policy, MousePolicy::Desktop, "桌面定位");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("灵敏度");
+                        ui.add(
+                            egui::Slider::new(self.game.gain.get_or_insert(1.), 0.25..=4.)
+                                .step_by(0.05)
+                                .suffix(" ×"),
+                        );
+                        if ui.small_button("重置").clicked() {
+                            self.game.gain = None;
                         }
-                    }
-                    #[cfg(target_os = "macos")]
-                    ui.label("系统快捷键留在本机，⌘ Esc 释放输入");
-                    for (idx, label) in ["游戏鼠标", "全屏", "工具条"].into_iter().enumerate() {
-                        egui::ComboBox::from_label(label)
-                            .selected_text(if self.prefs.bindings[idx] == 0 {
-                                "未绑定".into()
-                            } else {
-                                self.prefs.label(idx)
-                            })
-                            .show_ui(ui, |ui| {
-                                for n in 0..=24 {
-                                    if n == 4
-                                        || (n != 0
-                                            && self.prefs.bindings.contains(&n)
-                                            && self.prefs.bindings[idx] != n)
-                                    {
-                                        continue;
-                                    }
-                                    if ui
-                                        .selectable_value(
-                                            &mut self.prefs.bindings[idx],
-                                            n,
-                                            if n == 0 {
-                                                "未绑定".into()
-                                            } else {
-                                                format!("F{n}")
-                                            },
-                                        )
-                                        .changed()
-                                    {
-                                        self.prefs.save()
-                                    }
-                                }
-                            });
-                    }
-                });
-                ui.separator();
-                ui.strong("视频");
-                ui.menu_button(format!("码率  {} Mbps", mode.rate), |ui| {
-                    ui.weak("上限 · 拥塞时自动下调");
-                    egui::Grid::new("rate").num_columns(3).show(ui, |ui| {
-                        for (i, rate) in [
-                            1, 2, 3, 5, 8, 10, 12, 15, 20, 25, 30, 40, 50, 60, 80, 100, 120, 150,
-                        ]
-                        .into_iter()
-                        .enumerate()
+                    });
+                    ui.add_space(6.);
+                    ui.strong("触控板捏合");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut self.remote_zoom, false, "放大本地画面");
+                        ui.add_enabled_ui(!self.view_only, |ui| {
+                            ui.selectable_value(&mut self.remote_zoom, true, "缩放远端内容");
+                        });
+                    });
+                }
+                1 => {
+                    ui.strong("码率上限");
+                    ui.weak("网络拥塞时自动下调");
+                    egui::Grid::new("rate").num_columns(4).show(ui, |ui| {
+                        for (i, rate) in [1, 2, 5, 8, 10, 15, 20, 30, 40, 60, 100, 150]
+                            .into_iter()
+                            .enumerate()
                         {
-                            if ui
-                                .selectable_value(&mut mode.rate, rate, format!("{rate} Mbps"))
-                                .clicked()
-                            {
-                                ui.close();
-                            }
-                            if i % 3 == 2 {
+                            ui.selectable_value(&mut mode.rate, rate, format!("{rate}M"));
+                            if i % 4 == 3 {
                                 ui.end_row();
                             }
                         }
                     });
-                });
-                ui.menu_button(format!("编码  {}", codec(mode)), |ui| {
-                    if ui
-                        .selectable_value(&mut mode.hevc, false, "H.264 / AVC")
-                        .clicked()
-                        || ui
-                            .selectable_value(&mut mode.hevc, true, "H.265 / HEVC")
-                            .clicked()
-                    {
-                        ui.close();
-                    }
-                    ui.weak("硬件不支持时回退至 H.264");
-                });
-                ui.menu_button(format!("色彩   {} ", p.video.color.label()), |ui| {
-                    use tools::ColorMode::*;
-                    ui.set_width(292.);
-                    for (color, label) in [
-                        (Gray, "黑白     256 级灰度"),
-                        (Indexed, "256 色   RGB 3:3:2"),
-                        (High, "高彩     16 位 · 65,536 色"),
-                        (True, "真彩     24 位 · 原始彩色输入"),
-                    ] {
-                        if ui.selectable_label(p.video.color == color, label).clicked() {
-                            if p.video.color != color {
+                    ui.add_space(6.);
+                    ui.strong("视频编码");
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut mode.hevc, false, "H.264 / AVC");
+                        ui.selectable_value(&mut mode.hevc, true, "H.265 / HEVC");
+                    });
+                    ui.weak("硬件不支持时自动回退 H.264");
+                    ui.add_space(6.);
+                    ui.strong("色彩模式");
+                    ui.horizontal_wrapped(|ui| {
+                        use tools::ColorMode::*;
+                        for (color, label) in [
+                            (True, "真彩"),
+                            (High, "高彩"),
+                            (Indexed, "256 色"),
+                            (Gray, "黑白"),
+                        ] {
+                            if ui.selectable_label(p.video.color == color, label).clicked()
+                                && p.video.color != color
+                            {
                                 p.video.color = color;
                                 send(p, Action::Color(color));
                             }
-                            ui.close();
                         }
+                    });
+                    ui.add_space(6.);
+                    if ui
+                        .checkbox(&mut p.video.software, "使用 CPU 解码")
+                        .on_hover_text("仅本次连接生效，硬件解码异常时可切换")
+                        .changed()
+                    {
+                        send(p, Action::Refresh);
                     }
-                    ui.separator();
-                    ui.weak("色彩档位作用于编码前。视频统一使用 8 位 YUV 4:2:0，少色模式可能出现色带。");
-                });
-                if mode != p.video.mode {
-                    p.video.mode = mode;
-                    send(p, Action::Mode(mode));
                 }
-                if p.video.actual != mode && !p.video.paused {
-                    let a = p.video.actual;
-                    ui.weak(format!(
-                        "当前 {} · {} FPS · {} Mbps · {}",
-                        resolution(a),
-                        a.fps,
-                        a.rate,
-                        codec(a)
-                    ));
-                }
-                if ui
-                    .checkbox(&mut p.video.software, "使用 CPU 解码")
-                    .on_hover_text(
-                        "只对本次连接生效。硬件解码持续过慢时会自动切换，取消勾选可重试硬件解码。",
-                    )
-                    .changed()
-                {
-                    send(p, Action::Refresh);
+                _ => {
+                    #[cfg(windows)]
+                    {
+                        use shortcuts::Policy;
+                        ui.strong("系统快捷键");
+                        ui.weak("Alt+Tab / Alt+F4 / Win 组合键 · 按 Pause 释放输入");
+                        ui.horizontal(|ui| {
+                            for (v, label) in [
+                                (Policy::Local, "始终本地"),
+                                (Policy::Full, "仅全屏发远端"),
+                                (Policy::Remote, "始终发远端"),
+                            ] {
+                                if ui.selectable_value(&mut self.prefs.policy, v, label).changed() {
+                                    self.prefs.save();
+                                }
+                            }
+                        });
+                        ui.add_space(6.);
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        ui.weak("系统快捷键留在本机，按 ⌘ Esc 释放输入");
+                        ui.add_space(6.);
+                    }
+                    ui.strong("功能按键绑定");
+                    egui::Grid::new("shortcut-bindings")
+                        .num_columns(2)
+                        .spacing([16., 6.])
+                        .show(ui, |ui| {
+                            for (idx, label) in ["游戏鼠标", "全屏", "工具条"].into_iter().enumerate() {
+                                ui.label(label);
+                                egui::ComboBox::from_id_salt(("bind", idx))
+                                    .selected_text(if self.prefs.bindings[idx] == 0 {
+                                        "未绑定".into()
+                                    } else {
+                                        self.prefs.label(idx)
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        for n in 0..=24 {
+                                            if n == 4
+                                                || (n != 0
+                                                    && self.prefs.bindings.contains(&n)
+                                                    && self.prefs.bindings[idx] != n)
+                                            {
+                                                continue;
+                                            }
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.prefs.bindings[idx],
+                                                    n,
+                                                    if n == 0 {
+                                                        "未绑定".into()
+                                                    } else {
+                                                        format!("F{n}")
+                                                    },
+                                                )
+                                                .changed()
+                                            {
+                                                self.prefs.save();
+                                            }
+                                        }
+                                    });
+                                ui.end_row();
+                            }
+                        });
                 }
             });
-            ui.separator();
-            ui.button("完成").clicked()
+            if mode != p.video.mode {
+                p.video.mode = mode;
+                send(p, Action::Mode(mode));
+            }
+            if p.video.actual != mode && !p.video.paused {
+                let a = p.video.actual;
+                ui.separator();
+                ui.weak(format!(
+                    "当前 {} · {} FPS · {} Mbps · {}",
+                    resolution(a),
+                    a.fps,
+                    a.rate,
+                    codec(a)
+                ));
+            }
+            done
         });
+        ui.ctx().data_mut(|d| d.insert_temp(tab_id, active_tab));
         if modal.inner || modal.should_close() {
             self.advanced_open = false;
         }
@@ -1507,12 +1562,9 @@ impl View {
                 p.profile.clipboard_files_on_paste = p.clip_lazy;
             }
         }
-        ui.weak("文本自动同步。图片和文件只在粘贴或手动发送、获取时传输。");
-        if enabled && p.clip_files && !p.clip_lazy {
-            ui.weak("保留了这台设备原先的纯文本设置。重新开启即可启用按需图片和文件。");
-        }
+        ui.weak("文本自动同步，图片和文件在粘贴时按需传输。");
         if cfg!(target_os = "macos") || p.mac_host {
-            ui.weak("Mac 自动同步需要允许 GDesk 从其他应用粘贴。请在复制内容的 Mac 上检查系统设置。");
+            ui.weak("Mac 需在系统设置中允许 GDesk 粘贴。");
         }
         if p.clip_bulk_busy {
             ui.label(format!("已传输 {:.1} MiB", p.clip_bulk_bytes as f64 / 1_048_576.0));
@@ -1539,11 +1591,9 @@ impl View {
                     p.clip_status = "正在处理…".into();
                 }
             }
-            ui.weak(
-                "测试读取双方格式，不传内容、不覆盖剪贴板。Mac 还会测试临时剪贴板写入。",
-            );
+            ui.weak("“测试剪贴板”仅检测双方可用格式，不会覆盖内容。");
         } else {
-            ui.weak("旧版对端仅支持手动文本，无写入确认。请更新双方以测试剪贴板。");
+            ui.weak("旧版对端仅支持手动收发文本。");
             if ui.button("发送剪贴板").clicked() {
                 match clipboard::legacy_read() {
                     Ok(text) => {
@@ -1566,7 +1616,7 @@ impl View {
         ui.spacing_mut().item_spacing.x = if compact { 4. } else { 7. };
         ui.spacing_mut().button_padding = egui::vec2(7., 5.);
         let privacy_badge = p.owner_desktop && p.privacy_screen_active;
-        let fixed_width = if p.app_window { 240. } else if compact { 185. } else { 285. };
+        let fixed_width = if p.app_window { 252. } else if compact { 200. } else { 300. };
         let badge_width = if privacy_badge { 76. } else { 0. };
         let title_width = (width - fixed_width - badge_width).clamp(26., 160.);
         ui.add_sized(
@@ -1612,9 +1662,10 @@ impl View {
                 self.desktop_menu(ui, p, compact);
             }
         });
+        ui.separator();
         let stop = ui.add(
             egui::Button::new(egui::RichText::new("    断开").color(Color32::WHITE))
-                .fill(Color32::from_rgb(186, 49, 57)),
+                .fill(theme::DANGER),
         );
         ui.painter().rect_filled(
             egui::Rect::from_center_size(
@@ -1985,7 +2036,9 @@ impl View {
                 && pointer.is_some_and(|p| bar.response.rect.contains(p));
             self.toolbar_until = toolbar_deadline(self.toolbar_until, now, over_button);
             if !over_button && !was_open && !self.advanced_open {
-                ui.ctx().request_repaint_after(Duration::from_secs_f64(self.toolbar_until - now));
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(
+                    (self.toolbar_until - now).max(0.0),
+                ));
             }
         }
         let advanced_was_open = self.advanced_open;
@@ -2735,15 +2788,22 @@ fn draw_status(ui: &egui::Ui, rect: egui::Rect, status: &video::Status) {
     ];
     // This is a paint-only layer. It never claims pointer events.
     let painter = ui.painter().with_clip_rect(rect);
-    let font = egui::FontId::monospace(11.);
-    let width = fields
+    let base_font = egui::FontId::monospace(11.);
+    let base_galleys: Vec<_> = fields
         .iter()
-        .map(|s| {
-            painter
-                .layout_no_wrap(s.clone(), font.clone(), Color32::WHITE)
-                .size()
-                .x
+        .enumerate()
+        .map(|(i, s)| {
+            let color = if i == 1 {
+                Color32::from_rgb(146, 241, 216)
+            } else {
+                Color32::WHITE
+            };
+            painter.layout_no_wrap(s.clone(), base_font.clone(), color)
         })
+        .collect();
+    let width = base_galleys
+        .iter()
+        .map(|g| g.size().x)
         .fold(70.0, f32::max);
     let size = egui::vec2(width + 14., 115.);
     let scale = ((rect.width() - 8.) / size.x)
@@ -2755,22 +2815,32 @@ fn draw_status(ui: &egui::Ui, rect: egui::Rect, status: &video::Status) {
     let panel =
         egui::Rect::from_min_size(rect.max - (size + egui::vec2(8., 8.)) * scale, size * scale);
     painter.rect_filled(panel, 5., Color32::from_black_alpha(132));
-    for (i, value) in fields.into_iter().enumerate() {
-        let color = if i == 1 {
-            Color32::from_rgb(146, 241, 216)
-        } else {
-            Color32::WHITE
-        };
-        painter.text(
-            egui::pos2(
-                panel.left() + 7. * scale,
-                panel.top() + (12.5 + 15. * i as f32) * scale,
-            ),
-            egui::Align2::LEFT_CENTER,
-            value,
-            egui::FontId::monospace(11. * scale),
-            color,
-        );
+    if (scale - 1.0).abs() < 0.001 {
+        for (i, galley) in base_galleys.into_iter().enumerate() {
+            let pos = egui::pos2(
+                panel.left() + 7.,
+                panel.top() + (12.5 + 15. * i as f32) - galley.size().y * 0.5,
+            );
+            painter.galley(pos, galley, Color32::WHITE);
+        }
+    } else {
+        for (i, value) in fields.into_iter().enumerate() {
+            let color = if i == 1 {
+                Color32::from_rgb(146, 241, 216)
+            } else {
+                Color32::WHITE
+            };
+            painter.text(
+                egui::pos2(
+                    panel.left() + 7. * scale,
+                    panel.top() + (12.5 + 15. * i as f32) * scale,
+                ),
+                egui::Align2::LEFT_CENTER,
+                value,
+                egui::FontId::monospace(11. * scale),
+                color,
+            );
+        }
     }
 }
 fn vk(k: Key) -> Option<u16> {

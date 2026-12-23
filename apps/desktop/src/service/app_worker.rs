@@ -120,10 +120,11 @@ pub(crate) fn accepts_window_process(pid: u32) -> bool {
     if owner.is_empty() {
         return false;
     }
-    let process = Handle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
-    if process.0.is_null() {
+    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if raw.is_null() {
         return false;
     }
+    let process = Handle(raw);
     let mut token = null_mut();
     if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
         return false;

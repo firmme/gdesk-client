@@ -10,6 +10,7 @@ final class Sound implements AutoCloseable {
     private AudioTrack track;
     private final MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
     private long pts;
+    private volatile boolean closed;
 
     Sound() throws Exception {
         MediaFormat format = MediaFormat.createAudioFormat("audio/opus", 48000, 2);
@@ -23,30 +24,54 @@ final class Sound implements AutoCloseable {
             codec.start();
             int min = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO,
                     AudioFormat.ENCODING_PCM_16BIT);
-            track = new AudioTrack.Builder().setAudioFormat(new AudioFormat.Builder()
-                    .setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(Math.max(min, 7680)).build();
+            track = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_UNKNOWN)
+                            .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                            .setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                    .setBufferSizeInBytes(Math.max(Math.max(min, 0), 7680))
+                    .build();
             track.play();
         } catch (Exception e) { close(); throw e; }
     }
 
     void push(byte[] packet) {
+        if (closed || packet == null || packet.length == 0) return;
         int i = codec.dequeueInputBuffer(0);
         if (i >= 0) {
-            codec.getInputBuffer(i).put(packet);
-            codec.queueInputBuffer(i, 0, packet.length, pts, 0);
+            ByteBuffer in = codec.getInputBuffer(i);
+            if (in != null && packet.length <= in.capacity()) {
+                in.clear();
+                in.put(packet);
+                codec.queueInputBuffer(i, 0, packet.length, pts, 0);
+            }
         }
         pts += 10000;
         while ((i = codec.dequeueOutputBuffer(info, 0)) >= 0) {
             try {
-                track.write(codec.getOutputBuffer(i), info.size, AudioTrack.WRITE_NON_BLOCKING);
+                ByteBuffer out = codec.getOutputBuffer(i);
+                if (out != null && info.size > 0 && track != null) {
+                    out.position(info.offset);
+                    out.limit(info.offset + info.size);
+                    track.write(out, info.size, AudioTrack.WRITE_NON_BLOCKING);
+                }
             } finally { codec.releaseOutputBuffer(i, false); }
         }
     }
 
     public void close() {
-        if (track != null) track.release();
-        codec.release();
+        if (closed) return;
+        closed = true;
+        AudioTrack t = track;
+        track = null;
+        if (t != null) {
+            try { t.stop(); } catch (Throwable ignored) {}
+            try { t.release(); } catch (Throwable ignored) {}
+        }
+        try { codec.stop(); } catch (Throwable ignored) {}
+        try { codec.release(); } catch (Throwable ignored) {}
     }
 }

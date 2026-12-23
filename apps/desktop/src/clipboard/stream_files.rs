@@ -14,20 +14,8 @@ const CHUNK: usize = 64 * 1024;
 const IDLE: Duration = Duration::from_secs(20);
 
 fn check_name(name: &str) -> Result<()> {
-    // Windows also treats superscript digits as DOS device numbers.
-    let upper = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_uppercase();
-    let reserved = ["COM", "LPT"].iter().any(|p| {
-        upper
-            .strip_prefix(p)
-            .is_some_and(|n| matches!(n, "¹" | "²" | "³"))
-    });
     ensure!(
-        super::files::valid(name) && !reserved,
+        protocol::is_safe_clipboard_filename(name),
         "Unsupported clipboard filename"
     );
     Ok(())
@@ -251,9 +239,9 @@ pub(super) async fn receive<T: AsyncRead + Unpin>(
     mut update: impl FnMut(usize),
 ) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
     let mut marker = [0; MAGIC.len()];
-    reader.read_exact(&mut marker).await?;
+    tokio::time::timeout(IDLE, reader.read_exact(&mut marker)).await??;
     ensure!(&marker == MAGIC, "Invalid clipboard stream");
-    let count = reader.read_u16().await? as usize;
+    let count = tokio::time::timeout(IDLE, reader.read_u16()).await?? as usize;
     ensure!(
         (1..=MAX_FILES).contains(&count),
         "Invalid clipboard file count"
@@ -266,11 +254,11 @@ pub(super) async fn receive<T: AsyncRead + Unpin>(
     let mut buf = vec![0; CHUNK];
     let mut total = 0;
     for _ in 0..count {
-        let n = reader.read_u16().await? as usize;
+        let n = tokio::time::timeout(IDLE, reader.read_u16()).await?? as usize;
         ensure!((1..=255).contains(&n), "Invalid clipboard filename length");
-        let len = reader.read_u64().await?;
+        let len = tokio::time::timeout(IDLE, reader.read_u64()).await??;
         total = add_len(total, len)?;
-        reader.read_exact(&mut buf[..n]).await?;
+        tokio::time::timeout(IDLE, reader.read_exact(&mut buf[..n])).await??;
         let name = std::str::from_utf8(&buf[..n])?;
         check_name(name)?;
         let path = dir.path().join(name);
@@ -292,10 +280,10 @@ pub(super) async fn receive<T: AsyncRead + Unpin>(
         file.flush().await?;
         paths.push(path);
     }
-    reader.read_exact(&mut marker).await?;
+    tokio::time::timeout(IDLE, reader.read_exact(&mut marker)).await??;
     ensure!(&marker == MAGIC, "Clipboard stream is incomplete");
     ensure!(
-        reader.read(&mut buf[..1]).await? == 0,
+        tokio::time::timeout(IDLE, reader.read(&mut buf[..1])).await?? == 0,
         "Trailing data in clipboard stream"
     );
     Ok((dir, paths))

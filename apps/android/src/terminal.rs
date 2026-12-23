@@ -447,6 +447,10 @@ async fn run_tab(
                         payload[0..2].copy_from_slice(&r.to_be_bytes());
                         payload[2..4].copy_from_slice(&c.to_be_bytes());
                         if write_frame(&mut s, FRAME_RESIZE, &payload).await.is_err() {
+                            let _ = out.send(OutEvent::Text(format!(
+                                "termTab {}",
+                                json!({"id": tab_id, "title": label, "status": "disconnected", "error": "连接已断开", "rows": rows, "cols": cols})
+                            )));
                             return;
                         }
                         dirty = true;
@@ -472,12 +476,12 @@ async fn run_tab(
             frame = read_frame(&mut b) => {
                 match frame {
                     Ok(Some((FRAME_DATA, bytes))) => {
+                        parser.process(&bytes);
                         if bytes.windows(4).any(|w| w == b"\x1b[6n") {
                             let (r, col) = parser.screen().cursor_position();
                             let reply = format!("\x1b[{};{}R", r + 1, col + 1);
                             let _ = write_frame(&mut s, FRAME_DATA, reply.as_bytes()).await;
                         }
-                        parser.process(&bytes);
                         dirty = true;
                     }
                     Ok(Some((FRAME_EXIT, payload))) => {

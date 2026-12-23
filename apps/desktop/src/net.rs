@@ -24,10 +24,16 @@ async fn bridge(local: UdpSocket, ep: SocketAddr, ticket: String, ws: bool) -> R
         loop {
             tokio::select! {
             n=local.recv(&mut buf)=>tunnel.send(Message::Binary(buf[..n?].to_vec().into())).await?,
-            msg=tunnel.next()=>match msg{Some(Ok(Message::Binary(b)))=>{local.send(&b).await?;},_=>anyhow::bail!("中继关闭")}
+            msg = tunnel.next() => match msg {
+                Some(Ok(Message::Binary(b))) => { local.send(&b).await?; }
+                Some(Ok(Message::Ping(p))) => { let _ = tunnel.send(Message::Pong(p)).await; }
+                Some(Ok(Message::Pong(_))) => {}
+                _ => anyhow::bail!("中继关闭"),
+            }
             }
         }
     } else {
+        anyhow::ensure!(ticket.len() == 64, "无效中继票据");
         let remote = UdpSocket::bind("0.0.0.0:0").await?;
         remote.connect((HOST, 9011)).await?;
         let mut beat = tokio::time::interval(Duration::from_secs(3));
@@ -173,17 +179,7 @@ async fn connect_round(
         ),
     );
     let can_direct = matches!(r.route.as_str(), "auto" | "public" | "direct");
-    #[cfg(not(target_os = "android"))]
-    let observed_ip = state
-        .lock()
-        .unwrap()
-        .peers
-        .iter()
-        .find(|d| d.online && d.id == r.peer)
-        .and_then(|d| d.last_ip.as_ref()?.parse::<IpAddr>().ok());
-    // Android has no coordinator-observed peer IP in its connection state.
-    #[cfg(target_os = "android")]
-    let observed_ip: Option<IpAddr> = None;
+    let observed_ip: Option<IpAddr> = crate::observed_peer_ip(state, &r.peer);
     let offer = can_direct
         && round == 2
         && observed_ip.is_some()
@@ -427,16 +423,17 @@ async fn connect_round(
                 let(key,sid,peer)=(r.key.clone(),r.sid.clone(),r.peer.clone());
                 tasks.spawn(async move{authenticate(incoming.await?,false,key,sid,peer).await});
             }
-            Some(Ok(Ok(conn)))=tasks.join_next()=>{
-                let addr=conn.remote_address();
+            Some(res) = tasks.join_next(), if !tasks.is_empty() => {
+                let Ok(Ok(conn)) = res else { continue };
+                let addr = conn.remote_address();
                 if !accepts_path(&r.route, addr.ip().is_loopback()) {
                     conn.close(0u32.into(), b"unexpected route");
                     continue;
                 }
-                let path=dests.iter().find(|x|x.0==addr).map(|v|v.1).unwrap_or_else(|| {
+                let path = dests.iter().find(|x| x.0 == addr).map(|v| v.1).unwrap_or_else(|| {
                     if addr.is_ipv6() {"IPv6"} else if matches!(addr.ip(), IpAddr::V4(ip) if ip.is_private()) {"LAN"} else {"P2P IPv4"}
                 });
-                return Ok(Some(Link{conn,path:format!("{path} {addr}"),_ep:ep,_v6:v6,_bridges:bridges}));
+                return Ok(Some(Link { conn, path: format!("{path} {addr}"), _ep: ep, _v6: v6, _bridges: bridges }));
             }
         }
     }

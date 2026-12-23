@@ -121,13 +121,16 @@ pub fn classify_name(is_dir: bool, name: &str) -> FileCategory {
     if is_dir {
         return FileCategory::Folder;
     }
-    let ext = file_extension(name, false).to_ascii_lowercase();
     let lower_name = name.to_ascii_lowercase();
+    if matches!(
+        lower_name.as_str(),
+        "makefile" | "dockerfile" | "cmakelists.txt"
+    ) {
+        return FileCategory::Code;
+    }
+    let ext = file_extension(name, false).to_ascii_lowercase();
     if ext.is_empty() {
-        return match lower_name.as_str() {
-            "makefile" | "dockerfile" | "cmakelists.txt" => FileCategory::Code,
-            _ => FileCategory::Generic,
-        };
+        return FileCategory::Generic;
     }
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "heic" | "heif"
@@ -490,32 +493,7 @@ pub fn path_parent_for_platform(dir: &str, platform: &str) -> Option<String> {
 }
 
 pub fn validate_leaf_name(name: &str, target_platform: &str) -> Result<()> {
-    ensure!(!name.is_empty(), "名称不能为空");
-    ensure!(name != "." && name != "..", "无效名称");
-    ensure!(name.len() <= 255, "文件名过长");
-    ensure!(!name.contains(['/', '\\']), "名称不能包含路径分隔符");
-    ensure!(!name.chars().any(char::is_control), "名称包含非法控制字符");
-    if target_platform == "windows" {
-        ensure!(
-            !name.contains([':', '*', '?', '"', '<', '>', '|']),
-            "Windows 文件名不能包含 : * ? \" < > |"
-        );
-        ensure!(!name.ends_with(['.', ' ']), "Windows 文件名不能以空格或点结尾");
-        let stem = name
-            .split('.')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_uppercase();
-        let reserved = matches!(
-            stem.as_str(),
-            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-        ) || (stem.len() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.as_bytes()[3].is_ascii_digit());
-        ensure!(!reserved, "文件名属于 Windows 系统保留名称");
-    }
-    Ok(())
+    protocol::validate_leaf_name(name, target_platform == "windows")
 }
 
 pub fn suggest_save_as_name(original: &str, attempt: usize) -> String {
@@ -777,7 +755,13 @@ async fn prepare_receiver_part(
     dst: &Path,
     src_size: u64,
     src_modified_ns: Option<i128>,
-) -> Result<(tokio::fs::File, u64, Option<String>, Option<String>)> {
+) -> Result<(
+    tokio::fs::File,
+    u64,
+    Option<String>,
+    Option<blake3::Hasher>,
+    Option<String>,
+)> {
     let (part, meta_path) = part_paths(dst);
     let mut restarted_note = None;
     let mut resume_offset = 0u64;
@@ -803,7 +787,7 @@ async fn prepare_receiver_part(
             let h = hash_prefix(&mut f, part_len).await?;
             resume_offset = part_len;
             resume_hash = Some(h.finalize().to_hex().to_string());
-            return Ok((f, resume_offset, resume_hash, None));
+            return Ok((f, resume_offset, resume_hash, Some(h), None));
         } else {
             // Cannot verify source & offset -> discard partial file and restart cleanly from 0.
             let _ = tokio::fs::remove_file(&part).await;
@@ -826,7 +810,7 @@ async fn prepare_receiver_part(
         src_modified_ns,
     };
     let _ = tokio::fs::write(&meta_path, serde_json::to_vec(&meta)?).await;
-    Ok((f, resume_offset, resume_hash, restarted_note))
+    Ok((f, resume_offset, resume_hash, None, restarted_note))
 }
 
 fn walk_local_tree(root: &Path) -> Result<Vec<TreeItem>> {
@@ -888,11 +872,14 @@ pub async fn serve_v2(req: Request, mut s: SendStream, mut b: RecvStream) -> Res
                 )
                 .await?;
             } else {
+                let roots = tokio::task::spawn_blocking(local_roots)
+                    .await
+                    .unwrap_or_default();
                 let resp = HandshakeResponse {
                     version: FILES_PROTOCOL_VERSION,
                     platform: local_platform().into(),
                     home: local_home(),
-                    roots: local_roots(),
+                    roots,
                 };
                 tools::write(&mut s, &WireResult::Ok(resp)).await?;
             }
@@ -1040,7 +1027,7 @@ pub async fn serve_v2(req: Request, mut s: SendStream, mut b: RecvStream) -> Res
                 }
             }
 
-            let (mut part_file, resume_offset, resume_hash, restarted_note) =
+            let (mut part_file, resume_offset, resume_hash, resume_hasher, restarted_note) =
                 match prepare_receiver_part(&target, size, modified_ns).await {
                     Ok(v) => v,
                     Err(e) => {
@@ -1072,10 +1059,12 @@ pub async fn serve_v2(req: Request, mut s: SendStream, mut b: RecvStream) -> Res
                     return Ok(());
                 }
                 ResumeDecision::Resume { offset } => {
-                    ensure!(offset == resume_offset, "续传偏移量不匹配");
-                    let h = hash_prefix(&mut part_file, offset).await?;
+                    ensure!(offset == resume_offset && offset <= size, "续传偏移量不匹配");
                     part_file.seek(std::io::SeekFrom::Start(offset)).await?;
-                    h
+                    match resume_hasher {
+                        Some(h) if offset == resume_offset => h,
+                        _ => hash_prefix(&mut part_file, offset).await?,
+                    }
                 }
                 ResumeDecision::Restart { .. } => {
                     part_file.set_len(0).await?;
@@ -1092,7 +1081,7 @@ pub async fn serve_v2(req: Request, mut s: SendStream, mut b: RecvStream) -> Res
                 ResumeDecision::Resume { offset } => offset,
                 _ => 0,
             };
-            let mut left = size - start_offset;
+            let mut left = size.checked_sub(start_offset).context("无效续传偏移量")?;
             let mut buf = vec![0u8; STREAM_CHUNK];
             while left > 0 {
                 let n = (left as usize).min(buf.len());
@@ -2304,7 +2293,7 @@ async fn execute_download(
         }
     }
 
-    let (mut part_file, resume_offset, resume_hash, mut note) =
+    let (mut part_file, resume_offset, resume_hash, resume_hasher, mut note) =
         prepare_receiver_part(&target, meta.size, meta.modified_ns).await?;
     tools::write(&mut s, &(resume_offset, resume_hash)).await?;
 
@@ -2312,7 +2301,14 @@ async fn execute_download(
     let (part_path, meta_path) = part_paths(&target);
     let (start_offset, mut hasher) = match decision {
         ResumeDecision::Resume { offset } if offset > 0 => {
-            let h = hash_prefix(&mut part_file, offset).await?;
+            ensure!(
+                offset <= meta.size && offset <= resume_offset,
+                "对端返回的续传偏移量非法"
+            );
+            let h = match resume_hasher {
+                Some(h) if offset == resume_offset => h,
+                _ => hash_prefix(&mut part_file, offset).await?,
+            };
             part_file.seek(std::io::SeekFrom::Start(offset)).await?;
             note = Some(format!("已校验断点，从 {} 续传", format_size(Some(offset))));
             (offset, h)
@@ -2343,7 +2339,7 @@ async fn execute_download(
     }
 
     let mut done = start_offset;
-    let mut left = meta.size - start_offset;
+    let mut left = meta.size.checked_sub(start_offset).context("无效续传偏移量")?;
     let mut buf = vec![0u8; STREAM_CHUNK];
     let start_instant = Instant::now();
     let mut last_tick = start_instant;

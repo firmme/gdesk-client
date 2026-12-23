@@ -181,8 +181,9 @@ unsafe extern "C" fn uh_frame(
             } else {
                 0xf8
             };
+            let half = (!mask) >> 1;
             for byte in &mut frame {
-                *byte &= mask;
+                *byte = byte.saturating_add(half) & mask;
             }
         }
     }
@@ -227,9 +228,14 @@ pub(super) async fn capture(
         )
     });
     let encoders = if mode.hevc {
-        vec!["libx265".into(), "libx264".into()]
+        vec![
+            "hevc_videotoolbox".into(),
+            "libx265".into(),
+            "h264_videotoolbox".into(),
+            "libx264".into(),
+        ]
     } else {
-        vec!["libx264".into()]
+        vec!["h264_videotoolbox".into(), "libx264".into()]
     };
     tokio::select! {
         _=errors.changed()=>anyhow::bail!("屏幕采集中断"),

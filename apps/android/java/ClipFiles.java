@@ -69,8 +69,10 @@ public final class ClipFiles extends ContentProvider {
             String name="GDesk.png";
             int len=in.remaining();
             if(kind==40){
+                if(in.remaining()<5)throw new IOException();
                 int n=in.get()&255;
                 len=in.getInt();
+                if(n==0 || n>in.remaining())throw new IOException();
                 byte[] leaf=new byte[n];
                 in.get(leaf);
                 name=new String(leaf,StandardCharsets.UTF_8);
@@ -159,7 +161,8 @@ public final class ClipFiles extends ContentProvider {
     }
     @Override public String getType(Uri uri){
         String name=uri.getLastPathSegment();
-        String mime=name==null?null:MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(name.lastIndexOf('.')+1).toLowerCase(Locale.ROOT));
+        int dot=name==null?-1:name.lastIndexOf('.');
+        String mime=(dot<0 || dot+1>=name.length())?null:MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot+1).toLowerCase(Locale.ROOT));
         return mime==null?"application/octet-stream":mime;
     }
     @Override public Cursor query(Uri uri,String[] projection,String selection,String[] args,String order){

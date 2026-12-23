@@ -252,10 +252,12 @@ pub fn start(state: &Shared) {
             download(&a, stage.dir.path(), &state, route).await?;
             state.lock().unwrap().updates.status = "正在验证更新包…".into();
             let stage = tokio::task::spawn_blocking(move || stage.unpack(a)).await??;
-            let mut m = state.lock().unwrap();
-            anyhow::ensure!(!active(&m), "期间建立了远程会话，请结束后重试");
-            stage.launch()?;
-            m.updates.restart = true;
+            anyhow::ensure!(
+                !active(&state.lock().unwrap()),
+                "期间建立了远程会话，请结束后重试"
+            );
+            tokio::task::spawn_blocking(move || stage.launch()).await??;
+            state.lock().unwrap().updates.restart = true;
             Ok::<_, anyhow::Error>(())
         }
         .await;

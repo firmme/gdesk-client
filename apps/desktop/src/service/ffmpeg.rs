@@ -238,8 +238,15 @@ fn probe_output(path: &Path, output: &Path) -> Result<()> {
         os::windows::process::CommandExt,
         process::{Command, Stdio},
     };
+    struct Cleanup<'a>(&'a Path);
+    impl Drop for Cleanup<'_> {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(self.0);
+        }
+    }
     let dir = path.parent().unwrap();
     let file = fs::File::create_new(output)?;
+    let _cleanup = Cleanup(output);
     // Redirect to a file so a full pipe cannot deadlock the timeout loop.
     let mut child = Command::new(path)
         .current_dir(dir)

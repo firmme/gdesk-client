@@ -178,6 +178,7 @@ impl CatalogApp {
             && self.icon_png.as_ref().is_none_or(|icon| {
                 icon.len() <= MAX_ICON_BYTES * 2
                     && icon.len().is_multiple_of(2)
+                    && icon.starts_with("89504e470d0a1a0a")
                     && icon.bytes().all(|c| c.is_ascii_hexdigit())
             })
     }
@@ -359,13 +360,16 @@ mod tests {
 
     #[test]
     fn catalog_validates_opaque_ids_and_bounds_icons() {
+        let png = "89504e470d0a1a0a";
         let mut app = CatalogApp {
             id: "0".repeat(64),
             name: "Notepad".into(),
-            icon_png: Some("11".repeat(MAX_ICON_BYTES)),
+            icon_png: Some(format!("{png}{}", "11".repeat(MAX_ICON_BYTES - 8))),
         };
         assert!(app.validate());
-        app.icon_png = Some("11".repeat(MAX_ICON_BYTES + 1));
+        app.icon_png = Some("11".repeat(16));
+        assert!(!app.validate());
+        app.icon_png = Some(format!("{png}{}", "11".repeat(MAX_ICON_BYTES - 7)));
         assert!(!app.validate());
         app.icon_png = None;
         app.id = r"C:\App.exe".into();

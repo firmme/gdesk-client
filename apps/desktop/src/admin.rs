@@ -47,25 +47,7 @@ impl Unattended {
     }
 
     fn save(&self) -> Result<()> {
-        use std::io::Write;
-        let path = Self::path();
-        let temp = path.with_file_name(format!(".unattended-{:016x}.tmp", rand::random::<u64>()));
-        let bytes = serde_json::to_vec_pretty(self)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(target_os = "macos")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&temp)?;
-        let written = file.write_all(&bytes).and_then(|_| file.sync_all());
-        drop(file);
-        let result = written.and_then(|_| std::fs::rename(&temp, &path));
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temp);
-        }
-        Ok(result?)
+        crate::preferences::save("unattended.json", self)
     }
 }
 
@@ -85,21 +67,20 @@ pub fn unattended_menu(ui: &mut egui::Ui, state: &Shared, error: &mut Option<Str
     ui.menu_button(
         if policy.same_group { "无人值守 · 已开启" } else { "无人值守 · 关闭" },
         |ui| {
-            ui.set_min_width(340.);
+            ui.set_min_width(300.);
             if interactive_admin() {
-                ui.label("开启后，同账号设备无需确认即可控制管理员桌面。仅本次运行有效，不开放文件、终端或端口映射。");
+                ui.weak("同账号设备免确认控制管理员桌面（仅本次有效）。");
             } else {
-                ui.label("同账号设备无需确认即可查看屏幕、控制键鼠、访问剪贴板、读写和删除文件、执行终端命令。端口映射仍需逐次确认。请仅在可信设备登录。");
+                ui.weak("同账号设备免确认接入桌面、文件与终端（端口映射仍需确认），运行时阻止系统睡眠。");
             }
-            ui.label("开启后，GDesk 运行期间会阻止系统空闲睡眠，增加耗电。屏幕仍可自动关闭，远程桌面接入时会请求亮屏。");
             if policy.same_group && state.lock().unwrap().host_power.is_none() {
-                ui.colored_label(egui::Color32::RED, "无法阻止系统自动睡眠");
+                ui.colored_label(crate::ui::theme::DANGER, "无法阻止系统自动睡眠");
             }
             #[cfg(target_os = "macos")]
-            ui.label("Mac 须已登录且 GDesk 正在运行。");
+            ui.weak("Mac 需保持已登录并运行 GDesk。");
             let guard = DESKTOP.try_lock().ok();
             if guard.is_none() {
-                ui.label("请先结束当前接入会话或请求，再更改设置。");
+                ui.weak("请先结束当前会话，再修改设置。");
             }
             if ui.add_enabled(guard.is_some(), egui::Checkbox::new(
                 &mut policy.same_group, "允许同账号设备无人值守接入"
@@ -161,11 +142,6 @@ impl Permit {
             let _ = p.reply.send(allow && now < p.deadline);
         }
     }
-
-    #[cfg(test)]
-    pub fn approve_for_test(&mut self) {
-        self.decide(true, Instant::now());
-    }
 }
 
 pub async fn authorize(
@@ -218,18 +194,32 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
         ui.label("请使用普通权限启动 GDesk 连接其他设备。只有 Windows 服务能接收本机连接。");
         return;
     }
-    let mut model = state.lock().unwrap();
-    let permit = &mut model.permit;
-    if permit
-        .0
-        .as_ref()
-        .is_some_and(|p| p.reply.is_closed() || Instant::now() >= p.deadline)
-    {
-        permit.cancel();
-    }
-    let Some(p) = permit.0.as_mut() else { return };
-    if p.notify {
-        p.notify = false;
+    let snapshot = {
+        let mut model = state.lock().unwrap();
+        let permit = &mut model.permit;
+        if permit
+            .0
+            .as_ref()
+            .is_some_and(|p| p.reply.is_closed() || Instant::now() >= p.deadline)
+        {
+            permit.cancel();
+        }
+        permit.0.as_mut().map(|p| {
+            let notify = std::mem::replace(&mut p.notify, false);
+            (
+                p.peer.clone(),
+                p.kind,
+                p.deadline,
+                p.port,
+                p.target_label.clone(),
+                notify,
+            )
+        })
+    };
+    let Some((peer_id, kind, deadline, port, target_label, notify)) = snapshot else {
+        return;
+    };
+    if notify {
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ui.ctx()
@@ -237,11 +227,11 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
                 egui::UserAttentionType::Critical,
             ));
     }
-    let name = peers.iter().find(|d| d.id == p.peer).map(|d| d.name.as_str());
+    let name = peers.iter().find(|d| d.id == peer_id).map(|d| d.name.as_str());
     let modal =
-        egui::Modal::new(egui::Id::new(("desktop-approval", p.deadline))).show(ui.ctx(), |ui| {
+        egui::Modal::new(egui::Id::new(("desktop-approval", deadline))).show(ui.ctx(), |ui| {
             ui.set_width(520.);
-            let (title, access) = match p.kind {
+            let (title, access) = match kind {
                 Kind::Desktop if elevated() => (
                     "允许本次管理员桌面连接？",
                     "查看屏幕、控制键鼠、操作管理员程序并访问剪贴板",
@@ -257,32 +247,32 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
                 Kind::Benchmark => ("允许测速？", "进行网络测速"),
             };
             ui.heading(title);
-            if let Some(label) = &p.target_label {
+            if let Some(label) = &target_label {
                 ui.strong(format!("仅本次 · {label}"));
-            } else if let Some(port) = p.port {
+            } else if let Some(port) = port {
                 ui.strong(format!("仅本次 · 127.0.0.1:{port}"));
             }
             if let Some(name) = name {
                 ui.label(format!("请求设备　{name}"));
-            } else if p.kind == Kind::Assist {
+            } else if kind == Kind::Assist {
                 ui.strong("此设备不在你的账号设备列表中。");
             }
-            if p.kind == Kind::Assist {
-                ui.monospace(format!("请求设备 ID　{}", assist::machine(&p.peer)));
+            if kind == Kind::Assist {
+                ui.monospace(format!("请求设备 ID　{}", assist::machine(&peer_id)));
             } else {
-                ui.monospace(&p.peer);
+                ui.monospace(&peer_id);
             }
             ui.separator();
             ui.label(format!("允许后，对方将能{access}。请先核对请求设备。"));
             ui.weak(format!(
                 "{} 秒后自动拒绝",
-                p.deadline
+                deadline
                     .saturating_duration_since(Instant::now())
                     .as_secs_f32()
                     .ceil()
             ));
             #[cfg(target_os = "macos")]
-            let ready = !p.kind.is_desktop() || service::screen_access();
+            let ready = !kind.is_desktop() || service::screen_access();
             #[cfg(windows)]
             let ready = true;
             #[cfg(target_os = "macos")]
@@ -307,10 +297,16 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
             })
             .inner
         });
-    if modal.should_close() {
-        permit.decide(false, Instant::now());
-    } else if let Some(allow) = modal.inner {
-        permit.decide(allow, Instant::now());
+    let decision = if modal.should_close() {
+        Some(false)
+    } else {
+        modal.inner
+    };
+    if let Some(allow) = decision {
+        let mut model = state.lock().unwrap();
+        if model.permit.0.as_ref().is_some_and(|p| p.deadline == deadline) {
+            model.permit.decide(allow, Instant::now());
+        }
     }
 }
 

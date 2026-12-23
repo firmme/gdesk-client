@@ -222,7 +222,10 @@ fn kill_process_tree(pid: u32) {
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("taskkill")
+        let taskkill = std::env::var_os("SystemRoot")
+            .map(|r| std::path::PathBuf::from(r).join(r"System32\taskkill.exe"))
+            .unwrap_or_else(|| std::path::PathBuf::from("taskkill.exe"));
+        let _ = std::process::Command::new(taskkill)
             .args(["/F", "/T", "/PID", &pid.to_string()])
             .creation_flags(CREATE_NO_WINDOW)
             .stdin(std::process::Stdio::null())
@@ -920,25 +923,32 @@ async fn run_controller_tab(
             frame = read_frame(&mut b) => {
                 match frame {
                     Ok(Some((FRAME_DATA, bytes))) => {
-                        // Respond to Device Status Report (DSR \x1b[6n) so ConPTY/shells don't stall.
-                        if bytes.windows(4).any(|w| w == b"\x1b[6n") {
-                            let (r, col) = parser.lock().unwrap().screen().cursor_position();
-                            let reply = format!("\x1b[{};{}R", r + 1, col + 1);
-                            let _ = write_frame(&mut s, FRAME_DATA, reply.as_bytes()).await;
-                        }
-                        let contents = {
+                        let is_active = state.lock().unwrap().active_tab == Some(tab_id);
+                        let (dsr_reply, contents) = {
                             let mut p = parser.lock().unwrap();
                             p.process(&bytes);
-                            p.screen().contents()
+                            let dsr = if bytes.windows(4).any(|w| w == b"\x1b[6n") {
+                                let (r, col) = p.screen().cursor_position();
+                                Some(format!("\x1b[{};{}R", r + 1, col + 1))
+                            } else {
+                                None
+                            };
+                            let text = is_active.then(|| p.screen().contents());
+                            (dsr, text)
                         };
+                        if let Some(reply) = dsr_reply {
+                            let _ = write_frame(&mut s, FRAME_DATA, reply.as_bytes()).await;
+                        }
                         {
                             let mut st = state.lock().unwrap();
-                            let is_active = st.active_tab == Some(tab_id);
+                            let still_active = st.active_tab == Some(tab_id);
                             if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                                 tab.version = tab.version.wrapping_add(1);
                             }
-                            if is_active {
-                                panel.lock().unwrap().output = contents;
+                            if still_active
+                                && let Some(text) = contents
+                            {
+                                panel.lock().unwrap().output = text;
                             }
                         }
                     }

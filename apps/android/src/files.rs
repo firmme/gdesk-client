@@ -421,6 +421,10 @@ pub async fn run(
                                 let remote = item["remote"].as_str().unwrap_or("").to_owned();
                                 let is_dir = item["is_dir"].as_bool().unwrap_or(false);
                                 let leaf = item["name"].as_str().unwrap_or("file").to_owned();
+                                if let Err(e) = protocol::validate_leaf_name(&leaf, true) {
+                                    let _ = ev.send(format!("fileError 拒绝不安全的文件名「{leaf}」：{e}"));
+                                    continue;
+                                }
                                 if is_dir {
                                     match rpc_v2(&conn, json!({"WalkTree": {"path": remote}}), -10).await {
                                         Ok(tree) => {
@@ -431,10 +435,20 @@ pub async fn run(
                                                         .as_array()
                                                         .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                                                         .unwrap_or_default();
+                                                    if segs
+                                                        .iter()
+                                                        .any(|s| protocol::validate_leaf_name(s, true).is_err())
+                                                    {
+                                                        let _ = ev.send("fileError 远端返回了非法相对路径，已跳过".into());
+                                                        continue;
+                                                    }
                                                     if node["is_dir"].as_bool().unwrap_or(false) {
                                                         let mut d = local_dir.join(&leaf);
                                                         for s in &segs { d.push(s); }
                                                         let _ = std::fs::create_dir_all(&d);
+                                                        continue;
+                                                    }
+                                                    if segs.is_empty() {
                                                         continue;
                                                     }
                                                     let mut r_src = remote.clone();
@@ -927,6 +941,7 @@ async fn execute_download(
                         if let Some(name) = custom
                             && let Some(parent) = target.parent()
                         {
+                            protocol::validate_leaf_name(&name, true)?;
                             target = parent.join(name);
                             if target.try_exists().unwrap_or(false) {
                                 target = find_unique_local_path(&target);
@@ -975,6 +990,7 @@ async fn execute_download(
     let mut note = None;
     let mut resume_offset = 0u64;
     let mut resume_hash = None;
+    let mut resume_hasher: Option<blake3::Hasher> = None;
 
     let mut part_file = if part_path.try_exists().unwrap_or(false) {
         let stored: Option<Value> = tokio::fs::read(&meta_path)
@@ -996,6 +1012,7 @@ async fn execute_download(
             let h = hash_prefix(&mut f, part_len).await?;
             resume_offset = part_len;
             resume_hash = Some(h.finalize().to_hex().to_string());
+            resume_hasher = Some(h);
             f
         } else {
             let _ = tokio::fs::remove_file(&part_path).await;
@@ -1037,12 +1054,20 @@ async fn execute_download(
     let decision = read(&mut b).await?;
     let (start_offset, mut hasher) = if let Some(res) = decision.get("Resume") {
         let off = res["offset"].as_u64().unwrap_or(0);
+        ensure!(off <= size && off <= resume_offset, "对端续传偏移无效");
         if off > 0 {
-            let h = hash_prefix(&mut part_file, off).await?;
+            let h = if off == resume_offset
+                && let Some(cached) = resume_hasher.take()
+            {
+                cached
+            } else {
+                hash_prefix(&mut part_file, off).await?
+            };
             part_file.seek(std::io::SeekFrom::Start(off)).await?;
             note = Some(format!("已校验断点，从 {off} B 续传"));
             (off, h)
         } else {
+            part_file.set_len(0).await?;
             part_file.seek(std::io::SeekFrom::Start(0)).await?;
             (0, blake3::Hasher::new())
         }
@@ -1070,7 +1095,9 @@ async fn execute_download(
     emit_queue(jobs, ev_tx);
 
     let mut done = start_offset;
-    let mut left = size - start_offset;
+    let mut left = size
+        .checked_sub(start_offset)
+        .ok_or_else(|| anyhow::anyhow!("文件大小与续传偏移不匹配"))?;
     let mut buf = vec![0u8; STREAM_CHUNK];
     let start_at = Instant::now();
     let mut last_emit = start_at;

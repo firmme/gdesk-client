@@ -454,12 +454,6 @@ typedef struct {
     bool changed, detached;
 } UHAppLayout;
 
-bool gd_layout_original_restored(CGWindowID wid, pid_t pid, uint64_t started, const UHAppLayout *layout) {
-    CGRect actual;
-    return started && uh_app_desktop_state() == 1 && uh_app_process_start(pid) == started &&
-        uh_layout_rect(wid, pid, &actual) && uh_input_same_rect(actual, layout->original);
-}
-
 bool gd_layout_virtual_resize(void *display_handle, CGDirectDisplayID display,
                               CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
                               uint32_t width, uint32_t height, uint32_t dpi) {
@@ -1680,8 +1674,17 @@ static void uh_privacy_start_watch_on_main(void) {
     dispatch_resume(g_privacy_watch);
 }
 
+static uint64_t g_privacy_generation = 0;
+
 static void uh_close_privacy_windows_on_main(void) {
+    uint64_t gen;
+    @synchronized(uh_privacy_lock()) {
+        gen = ++g_privacy_generation;
+    }
     void (^cleanup)(void) = ^{
+        @synchronized(uh_privacy_lock()) {
+            if (gen != g_privacy_generation) return;
+        }
         uh_privacy_stop_watch_on_main();
         uh_privacy_remove_stop_observer();
         if (g_privacy_windows) {
@@ -1691,11 +1694,16 @@ static void uh_close_privacy_windows_on_main(void) {
             }
             [g_privacy_windows removeAllObjects];
         }
+        @synchronized(uh_privacy_lock()) {
+            if (gen == g_privacy_generation) {
+                [uh_privacy_window_ids() removeAllObjects];
+            }
+        }
     };
     if ([NSThread isMainThread]) {
         cleanup();
     } else {
-        dispatch_sync(dispatch_get_main_queue(), cleanup);
+        dispatch_async(dispatch_get_main_queue(), cleanup);
     }
 }
 
@@ -1817,6 +1825,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void (*on_loss)(void *),
         }
 
         @synchronized(uh_privacy_lock()) {
+            g_privacy_generation++;
             g_privacy_disconnect_cb = on_disconnect;
             g_privacy_loss_cb = on_loss;
             g_privacy_disconnect_ctx = ctx;
@@ -1857,13 +1866,9 @@ void uh_privacy_disable(void) {
             g_privacy_loss_cb = NULL;
             g_privacy_disconnect_ctx = NULL;
         }
-        // Keep exclusions published until the windows are really gone.
-        // Closed window IDs no longer affect a stream. An asynchronous
-        // unfiltered update could overwrite a subsequent session's filter.
+        // Close windows asynchronously on main queue to avoid deadlock when main thread
+        // is shutting down the Tokio runtime; g_privacy_generation prevents stale closes.
         uh_close_privacy_windows_on_main();
-        @synchronized(uh_privacy_lock()) {
-            [uh_privacy_window_ids() removeAllObjects];
-        }
     }
 }
 

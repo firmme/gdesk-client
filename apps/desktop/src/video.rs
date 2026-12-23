@@ -633,6 +633,7 @@ enum InputCmd {
     },
     Wheel {
         horizontal: bool,
+        #[cfg_attr(windows, allow(dead_code))]
         pixels: bool,
         delta: i32,
         pos: Position,
@@ -959,29 +960,19 @@ pub(crate) fn choose_windows_display_mode(
 }
 #[cfg(windows)]
 fn displays() -> Result<Vec<Display>> {
-    use windows::Win32::Graphics::Dxgi::*;
-    let mut out = vec![];
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-        let gpu = factory.EnumAdapters1(0)?;
-        for index in 0..32 {
-            let Ok(output) = gpu.EnumOutputs(index) else {
-                break;
-            };
-            let mut d = DXGI_OUTPUT_DESC::default();
-            output.GetDesc(&mut d)?;
-            if d.AttachedToDesktop.as_bool() {
-                let r = d.DesktopCoordinates;
-                out.push(Display {
-                    index,
-                    x: r.left,
-                    y: r.top,
-                    w: r.right - r.left,
-                    h: r.bottom - r.top,
-                });
+    let out: Vec<Display> = crate::dxgi::enumerate_attached_outputs()?
+        .into_iter()
+        .map(|(index, d)| {
+            let r = d.DesktopCoordinates;
+            Display {
+                index,
+                x: r.left,
+                y: r.top,
+                w: r.right - r.left,
+                h: r.bottom - r.top,
             }
-        }
-    }
+        })
+        .collect();
     anyhow::ensure!(!out.is_empty(), "没有活动显示器");
     Ok(out)
 }
@@ -1489,10 +1480,21 @@ async fn capture(
         match started {
             Ok(None) => {
                 let mut tap_rx = rx.clone();
-                frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+                // Only clone the frame Arc into frame_tap when a subscriber (e.g. privacy probe)
+                // is actually listening, otherwise Arc::try_unwrap buffer reuse in dxgi.rs fails
+                // on every single frame and triggers 180-740 MB/s of heap reallocations.
+                if frame_tap.receiver_count() > 0 {
+                    frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+                } else {
+                    let _ = tap_rx.borrow_and_update();
+                }
                 let tap = async {
                     while tap_rx.changed().await.is_ok() {
-                        frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+                        if frame_tap.receiver_count() > 0 {
+                            frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
+                        } else {
+                            let _ = tap_rx.borrow_and_update();
+                        }
                     }
                     std::future::pending::<()>().await;
                 };
@@ -1788,6 +1790,9 @@ async fn encode_observed(
         }
         if enc.ends_with("_qsv") {
             cmd.args(["-async_depth", "1", "-look_ahead", "0"]);
+        }
+        if enc.ends_with("_videotoolbox") {
+            cmd.args(["-realtime", "1", "-prio_speed", "1"]);
         }
         if enc == "libx264" {
             // superfast enables CABAC + 8x8dct at nearly the same encode time as ultrafast,
@@ -2336,8 +2341,12 @@ impl Drop for ParkPrivacy {
                 if result.is_err() || app_desktop_state() != DesktopState::Locked {
                     crate::note(&state, "未确认远端锁屏，暂不撤掉隐私屏".to_owned());
                 }
-                while app_desktop_state() != DesktopState::Locked {
+                let deadline = Instant::now() + Duration::from_secs(15);
+                while app_desktop_state() != DesktopState::Locked && Instant::now() < deadline {
                     tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                if app_desktop_state() != DesktopState::Locked {
+                    crate::note(&state, "等待远端锁屏超时，已释放隐私屏".to_owned());
                 }
             }
             drop(guard);
@@ -2530,7 +2539,8 @@ pub async fn run(
                             let panel = p.lock().unwrap();
                             !panel.view_only && !panel.app_parked
                         } {
-                            p.lock().unwrap().clip_status = crate::clipboard::legacy_write(text);
+                            let status = crate::clipboard::legacy_write(text);
+                            p.lock().unwrap().clip_status = status;
                         }
                     }
                     Reply::PrivacyScreen(reply) if owner_desktop => {

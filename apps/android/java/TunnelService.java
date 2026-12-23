@@ -16,11 +16,25 @@ public final class TunnelService extends Service {
     private static final int NOTIF_ID = 4102;
 
     static volatile Runnable onStopRequested;
+    private static volatile boolean running;
+    private static volatile String lastSummary = "";
 
     static void update(Context ctx, String summary) {
+        String text = (summary == null || summary.isEmpty()) ? "本机回环 TCP 端口映射运行中" : summary;
+        if (running && text.equals(lastSummary)) return;
+        lastSummary = text;
+        if (running) {
+            try {
+                NotificationManager nm = ctx.getSystemService(NotificationManager.class);
+                if (nm != null) {
+                    nm.notify(NOTIF_ID, buildNotification(ctx, text));
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
         Intent i = new Intent(ctx, TunnelService.class);
         i.setAction(ACTION_START);
-        i.putExtra("summary", summary);
+        i.putExtra("summary", text);
         try {
             ctx.startForegroundService(i);
         } catch (Throwable ignored) {
@@ -29,6 +43,10 @@ public final class TunnelService extends Service {
     }
 
     static void stop(Context ctx) {
+        boolean wasRunning = running;
+        running = false;
+        lastSummary = "";
+        if (!wasRunning) return;
         try {
             ctx.stopService(new Intent(ctx, TunnelService.class));
         } catch (Throwable ignored) {}
@@ -43,37 +61,17 @@ public final class TunnelService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
         if (ACTION_STOP_ALL.equals(action)) {
-            Runnable cb = onStopRequested;
-            if (cb != null) cb.run();
-            stopForeground(true);
-            stopSelf();
+            stopForActionOrTimeout();
             return START_NOT_STICKY;
         }
         String summary = intent == null ? null : intent.getStringExtra("summary");
         if (summary == null || summary.isEmpty()) {
             summary = "本机回环 TCP 端口映射运行中";
         }
-        ensureChannel();
-        Intent openIntent = new Intent(this, Main.class);
-        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-        PendingIntent openPi = PendingIntent.getActivity(
-                this, 1, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        Intent stopIntent = new Intent(this, TunnelService.class);
-        stopIntent.setAction(ACTION_STOP_ALL);
-        PendingIntent stopPi = PendingIntent.getService(
-                this, 2, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-
-        int icon = getApplicationInfo().icon;
-        if (icon == 0) icon = android.R.drawable.stat_notify_sync;
-        Notification notif = new Notification.Builder(this, CHANNEL_ID)
-                .setSmallIcon(icon)
-                .setContentTitle("GDesk 端口映射运行中")
-                .setContentText(summary)
-                .setOngoing(true)
-                .setContentIntent(openPi)
-                .addAction(new Notification.Action.Builder(null, "停止映射", stopPi).build())
-                .build();
+        ensureChannel(this);
+        Notification notif = buildNotification(this, summary);
+        lastSummary = summary;
+        running = true;
 
         if (Build.VERSION.SDK_INT >= 34) {
             startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -84,13 +82,53 @@ public final class TunnelService extends Service {
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        stopForActionOrTimeout();
+    }
+
+    private void stopForActionOrTimeout() {
+        running = false;
+        lastSummary = "";
+        Runnable cb = onStopRequested;
+        if (cb != null) cb.run();
+        stopForeground(true);
+        stopSelf();
+    }
+
+    @Override
     public void onDestroy() {
+        running = false;
+        lastSummary = "";
         stopForeground(true);
         super.onDestroy();
     }
 
-    private void ensureChannel() {
-        NotificationManager nm = getSystemService(NotificationManager.class);
+    private static Notification buildNotification(Context ctx, String summary) {
+        ensureChannel(ctx);
+        Intent openIntent = new Intent(ctx, Main.class);
+        openIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+        PendingIntent openPi = PendingIntent.getActivity(
+                ctx, 1, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        Intent stopIntent = new Intent(ctx, TunnelService.class);
+        stopIntent.setAction(ACTION_STOP_ALL);
+        PendingIntent stopPi = PendingIntent.getService(
+                ctx, 2, stopIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        int icon = ctx.getApplicationInfo().icon;
+        if (icon == 0) icon = android.R.drawable.stat_notify_sync;
+        return new Notification.Builder(ctx, CHANNEL_ID)
+                .setSmallIcon(icon)
+                .setContentTitle("GDesk 端口映射运行中")
+                .setContentText(summary)
+                .setOngoing(true)
+                .setContentIntent(openPi)
+                .addAction(new Notification.Action.Builder(null, "停止映射", stopPi).build())
+                .build();
+    }
+
+    private static void ensureChannel(Context ctx) {
+        NotificationManager nm = ctx.getSystemService(NotificationManager.class);
         if (nm == null) return;
         if (nm.getNotificationChannel(CHANNEL_ID) == null) {
             NotificationChannel ch = new NotificationChannel(

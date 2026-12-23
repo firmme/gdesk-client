@@ -12,7 +12,7 @@ import java.util.LinkedHashSet;
 final class RemoteKeyboard extends LinearLayout {
     private static final int ACCENT=0xff428aff, KEY=0xff303642, DIM=0xffbac7dc;
     private final Main host;
-    private final LinearLayout grip, body;
+    private final LinearLayout grip, tabs, body;
     private final ScrollView scroll;
     private final EditText field;
     private final DirectInput direct;
@@ -65,6 +65,8 @@ final class RemoteKeyboard extends LinearLayout {
         TextView close=key(grip,"×",1,30,Color.TRANSPARENT,this::close);
         close.setLayoutParams(new LayoutParams(dp(40),dp(34)));
         close.setContentDescription("收起键盘");
+        tabs=host.row(this);
+        tabs.setPadding(dp(4),dp(3),dp(4),dp(1));
         scroll=new ScrollView(host);
         addView(scroll,new LayoutParams(-1,-2));
         body=host.column();
@@ -82,7 +84,7 @@ final class RemoteKeyboard extends LinearLayout {
         field.setTextSize(15);
         field.setTextColor(Color.WHITE);
         field.setHintTextColor(DIM);
-        field.setHint("粘贴会覆盖电脑剪贴板");
+        field.setHint("输入文字发送");
         field.setBackground(host.shape(KEY,9));
         field.setPadding(dp(10),0,dp(10),0);
         field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEND |
@@ -99,11 +101,11 @@ final class RemoteKeyboard extends LinearLayout {
         if(floating) w=MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(w),dp(650)),MeasureSpec.EXACTLY);
         if(page==2 && body.getChildCount()>0) {
             int rows=body.getChildCount();
-            int fixed=(floating?dp(36):0)+body.getPaddingTop()+body.getPaddingBottom()+rows*2*dp(1);
-            int comfortable=fixed+rows*dp(28);
-            cap=Math.min(dp(392),Math.min(Math.round(available*.72f),Math.max(cap,comfortable)));
-            int normal=dp(MeasureSpec.getSize(w)>=dp(560)?36:45);
-            int height=Math.max(dp(28),Math.min(normal,(cap-fixed)/rows));
+            int fixed=(floating?dp(36):0)+dp(38)+body.getPaddingTop()+body.getPaddingBottom()+rows*2*dp(1);
+            int comfortable=fixed+rows*dp(32);
+            cap=Math.min(dp(420),Math.min(Math.round(available*.74f),Math.max(cap,comfortable)));
+            int normal=dp(MeasureSpec.getSize(w)>=dp(560)?38:46);
+            int height=Math.max(dp(32),Math.min(normal,(cap-fixed)/rows));
             for(int i=0;i<rows;i++) {
                 LinearLayout line=(LinearLayout)body.getChildAt(i);
                 for(int j=0;j<line.getChildCount();j++) line.getChildAt(j).getLayoutParams().height=height;
@@ -168,8 +170,9 @@ final class RemoteKeyboard extends LinearLayout {
         boolean same=isShown() && mac==isMac && next==page;
         mac=isMac;
         wide=((View)getParent()).getWidth()>=dp(560);
-        field.setHint(oneApp?"输入文字后发送":"粘贴会覆盖电脑剪贴板");
+        field.setHint(oneApp?"输入文字后发送":"输入文字粘贴到电脑");
         setVisibility(VISIBLE);
+        renderTabs(next);
         if(!same) select(next);
         else if(phoneIme()) {
             awaitingIme=true;
@@ -193,9 +196,26 @@ final class RemoteKeyboard extends LinearLayout {
         host.keyboardClosed();
     }
 
+    private void renderTabs(int active) {
+        tabs.removeAllViews();
+        int imePage = host.directTextAvailable() ? 3 : 0;
+        if (!host.inSingleApp() || host.directTextAvailable()) {
+            boolean sel = active == 0 || active == 3;
+            TextView t = key(tabs, "输入法", 1, 32, sel ? ACCENT : 0xff1e242e, () -> host.switchKeyboardMode(imePage));
+            t.setTextSize(12);
+        }
+        TextView sc = key(tabs, "快捷键", 1, 32, active == 1 ? ACCENT : 0xff1e242e, () -> host.switchKeyboardMode(1));
+        sc.setTextSize(12);
+        TextView pc = key(tabs, "电脑键盘", 1, 32, active == 2 ? ACCENT : 0xff1e242e, () -> host.switchKeyboardMode(2));
+        pc.setTextSize(12);
+        TextView hide = key(tabs, "收起", 0.7f, 32, 0xff252c38, this::close);
+        hide.setTextSize(12);
+    }
+
     private void select(int index) {
         if(phoneIme() && index!=page) hideIme();
         page=index;
+        renderTabs(page);
         resetModifiers();
         modifierKeys.clear();
         body.removeAllViews();

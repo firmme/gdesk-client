@@ -6,14 +6,8 @@ use windows_sys::Win32::{Devices::Display::*, Graphics::Gdi::*};
 type Name = [u16; 32];
 
 fn name(index: u32) -> Option<Name> {
-    use windows::Win32::Graphics::Dxgi::*;
-    unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let output = factory.EnumAdapters1(0).ok()?.EnumOutputs(index).ok()?;
-        let mut desc = DXGI_OUTPUT_DESC::default();
-        output.GetDesc(&mut desc).ok()?;
-        desc.AttachedToDesktop.as_bool().then_some(desc.DeviceName)
-    }
+    let (_, _, desc) = crate::dxgi::enumerate_output(index).ok()?;
+    desc.AttachedToDesktop.as_bool().then_some(desc.DeviceName)
 }
 
 fn current_mode(device: &Name) -> Option<([u32; 2], u32, u32)> {
@@ -75,7 +69,7 @@ fn resize(device: &Name, [w, h]: [u32; 2], hz: Option<u32>) -> bool {
         m.dmDisplayFrequency = freq;
     }
     unsafe {
-        let mut change = |dm: &mut DEVMODEW, flags| {
+        let change = |dm: &mut DEVMODEW, flags| {
             ChangeDisplaySettingsExW(
                 device.as_ptr(),
                 dm,

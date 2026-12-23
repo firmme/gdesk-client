@@ -108,20 +108,23 @@ mod display_tests {
 }
 
 pub fn settings(ui: &mut egui::Ui, state: &Shared, tx: &mpsc::Sender<Msg>) {
-    let m = state.lock().unwrap();
-    if m.user.is_none() {
+    let (logged_in, supported, records) = {
+        let m = state.lock().unwrap();
+        (m.user.is_some(), m.audit.supported, m.audit.records.clone())
+    };
+    if !logged_in {
         ui.weak("登录后查看本账号最近 30 天连接。");
         return;
     }
-    if !m.audit.supported {
-        ui.weak("服务器暂不支持连接日志。");
+    if !supported {
+        ui.weak("服务器暂不支持连接记录。");
         return;
     }
-    if ui.button("刷新连接日志").clicked() && tx.try_send(Msg::GetConnectionAudit).is_err() {
+    if ui.button("刷新记录").clicked() && tx.try_send(Msg::GetConnectionAudit).is_err() {
         ui.weak("连接忙，请重试。");
     }
-    let Some(records) = &m.audit.records else {
-        ui.weak("点击刷新查看最近 20 条连接。");
+    let Some(records) = &records else {
+        ui.weak("正在加载或点击刷新查看最近 20 条连接。");
         return;
     };
     if records.is_empty() {
@@ -160,27 +163,37 @@ pub struct FeishuSettings {
 
 impl FeishuSettings {
     pub fn show(&mut self, ui: &mut egui::Ui, state: &Shared, tx: &mpsc::Sender<Msg>) {
-        let mut m = state.lock().unwrap();
-        if self.account != m.user || !m.online || !m.audit.supported {
-            self.account = m.user;
+        let (user_opt, online, supported, modern, feishu_prefs, feishu_configured, feishu_status) = {
+            let m = state.lock().unwrap();
+            (
+                m.user,
+                m.online,
+                m.audit.supported,
+                m.audit.feishu_toggle_supported,
+                m.audit.feishu_prefs,
+                m.audit.feishu_configured,
+                m.audit.feishu_status.clone(),
+            )
+        };
+        if self.account != user_opt || !online || !supported {
+            self.account = user_opt;
             self.input.clear();
             self.banner.clear();
             self.confirm_remove = false;
         }
-        let Some(user) = m.user else {
+        let Some(user) = user_opt else {
             ui.weak("登录后为此账号设置通知。");
             return;
         };
-        if !m.online || !m.audit.supported {
+        if !online || !supported {
             ui.weak("连接的服务器暂不支持飞书通知。");
             return;
         }
-        ui.weak("远程桌面、文件、终端或端口映射成功打开时发送一次。链接保存在服务器，不会返回给客户端。");
-        let modern = m.audit.feishu_toggle_supported;
+        ui.weak("每次远程会话打开时发送飞书通知（按账号共享）。");
         let mut change = None;
         ui.horizontal_wrapped(|ui| {
             if modern {
-                if let Some(prefs) = m.audit.feishu_prefs {
+                if let Some(prefs) = feishu_prefs {
                     let mut enabled = prefs.enabled;
                     if ui
                         .add_enabled(
@@ -208,7 +221,7 @@ impl FeishuSettings {
                     self.banner = "连接忙，请重试。".into();
                 }
             } else {
-                ui.label(match m.audit.feishu_configured {
+                ui.label(match feishu_configured {
                     Some(true) => "已开启",
                     Some(false) => "未设置",
                     None => "未读取",
@@ -217,16 +230,14 @@ impl FeishuSettings {
                 {
                     self.banner = "连接忙，请重试。".into();
                 }
-                if m.audit.feishu_configured == Some(true)
+                if feishu_configured == Some(true)
                     && ui.button("关闭并移除 Webhook…").clicked()
                 {
                     self.confirm_remove = true;
                 }
             }
         });
-        if modern {
-            ui.weak("同一账号的所有设备共享此开关。关闭会保留 Webhook。");
-        } else {
+        if !modern {
             ui.weak("服务器版本较旧，不支持保留 Webhook 的开关。");
         }
         if self.confirm_remove {
@@ -282,7 +293,7 @@ impl FeishuSettings {
         if let Some(message) = change {
             match tx.try_send(message) {
                 Ok(()) => {
-                    m.audit.feishu_status.clear();
+                    state.lock().unwrap().audit.feishu_status.clear();
                     self.input.clear();
                     self.banner.clear();
                 }
@@ -292,8 +303,8 @@ impl FeishuSettings {
         if !self.banner.is_empty() {
             ui.weak(&self.banner);
         }
-        if !m.audit.feishu_status.is_empty() {
-            ui.weak(&m.audit.feishu_status);
+        if !feishu_status.is_empty() {
+            ui.weak(&feishu_status);
         }
     }
 }

@@ -13,30 +13,7 @@ pub(crate) enum Job {
 }
 
 fn valid_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 255
-        && !s.ends_with(['.', ' '])
-        && !s.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
-        && !s.chars().any(char::is_control)
-        && {
-            let stem = s
-                .split('.')
-                .next()
-                .unwrap_or("")
-                .trim()
-                .to_ascii_uppercase();
-            !matches!(
-                stem.as_str(),
-                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-            ) && !["COM", "LPT"].iter().any(|&p| {
-                stem.strip_prefix(p).is_some_and(|n| {
-                    matches!(
-                        n,
-                        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                    )
-                })
-            })
-        }
+    protocol::is_safe_clipboard_filename(s)
 }
 
 struct Staging {
@@ -290,11 +267,13 @@ fn bulk_names_and_limits() {
 static OUT: Mutex<Option<(i64, Job)>> = Mutex::new(None);
 
 pub(crate) fn clear(id: i64) {
-    OUT.lock().unwrap().take_if(|entry| entry.0 == id);
+    OUT.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take_if(|entry| entry.0 == id);
 }
 pub(crate) fn take(id: i64) -> Option<Job> {
     OUT.lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .take_if(|entry| entry.0 == id)
         .map(|v| v.1)
 }
@@ -307,53 +286,56 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_queueClipboardBulk(
     kind: i32,
     data: JByteArray,
 ) -> u8 {
-    let limit = if kind == 2 {
-        8 * 1024 * 1024
-    } else {
-        256 * 1024
-    };
-    if !matches!(env.get_array_length(&data), Ok(n) if n>0 && n<=limit) {
-        return 0;
-    }
-    let Ok(data) = env.convert_byte_array(&data) else {
-        return 0;
-    };
-    let job = match kind {
-        0 => {
-            let Ok(path) = String::from_utf8(data) else {
-                return 0;
-            };
-            Job::Fetch(PathBuf::from(path))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let limit = if kind == 2 {
+            8 * 1024 * 1024
+        } else {
+            256 * 1024
+        };
+        if !matches!(env.get_array_length(&data), Ok(n) if n > 0 && n <= limit) {
+            return 0;
         }
-        1 | 2 => Job::Inline(kind as u8, data),
-        32 => {
-            let Ok(items) = serde_json::from_slice::<Vec<(String, PathBuf)>>(&data) else {
-                return 0;
-            };
-            if !(1..=128).contains(&items.len()) {
-                return 0;
+        let Ok(data) = env.convert_byte_array(&data) else {
+            return 0;
+        };
+        let job = match kind {
+            0 => {
+                let Ok(path) = String::from_utf8(data) else {
+                    return 0;
+                };
+                Job::Fetch(PathBuf::from(path))
             }
-            Job::Files(items)
+            1 | 2 => Job::Inline(kind as u8, data),
+            32 => {
+                let Ok(items) = serde_json::from_slice::<Vec<(String, PathBuf)>>(&data) else {
+                    return 0;
+                };
+                if !(1..=128).contains(&items.len()) {
+                    return 0;
+                }
+                Job::Files(items)
+            }
+            _ => return 0,
+        };
+        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((generation, tx)) = &*active else {
+            return 0;
+        };
+        if *generation != id {
+            return 0;
         }
-        _ => return 0,
-    };
-    let active = ACTIVE.lock().unwrap();
-    let Some((generation, tx)) = &*active else {
-        return 0;
-    };
-    if *generation != id {
-        return 0;
-    }
-    let mut out = OUT.lock().unwrap();
-    if out.is_some() {
-        return 0;
-    }
-    *out = Some((id, job));
-    if tx.try_send(format!("clip-bulk {id}")).is_err() {
-        *out = None;
-        return 0;
-    }
-    1
+        let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
+        if out.is_some() {
+            return 0;
+        }
+        *out = Some((id, job));
+        if tx.try_send(format!("clip-bulk {id}")).is_err() {
+            *out = None;
+            return 0;
+        }
+        1
+    }))
+    .unwrap_or(0)
 }
 
 async fn opt_in(c: &quinn::Connection) -> Result<(quinn::SendStream, quinn::RecvStream)> {

@@ -29,10 +29,22 @@ public final class Main extends Activity {
             = new java.util.concurrent.atomic.AtomicReference<>();
     private native void command(long session, String message);
     private static final ExecutorService NETWORK = Executors.newSingleThreadExecutor();
+    private static final ExecutorService DECODE = Executors.newSingleThreadExecutor();
     private static final AtomicLong NEXT = new AtomicLong();
+    private final AtomicLong decodeGen = new AtomicLong();
     private volatile long session;
     private volatile Surface surface;
     private Decoder decoder;
+
+    private void closeDecoderAsync() {
+        decodeGen.incrementAndGet();
+        DECODE.execute(() -> {
+            if (decoder != null) {
+                decoder.close();
+                decoder = null;
+            }
+        });
+    }
     private LinearLayout home, remote, devices, statusBox;
     private TextView statusTitle, statusDetail, path, waiting, localIdentityValue;
     private String localKey="";
@@ -259,7 +271,6 @@ public final class Main extends Activity {
         v.setBackground(new android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x3377edda),shape(color,radius),shape(Color.WHITE,radius)));
     }
-    void primary(Button b) {style(b,GREEN,28); b.setTextColor(INK);}
     LinearLayout row(LinearLayout parent) {
         LinearLayout line=new LinearLayout(this);
         line.setGravity(Gravity.CENTER_VERTICAL);
@@ -545,10 +556,9 @@ public final class Main extends Activity {
     private void renderFeishuSettings(){
         LinearLayout panel=lightCard(guidePanel);
         label(panel,"飞书通知",16,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
-        label(panel,"每次成功打开远程、文件、终端或端口映射时发送一次。",13,SUB);
+        label(panel,"会话打开时通知（同账号设备共享）。",13,SUB);
         final long account=user;
         if(feishuToggleSupported){
-            label(panel,"同一账号的设备共享此设置。关闭后保留 Webhook。",13,SUB);
             if(feishuPrefs==null){
                 label(panel,"正在读取账号设置…",15,SUB);
             }else{
@@ -617,6 +627,13 @@ public final class Main extends Activity {
         new android.app.AlertDialog.Builder(this).setTitle(title)
             .setPositiveButton("继续",(d,i)->action.run()).setNegativeButton("取消",null).show();
     }
+    private boolean hasProvider(String name) {
+        for (int i = 0; i < providers.length(); i++) {
+            if (name.equals(providers.optString(i))) return true;
+        }
+        return false;
+    }
+
     private void refreshAccount(){
         accountPanel.removeAllViews();
         if(!accountReady){
@@ -633,7 +650,7 @@ public final class Main extends Activity {
         if(user==0) label(accountPanel,"使用同一账号登录电脑和手机。",14,SUB);
         for(String p:new String[]{"github","microsoft"}){
             String name=p.equals("github")?"GitHub":"Microsoft";
-            if(providers.toString().contains(p)) label(accountPanel,"已关联 "+name,14,0xff08775f);
+            if(hasProvider(p)) label(accountPanel,"已关联 "+name,14,0xff08775f);
             else lightButton(accountPanel,(user==0?"使用 "+name+" 登录":"关联 "+name),()->command(session,"login "+p));
         }
         if(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()){
@@ -669,15 +686,21 @@ public final class Main extends Activity {
             final JSONArray list=peers;
             for(int i=0;i<names.length;i++){
                 JSONObject peer=list.optJSONObject(i);
-                names[i]=peer.optString("name")+(peer.optBoolean("controllerOnly")?" · 仅主控":"svc".equals(peer.optString("role"))?" · 服务":"")+" · "+peer.optString("id").substring(0,8);
+                String pid=peer==null?"":peer.optString("id");
+                String shortId=pid.length()>8?pid.substring(0,8):pid;
+                names[i]=(peer==null?"":peer.optString("name"))+(peer!=null && peer.optBoolean("controllerOnly")?" · 仅主控":peer!=null && "svc".equals(peer.optString("role"))?" · 服务":"")+" · "+shortId;
             }
             new android.app.AlertDialog.Builder(this).setTitle("选择要移除的设备").setItems(names,(d,i)->
                 confirmAction("移除 "+names[i]+" 并断开其会话？",()->command(session,"remove "+list.optJSONObject(i).optString("id")))).show();
         });
         LinearLayout line=row(accountPanel);
         lightButton(line,"退出登录",()->confirmAction("退出本机并断开会话？",()->command(session,"logout")));
-        lightButton(line,"注销账号",()->confirmAction("重新授权并输入确认码后将永久注销账号，解除所有登录关联并断开全部设备。",()->
-            command(session,"delete "+providers.optString(0))));
+        lightButton(line,"注销账号",()->{
+            String provider=providers.length()>0?providers.optString(0):"";
+            if(provider.isEmpty()){toast("未找到已关联的登录方式");return;}
+            confirmAction("重新授权并输入确认码后将永久注销账号，解除所有登录关联并断开全部设备。",()->
+                command(session,"delete "+provider));
+        });
     }
 
     private void buildProfile() {
@@ -705,14 +728,13 @@ public final class Main extends Activity {
         profileAction(accountActions,Symbol.Kind.ROTATE,"重新连接","重新连接服务器并刷新设备",this::restart);
 
         LinearLayout helpActions=profileSection("帮助与更新");
-        profileAction(helpActions,Symbol.Kind.HELP,"手势指南","指针、触屏与缩放",()->guide("手势指南",
-            "滑动鼠标","单指滑动移动指针，轻点左击，按住后滑动拖拽。",
-            "触屏","轻点定位，单指滑动拖拽，长按右击。",
-            "滚动与缩放","双指上下滚动，捏合缩放。放大后双指平移。"));
-        profileAction(helpActions,Symbol.Kind.KEYBOARD,"键盘使用","输入法与快捷键",()->guide("键盘使用",
-            "输入法","点一次打开键盘，再点选择类型。单应用可选「直接输入」，选词上屏即发送。桌面粘贴会覆盖电脑剪贴板。",
-            "快捷键","轻点快捷键即可发送完整组合键。",
-            "电脑键盘","从工具栏的键盘菜单选类型或开启悬浮。电脑键盘用「功能 / 字母」换页，换页保留修饰键，发送后清除。"));
+        profileAction(helpActions,Symbol.Kind.HELP,"手势指南","指针、触控与缩放",()->guide("手势指南",
+            "鼠标指针","单指滑动移动指针，轻点左击，长按拖动。",
+            "屏幕触控","轻点定位点击，单指滑动拖拽，长按右击。",
+            "滚动与缩放","双指上下滚动，双指捏合缩放，放大后双指平移。"));
+        profileAction(helpActions,Symbol.Kind.KEYBOARD,"键盘使用","输入法、快捷键与电脑键盘",()->guide("键盘使用",
+            "快速切换","打开键盘后，可直接点击顶部标签在输入法、快捷键和电脑键盘间切换。",
+            "更多模式","长按工具栏「键盘」可开启外接键盘直通或悬浮键盘。"));
         profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","查看版本和更新设置",()->detail("软件更新",updatePanel));
     }
 
@@ -721,7 +743,7 @@ public final class Main extends Activity {
     private void renderConnectionDefaults(int position) {
         guidePanel.removeAllViews();
         detail("连接默认参数",guidePanel);
-        label(guidePanel,"仅在本机保存，下次连接生效。设备单独设置优先，可在设备的「更多」里恢复使用全局默认值。",13,SUB);
+        label(guidePanel,"新连接默认生效，可对单台设备单独覆盖。",13,SUB);
         LinearLayout picture=lightCard(guidePanel);
         label(picture,"画面",13,SUB);
         defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
@@ -1265,11 +1287,6 @@ public final class Main extends Activity {
         updatePrivacyActions();
     }
     private Workbench work;
-    private LinearLayout menuCard() {
-        LinearLayout box=lightCard(guidePanel);
-        box.setPadding(dp(4),dp(4),dp(4),dp(4));
-        return box;
-    }
     private String lastSpeed(String key) {
         return prefs.contains("speed"+key)?"上次 "+prefs.getString("speed"+key,""):"4 MiB";
     }
@@ -1442,8 +1459,8 @@ public final class Main extends Activity {
         final long current=session;
         dialog=new android.app.AlertDialog.Builder(this)
                 .setTitle(back?"返回远程应用？":"切换到完整桌面？")
-                .setMessage(back?"将结束当前桌面会话，重新连接原远程应用。"
-                        :"将临时打开同一台电脑的完整桌面，其他窗口也会显示。不启用剪贴板同步，不更改远端分辨率。")
+                .setMessage(back?"将返回原远程应用。"
+                        :"将临时切换到完整桌面，其他窗口也会显示。")
                 .setNegativeButton("取消",null).setPositiveButton(back?"返回应用":"切换桌面",(d,n)->{
                     if(session!=current || !appHandoffAllowed() || !foreground || !resumed)return;
                     restart(true);
@@ -2294,6 +2311,11 @@ public final class Main extends Activity {
         handle.setVisibility(View.VISIBLE);
     }
 
+    void switchKeyboardMode(int page) {
+        prefs.edit().putInt("sessionKeyboardType", page).apply();
+        stage.post(() -> openKeyboard(page));
+    }
+
     private void openKeyboard(int page) {
         // Drafting locally is safe during viewport renegotiation. sendText
         // still requires an unblocked, decoded frame before it can send.
@@ -2448,6 +2470,7 @@ public final class Main extends Activity {
             public void surfaceChanged(SurfaceHolder h, int f, int w, int y) {}
             public void surfaceDestroyed(SurfaceHolder h) {
                 surface = null;
+                closeDecoderAsync();
                 if (peer != null && !work.active()) restart();
             }
         });
@@ -2575,12 +2598,18 @@ public final class Main extends Activity {
 
     @Override protected void onDestroy() {
         sessionTimer.removeCallbacksAndMessages(null);
+        clearAppViewportLayout();
+        if (stage != null) stage.removeCallbacks(updateViewportMode);
         releaseHardwareKeys();
         getSystemService(android.hardware.input.InputManager.class).unregisterInputDeviceListener(keyboardDevices);
+        if (dialog != null) { dialog.dismiss(); dialog = null; }
+        TunnelService.onStopRequested = null;
+        if (work != null) work.close();
         if (session!=0) {
             command(session,"stop");
             session=0;
         }
+        closeDecoderAsync();
         mediaBusy=mediaPreparing=mediaDiscard=false;
         clearStagedClipboard();
         super.onDestroy();
@@ -2654,6 +2683,7 @@ public final class Main extends Activity {
         peers=new JSONArray();
         command(session, "stop");
         session = 0;
+        closeDecoderAsync();
         mediaBusy=mediaPreparing=mediaDiscard=false;
         clearStagedClipboard();
         ready = false;
@@ -2685,7 +2715,7 @@ public final class Main extends Activity {
             if (id != session) return;
             try { runClient(id, seed); }
             finally {
-                if (decoder != null) { decoder.close(); decoder = null; }
+                closeDecoderAsync();
                 if (audio!=null) {audio.close(); audio=null;}
                 fail(id, "连接已断开");
             }
@@ -2790,9 +2820,8 @@ public final class Main extends Activity {
     private void event(long id, String message, byte[] data) {
         if (session != id) { command(id, "stop"); return; }
         try {
-            if(message.equals("app-parked") && decoder!=null){
-                decoder.close();
-                decoder=null;
+            if(message.equals("app-parked")){
+                closeDecoderAsync();
             }
             if(message.startsWith("clip-progress ")){
                 long completed=Long.parseLong(message.substring(14));
@@ -2838,7 +2867,7 @@ public final class Main extends Activity {
                 int sw = parts.length >= 6 ? Integer.parseInt(parts[4]) : w;
                 int sh = parts.length >= 6 ? Integer.parseInt(parts[5]) : h;
                 long generation=Long.parseLong(parts[1]), epoch=parts.length>=7?Long.parseUnsignedLong(parts[6]):0;
-                if (decoder != null) { decoder.close(); decoder = null; }
+                long dg = decodeGen.incrementAndGet();
                 runOnUiThread(() -> {
                     if (session != id) return;
                     releaseHardwareKeys();
@@ -2861,24 +2890,51 @@ public final class Main extends Activity {
                 });
                 SessionMetrics current = metrics;
                 current.streamChanged();
-                decoder = new Decoder(surface, w, h, data, () -> {
-                    current.decoded();
-                    command(id, "ack " + parts[1]);
-                }, () -> {
-                    if (id != session || videoGeneration!=generation) return;
-                    appFrameEpoch=epoch;
-                    framePresented=true;
-                    if(singleApp && frameAreaWidth!=0) {
-                        syncAppFrame();
-                        return;
+                final String ackTag = parts[1];
+                final byte[] configData = data;
+                DECODE.execute(() -> {
+                    if (decoder != null) { decoder.close(); decoder = null; }
+                    if (session != id || decodeGen.get() != dg) return;
+                    Surface s = surface;
+                    if (s == null || !s.isValid()) return;
+                    try {
+                        decoder = new Decoder(s, w, h, configData, () -> {
+                            current.decoded();
+                            command(id, "ack " + ackTag);
+                        }, () -> {
+                            if (id != session || videoGeneration!=generation) return;
+                            appFrameEpoch=epoch;
+                            framePresented=true;
+                            if(singleApp && frameAreaWidth!=0) {
+                                syncAppFrame();
+                                return;
+                            }
+                            hasFrame=true;
+                            videoCurtain.setVisibility(View.GONE);
+                            showStatus();
+                        }, ex -> fail(id, "解码失败 " + ex));
+                    } catch (Exception ex) {
+                        if (session == id && decodeGen.get() == dg) {
+                            command(id, "stop");
+                            fail(id, "视频错误 " + ex);
+                        }
                     }
-                    hasFrame=true;
-                    videoCurtain.setVisibility(View.GONE);
-                    showStatus();
-                }, ex -> fail(id, "解码失败 " + ex));
+                });
             } else if (message.equals("frame")) {
                 metrics.receive(data.length);
-                decoder.push(data);
+                final long dg = decodeGen.get();
+                final byte[] frameData = data;
+                DECODE.execute(() -> {
+                    if (session != id || decodeGen.get() != dg || decoder == null) return;
+                    try {
+                        decoder.push(frameData);
+                    } catch (Exception ex) {
+                        if (session == id && decodeGen.get() == dg) {
+                            command(id, "stop");
+                            fail(id, "视频错误 " + ex);
+                        }
+                    }
+                });
             } else if (message.startsWith("termScreen ")) {
                 byte[] copy = data == null ? new byte[0] : data;
                 String tabStr = message.substring(11);

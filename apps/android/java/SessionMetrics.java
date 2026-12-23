@@ -25,11 +25,11 @@ final class SessionMetrics {
         long ms = now - started;
         if (ms < 950) return last;
         long skipped = Math.max(0, receivedBeforeReset - decodedBeforeReset);
-        last = String.format(Locale.ROOT,
-                "收到 %.1f 帧/秒 · 解码 %.1f 帧/秒\n视频 %.2f Mbps · 换流未输出 %d 帧",
-                (received - baseReceived) * 1000.0 / ms,
-                (decoded - baseDecoded) * 1000.0 / ms,
-                (bytes - baseBytes) * .008 / ms, skipped);
+        double fps = (decoded - baseDecoded) * 1000.0 / ms;
+        double mbps = (bytes - baseBytes) * .008 / ms;
+        last = skipped > 0
+                ? String.format(Locale.ROOT, "%.0f FPS · %.2f Mbps · 丢帧 %d", fps, mbps, skipped)
+                : String.format(Locale.ROOT, "%.0f FPS · %.2f Mbps", fps, mbps);
         started = now;
         baseBytes = bytes;
         baseReceived = received;
