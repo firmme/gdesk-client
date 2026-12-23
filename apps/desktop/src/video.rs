@@ -2714,6 +2714,7 @@ async fn viewer_phases(
 async fn host_phases(
     c: &Connection, p: &PanelRef, state: &Shared, owner_desktop: bool,
 ) -> Result<()> {
+    #[cfg(windows)]
     let mut sound = None;
     struct DisconnectLockGuard {
         state: Shared,
@@ -3320,6 +3321,7 @@ async fn host_phases(
         let writes = p.lock().unwrap().clipboard_writes.clone();
         writes.close().await?;
         drop(worker);
+        #[cfg(windows)]
         drop(sound.take());
         let restored = display_match.update(screen.index, None);
         drop(display_match);
