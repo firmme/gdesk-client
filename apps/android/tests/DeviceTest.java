@@ -274,10 +274,23 @@ public final class DeviceTest extends Instrumentation {
                 android.view.inputmethod.InputConnection input=editor.onCreateInputConnection(
                         new android.view.inputmethod.EditorInfo());
                 if(input==null || !input.setComposingText("zhongwen",1)
-                        || !"zhongwen".contentEquals(editor.getText()))
+                        || !"zhongwen".contentEquals(input.getTextBeforeCursor(20,0)))
                     throw new AssertionError("IME preedit");
-                if(!input.commitText("中文",1) || editor.length()!=0)
-                    throw new AssertionError("IME commit did not clear local composition");
+                if(editor.getAlpha()!=0 || keyboard.getHeight()>1)
+                    throw new AssertionError("direct phone IME must not display a local editor or toolbar");
+                if(!input.deleteSurroundingText(1,0)
+                        || !"zhongwe".contentEquals(input.getTextBeforeCursor(20,0)))
+                    throw new AssertionError("IME preedit backspace");
+                if(!input.commitText("中文",1) || !input.finishComposingText()
+                        || input.getTextBeforeCursor(20,0).length()!=0)
+                    throw new AssertionError("candidate commit must consume preedit before finish");
+                if(!input.setComposingText("swipe",1) || !input.finishComposingText()
+                        || !input.finishComposingText() || input.getTextBeforeCursor(20,0).length()!=0)
+                    throw new AssertionError("finishing composition must drain it once");
+                if(Build.VERSION.SDK_INT>=34 && (!input.setComposingText("zhongwen",1)
+                        || !input.replaceText(0,8,"中文",1,null)
+                        || input.getTextBeforeCursor(20,0).length()!=0))
+                    throw new AssertionError("IME replaceText must commit the selected candidate");
             });
         } finally {
             prefs.edit().putInt("sessionKeyboardType",old).commit();

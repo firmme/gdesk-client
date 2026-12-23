@@ -198,6 +198,10 @@ final class RemoteKeyboard extends LinearLayout {
 
     private void renderTabs(int active) {
         tabs.removeAllViews();
+        boolean directOnly=active==3;
+        tabs.setVisibility(directOnly?GONE:VISIBLE);
+        body.setPadding(directOnly?0:dp(4),directOnly?0:dp(3),directOnly?0:dp(4),directOnly?0:dp(4));
+        if(directOnly) return;
         int imePage = host.directTextAvailable() ? 3 : 0;
         if (!host.inSingleApp() || host.directTextAvailable()) {
             boolean sel = active == 0 || active == 3;
@@ -222,11 +226,13 @@ final class RemoteKeyboard extends LinearLayout {
         scroll.scrollTo(0,0);
         if(phoneIme()) {
             EditText field=editor();
-            LinearLayout line=host.row(body);
             if(field.getParent()!=null) ((ViewGroup)field.getParent()).removeView(field);
-            line.addView(field,new LayoutParams(0,dp(44),3));
-            if(page==3) key(line,"收起",1,44,KEY,this::close);
-            else key(line,host.inSingleApp()?"发送":"粘贴",1,44,ACCENT,this::paste);
+            if(page==3) body.addView(field,new LayoutParams(1,1));
+            else {
+                LinearLayout line=host.row(body);
+                line.addView(field,new LayoutParams(0,dp(44),3));
+                key(line,"粘贴",1,44,ACCENT,this::paste);
+            }
             awaitingIme=true;
             field.requestFocus();
             editor().post(this::requestIme);

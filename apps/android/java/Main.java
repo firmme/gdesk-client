@@ -732,7 +732,8 @@ public final class Main extends Activity {
         profileAction(helpActions,Symbol.Kind.HELP,"手势指南","指针、触控与缩放",()->guide("手势指南",
             "鼠标指针","单指滑动移动指针，轻点左击，长按拖动。",
             "屏幕触控","轻点定位点击，单指滑动拖拽，长按右击。",
-            "滚动与缩放","双指上下滚动，双指捏合缩放，放大后双指平移。"));
+            "双指","轻点右击，横向或纵向滑动滚动，捏合缩放。放大后可双指平移。",
+            "三指","左滑后退，右滑前进；向内捏合打开任务视图或调度中心（仅完整桌面）。"));
         profileAction(helpActions,Symbol.Kind.KEYBOARD,"键盘使用","输入法、快捷键与电脑键盘",()->guide("键盘使用",
             "快速切换","打开键盘后，可直接点击顶部标签在输入法、快捷键和电脑键盘间切换。",
             "更多模式","长按工具栏「键盘」可开启外接键盘直通或悬浮键盘。"));
@@ -3306,6 +3307,7 @@ public final class Main extends Activity {
         final GestureMotion fingers=new GestureMotion(
                 ViewConfiguration.get(Main.this).getScaledTouchSlop(),dp(12));
         final ViewConfiguration touchConfig=ViewConfiguration.get(Main.this);
+        final MultiFinger shortcuts=new MultiFinger(touchConfig.getScaledTouchSlop(),dp(42),dp(20),280,180);
         float span,midX,midY;
         GestureMotion.Translation translation=GestureMotion.Translation.UNDECIDED;
         boolean twoFingers;
@@ -3361,6 +3363,7 @@ public final class Main extends Activity {
         }
         void release() {
             twoFingers=false;
+            shortcuts.cancel();
             removeCallbacks(hold);
             stopPan();
             if (peer != null) pointer.cancel();
@@ -3389,16 +3392,24 @@ public final class Main extends Activity {
             c.restore();
         }
         @Override public boolean onTouchEvent(MotionEvent e) {
-            if(singleApp && (!appViewportLayoutReady || video.isLayoutRequested())) return true;
+            int action=e.getActionMasked();
+            if(action==MotionEvent.ACTION_CANCEL) {
+                release();
+                return true;
+            }
             boolean remoteInput=acceptsInput();
             boolean localOnly=singleApp && foreground && resumed && ready && !paused && !remoteInput;
-            if(!remoteInput && !localOnly) return true;
+            if((singleApp && (!appViewportLayoutReady || video.isLayoutRequested())) || (!remoteInput && !localOnly)) {
+                if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_POINTER_UP) release();
+                return true;
+            }
             float px=e.getX(),py=e.getY();
             float x=px-videoLeft(),y=py-videoTop();
             switch(e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     pasteIntent.cancel();
                     twoFingers=false;
+                    shortcuts.begin(e.getEventTime());
                     if(remoteInput) {
                         pointer.down(px,py,x,y,video.getWidth(),video.getHeight(),e.getEventTime(),
                                 ViewConfiguration.getDoubleTapTimeout(),touchConfig.getScaledDoubleTapSlop());
@@ -3416,14 +3427,21 @@ public final class Main extends Activity {
                         fingers.begin(px,py,bx,by);
                         twoFingers=true;
                         translation=GestureMotion.Translation.UNDECIDED;
+                        shortcuts.second(px,py,bx,by,e.getEventTime(),remoteInput && pointer.multitapEligible());
                         if(remoteInput) pointer.second(midX,midY);
+                    } else if(e.getPointerCount()==3) {
+                        shortcuts.third(px,py,e.getX(1),e.getY(1),e.getX(2),e.getY(2),
+                                e.getEventTime(),remoteInput && twoFingers);
+                        twoFingers=false;
                     } else release();
                     break;
                 case MotionEvent.ACTION_MOVE:
                     if(twoFingers && e.getPointerCount()==2) {
                         float bx=e.getX(1),by=e.getY(1);
                         float cx=(px+bx)/2,cy=(py+by)/2;
-                        switch(fingers.update(px,py,bx,by)) {
+                        GestureMotion.Intent intent=fingers.update(px,py,bx,by);
+                        shortcuts.observeTwo(px,py,bx,by,intent!=GestureMotion.Intent.UNDECIDED);
+                        switch(intent) {
                             case TRANSLATE:
                                 if(translation==GestureMotion.Translation.UNDECIDED) {
                                     translation=GestureMotion.translation(cx-midX,cy-midY,
@@ -3453,25 +3471,40 @@ public final class Main extends Activity {
                         }
                         midX=cx;
                         midY=cy;
+                    } else if(e.getPointerCount()==3) {
+                        shortcuts.observeThree(px,py,e.getX(1),e.getY(1),e.getX(2),e.getY(2));
                     } else if(e.getPointerCount()==1 && remoteInput) {
+                        shortcuts.observeRemaining(px,py);
                         pointer.move(px,py,x,y,video.getWidth(),video.getHeight());
                         startPan();
                     }
                     break;
                 case MotionEvent.ACTION_POINTER_UP:
+                    if(twoFingers && e.getPointerCount()==2)
+                        shortcuts.observeTwo(px,py,e.getX(1),e.getY(1),false);
+                    else if(e.getPointerCount()==3)
+                        shortcuts.observeThree(px,py,e.getX(1),e.getY(1),e.getX(2),e.getY(2));
+                    int survivor=e.getActionIndex()==0?1:0;
+                    shortcuts.firstLift(e.getX(survivor),e.getY(survivor));
                     twoFingers=false;
                     break;
                 case MotionEvent.ACTION_UP:
                     removeCallbacks(hold);
                     stopPan();
+                    shortcuts.observeRemaining(px,py);
+                    MultiFinger.Action gesture=shortcuts.finish(e.getEventTime());
                     if(remoteInput) {
                         pointer.move(px,py,x,y,video.getWidth(),video.getHeight());
                         pointer.up(e.getEventTime());
+                        if(gesture==MultiFinger.Action.RIGHT_CLICK)
+                            pointer.rightClick(shortcuts.midpointX()-videoLeft(),shortcuts.midpointY()-videoTop(),
+                                    video.getWidth(),video.getHeight());
+                        else {
+                            int[] keys=MultiFinger.shortcut(gesture,mac,singleApp);
+                            if(keys!=null) chord(keys);
+                        }
                     }
                     twoFingers=false;
-                    break;
-                case MotionEvent.ACTION_CANCEL:
-                    release();
                     break;
             }
             invalidate();

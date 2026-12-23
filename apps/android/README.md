@@ -45,8 +45,10 @@
 | 移动 | 单指滑动累积位移，抬手后指针停在原处 | 按画面位置定位 |
 | 左击 | 轻点当前指针位置 | 轻点目标 |
 | 拖动 | 按住一会儿再滑动 | 直接单指滑动 |
-| 右击 | 原地长按后松手 | 在目标处长按后松手 |
-| 滚轮 | 双指上下滑动 | 双指上下滑动 |
+| 右击 | 双指轻点（当前指针位置），或原地长按后松手 | 双指轻点（两指中点），或在目标处长按后松手 |
+| 滚轮 | 双指上下或左右滑动 | 双指上下或左右滑动 |
+
+三指左滑后退、右滑前进，应用需支持相应快捷键。完整桌面里三指向内捏合打开 Windows 任务视图或 macOS 调度中心；单应用会话不发送系统任务视图快捷键。系统先接管手势时，GDesk 不会抢占。
 
 触屏模式映射到远端鼠标事件，未注入原生多点触摸。
 
@@ -74,6 +76,8 @@ Rust 测试依赖 PATH 中支持 libx264 的 FFmpeg。回环测试使用合成�
 cargo test --locked -p gdesk-android
 javac -encoding UTF-8 -d target/android-tests apps/android/java/Pointer.java apps/android/tests/PointerTest.java
 java -ea -cp target/android-tests fun.gblg.udphole.PointerTest
+javac -encoding UTF-8 -cp target/android-tests -d target/android-tests apps/android/java/GestureMotion.java apps/android/java/MultiFinger.java apps/android/tests/MultiFingerTest.java
+java -ea -cp target/android-tests fun.gblg.udphole.MultiFingerTest
 ```
 
 主应用装好后，保持手机解锁，运行 `./apps/android/tests/device.ps1`。脚本临时安装同签名的独立测试包，使用合成的 720p 单帧检查 MediaCodec 首帧输出，并向画面派发手势检查两种模式、仅观看、暂停恢复、多屏消息和 Opus 初始化；通过工具栏检查键盘类型、修饰键换页、悬浮拖动、键盘收起和竖屏布局。测试结束后卸载测试包并重开主应用。测试不会控制真实 Windows 设备。

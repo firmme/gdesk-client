@@ -88,6 +88,19 @@ final class Pointer {
         send.accept("{\"Move\":"+position()+"}");
     }
 
+    boolean multitapEligible() { return active && !moved && !dragging && !held && !multi; }
+
+    void rightClick(float px,float py,int w,int h) {
+        if(direct) {
+            if(w<=0 || h<=0 || px<0 || px>=w || py<0 || py>=h) return;
+            x=px/w;
+            y=py/h;
+        }
+        lastTap=-1;
+        button(1,true);
+        button(1,false);
+    }
+
     void second(float middleX, float middleY) {
         lastTap=-1;
         secondTap=false;
