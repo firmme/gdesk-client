@@ -110,6 +110,18 @@ fn convert_to_48k_stereo(src: &[f32], src_rate: u32, src_ch: usize, out: &mut Ve
     }
 }
 
+const MAX_CAPTURE_QUEUE_AGE: Duration = Duration::from_millis(40);
+fn capture_chunk_is_fresh(captured: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(captured) <= MAX_CAPTURE_QUEUE_AGE
+}
+
+#[test]
+fn delayed_audio_chunks_are_not_replayed() {
+    let captured = Instant::now();
+    assert!(capture_chunk_is_fresh(captured, captured + Duration::from_millis(30)));
+    assert!(!capture_chunk_is_fresh(captured, captured + Duration::from_millis(100)));
+}
+
 fn open(
     c: Connection,
     play: bool,
@@ -192,21 +204,26 @@ fn open(
         Ok((stream, Some(task)))
     } else {
         let mut sender = Sender::new(c)?;
-        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<Vec<f32>>(16);
+        let (pcm_tx, pcm_rx) = std::sync::mpsc::sync_channel::<(Instant, Vec<f32>)>(4);
         let src_ch = channels as usize;
         let _ = std::thread::Builder::new()
             .name("gdesk-audio-enc".into())
             .spawn(move || {
                 let mut converted = Vec::with_capacity(1920);
-                while let Ok(chunk) = pcm_rx.recv() {
+                while let Ok((captured, chunk)) = pcm_rx.recv() {
+                    if !capture_chunk_is_fresh(captured, Instant::now()) {
+                        // Do not combine a pre-stall partial block with fresh audio.
+                        sender.used = 0;
+                        continue;
+                    }
                     convert_to_48k_stereo(&chunk, sample_rate, src_ch, &mut converted);
                     sender.push(&converted);
                 }
-            });
+            })?;
         let stream = dev.build_input_stream(
             &cfg,
             move |samples: &[f32], _| {
-                let _ = pcm_tx.try_send(samples.to_vec());
+                let _ = pcm_tx.try_send((Instant::now(), samples.to_vec()));
             },
             onerr,
             None,

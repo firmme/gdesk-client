@@ -195,6 +195,22 @@ unsafe extern "C" fn uh_frame(
     }
 }
 
+// Hardware VideoToolbox through FFmpeg can withhold isolated frames. The
+// change-only/ACK-driven desktop pipeline needs each input to yield output.
+fn mac_interactive_encoders(hevc: bool) -> Vec<String> {
+    if hevc {
+        vec!["libx265".into(), "libx264".into()]
+    } else {
+        vec!["libx264".into()]
+    }
+}
+
+#[test]
+fn mac_defaults_use_single_frame_safe_encoders() {
+    assert_eq!(mac_interactive_encoders(false), ["libx264"]);
+    assert_eq!(mac_interactive_encoders(true), ["libx265", "libx264"]);
+}
+
 pub(super) async fn capture(
     c: &Connection,
     mode: Settings,
@@ -227,16 +243,7 @@ pub(super) async fn capture(
             sound,
         )
     });
-    let encoders = if mode.hevc {
-        vec![
-            "hevc_videotoolbox".into(),
-            "libx265".into(),
-            "h264_videotoolbox".into(),
-            "libx264".into(),
-        ]
-    } else {
-        vec!["h264_videotoolbox".into(), "libx264".into()]
-    };
+    let encoders = mac_interactive_encoders(mode.hevc);
     tokio::select! {
         _=errors.changed()=>anyhow::bail!("屏幕采集中断"),
         result=async{
@@ -537,11 +544,7 @@ pub(super) async fn capture_window(
         result = async {
             timeout(Duration::from_secs(6), rx.changed()).await??;
             captured.store(true, std::sync::atomic::Ordering::Release);
-            let encoders = if mode.hevc {
-                vec!["libx265".into(), "libx264".into()]
-            } else {
-                vec!["libx264".into()]
-            };
+            let encoders = mac_interactive_encoders(mode.hevc);
             encode_observed(c, mode, rate, &encoders, rx, delay, decoded).await
         } => result
     }

@@ -553,8 +553,7 @@ pub fn run(
                     // Recreate the D3D11 device occasionally in case the adapter reset across
                     // a session or secure-desktop switch.
                     if dxgi_failures.is_multiple_of(8)
-                        && let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>()
-                        && let Ok(adapter) = factory.EnumAdapters1(0)
+                        && let Ok((adapter, _, _)) = enumerate_output(index)
                         && let Ok(fresh) = GpuPipeline::new(&adapter, w, h, color)
                     {
                         pipeline = fresh;

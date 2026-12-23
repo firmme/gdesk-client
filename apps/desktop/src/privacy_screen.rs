@@ -155,6 +155,62 @@ pub fn analyze_nv12_frame(frame: &[u8], w: usize, h: usize) -> Option<FrameOcclu
     })
 }
 
+#[test]
+fn privacy_sampling_does_not_retain_raw_buffers() {
+    use std::sync::Arc;
+    let w = 1920;
+    let h = 1080;
+    let mut data = vec![128; w * h * 3 / 2];
+    data[..w*h].fill(16);
+    let frame = Arc::new(data);
+    let (tx, rx) = watch::channel(None);
+    tx.send_replace(analyze_nv12_frame(&frame, w, h));
+    assert_eq!(Arc::strong_count(&frame), 1);
+    assert!(rx.borrow().unwrap().black_ratio > 0.99);
+    assert!(Arc::try_unwrap(frame).is_ok());
+}
+
+#[test]
+#[ignore = "synthetic raw-buffer allocation and privacy sampling A/B"]
+fn privacy_buffer_reuse_benchmark() {
+    use std::{hint::black_box, sync::Arc, time::Instant};
+    let w = 3840;
+    let h = 2160;
+    let size = w*h*3/2;
+    for retain_full in [true, false] {
+        let mut next = vec![128u8; size];
+        let mut last = Arc::new(vec![128u8; size]);
+        let mut mirror = Some(last.clone());
+        let mut allocations = 0;
+        let start = Instant::now();
+        for i in 0..180 {
+            next.fill((i % 200 + 16) as u8);
+            let new = Arc::new(std::mem::take(&mut next));
+            let old = std::mem::replace(&mut last, new);
+            if retain_full {
+                // The old watch value still references the previous frame
+                // when the capture producer attempts to reclaim it.
+                next = Arc::try_unwrap(old).unwrap_or_else(|_| {
+                    allocations += 1;
+                    vec![0; size]
+                });
+                mirror = Some(last.clone());
+                black_box(&mirror);
+            } else {
+                mirror = None;
+                black_box(analyze_nv12_frame(&last, w, h));
+                next = Arc::try_unwrap(old).unwrap_or_else(|_| {
+                    allocations += 1;
+                    vec![0; size]
+                });
+            }
+            black_box(&next);
+        }
+        black_box(mirror);
+        eprintln!("{}: {} new buffers; {:.1} MiB allocated; {} ms", if retain_full {"raw-frame mirror"} else {"stats only"}, allocations, (size*allocations) as f64 / 1048576., start.elapsed().as_millis());
+    }
+}
+
 /// Evaluate whether enabling the privacy overlay caused the captured stream to
 /// turn into a black block or capture the overlay itself.
 pub fn verify_nv12_not_occluded(
@@ -231,11 +287,11 @@ impl Drop for Guard {
 
 /// Enable the privacy screen across all physical monitors.
 ///
-/// `before_frame` and `after_frame` allow the Windows implementation to verify
-/// that the live DXGI capture stream does not see a black block or the overlay.
+/// Sampled capture statistics let Windows verify the live DXGI stream
+/// without retaining a second full raw frame.
 pub async fn enable(
     on_disconnect: Arc<dyn Fn() + Send + Sync>,
-    latest_frame: Option<watch::Receiver<(usize, usize, Arc<Vec<u8>>)>>,
+    latest_frame: Option<watch::Receiver<Option<FrameOcclusionStats>>>,
 ) -> Result<Guard> {
     #[cfg(windows)]
     {
@@ -903,15 +959,12 @@ mod win {
 
     pub(super) async fn enable(
         on_disconnect: Arc<dyn Fn() + Send + Sync>,
-        latest_frame: Option<watch::Receiver<(usize, usize, Arc<Vec<u8>>)>>,
+        latest_frame: Option<watch::Receiver<Option<FrameOcclusionStats>>>,
     ) -> Result<Guard> {
         ensure_classes()?;
         let monitors = enumerate_monitors()?;
         let before_probes = sample_screen_probes(&monitors);
-        let before_stats = latest_frame.as_ref().and_then(|rx| {
-            let (w, h, ref buf) = *rx.borrow();
-            analyze_nv12_frame(buf, w, h)
-        });
+        let before_stats = latest_frame.as_ref().and_then(|rx| *rx.borrow());
 
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<u32>>(1);
         let (loss_tx, loss_rx) = watch::channel(None);
@@ -1043,10 +1096,7 @@ mod win {
         // then verify neither DXGI nor DWM capture saw a black block or the overlay.
         tokio::time::sleep(Duration::from_millis(180)).await;
 
-        let after_stats = latest_frame.as_ref().and_then(|rx| {
-            let (w, h, ref buf) = *rx.borrow();
-            analyze_nv12_frame(buf, w, h)
-        });
+        let after_stats = latest_frame.as_ref().and_then(|rx| *rx.borrow());
         verify_nv12_not_occluded(before_stats, after_stats)?;
 
         let after_probes = sample_screen_probes(&monitors);
@@ -1254,11 +1304,12 @@ mod tests {
                 "DXGI 未能采集到初始帧"
             );
 
-            let (frame_tx, frame_rx) = watch::channel((1280usize, 720usize, initial));
+            let (frame_tx, frame_rx) = watch::channel(analyze_nv12_frame(&initial, 1280, 720));
+            drop(initial);
             let forwarder = tokio::spawn(async move {
                 while rx.changed().await.is_ok() {
-                    let f = rx.borrow_and_update().1.clone();
-                    if frame_tx.send((1280, 720, f)).is_err() {
+                    let stats = analyze_nv12_frame(&rx.borrow_and_update().1, 1280, 720);
+                    if frame_tx.send(stats).is_err() {
                         break;
                     }
                 }

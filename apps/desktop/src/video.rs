@@ -1381,7 +1381,7 @@ async fn capture(
     color: ColorMode,
     delay: &watch::Sender<u64>,
     follows_desktop: &std::sync::atomic::AtomicBool,
-    frame_tap: &watch::Sender<(usize, usize, Arc<Vec<u8>>)>,
+    frame_tap: &watch::Sender<Option<crate::privacy_screen::FrameOcclusionStats>>,
 ) -> Result<bool> {
     let (w, h, fps, max) = profile(mode);
     // Keep DXGI duplication (or the fallback grabber) alive across bitrate
@@ -1480,21 +1480,16 @@ async fn capture(
         match started {
             Ok(None) => {
                 let mut tap_rx = rx.clone();
-                // Only clone the frame Arc into frame_tap when a subscriber (e.g. privacy probe)
-                // is actually listening, otherwise Arc::try_unwrap buffer reuse in dxgi.rs fails
-                // on every single frame and triggers 180-740 MB/s of heap reallocations.
-                if frame_tap.receiver_count() > 0 {
-                    frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
-                } else {
-                    let _ = tap_rx.borrow_and_update();
-                }
+                // Privacy verification only consumes sampled statistics, not
+                // another reference to the full raw frame.
+                frame_tap.send_replace(crate::privacy_screen::analyze_nv12_frame(
+                    &tap_rx.borrow_and_update().1, w, h,
+                ));
                 let tap = async {
                     while tap_rx.changed().await.is_ok() {
-                        if frame_tap.receiver_count() > 0 {
-                            frame_tap.send_replace((w, h, tap_rx.borrow_and_update().1.clone()));
-                        } else {
-                            let _ = tap_rx.borrow_and_update();
-                        }
+                        frame_tap.send_replace(crate::privacy_screen::analyze_nv12_frame(
+                            &tap_rx.borrow_and_update().1, w, h,
+                        ));
                     }
                     std::future::pending::<()>().await;
                 };
@@ -1539,7 +1534,7 @@ async fn capture(
 
     // Keep the last image for exact duplicate detection, including GDI polling.
     let first = Arc::new(first);
-    frame_tap.send_replace((w, h, first.clone()));
+    frame_tap.send_replace(crate::privacy_screen::analyze_nv12_frame(&first, w, h));
     let (latest, rx) = tokio::sync::watch::channel((Instant::now(), first));
     let grab_frames = async {
         let mut next = vec![0; size];
@@ -1550,7 +1545,7 @@ async fn capture(
             }
             if *latest.borrow().1.as_ref() != next {
                 let frame = Arc::new(next);
-                frame_tap.send_replace((w, h, frame.clone()));
+                frame_tap.send_replace(crate::privacy_screen::analyze_nv12_frame(&frame, w, h));
                 let old = latest.send_replace((Instant::now(), frame)).1;
                 next = Arc::try_unwrap(old).unwrap_or_else(|_| vec![0; size]);
             }
@@ -1790,9 +1785,6 @@ async fn encode_observed(
         }
         if enc.ends_with("_qsv") {
             cmd.args(["-async_depth", "1", "-look_ahead", "0"]);
-        }
-        if enc.ends_with("_videotoolbox") {
-            cmd.args(["-realtime", "1", "-prio_speed", "1"]);
         }
         if enc == "libx264" {
             // superfast enables CABAC + 8x8dct at nearly the same encode time as ultrafast,
@@ -2341,12 +2333,8 @@ impl Drop for ParkPrivacy {
                 if result.is_err() || app_desktop_state() != DesktopState::Locked {
                     crate::note(&state, "未确认远端锁屏，暂不撤掉隐私屏".to_owned());
                 }
-                let deadline = Instant::now() + Duration::from_secs(15);
-                while app_desktop_state() != DesktopState::Locked && Instant::now() < deadline {
+                while app_desktop_state() != DesktopState::Locked {
                     tokio::time::sleep(Duration::from_millis(500)).await;
-                }
-                if app_desktop_state() != DesktopState::Locked {
-                    crate::note(&state, "等待远端锁屏超时，已释放隐私屏".to_owned());
                 }
             }
             drop(guard);
@@ -2763,7 +2751,7 @@ pub async fn run(
         let mut retry = tokio::time::Instant::now();
         let mut display_match = display_mode::Session::default();
         #[cfg(windows)]
-        let (frame_tap_tx, frame_tap_rx) = watch::channel((0usize, 0usize, Arc::new(Vec::new())));
+        let (frame_tap_tx, frame_tap_rx) = watch::channel(None::<crate::privacy_screen::FrameOcclusionStats>);
         struct DisconnectLockGuard {
             state: Shared,
             requested: Arc<std::sync::atomic::AtomicBool>,
