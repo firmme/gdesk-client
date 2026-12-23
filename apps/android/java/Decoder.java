@@ -23,10 +23,12 @@ final class Decoder implements AutoCloseable {
     private final CountDownLatch first = new CountDownLatch(1);
     private Thread drain;
     private volatile boolean running = true;
-    private long pts;
+    private final byte[] configuration;
+    private long pts, firstPts;
 
     Decoder(Surface surface, int width, int height, byte[] config, Runnable decoded,
-            Runnable presented, Consumer<Exception> failed) throws Exception {
+            Runnable presented, Consumer<Exception> failed, Decoder previous) throws Exception {
+        this.configuration = config.clone();
         this.surface = surface;
         this.decoded = decoded;
         this.presented = presented;
@@ -47,10 +49,46 @@ final class Decoder implements AutoCloseable {
             format.setByteBuffer("csd-0", ByteBuffer.wrap(Arrays.copyOf(config, pps)));
             format.setByteBuffer("csd-1", ByteBuffer.wrap(Arrays.copyOfRange(config, pps, config.length)));
         }
-        start(MediaCodec.createDecoderByType("video/avc"));
+        // Each stream begins with an IDR. Reuse a configured decoder only
+        // when its surface, dimensions and parameter sets are identical.
+        MediaCodec warm = previous == null ? null : previous.detach(surface, width, height, config);
+        if (warm != null) {
+            firstPts = pts = previous.pts;
+            try {
+                start(warm, true);
+                return;
+            } catch (RuntimeException ignored) {
+                firstPts = pts = 0;
+            }
+        }
+        start(MediaCodec.createDecoderByType("video/avc"), false);
     }
 
-    private void start(MediaCodec decoder) {
+    // Runs on the serial decode executor. No queued output or acknowledgement
+    // from the previous generation may be attributed to the new stream.
+    private MediaCodec detach(Surface next, int width, int height, byte[] config) {
+        if (running && codec != null && surface == next && first.getCount() == 0
+                && format.getInteger(MediaFormat.KEY_WIDTH) == width
+                && format.getInteger(MediaFormat.KEY_HEIGHT) == height
+                && Arrays.equals(config, configuration)) {
+            running = false;
+            try {
+                drain.join(100);
+                if (!drain.isAlive()) {
+                    MediaCodec current = codec;
+                    current.flush();
+                    codec = null;
+                    return current;
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (IllegalStateException ignored) {}
+        }
+        close();
+        return null;
+    }
+
+    private void start(MediaCodec decoder, boolean warm) {
         if (surface == null || !surface.isValid()) {
             decoder.release();
             throw new IllegalStateException("视频渲染表面未就绪");
@@ -58,9 +96,11 @@ final class Decoder implements AutoCloseable {
         codec = decoder;
         running = true;
         try {
-            codec.configure(format, surface, null, 0);
-            codec.setOnFrameRenderedListener((source, pts, nanoTime) -> reveal(source), main);
-            codec.start();
+            if (!warm) codec.configure(format, surface, null, 0);
+            codec.setOnFrameRenderedListener((source, timestamp, nanoTime) -> {
+                if (timestamp >= firstPts) reveal(source);
+            }, main);
+            if (!warm) codec.start();
         } catch (Exception ex) {
             close();
             throw ex;
@@ -96,7 +136,7 @@ final class Decoder implements AutoCloseable {
     void push(byte[] frame) throws Exception {
         if (!running || codec == null) return;
         queue(frame);
-        if (pts != 33333 || first.await(600, TimeUnit.MILLISECONDS)) return;
+        if (pts - firstPts != 33333 || first.await(600, TimeUnit.MILLISECONDS)) return;
         String currentName = codec != null ? codec.getName() : "";
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || info.getName().equals(currentName)) continue;
@@ -106,12 +146,12 @@ final class Decoder implements AutoCloseable {
             close();
             if (android.os.Build.VERSION.SDK_INT >= 29) format.removeKey("low-latency");
             try {
-                start(MediaCodec.createByCodecName(info.getName()));
+                start(MediaCodec.createByCodecName(info.getName()), false);
             } catch (Exception ignored) {
                 close();
                 continue;
             }
-            pts = 0;
+            firstPts = pts = 0;
             // A late hardware output already delivered the first ACK. Decode
             // the keyframe again to prime the new reference chain without a second ACK.
             replay = first.getCount() == 0;

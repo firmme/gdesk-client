@@ -139,6 +139,10 @@ public final class Main extends Activity {
     android.app.Dialog dialog;
     private LinearLayout tools;
     private boolean viewOnly, mac, paused, blocked, hasFrame, waitingCopy;
+    private boolean hotSwitch, pickerPending;
+    private long pickerId;
+    private Button sessionWindows;
+    private final java.util.ArrayList<String> recentWindows=new java.util.ArrayList<>();
     private boolean singleApp, appInteractive, appTextInput, appFocusRecovery, appOpened;
     private boolean freshPeers, returnWatch;
     private long appAccount, selectedWindow, selectedPid, nextRecoveryAt, appFrameEpoch, videoGeneration;
@@ -1454,7 +1458,55 @@ public final class Main extends Activity {
         toast("已请求恢复所选窗口控制");
     }
 
+    private void openWindowPicker() {
+        if(!hotSwitch || peer==null || viewOnly || parkingApp || !accountReady || !foreground
+                || privacyPending || lockPending || pickerPending)return;
+        releaseHardwareKeys();
+        pad.release();
+        keyboard.close();
+        pickerPending=true;
+        final long request=++pickerId;
+        command(session,"list-windows "+request);
+        sessionTimer.postDelayed(()->{
+            if(pickerPending && request==pickerId){
+                pickerPending=false;
+                pickerId++;
+                toast("获取窗口超时");
+            }
+        },8000);
+    }
+
+    private void endPicker(){
+        pickerPending=false;
+        pickerId++;
+        command(session,"list-windows 0");
+    }
+
+    private void switchWindow(JSONObject window){
+        endPicker();
+        if(!hotSwitch || peer==null || !accountReady || !foreground || !resumed || parkingApp)return;
+        releaseHardwareKeys();
+        pad.release();
+        keyboard.close();
+        returnWatch=viewOnly;
+        parkingApp=true;
+        String choice="null";
+        if(window!=null){
+            selectedWindow=window.optLong("id");
+            selectedPid=window.optLong("pid");
+            String key=selectedPid+":"+selectedWindow;
+            recentWindows.remove(key);
+            recentWindows.add(0,key);
+            if(recentWindows.size()>128)recentWindows.remove(128);
+            choice="{\"id\":"+selectedWindow+",\"pid\":"+selectedPid+"}";
+        }
+        command(session,"switch-window {\"selection\":"+choice+",\"viewport\":"+appViewport()
+                +",\"privacy\":"+privacyActive+",\"lock_after\":"+lockActive+"}");
+        foldRail();
+    }
+
     private void confirmAppHandoff(boolean back) {
+        if(hotSwitch && !back){switchWindow(null);return;}
         if(!appHandoffAllowed() || singleApp==back)return;
         AppReturn target=back?desktopApp:new AppReturn(peer,appLaunch,appTitle,appAccount,selectedWindow,selectedPid);
         final boolean only=viewOnly;
@@ -1831,6 +1883,7 @@ public final class Main extends Activity {
     }
 
     private void updateAppActions() {
+        sessionWindows.setVisibility(hotSwitch && !viewOnly && (singleApp || desktopApp==null)?View.VISIBLE:View.GONE);
         boolean available=appHandoffAllowed(), recover=available && singleApp && appInteractive
                 && !viewOnly && blocked;
         appActions.setVisibility(available?View.VISIBLE:View.GONE);
@@ -1893,6 +1946,8 @@ public final class Main extends Activity {
             keyboard();
             return true;
         });
+        sessionWindows=tile(rail,"切换应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
+        sessionWindows.setVisibility(View.GONE);
         sessionInputMode=tile(rail,"鼠标指针",Symbol.Kind.DESKTOP,this::toggleInput);
         tile(rail,"更多",Symbol.Kind.SETTINGS,()->{
             boolean open=!panel.isShown();
@@ -2681,6 +2736,9 @@ public final class Main extends Activity {
         listening=false;
         assistCode=null;
         crossAssistRequest=false;
+        hotSwitch=pickerPending=false;
+        pickerId++;
+        recentWindows.clear();
         singleApp=appInteractive=appTextInput=appCatalogScan=appOpened=appFocusRecovery=false;
         appAccount=selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=videoGeneration=0;
         freshPeers=returnWatch=false;
@@ -2902,7 +2960,7 @@ public final class Main extends Activity {
                     if (session != id) return;
                     releaseHardwareKeys();
                     pad.release();
-                    if (!hasFrame || singleApp) coverVideo();
+                    if (!hasFrame || singleApp && !hotSwitch) coverVideo();
                     framePresented = hasFrame = ready = false;
                     frameAreaWidth=parts.length>=11?Integer.parseInt(parts[8]):0;
                     frameAreaHeight=parts.length>=11?Integer.parseInt(parts[9]):0;
@@ -2923,10 +2981,18 @@ public final class Main extends Activity {
                 final String ackTag = parts[1];
                 final byte[] configData = data;
                 DECODE.execute(() -> {
-                    if (decoder != null) { decoder.close(); decoder = null; }
                     if (session != id || decodeGen.get() != dg) return;
+                    Decoder previous = decoder;
+                    decoder = null;
                     Surface s = surface;
-                    if (s == null || !s.isValid()) return;
+                    if (s == null || !s.isValid()) {
+                        if (previous != null) previous.close();
+                        return;
+                    }
+                    if (previous != null && !(singleApp && hotSwitch && epoch != 0)) {
+                        previous.close();
+                        previous = null;
+                    }
                     try {
                         decoder = new Decoder(s, w, h, configData, () -> {
                             current.decoded();
@@ -2942,8 +3008,9 @@ public final class Main extends Activity {
                             hasFrame=true;
                             videoCurtain.setVisibility(View.GONE);
                             showStatus();
-                        }, ex -> fail(id, "解码失败 " + ex));
+                        }, ex -> fail(id, "解码失败 " + ex), previous);
                     } catch (Exception ex) {
+                        if (previous != null) previous.close();
                         if (session == id && decodeGen.get() == dg) {
                             command(id, "stop");
                             fail(id, "视频错误 " + ex);
@@ -3140,6 +3207,67 @@ public final class Main extends Activity {
             promptAppUnlock();
             return;
         }
+        if(s.startsWith("picker ")){
+            String[] parts=s.split(" ",3);
+            if(Long.parseLong(parts[1])!=pickerId || !hotSwitch || !foreground)return;
+            if(parts[2].equals("\"Unavailable\"")){
+                endPicker();
+                toast("请确认被控端桌面已解锁");
+                return;
+            }
+            JSONObject data=new JSONObject(parts[2]);
+            JSONArray list=data.optJSONArray("Windows");
+            if(list!=null && pickerPending){
+                pickerPending=false;
+                java.util.ArrayList<JSONObject> rows=new java.util.ArrayList<>();
+                for(int i=0;i<list.length();i++)rows.add(list.getJSONObject(i));
+                rows.sort(java.util.Comparator.comparingInt(w->{
+                    int n=recentWindows.indexOf(w.optLong("pid")+":"+w.optLong("id"));
+                    return n<0?Integer.MAX_VALUE:n;
+                }));
+                final long request=pickerId;
+                dialog=appLibrary.windowPicker(new JSONArray(rows),selectedWindow,selectedPid,index->{
+                    if(session==id && pickerId==request)switchWindow(rows.get(index));
+                },this::endPicker,singleApp?()->switchWindow(null):null);
+            }else if(data.has("Art"))appLibrary.updateArt(data.getJSONArray("Art"));
+            return;
+        }
+        if(s.equals("switch-denied")){
+            parkingApp=false;
+            toast("窗口或桌面已不可用，请重新选择");
+            return;
+        }
+        if(s.equals("hot-app") || s.equals("hot-desktop")){
+            if(dialog!=null){dialog.dismiss();dialog=null;}
+            pickerPending=false;
+            pickerId++;
+            releaseHardwareKeys();
+            pad.release();
+            keyboard.close();
+            cancelClipboard();
+            singleApp=s.equals("hot-app");
+            appAccount=singleApp?user:0;
+            ownerDesktop=!singleApp;
+            desktopApp=null;
+            appFrameEpoch=0;
+            videoGeneration=-1;
+            appLaunch=appTitle=sentAppViewport="";
+            appOpened=appInteractive=appFocusRecovery=appTextInput=desktopTextInput=false;
+            appViewportUpdates=framePresented=hasFrame=ready=paused=autoRead=false;
+            blocked=singleApp;
+            parkingApp=singleApp;
+            screens=new JSONArray();
+            mediaEnabled=mediaBulk=false;
+            keyboardPassthrough=false;
+            pad.pointer.direct=singleApp?prefs.getBoolean("appDirect"+peer,true):connectionToggle(peer,"direct",false);
+            matchRemoteDisplay=!singleApp && savedDisplayMatch(peer);
+            setRequestedOrientation(singleApp?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            if(singleApp)awaitAppViewportLayout();
+            else clearAppViewportLayout();
+            resetZoom();
+            updateControls();
+            return;
+        }
         if(s.equals("app-parked")) {
             if(!parkingApp || !appHandoffAllowed() || desktopApp==null || !desktopApp.unlock){
                 restart(true);
@@ -3182,6 +3310,10 @@ public final class Main extends Activity {
             });
             return;
         }
+        if(s.startsWith("app-art ")){
+            if(singleApp && !appOpened)appLibrary.updateArt(new JSONArray(s.substring(8)));
+            return;
+        }
         if (s.startsWith("app-windows ")) {
             if(!singleApp || peer==null) return;
             JSONArray windows=new JSONArray(s.substring("app-windows ".length()));
@@ -3199,6 +3331,14 @@ public final class Main extends Activity {
         if (s.startsWith("app-ready ")) {
             if(!singleApp || peer==null) return;
             JSONObject info=new JSONObject(s.substring("app-ready ".length()));
+            hotSwitch=info.optBoolean("hot_switch");
+            parkingApp=false;
+            if(appOpened){
+                pad.release();
+                keyboard.stopRepeat();
+                resetZoom();
+                blocked=true;
+            }
             appTitle=info.optString("title").replaceAll("[\\p{Cntrl}\\p{Cf}]"," ").trim();
             if(info.optBoolean("virtual_display")) appTitle+=" · 虚拟屏";
             appInteractive=info.getBoolean("interactive");
@@ -3220,6 +3360,7 @@ public final class Main extends Activity {
             Object info = new JSONTokener(s.substring(8)).nextValue();
             if (info instanceof JSONObject) {
                 JSONObject obj = (JSONObject)info;
+                hotSwitch=ownerDesktop && obj.optBoolean("hot_switch");
                 screens=obj.getJSONArray("screens");
                 mac=obj.optBoolean("mac");
                 desktopTextInput=obj.optBoolean("desktop_text_input");

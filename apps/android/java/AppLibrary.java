@@ -283,7 +283,31 @@ final class AppLibrary {
     }
 
     Dialog windowPicker(JSONArray windows,long lastWindow,long lastPid,IntConsumer select,Runnable cancel){
-        Sheet sheet=new Sheet(host,"选择远程窗口","只共享选中的窗口，不共享整个桌面",true);
+        return windowPicker(windows,lastWindow,lastPid,select,cancel,null);
+    }
+
+    private final Map<String,Consumer<JSONObject>> thumbnails=new HashMap<>();
+    private static String windowKey(JSONObject w){return w.optLong("pid")+":"+w.optLong("id");}
+    void updateArt(JSONArray art){
+        for(int i=0;i<art.length();i++){
+            JSONObject item=art.optJSONObject(i);
+            if(item==null)continue;
+            Consumer<JSONObject> apply=thumbnails.get(windowKey(item));
+            if(apply!=null)apply.accept(item);
+        }
+    }
+
+    Dialog windowPicker(JSONArray windows,long lastWindow,long lastPid,IntConsumer select,Runnable cancel,Runnable desktop){
+        Sheet sheet=new Sheet(host,"选择远程窗口","最近使用",true);
+        thumbnails.clear();
+        if(desktop!=null)sheet.entry("完整桌面","显示所有窗口",()->{sheet.dialog.dismiss();desktop.run();});
+        EditText search=new EditText(host);
+        search.setSingleLine();
+        search.setHint("搜索应用或窗口");
+        search.setHintTextColor(0xffa0b5d0);
+        search.setTextColor(Color.WHITE);
+        sheet.header.addView(search,-1,-2);
+        ArrayList<View> cards=new ArrayList<>();
         Grid grid=new Grid(156,152,2);
         sheet.body.addView(grid,-1,-2);
         for(int i=0;i<windows.length();i++){
@@ -314,7 +338,21 @@ final class AppLibrary {
             previewFrame.addView(illustration,new FrameLayout.LayoutParams(extent,extent,Gravity.CENTER));
             LinearLayout details=host.row(card);
             details.setPadding(0,host.dp(4),0,0);
-            details.addView(glyph(window,Symbol.Kind.WINDOWS),host.dp(18),host.dp(18));
+            ImageView appIcon=glyph(window,Symbol.Kind.WINDOWS);
+            details.addView(appIcon,host.dp(18),host.dp(18));
+            thumbnails.put(windowKey(window),item->{
+                Bitmap image=decodePng(item.optString("preview_png"),96*1024,128,80);
+                Bitmap badge=icon(item);
+                if(badge!=null){
+                    appIcon.clearColorFilter();
+                    appIcon.setImageBitmap(badge);
+                }
+                if(image!=null || badge!=null){
+                    illustration.clearColorFilter();
+                    illustration.setImageBitmap(image!=null?image:badge);
+                    if(image!=null)illustration.setLayoutParams(new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+                }
+            });
             TextView heading=host.label(details,title,13,Color.WHITE);
             heading.setSingleLine();
             heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
@@ -324,8 +362,24 @@ final class AppLibrary {
             caption.setPadding(0,0,0,0);
             details.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
             caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            card.setTag(title.toLowerCase(Locale.ROOT));
+            cards.add(card);
             grid.addView(card);
         }
+        TextView empty=host.label(sheet.body,"没有匹配的窗口",14,0xffb8c7dd);
+        empty.setVisibility(cards.isEmpty()?View.VISIBLE:View.GONE);
+        search.addTextChangedListener(new TextWatcher(){
+            public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+            public void onTextChanged(CharSequence s,int start,int before,int count){
+                String query=s.toString().trim().toLowerCase(Locale.ROOT);
+                grid.removeAllViews();
+                for(View card:cards)if(((String)card.getTag()).contains(query))grid.addView(card);
+                empty.setVisibility(grid.getChildCount()==0?View.VISIBLE:View.GONE);
+                sheet.scroll.scrollTo(0,0);
+            }
+            public void afterTextChanged(Editable value){}
+        });
+        sheet.dialog.setOnDismissListener(d->thumbnails.clear());
         Button back=host.lightButton(sheet.shell,"取消",()->{sheet.dialog.dismiss();cancel.run();});
         host.style(back,0xff303d50,12);
         back.setTextColor(Color.WHITE);

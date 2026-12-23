@@ -423,6 +423,8 @@ fn end_of_app(reply: &serde_json::Value) -> bool {
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Task {
     Application,
+    Picker,
+    Recover,
     Files,
     TrustedFiles,
     Terminal,
@@ -457,6 +459,33 @@ async fn start(worker: &Worker, task: Task) -> Result<(SendStream, RecvStream)> 
     tx.write_all(&worker.proof).await?;
     write(&mut tx, &task).await?;
     Ok((tx, rx))
+}
+
+// The service account has a different profile and must never replay a
+// user's placement journal itself. Wait for that user's interactive worker.
+pub(crate) async fn recover_on_startup() {
+    if !configured() { return; }
+    while !unlocked_owner() { sleep(Duration::from_secs(3)).await; }
+    let recover = async {
+        let worker = connect().await?;
+        let (_tx, mut rx) = start(&worker, Task::Recover).await?;
+        read::<bool>(&mut rx).await
+    };
+    let _ = timeout(Duration::from_secs(20), recover).await;
+}
+
+pub(crate) async fn picker(remote: &mut SendStream) -> Result<()> {
+    let worker = connect().await?;
+    let (_tx, mut rx) = start(&worker, Task::Picker).await?;
+    let mut first = true;
+    while let Ok(packet) = read::<protocol::app_window::PickerUpdate>(&mut rx).await {
+        ensure!(unlocked_owner());
+        write(remote, &packet).await?;
+        remote.set_priority(-4)?;
+        first = false;
+    }
+    ensure!(!first);
+    Ok(())
 }
 
 pub(crate) async fn authorize_assist(remote: &Connection, peer: &str) -> Result<()> {
@@ -709,7 +738,23 @@ pub(crate) fn run(name: &str) -> Result<()> {
             let task = timeout(STARTUP, read::<Task>(&mut rx)).await??;
             let keep_on_lock = task.runs_without_input_desktop();
             let run = async { match task {
+                Task::Recover => {
+                    tokio::task::block_in_place(crate::app_window_windows::recover_layouts);
+                    let mut tx = tx;
+                    write(&mut tx, &true).await?;
+                    tx.finish()?;
+                    let _ = timeout(Duration::from_secs(2), tx.stopped()).await;
+                    Ok(())
+                }
+                Task::Picker => {
+                    let mut tx = tx;
+                    video::app::list_windows(&mut tx).await?;
+                    tx.finish()?;
+                    let _ = timeout(Duration::from_secs(2), tx.stopped()).await;
+                    Ok(())
+                }
                 Task::Application => {
+                    tokio::task::block_in_place(crate::app_window_windows::recover_layouts);
                     let request = read::<Hello<Settings>>(&mut rx).await?;
                     video::app::host_inner(&connection, &panel, tx, rx, request, true).await
                 }
@@ -1082,11 +1127,9 @@ mod tests {
                     eprintln!("epoch {epoch}: display {display:?}, window {}x{}, encode {}x{}, dpi {:?}",
                         window.width, window.height, fit.width, fit.height, header.app_dpi);
                     assert_eq!(display[0] > display[1], width > height);
-                    assert_eq!(header.source_size, Some(display));
+                    assert_eq!(header.source_size, Some([window.width, window.height]));
                     assert_eq!(fit.width > fit.height, width > height);
-                    // The phone controls the display mode; the window itself
-                    // fills the display's work area, even for legacy viewports.
-                    crate::app_window_windows::tests::assert_fills_work_area(&window)?;
+                    crate::app_window_windows::tests::assert_fills_work_area(&window, size)?;
                     ack.write_u8(1).await?;
                     streams.push((ack, media));
                     previous = epoch;
@@ -1161,7 +1204,7 @@ mod tests {
             write(
                 &mut control,
                 &Ready {
-                    single_app: protocol::app_window::VERSION,
+                    hot_switch: false, single_app: protocol::app_window::VERSION,
                     title: "Scoped test".into(),
                     interactive: true,
                     text_input: true,

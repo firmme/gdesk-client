@@ -798,8 +798,8 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
     };
     let client = async {
         let (mut tx, mut rx) = viewer.open_bi().await?;
-        let (source_size, interactive, text_input, focus_recovery, _) =
-            negotiate_app(&mut tx, &mut rx, &mut actions, json!({"size":2}), &event, true).await?;
+        let (source_size, interactive, text_input, focus_recovery, _, _) =
+            negotiate_app(&viewer, &mut tx, &mut rx, &mut actions, json!({"size":2}), &event, true).await?;
         ensure!(!interactive && !text_input && !focus_recovery && ready.get());
         ensure!(source_size == Some([600, 900]));
         Ok::<_, anyhow::Error>(())
@@ -824,7 +824,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
         write(
             &mut tx,
             &serde_json::to_string(&Ready {
-                single_app: VERSION,
+                hot_switch: false, single_app: VERSION,
                 title: "Report".into(),
                 interactive: false,
                 text_input: false,
@@ -893,6 +893,47 @@ async fn unlock_reuses_connection_and_resumes_only_the_requested_app() -> Result
         res=timeout(Duration::from_secs(5),serve)=>res??,
     }
     Ok(())
+}
+
+#[tokio::test]
+async fn hot_switch_keeps_android_on_one_connection_and_resumes_desktop() -> Result<()> {
+    let (_server,_client,host,viewer) = pair().await?;
+    let (tx,actions) = mpsc::channel(16);
+    let seen = Cell::new(0);
+    let on_event = |s: &str, _: &[u8]| -> Result<()> {
+        if s.starts_with("screens ") && seen.get() == 0 {
+            tx.try_send(r#"switch-window {"selection":{"id":55,"pid":7},"viewport":{"width":360,"height":720}}"#.into())?;
+        } else if s.starts_with("app-ready ") {
+            seen.set(seen.get()+1);
+            if seen.get()==1 { tx.try_send(r#"switch-window {"selection":{"id":66,"pid":8}}"#.into())?; }
+        }
+        Ok(())
+    };
+    let driver = async {
+        let (mut tx,mut rx) = host.accept_bi().await?;
+        ensure!(read(&mut rx).await?["app_handoff"]==true);
+        write(&mut tx,r#"{"screens":[],"app_handoff":true,"hot_switch":true}"#).await?;
+        ensure!(read(&mut rx).await?=="Release");
+        ensure!(read(&mut rx).await?["ParkForApp"]["privacy"]==false);
+        write(&mut tx,r#"{"AppParked":true}"#).await?;
+        let (mut tx,mut rx) = host.accept_bi().await?;
+        let hello = read(&mut rx).await?;
+        ensure!(hello["selection"]["id"]==55 && hello["hot_switch"]==true && hello["viewport"]["height"]==720);
+        let ready = json!({"single_app":1,"title":"Test","interactive":true,"focus_recovery":true,"hot_switch":true});
+        write(&mut tx,&ready.to_string()).await?;
+        ensure!(read(&mut rx).await?["SwitchWindow"]["id"]==66);
+        write(&mut tx,&json!({"AppChanged":[ready,2]}).to_string()).await?;
+        write(&mut tx,r#"{"AppEnded":true}"#).await?;
+        let (_,mut rx) = host.accept_bi().await?;
+        let back = read(&mut rx).await?;
+        ensure!(back["enhanced"]==true && back.get("single_app").is_none() && back.get("selection").is_none());
+        ensure!(seen.get()==2);
+        Ok::<_,anyhow::Error>(())
+    };
+    tokio::select! {
+        res=control(&viewer,actions,json!({"size":2}),&on_event,true)=>{res?;bail!("unexpected disconnect")},
+        res=timeout(Duration::from_secs(5),driver)=>res?,
+    }
 }
 
 #[tokio::test]

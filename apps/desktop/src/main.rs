@@ -33,6 +33,7 @@ mod identity;
 #[cfg_attr(target_os = "macos", path = "macos/instance.rs")]
 mod instance;
 mod mapping;
+mod layout_journal;
 mod net;
 mod port_forward;
 mod port_forward_ui;
@@ -51,6 +52,7 @@ mod tools;
 mod ui;
 mod updates;
 mod video;
+mod window_picker;
 const APP_NAME: &str = "GDesk";
 use protocol::endpoints::{COORDINATOR as URL, HOST};
 #[derive(Clone)]
@@ -229,6 +231,17 @@ fn main() -> Result<()> {
     };
     let rt = tokio::runtime::Runtime::new()?;
     let _guard = rt.enter();
+    if !diag && !service::is_host() {
+        std::thread::spawn(|| {
+            while video::app::app_desktop_state() != protocol::app_window::DesktopState::Ready {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            #[cfg(windows)]
+            app_window_windows::recover_layouts();
+            #[cfg(target_os = "macos")]
+            video::recover_layouts();
+        });
+    }
     let key = Arc::new(identity::load(URL)?);
     let id = hex::encode(key.verifying_key());
     let state = Shared::default();
@@ -262,6 +275,8 @@ fn main() -> Result<()> {
         }
     }
     if service::is_host() {
+        #[cfg(windows)]
+        rt.spawn(service::app_worker::recover_on_startup());
         let guard = power::Awake::request(false);
         if guard.is_none() {
             note(&state, "无法阻止系统自动睡眠");

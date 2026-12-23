@@ -47,6 +47,9 @@ pub enum Action {
     Text(String),
     AppText(String),
     AppRecoverFocus,
+    SwitchWindow(Option<protocol::app_window::Selection>),
+    #[serde(skip)]
+    ListWindows(u64),
     AppViewport(protocol::app_window::Viewport),
     ParkForApp { privacy: bool, lock_after: bool },
     AppScoped { epoch: u64, action: Box<Action> },
@@ -82,10 +85,58 @@ pub struct Position {
     pub x: u16,
     pub y: u16,
 }
+impl Panel {
+    pub(crate) fn resume_clipboard(&mut self) {
+        self.clipboard_writes = Default::default();
+        self.clip_closed = false;
+        self.clip_copy = Default::default();
+        self.clip_request = None;
+        self.clip_bulk_request = None;
+        self.clip_bulk_busy = false;
+        self.clip_bulk_remote = false;
+        self.paste_ready = None;
+        self.paste_wait = None;
+    }
+
+    pub(crate) fn resume_desktop(&mut self) {
+        self.app_window = false;
+        self.app_parked = false;
+        self.app_park_requested = false;
+        self.app_window_title = None;
+        self.app_window_interactive = false;
+        self.app_focus_recovery = false;
+        self.app_text_input = false;
+        self.app_presented_epoch = None;
+        self.app_min_epoch = 0;
+        self.app_motion = None;
+        self.app_intent = None;
+        self.direct_window = None;
+        self.remote_desktop_state = None;
+        self.selected_screen = None;
+        self.switching = true;
+        self.awaiting_switch = false;
+        self.frame = None;
+        self.video.blocked = false;
+        self.video.paused = false;
+        self.video.started = None;
+        self.view_only = self.profile.watch;
+        self.resume_clipboard();
+    }
+}
+
 #[derive(Default)]
 pub struct Panel {
     pub app_window: bool,
     pub app_handoff: bool,
+    pub hot_switch: bool,
+    pub switching: bool,
+    pub awaiting_switch: bool,
+    pub app_viewport: Option<protocol::app_window::Viewport>,
+    pub direct_window: Option<protocol::app_window::Selection>,
+    pub picker_id: u64,
+    pub picker: Option<protocol::app_window::Offer>,
+    pub picker_error: bool,
+    pub app_min_epoch: u64,
     pub app_waiting_unlock: bool,
     pub app_parked: bool,
     pub app_park_denied: bool,

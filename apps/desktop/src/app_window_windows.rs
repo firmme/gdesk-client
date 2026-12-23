@@ -192,6 +192,14 @@ fn snapshot_window(hwnd: HWND, title: bool, owned: bool, minimized: bool) -> Opt
     }
 }
 
+pub(crate) fn picker_label(window: &Window) -> String {
+    match catalog::process_name(window.pid) {
+        Some(name) if !window.title.to_lowercase().contains(&name.to_lowercase()) =>
+            format!("{name} · {}", window.title),
+        _ => window.title.clone(),
+    }
+}
+
 pub fn list() -> Result<Vec<Window>> {
     list_windows(true)
 }
@@ -392,9 +400,106 @@ pub fn window_dpi(target: &Window) -> u32 {
     if (96..=768).contains(&dpi) { dpi } else { 96 }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PlacementRecord {
+    id: u64,
+    pid: u32,
+    thread: u32,
+    start: u64,
+    flags: u32,
+    show: u32,
+    normal: [i32; 4],
+    min: [i32; 2],
+    max: [i32; 2],
+    device: Option<[u16; 32]>,
+}
+
+fn monitor_name(monitor: windows_sys::Win32::Graphics::Gdi::HMONITOR) -> Option<[u16; 32]> {
+    use windows_sys::Win32::Graphics::Gdi::*;
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as _;
+    (unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) } != 0).then_some(info.szDevice)
+}
+
+impl PlacementRecord {
+    fn new(root: &Window, p: WINDOWPLACEMENT) -> Self {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let r = p.rcNormalPosition;
+        let device = monitor_name(unsafe { MonitorFromWindow(root.id as usize as HWND, MONITOR_DEFAULTTONULL) });
+        Self {
+            id: root.id, pid: root.pid, thread: root.thread, start: root.process_start,
+            flags: p.flags, show: p.showCmd, normal: [r.left, r.top, r.right, r.bottom],
+            min: [p.ptMinPosition.x, p.ptMinPosition.y], max: [p.ptMaxPosition.x, p.ptMaxPosition.y], device,
+        }
+    }
+
+    fn placement(&self) -> WINDOWPLACEMENT {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        let [left, top, right, bottom] = self.normal;
+        let mut p = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as _,
+            flags: self.flags | windows_sys::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT,
+            showCmd: self.show,
+            ptMinPosition: POINT { x: self.min[0], y: self.min[1] },
+            ptMaxPosition: POINT { x: self.max[0], y: self.max[1] },
+            rcNormalPosition: RECT { left, top, right, bottom },
+        };
+        let at = unsafe { MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONULL) };
+        if at.is_null() || self.device.is_some_and(|name| monitor_name(at) != Some(name)) {
+            let primary = unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) };
+            let mut info = MONITORINFO::default();
+            info.cbSize = size_of::<MONITORINFO>() as _;
+            if unsafe { GetMonitorInfoW(primary, &mut info) } != 0 {
+                let area = info.rcWork;
+                let w = right.saturating_sub(left).min(area.right - area.left);
+                let h = bottom.saturating_sub(top).min(area.bottom - area.top);
+                let x = (area.right - area.left - w) / 2;
+                let y = (area.bottom - area.top - h) / 2;
+                p.rcNormalPosition = RECT { left: x, top: y, right: x+w, bottom: y+h };
+                p.ptMaxPosition = POINT { x: -1, y: -1 };
+            }
+        }
+        p
+    }
+
+    fn restore(&self) -> bool {
+        let Ok(_dpi) = PhysicalDpi::enter() else { return false };
+        let root = Window { id: self.id, pid: self.pid, thread: self.thread, process_start: self.start,
+            title: String::new(), width: 0, height: 0, x: 0, y: 0 };
+        let original = self.placement();
+        let mut stable = 0;
+        for attempt in 0..60 {
+            let Some(current) = read_placement(&root) else {
+                return process_start(self.pid) != Some(self.start)
+                    || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.id as usize as HWND) } == 0;
+            };
+            if placement_matches(&current, &original) {
+                stable += 1;
+                if stable >= 3 { return true; }
+            } else {
+                stable = 0;
+                if attempt % 12 == 0 {
+                    unsafe {
+                        windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPlacement(
+                            self.id as usize as HWND, &original);
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+}
+
+pub(crate) fn recover_layouts() {
+    crate::layout_journal::recover("window", |record: PlacementRecord| record.restore());
+    monitor::recover_output();
+}
+
 struct SavedPlacement {
     root: Window,
-    original: WINDOWPLACEMENT,
+    original: PlacementRecord,
+    lease: crate::layout_journal::Lease,
     // None means Windows accepted an asynchronous mutation, but the target
     // state was unavailable or unsettled. Cleanup still owes a restore.
     expected: Option<WINDOWPLACEMENT>,
@@ -428,13 +533,15 @@ pub struct AppLayout {
     detached: bool,
     virtual_screen: Option<isize>,
     work_area: Option<[i32; 4]>,
+    visible: Option<(i32, i32, u32, u32)>,
     virtual_initialized: bool,
     own_output: Option<monitor::SessionOutput>,
 }
 
 impl AppLayout {
     pub fn app_screen(&self) -> Option<AppScreen> {
-        self.own_output.as_ref()?.screen()
+        let full = self.own_output.as_ref()?.screen()?;
+        Some(self.visible.map_or(full, |(x, y, w, h)| full.with_window(x, y, w, h)))
     }
 
     pub fn has_virtual_output(&self) -> bool {
@@ -490,19 +597,22 @@ impl AppLayout {
         }) {
             // Outside our output, a local move takes precedence. On it,
             // WM_DPICHANGED and work area updates can arrive after SetWindowPos.
-            self.saved = None;
+            if let Some(saved) = self.saved.take() { saved.lease.clear(); }
             self.detached = true;
             return None;
         }
         Some(current)
     }
 
-    fn track_mutation(&mut self, root: &Window, original: WINDOWPLACEMENT) {
-        self.saved.get_or_insert_with(|| SavedPlacement {
-            root: root.clone(),
-            original,
-            expected: None,
-        }).expected = None;
+    fn track_mutation(&mut self, root: &Window, original: WINDOWPLACEMENT) -> bool {
+        if let Some(saved) = &mut self.saved {
+            saved.expected = None;
+        } else {
+            let original = PlacementRecord::new(root, original);
+            let Ok(lease) = crate::layout_journal::Lease::save("window", &original) else { return false };
+            self.saved = Some(SavedPlacement { root: root.clone(), original, lease, expected: None });
+        }
+        true
     }
 
     fn settle(&mut self, root: &Window, before: &WINDOWPLACEMENT) -> bool {
@@ -511,7 +621,8 @@ impl AppLayout {
         // Let both the asynchronous HWND operation and a consequent
         // WM_DPICHANGED settle. Don't accept the first changed geometry.
         for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(15));
+            // The second fit remeasures any late per-monitor DPI correction.
+            std::thread::sleep(Duration::from_millis(if self.virtual_screen.is_some() { 8 } else { 15 }));
             let Some(current) = read_placement(root) else { return false };
             let frame = refresh_root(root);
             stable = if last.as_ref().is_some_and(|(p, w): &(WINDOWPLACEMENT, Window)| {
@@ -539,7 +650,7 @@ impl AppLayout {
         let before = self.before_mutation(root)?;
         // restore_and_activate may have accepted ShowWindowAsync even when
         // foreground activation fails; cleanup must still restore show state.
-        self.track_mutation(root, before);
+        if !self.track_mutation(root, before) { return None; }
         let active = restore_and_activate(root);
         if let Some(after) = read_placement(root).filter(|after| !placement_matches(&before, after)) {
             if let Some(saved) = &mut self.saved {
@@ -551,6 +662,8 @@ impl AppLayout {
 
     pub fn start(&mut self, root: &Window, viewport: Option<protocol::app_window::Viewport>) {
         if !default_desktop() || !root_is_live(root) { return; }
+        let Some(before) = self.before_mutation(root) else { return };
+        if !self.track_mutation(root, before) { return; }
         self.prepare_virtual_output();
         if let Some(size) = viewport {
             self.fit(root, size);
@@ -571,7 +684,7 @@ impl AppLayout {
             let Some(previous) = self.before_mutation(root) else { return };
             // Snapshot before the display change. The system can reposition
             // the HWND while changing modes, before we ask it to move.
-            if self.saved.is_some() { self.track_mutation(root, previous); }
+            if !self.track_mutation(root, previous) { return; }
             let output = self.own_output.as_mut().unwrap();
             output.fit(viewport);
             self.virtual_screen = output.monitor().map(|monitor| monitor as isize);
@@ -586,6 +699,9 @@ impl AppLayout {
         // borders, including when the first fit followed an owned dialog.
         if self.virtual_screen.is_some() {
             self.fit_once(root, viewport);
+            // DWM's visible rectangle excludes invisible resize borders. Use
+            // the same immutable region for capture and input until the next fit.
+            self.visible = refresh_root(root).map(|w| (w.x, w.y, w.width, w.height));
         }
         if let Some(saved) = &mut self.saved {
             saved.expected = read_placement(root);
@@ -643,10 +759,10 @@ impl AppLayout {
             } else { [bounds[0].min(logical[0]), bounds[1].min(logical[1])] };
             let mut previous = before;
             if IsZoomed(hwnd) != 0 {
+                if !self.track_mutation(root, before) { return; }
                 if ShowWindowAsync(hwnd, SW_RESTORE) == 0 {
                     return;
                 }
-                self.track_mutation(root, before);
                 if !self.settle(root, &before) || IsZoomed(hwnd) != 0 {
                     return;
                 }
@@ -671,13 +787,9 @@ impl AppLayout {
                     limits[1].min(bounds[1].saturating_sub(margins[1])),
                 ]
             } else { limits };
-            // The encoder captures the whole owned display, so the window
-            // follows its work area rather than the controller's aspect ratio.
-            let [width, height] = if destination.is_some() {
-                limits
-            } else {
-                viewport.fit_window(limits)
-            }.map(|n| n as i32);
+            // Driver modes rarely match the controller after subtracting
+            // Explorer's taskbar. Fit the visible document to that aspect.
+            let [width, height] = viewport.fit_window(limits).map(|n| n as i32);
             if width < 64 || height < 64 { return; }
             let (x, y) = if destination.is_some() {
                 (area.left + current.x - outer.left, area.top + current.y - outer.top)
@@ -695,6 +807,7 @@ impl AppLayout {
             {
                 return;
             }
+            if !self.track_mutation(root, before) { return; }
             if SetWindowPos(hwnd, std::ptr::null_mut(),
                 outer_x, outer_y, outer_width, outer_height,
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS
@@ -702,41 +815,22 @@ impl AppLayout {
             {
                 return;
             }
-            self.track_mutation(root, before);
             self.settle(root, &previous);
         }
     }
 }
 
 impl Drop for AppLayout {
-    fn drop(&mut self) {
-        let Some(mut saved) = self.saved.take() else { return };
-        let Ok(_dpi) = PhysicalDpi::enter() else { return };
-        // Validate the HWND identity and show state without requiring the
-        // desktop to remain unlocked or the window to remain foreground.
-        if read_placement(&saved.root).is_some_and(|current| {
-            saved.expected.as_ref().is_none_or(|expected| placement_matches(expected, &current))
-                || self.on_owned_output(&saved.root)
-        }) {
-            saved.original.flags |= windows_sys::Win32::UI::WindowsAndMessaging::WPF_ASYNCWINDOWPLACEMENT;
-            let mut stable = 0;
-            for attempt in 0..40 {
-                let Some(current) = read_placement(&saved.root) else { break };
-                if placement_matches(&current, &saved.original) {
-                    stable += 1;
-                    if stable >= 3 { break; }
-                } else {
-                    stable = 0;
-                    if attempt % 10 == 0 {
-                        unsafe {
-                            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPlacement(
-                                saved.root.id as usize as HWND, &saved.original);
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-        }
+    fn drop(&mut self) { self.restore(); }
+}
+
+impl AppLayout {
+    pub fn restore(&mut self) {
+        self.detached = false;
+        self.visible = None;
+        self.work_area = None;
+        let Some(saved) = self.saved.take() else { return };
+        if saved.original.restore() { saved.lease.clear(); }
         // own_output drops after restoring the window, including early exits.
     }
 }
@@ -957,6 +1051,13 @@ fn capture_source(
     )?;
     let session = pool.CreateCaptureSession(&item)?;
     let _ = session.SetIsCursorCaptureEnabled(screen.is_some());
+    // Geometry can settle before DWM has composed the newly moved window.
+    // Synchronize the compositor before opening the first monitor generation
+    // so the decoder does not acknowledge a stale desktop frame.
+    if screen.is_some() {
+        let _ = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+        let _ = unsafe { windows_sys::Win32::Graphics::Dwm::DwmFlush() };
+    }
     session.StartCapture()?;
     let result = (|| {
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 60)));
@@ -1017,11 +1118,12 @@ fn capture_source(
                                 mapped.pData.cast(),
                                 pitch * sh as usize,
                             );
+                            let [x, y, w, h] = screen.map_or([0, 0, sw, sh], |s| s.view);
                             nv12(
-                                data,
+                                &data[y as usize * pitch + x as usize * 4..],
                                 pitch,
-                                sw as usize,
-                                sh as usize,
+                                w as usize,
+                                h as usize,
                                 &mut next,
                                 width,
                                 height,
@@ -1193,7 +1295,7 @@ pub(crate) mod tests {
         assert_eq!(out, [235, 235, 235, 235, 128, 128]);
     }
 
-    pub(crate) fn assert_fills_work_area(window: &Window) -> Result<()> {
+    pub(crate) fn assert_fills_work_area(window: &Window, viewport: protocol::app_window::Viewport) -> Result<()> {
         use windows_sys::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
         };
@@ -1206,13 +1308,14 @@ pub(crate) mod tests {
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
             ensure!(!monitor.is_null() && GetMonitorInfoW(monitor, &mut info) != 0, "no work area");
         }
-        let rect = |r: RECT| [r.left, r.top, r.right, r.bottom];
-        let actual = rect(bounds);
-        let expected = rect(info.rcWork);
-        ensure!(
-            actual.into_iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 2),
-            "window {actual:?} does not fill work area {expected:?}",
-        );
+        let area = info.rcWork;
+        let limit = [
+            (area.right - area.left - (bounds.right - bounds.left - window.width as i32)) as u32,
+            (area.bottom - area.top - (bounds.bottom - bounds.top - window.height as i32)) as u32,
+        ];
+        let [w, h] = viewport.fit_window(limit);
+        ensure!(window.width.abs_diff(w) <= 2 && window.height.abs_diff(h) <= 2,
+            "visible window {}x{}, expected {w}x{h}", window.width, window.height);
         Ok(())
     }
     pub(crate) struct TestWindow(std::process::Child);
@@ -1264,6 +1367,32 @@ pub(crate) mod tests {
         current = expected;
         current.rcNormalPosition.bottom += 10;
         assert!(!placement_matches(&expected, &current));
+    }
+
+    #[test]
+    #[ignore = "starts a helper process with its own interactive test window"]
+    fn native_orphaned_layout_recovery() -> Result<()> {
+        if let Ok(id) = std::env::var("GDESK_CRASH_FIXTURE") {
+            let id: u64 = id.parse()?;
+            let root = list()?.into_iter().find(|w| w.id == id && w.title == "GDesk capture smoke (layout)")
+                .ok_or_else(|| anyhow!("missing test window"))?;
+            let mut layout = AppLayout::default();
+            layout.start(&root, Some(protocol::app_window::Viewport::logical(720, 520)));
+            ensure!(layout.has_virtual_output() && layout.placed_on_app_screen(&root));
+            // Simulate process loss: skip all Drop implementations.
+            std::process::exit(77);
+        }
+        ensure!(test_mobile_mode().is_none() && spare_virtual_output());
+        let (_fixture, root) = spawn_test_window("layout")?;
+        let before = read_placement(&root).unwrap();
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", "app_window_windows::tests::native_orphaned_layout_recovery", "--ignored"])
+            .env("GDESK_CRASH_FIXTURE",root.id.to_string()).status()?;
+        recover_layouts();
+        assert_eq!(status.code(), Some(77));
+        assert!(placement_matches(&before, &read_placement(&root).unwrap()));
+        assert!(test_mobile_mode().is_none());
+        Ok(())
     }
 
     #[test]
@@ -1477,7 +1606,7 @@ pub(crate) mod tests {
             let class = crate::desktop::wide("GDeskWgcCaptureSmoke");
             let title = crate::desktop::wide(&format!("GDesk capture smoke ({role})"));
             let instance = GetModuleHandleW(std::ptr::null());
-            let brush = CreateSolidBrush(if role == "red" { 0x0000ff } else { 0xff0000 });
+            let brush = CreateSolidBrush(if role == "red" || role == "switch-red" { 0x0000ff } else { 0xff0000 });
             let class_desc = WNDCLASSW {
                 lpfnWndProc: Some(procedure),
                 hInstance: instance,
@@ -1490,10 +1619,10 @@ pub(crate) mod tests {
                 "register synthetic window class"
             );
             let window = CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                if role.starts_with("switch") { 0 } else { WS_EX_NOACTIVATE | WS_EX_TOPMOST },
                 class.as_ptr(),
                 title.as_ptr(),
-                if role == "layout" { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_POPUP | WS_VISIBLE },
+                if role == "layout" || role.starts_with("switch") { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_POPUP | WS_VISIBLE },
                 90,
                 130,
                 320,

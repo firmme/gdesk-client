@@ -520,7 +520,12 @@ struct View {
     fitted_window: bool,
     app_window_choice_sent: bool,
     picker_textures: HashMap<(u64, u32, bool), Option<egui::TextureHandle>>,
-    app_window_title_set: bool,
+    app_window_title_set: Option<String>,
+    picker_open: bool,
+    picker_query: String,
+    recent_windows: Vec<protocol::app_window::Selection>,
+    app_viewport_sent: Option<protocol::app_window::Viewport>,
+    app_size_candidate: Option<(protocol::app_window::Viewport, Instant)>,
     app_composing: bool,
     app_switch_bar_active: bool,
     show_stats: bool,
@@ -566,6 +571,7 @@ fn compact_toolbar(width: f32) -> bool {
 }
 
 enum ToolbarIcon {
+    Windows,
     Sound(bool),
     Clipboard,
     Fullscreen(bool),
@@ -595,6 +601,10 @@ fn toolbar_icon(
                 line(pt(2.,-2.5),pt(7.,2.5));
                 line(pt(2.,2.5),pt(7.,-2.5));
             }
+        }
+        ToolbarIcon::Windows => {
+            draw.rect_stroke(egui::Rect::from_min_max(pt(-8.,-3.),pt(4.,7.)), 2., stroke, egui::StrokeKind::Inside);
+            draw.add(egui::Shape::line(vec![pt(-4.,-5.),pt(-4.,-7.),pt(8.,-7.),pt(8.,3.),pt(6.,3.)],stroke));
         }
         ToolbarIcon::Clipboard => {
             draw.rect_stroke(egui::Rect::from_min_max(pt(-5.5,-6.),pt(5.5,7.)), 2., stroke, egui::StrokeKind::Inside);
@@ -1028,6 +1038,12 @@ impl eframe::App for App {
                     }
                     central.show(ctx, |ui| match kind {
                         Kind::Desktop => {
+                            view.track_app_viewport(ui, &mut p);
+                            if p.switching && p.app_window_title.is_none() && p.video.started.is_some() {
+                                view.release_input(ui, &mut p);
+                                view.surface.paint(ui, &gpu, None);
+                                return;
+                            }
                             if p.app_window {
                                 view.app_window(ui, &gpu, &mut p);
                                 return;
@@ -1038,6 +1054,11 @@ impl eframe::App for App {
                                     ui.colored_label(Color32::WHITE, "正在切换到远程应用…");
                                 });
                                 return;
+                            }
+                            if view.app_window_title_set.take().is_some() {
+                                view.initialized = false;
+                                view.surface.crop = Default::default();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} · GDesk 远程桌面")));
                             }
                             view.follow_viewport(ui, &mut p);
                             let before = view.profile(&p);
@@ -1786,7 +1807,8 @@ impl View {
         ui.spacing_mut().item_spacing.x = if compact { 4. } else { 7. };
         ui.spacing_mut().button_padding = egui::vec2(7., 5.);
         let privacy_badge = p.owner_desktop && p.privacy_screen_active;
-        let fixed_width = if p.app_window { 252. } else if compact { 200. } else { 300. };
+        let switch = p.hot_switch && p.owner_desktop && !self.view_only && p.app_switch_intent.is_none();
+        let fixed_width = (if switch { 39. } else { 0. }) + if p.app_window { 252. } else if compact { 200. } else { 300. };
         let badge_width = if privacy_badge { 76. } else { 0. };
         let title_width = (width - fixed_width - badge_width).clamp(26., 160.);
         ui.add_sized(
@@ -1818,6 +1840,18 @@ impl View {
                 let button = toolbar_icon(ui, ToolbarIcon::Clipboard, &tip, active);
                 egui::Popup::menu(&button).show(|ui| self.clipboard_menu(ui, p));
             });
+        }
+        if switch && ui.add_enabled_ui(!p.switching && (p.app_window || Self::desktop_allows_privacy(p)), |ui| {
+            toolbar_icon(ui, ToolbarIcon::Windows, "切换应用", self.picker_open)
+        }).inner.clicked() {
+            self.release_input(ui, p);
+            self.picker_open = true;
+            self.picker_query.clear();
+            self.picker_textures.clear();
+            p.picker = None;
+            p.picker_error = false;
+            p.picker_id = p.picker_id.wrapping_add(1).max(1);
+            send(p, Action::ListWindows(p.picker_id));
         }
         let tip = if full { "退出全屏" } else { "全屏" };
         if toolbar_icon(ui, ToolbarIcon::Fullscreen(full), tip, full).clicked() {
@@ -1945,6 +1979,7 @@ impl View {
                 local_focus |= cancel.has_focus();
                 if cancel.clicked() {
                     send_switch = false;
+                    p.direct_window = None;
                     p.app_switch_intent = None;
                 }
                 if send_switch && let Some((privacy, lock_after)) = action {
@@ -1956,7 +1991,10 @@ impl View {
                         p.app_park_requested = true;
                         self.initialized = false;
                         self.advanced_open = false;
-                        self.surface = Default::default();
+                        if p.direct_window.is_some() {
+                            p.switching = true;
+                            self.surface.crop = Default::default();
+                        } else { self.surface = Default::default(); }
                         self.sample = None;
                     }
                 }
@@ -1968,6 +2006,161 @@ impl View {
                 || ctx.input(|i| i.pointer.hover_pos().is_some_and(|point| bar.response.rect.contains(point))));
     }
 
+    fn track_app_viewport(&mut self, ui: &egui::Ui, p: &mut Panel) {
+        use protocol::app_window::Viewport;
+        let scale = ui.ctx().pixels_per_point();
+        let dpi = (160. * scale).round().clamp(72., 960.) as u16;
+        let pixels = ui.max_rect().size() * scale;
+        let (w, h) = (pixels.x.round() as u16, pixels.y.round() as u16);
+        let logical = |n: u16, min| ((u32::from(n) * 160 + u32::from(dpi) / 2) / u32::from(dpi)).clamp(min, 2048) as u16;
+        let size = Viewport {
+            width: logical(w, 160), height: logical(h, 120),
+            width_px: Some(w), height_px: Some(h), density_dpi: Some(dpi),
+        };
+        if !size.valid() || ui.input(|i| i.viewport().minimized == Some(true)) { return; }
+        if !p.app_window || p.app_window_title.is_none() {
+            p.app_viewport = Some(size);
+            self.app_size_candidate = None;
+            self.app_viewport_sent = None;
+        } else if p.hot_switch && !p.switching {
+            if let Some((last, since)) = self.app_size_candidate && last == size {
+                if since.elapsed() >= Duration::from_millis(160) && self.app_viewport_sent != Some(size) {
+                    p.app_viewport = Some(size);
+                    self.app_viewport_sent = Some(size);
+                    send(p, Action::AppViewport(size));
+                }
+            } else {
+                self.app_size_candidate = Some((size, Instant::now()));
+                ui.ctx().request_repaint_after(Duration::from_millis(165));
+            }
+        }
+    }
+
+    fn window_grid(&mut self, ui: &mut egui::Ui, offer: &protocol::app_window::Offer, list_height: f32)
+        -> Option<protocol::app_window::Selection>
+    {
+        ui.add(egui::TextEdit::singleline(&mut self.picker_query).hint_text("搜索应用或窗口").desired_width(f32::INFINITY));
+        let query = self.picker_query.trim().to_lowercase();
+        let mut windows: Vec<_> = offer.windows.iter()
+            .filter(|w| w.title.to_lowercase().contains(&query)).collect();
+        windows.sort_by_key(|w| self.recent_windows.iter().position(|s| (s.id,s.pid) == (w.id,w.pid)).unwrap_or(usize::MAX));
+        if windows.is_empty() { ui.label("没有匹配的窗口"); }
+        let mut choice = None;
+        egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
+            let (columns, width, gap) = window_picker_grid(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 10.;
+            let preview_h = (width * 0.54).clamp(94., 162.);
+            for row in windows.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    for window in row {
+                        let art = offer.art.iter().find(|a| a.id == window.id && a.pid == window.pid);
+                        let button = ui.push_id((window.id, window.pid), |ui| {
+                            ui.allocate_exact_size(egui::vec2(width, preview_h + 48.), egui::Sense::click())
+                        }).inner;
+                        let (r, button) = button;
+                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &window.title));
+                        if ui.is_rect_visible(r) {
+                            let painter = ui.painter().with_clip_rect(r);
+                            let active = button.hovered() || button.has_focus();
+                            painter.rect(r, 9., Color32::from_rgb(35, 43, 55),
+                                egui::Stroke::new(1_f32, if active { Color32::from_rgb(124, 170, 246) } else { Color32::from_rgb(56, 69, 87) }),
+                                egui::StrokeKind::Inside);
+                            let inset = (width * 0.04).min(8.);
+                            let area = egui::Rect::from_min_max(r.min + egui::vec2(inset, 8.), egui::pos2(r.max.x - inset, r.min.y + preview_h + 8.));
+                            painter.rect_filled(area, 6., Color32::from_rgb(27, 33, 44));
+                            let mut icon_found = false;
+                            let has_preview = art.is_some_and(|a| a.preview_png.is_some());
+                            for preview in [true, false] {
+                                let Some(encoded) = art.and_then(|a| if preview { a.preview_png.as_ref() } else { a.icon_png.as_ref() }) else { continue; };
+                                let asset = self.picker_textures.entry((window.id, window.pid, preview))
+                                    .or_insert_with(|| picker_texture(ui.ctx(), encoded, preview));
+                                if let Some(texture) = asset {
+                                    let (center, size) = if preview {
+                                        let size=texture.size_vec2();
+                                        (area.center(), size * (area.width()/size.x).min(area.height()/size.y))
+                                    } else {
+                                        icon_found=true;
+                                        (r.left_bottom()+egui::vec2(20., -16.), egui::vec2(20.,20.))
+                                    };
+                                    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
+                                    painter.image(texture.id(), egui::Rect::from_center_size(center, size), uv, Color32::WHITE);
+                                    if !preview && !has_preview {
+                                        painter.image(texture.id(), egui::Rect::from_center_size(area.center() - egui::vec2(0., 10.), egui::vec2(34., 34.)), uv, Color32::WHITE);
+                                    }
+                                }
+                            }
+                            if !icon_found {
+                                painter.rect_filled(egui::Rect::from_center_size(r.left_bottom()+egui::vec2(20., -16.),egui::vec2(16.,13.)), 3., Color32::from_rgb(91,112,144));
+                            }
+                            if !self.picker_textures.get(&(window.id,window.pid,true)).is_some_and(|art| art.is_some()) {
+                                let offset = if icon_found && !has_preview { 22. } else { 0. };
+                                painter.text(area.center() + egui::vec2(0., offset), egui::Align2::CENTER_CENTER, format!("{} × {}", window.width, window.height),
+                                    egui::FontId::proportional(12.), Color32::LIGHT_GRAY);
+                            }
+                            let mut title = egui::text::LayoutJob::simple(window.title.clone(), egui::FontId::proportional(13.),
+                                Color32::WHITE, (r.width()-40.).max(1.));
+                            title.wrap.max_rows = 1;
+                            title.wrap.break_anywhere = true;
+                            painter.galley(r.left_bottom()+egui::vec2(36., -23.), ui.painter().layout_job(title), Color32::WHITE);
+                        }
+                        if button.on_hover_text(&window.title).clicked() {
+                            choice = Some(protocol::app_window::Selection { id: window.id, pid: window.pid });
+                        }
+                    }
+                });
+            }
+        });
+        if let Some(selected) = choice {
+            self.recent_windows.retain(|w| *w != selected);
+            self.recent_windows.insert(0, selected);
+            self.recent_windows.truncate(protocol::app_window::MAX_WINDOWS);
+        }
+        choice
+    }
+
+    fn switch_picker(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
+        let mut target = None;
+        let mut close = false;
+        let size = ui.max_rect().size();
+        let modal = egui::Modal::new(ui.id().with("switch-window")).show(ui.ctx(), |ui| {
+            ui.set_width((size.x - 54.).clamp(220., 800.));
+            ui.horizontal(|ui| {
+                ui.heading("切换应用");
+                if p.app_window && ui.button("完整桌面").clicked() { target = Some(None); }
+                if ui.button("取消").clicked() { close = true; }
+            });
+            if p.picker_error || (!p.app_window && !Self::desktop_allows_privacy(p)) {
+                ui.label("无法读取窗口，请确认远端桌面已解锁。");
+            } else if let Some(offer) = p.picker.as_ref() {
+                if let Some(choice) = self.window_grid(ui, offer, (size.y - 142.).clamp(80., 540.)) {
+                    target = Some(Some(choice));
+                }
+            } else {
+                ui.spinner();
+            }
+        });
+        if target.is_some() || close || modal.should_close() {
+            self.picker_open = false;
+            self.picker_query.clear();
+            self.picker_textures.clear();
+            p.picker = None;
+            p.picker_id = p.picker_id.wrapping_add(1);
+            send(p, Action::ListWindows(0));
+        }
+        if let Some(choice) = target {
+            self.release_input(ui, p);
+            if p.app_window {
+                p.switching = try_send_action(p, Action::SwitchWindow(choice));
+                p.awaiting_switch = p.switching;
+            } else if let Some(choice) = choice {
+                p.direct_window = Some(choice);
+                p.app_switch_intent = Some(AppIntent::Picker);
+                p.app_park_denied = false;
+            }
+        }
+    }
+
     fn app_window(
         &mut self,
         ui: &mut egui::Ui,
@@ -1975,13 +2168,13 @@ impl View {
         p: &mut Panel,
     ) {
         if let Some(title) = p.app_window_title.clone() {
-            if !self.app_window_title_set {
+            if self.app_window_title_set.as_ref() != Some(&title) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(
                     format!("{title} · GDesk 远程应用"),
                 ));
-                self.app_window_title_set = true;
+                if self.app_window_title_set.is_none() { self.initialized = false; }
+                self.app_window_title_set = Some(title.clone());
             }
-            self.picker_textures.clear();
             self.video(ui, gpu, p, &title);
             return;
         }
@@ -2012,74 +2205,10 @@ impl View {
                             "没有可共享的窗口。请在被控端打开应用，再重新连接。");
                     }
                     Some(offer) if !self.app_window_choice_sent => {
-                        let mut choice = None;
-                        egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
-                            let (columns, width, gap) = window_picker_grid(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 10.;
-                            let preview_h = (width * 0.54).clamp(94., 162.);
-                            for row in offer.windows.chunks(columns) {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = gap;
-                                    for window in row {
-                                        let art = offer.art.iter().find(|a| a.id == window.id && a.pid == window.pid);
-                                        let button = ui.push_id((window.id, window.pid), |ui| {
-                                            ui.allocate_exact_size(egui::vec2(width, preview_h + 48.), egui::Sense::click())
-                                        }).inner;
-                                        let (r, button) = button;
-                                        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &window.title));
-                                        if ui.is_rect_visible(r) {
-                                            let painter = ui.painter().with_clip_rect(r);
-                                            let active = button.hovered() || button.has_focus();
-                                            painter.rect(r, 9., Color32::from_rgb(35, 43, 55),
-                                                egui::Stroke::new(1_f32, if active { Color32::from_rgb(124, 170, 246) } else { Color32::from_rgb(56, 69, 87) }),
-                                                egui::StrokeKind::Inside);
-                                            let inset = (width * 0.04).min(8.);
-                                            let area = egui::Rect::from_min_max(r.min + egui::vec2(inset, 8.), egui::pos2(r.max.x - inset, r.min.y + preview_h + 8.));
-                                            painter.rect_filled(area, 6., Color32::from_rgb(27, 33, 44));
-                                            let mut icon_found = false;
-                                            let has_preview = art.is_some_and(|a| a.preview_png.is_some());
-                                            for preview in [true, false] {
-                                                let Some(encoded) = art.and_then(|a| if preview { a.preview_png.as_ref() } else { a.icon_png.as_ref() }) else { continue; };
-                                                let asset = self.picker_textures.entry((window.id, window.pid, preview))
-                                                    .or_insert_with(|| picker_texture(ui.ctx(), encoded, preview));
-                                                if let Some(texture) = asset {
-                                                    let (center, size) = if preview {
-                                                        let size=texture.size_vec2();
-                                                        (area.center(), size * (area.width()/size.x).min(area.height()/size.y))
-                                                    } else {
-                                                        icon_found=true;
-                                                        (r.left_bottom()+egui::vec2(20., -16.), egui::vec2(20.,20.))
-                                                    };
-                                                    let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.));
-                                                    painter.image(texture.id(), egui::Rect::from_center_size(center, size), uv, Color32::WHITE);
-                                                    if !preview && !has_preview {
-                                                        painter.image(texture.id(), egui::Rect::from_center_size(area.center() - egui::vec2(0., 10.), egui::vec2(34., 34.)), uv, Color32::WHITE);
-                                                    }
-                                                }
-                                            }
-                                            if !icon_found {
-                                                painter.rect_filled(egui::Rect::from_center_size(r.left_bottom()+egui::vec2(20., -16.),egui::vec2(16.,13.)), 3., Color32::from_rgb(91,112,144));
-                                            }
-                                            if !self.picker_textures.get(&(window.id,window.pid,true)).is_some_and(|art| art.is_some()) {
-                                                let offset = if icon_found && !has_preview { 22. } else { 0. };
-                                                painter.text(area.center() + egui::vec2(0., offset), egui::Align2::CENTER_CENTER, format!("{} × {}", window.width, window.height),
-                                                    egui::FontId::proportional(12.), Color32::LIGHT_GRAY);
-                                            }
-                                            let mut title = egui::text::LayoutJob::simple(window.title.clone(), egui::FontId::proportional(13.),
-                                                Color32::WHITE, (r.width()-40.).max(1.));
-                                            title.wrap.max_rows = 1;
-                                            title.wrap.break_anywhere = true;
-                                            painter.galley(r.left_bottom()+egui::vec2(36., -23.), ui.painter().layout_job(title), Color32::WHITE);
-                                        }
-                                        if button.on_hover_text(&window.title).clicked() {
-                                            choice = Some(protocol::app_window::Selection { id: window.id, pid: window.pid });
-                                        }
-                                    }
-                                });
-                            }
-                        });
+                        let choice = self.window_grid(ui, offer, list_height);
                         if let Some(selection) = choice {
                             send(p, Action::ChooseAppWindow(selection));
+                            self.picker_query.clear();
                             self.app_window_choice_sent = true;
                             self.picker_textures.clear();
                         }
@@ -2145,7 +2274,7 @@ impl View {
         self.was_full = full;
         let binding = |idx: usize| {
             let n = self.prefs.bindings[idx];
-            n != 0 && !self.app_switch_bar_active
+            n != 0 && !self.picker_open && !self.app_switch_bar_active
                 && ui.input(|i| {
                     i.events.iter().any(|event| {
                         let egui::Event::Key {
@@ -2215,7 +2344,9 @@ impl View {
         if self.advanced_open {
             self.advanced_panel(ui, p);
         }
-        let menu_open = advanced_was_open || was_open || egui::Popup::is_any_open(ui.ctx());
+        let picking = self.picker_open;
+        if picking { self.switch_picker(ui, p); }
+        let menu_open = picking || p.switching || advanced_was_open || was_open || egui::Popup::is_any_open(ui.ctx());
         let focus = ui.input(|i| {
             i.viewport().focused.unwrap_or(i.focused)
                 && !i.viewport().close_requested()
@@ -2312,7 +2443,9 @@ impl View {
             });
             return;
         }
-        if p.video.blocked && p.app_focus_recovery {
+        if p.switching {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        } else if p.video.blocked && p.app_focus_recovery {
             ui.horizontal_wrapped(|ui| {
                 ui.label("远端窗口未取得焦点，输入已暂停。独立验证请从设备页打开远程桌面。");
                 if !self.view_only && ui.button("恢复控制").clicked() {
@@ -2367,7 +2500,7 @@ impl View {
             )
         });
         if normal
-            && !self.fitted_window
+            && !p.app_window && !self.fitted_window
             && let Some(monitor) = monitor
         {
             if let Some(size) = window_size((w, h), ctx.pixels_per_point(), monitor) {

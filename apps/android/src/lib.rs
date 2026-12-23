@@ -25,6 +25,8 @@ mod clipboard_bulk;
 mod files;
 #[path = "../../desktop/src/mapping.rs"]
 mod mapping;
+#[path = "../../desktop/src/window_picker.rs"]
+mod window_picker;
 #[path = "../../desktop/src/net.rs"]
 mod net;
 mod nut;
@@ -551,45 +553,64 @@ async fn control(
     event: &Event<'_>,
     owner_desktop: bool,
 ) -> Result<()> {
-    let mut mode = mode;
-    let mut resume = mode.as_object_mut().and_then(|o| o.remove("unlock_app"));
-    let unlock = resume.is_some();
-    ensure!(!unlock || (owner_desktop && mode["single_app"] != true), "无效的解锁请求");
+    let mut base = mode;
+    let fields = base.as_object_mut().ok_or_else(|| anyhow::anyhow!("无效的会话参数"))?;
+    let mut resume = fields.remove("unlock_app");
+    let mut app = fields.remove("single_app").is_some_and(|v| v == true);
+    let mut unlock = resume.is_some();
+    ensure!(!unlock || (owner_desktop && !app), "无效的解锁请求");
+    let mut options = json!({});
+    for key in ["app_launch", "viewport", "app_catalog"] {
+        if let Some(value) = fields.remove(key) { options[key] = value; }
+    }
     let mut generation = 0;
-    let mut result = control_phase(c, &mut actions, mode.clone(), event, owner_desktop,
-        unlock, false, &mut generation).await;
-    if !unlock && owner_desktop && result.as_ref().is_err_and(|e| e.is::<RemoteUnlock>()) {
-        let mut options = json!({});
-        let fields = mode
-            .as_object_mut()
-            .ok_or_else(|| anyhow::anyhow!("应用参数无效"))?;
-        fields.remove("single_app");
-        for key in ["app_launch", "viewport"] {
-            if let Some(value) = fields.remove(key) { options[key] = value; }
-        }
-        resume = Some(options);
-        event("app-unlock-desktop", &[])?;
-        result = control_phase(c, &mut actions, mode.clone(), event, true,
-            true, false, &mut generation).await;
-    }
-    match result {
-        Err(e) if e.is::<AppLocked>() && owner_desktop && !unlock => {
-            event("app-locked", &[])?;
-            Ok(())
-        }
-        Ok(true) => {
-            let options = resume.ok_or_else(|| anyhow::anyhow!("没有待打开的应用"))?;
-            while actions.try_recv().is_ok() {}
-            event("app-parked", &[])?;
+    let mut parked = false;
+    loop {
+        let mut mode = base.clone();
+        if app {
             mode["single_app"] = json!(true);
-            for key in ["app_launch", "app_catalog", "viewport"] {
-                if let Some(value) = options.get(key) { mode[key] = value.clone(); }
+            for (key, value) in options.as_object().unwrap() {
+                mode[key] = value.clone();
             }
-            control_phase(c, &mut actions, mode, event, true, false, true, &mut generation).await?;
-            Ok(())
         }
-        other => other.map(|_| ()),
+        let result = control_phase(c, &mut actions, mode, event, owner_desktop,
+            unlock, parked, &mut generation).await;
+        match result {
+            Err(e) if e.is::<RemoteUnlock>() && owner_desktop && !parked => {
+                resume = Some(options.clone());
+                event("app-unlock-desktop", &[])?;
+                unlock = true;
+                app = false;
+            }
+            Err(e) if e.is::<AppLocked>() && owner_desktop && !unlock => {
+                event("app-locked", &[])?;
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+            Ok(Phase::Done) => return Ok(()),
+            Ok(Phase::App(next)) => {
+                while actions.try_recv().is_ok() {}
+                options = next.or_else(|| resume.take()).ok_or_else(|| anyhow::anyhow!("没有待打开的应用"))?;
+                event(if unlock { "app-parked" } else { "hot-app" }, &[])?;
+                app = true;
+                parked = true;
+                unlock = false;
+            }
+            Ok(Phase::Desktop) => {
+                while actions.try_recv().is_ok() {}
+                event("hot-desktop", &[])?;
+                app = false;
+                parked = false;
+                unlock = false;
+            }
+        }
     }
+}
+
+enum Phase {
+    Done,
+    App(Option<Value>),
+    Desktop,
 }
 
 async fn control_phase(
@@ -601,11 +622,11 @@ async fn control_phase(
     unlock: bool,
     parked: bool,
     generation: &mut u64,
-) -> Result<bool> {
+) -> Result<Phase> {
     let (mut tx, mut rx) = c.open_bi().await?;
     let single_app = hello.get("single_app").and_then(Value::as_bool) == Some(true);
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
-    let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates) = if single_app {
+    let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates, hot) = if single_app {
         use protocol::app_window::{Catalog, Hello, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
         let options = hello
             .as_object_mut()
@@ -627,16 +648,21 @@ async fn control_phase(
                 }
             }
             event(&format!("app-catalog {}", serde_json::to_string(&catalog)?), &[])?;
-            return Ok(false);
+            return Ok(Phase::Done);
         }
-        let (size, interactive, text_input, focus_recovery, viewport_updates) =
-            negotiate_app(&mut tx, &mut rx, actions, hello, event, !parked).await?;
-        (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates)
+        let direct = hello.get("selection").is_some();
+        let (size, interactive, text_input, focus_recovery, viewport_updates, hot) =
+            match negotiate_app(c, &mut tx, &mut rx, actions, hello, event, !parked).await {
+                Err(_) if direct && c.close_reason().is_none() => return Ok(Phase::Desktop),
+                result => result?,
+            };
+        (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates, hot)
     } else {
         if unlock {
             hello["desktop_state"] = json!(true);
             hello["app_handoff"] = json!(true);
         }
+        hello["app_handoff"] = json!(owner_desktop);
         hello["privacy_screen"] = json!(owner_desktop);
         hello["lock_on_disconnect_ack"] = json!(owner_desktop);
         hello["clipboard_bulk"] = json!(owner_desktop && !unlock);
@@ -646,7 +672,8 @@ async fn control_phase(
         let screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
         ensure!(!unlock || screens["app_handoff"] == true, "远端不支持解锁后切换应用，请更新被控端");
         event(&format!("screens {screens}"), &[])?;
-        (screens, true, None, false, false, false)
+        let hot = owner_desktop && screens["hot_switch"] == true;
+        (screens, true, None, false, false, false, hot)
     };
     let (acks, mut decoded) = mpsc::channel::<String>(16);
     let media_enabled = screens["clip_files"] == true;
@@ -667,9 +694,34 @@ async fn control_phase(
     let selected = Cell::new(None);
     let app_epoch = Cell::new(0u64);
     let parking = Cell::new(false);
+    let target = RefCell::new(None);
+    let picker = window_picker::receive(c, |id, update| {
+        event(&format!("picker {id} {}", serde_json::to_string(&update)?), &[])
+    });
     let unlocked = Cell::new(false);
     let controls = async {
         while let Some(s) = actions.recv().await {
+            if let Some(raw) = s.strip_prefix("list-windows ") {
+                if hot && let Ok(id) = raw.parse() { window_picker::request(c, id).await?; }
+                continue;
+            }
+            if let Some(raw) = s.strip_prefix("switch-window ") {
+                if !owner_desktop || !hot || parking.get() || unlock { continue; }
+                let data: Value = serde_json::from_str(raw)?;
+                let selection: Option<protocol::app_window::Selection> =
+                    serde_json::from_value(data["selection"].clone())?;
+                if single_app {
+                    write(&mut tx, &json!({"SwitchWindow":selection}).to_string()).await?;
+                } else if selection.is_some() {
+                    parking.set(true);
+                    write(&mut tx, r#""Release""#).await?;
+                    write(&mut tx, &json!({"ParkForApp":{
+                        "privacy":data["privacy"]==true,"lock_after":data["lock_after"]==true
+                    }}).to_string()).await?;
+                    *target.borrow_mut() = Some(json!({"selection":selection, "viewport":data["viewport"]}));
+                }
+                continue;
+            }
             if s == "app-continue" {
                 if unlock && unlocked.get() && !parking.replace(true) {
                     write(&mut tx, r#""Release""#).await?;
@@ -760,14 +812,28 @@ async fn control_phase(
         loop {
             let v = read(&mut rx).await?;
             if single_app && v.get("AppEnded").and_then(Value::as_bool) == Some(true) {
+                if hot { return Ok::<_, anyhow::Error>(Phase::Desktop); }
                 anyhow::bail!("所选应用窗口已关闭");
             }
             if unlock && v.get("DesktopState").is_some() {
                 unlocked.set(v["DesktopState"] == "ready");
             }
-            if unlock && parking.get() && v.get("AppParked").is_some() {
-                ensure!(v["AppParked"] == true, "远端桌面状态已变化，请重新打开应用");
-                return Ok::<_, anyhow::Error>(true);
+            if parking.get() && v.get("AppParked").is_some() {
+                if v["AppParked"] == true { return Ok(Phase::App(target.take())); }
+                ensure!(!unlock, "远端桌面状态已变化，请重新打开应用");
+                parking.set(false);
+                event("switch-denied", &[])?;
+                continue;
+            }
+            if hot && single_app {
+                if let Some(change) = v["AppChanged"].as_array() {
+                    let ready = change.first().ok_or_else(|| anyhow::anyhow!("无效的应用响应"))?;
+                    let epoch = change.get(1).and_then(Value::as_u64).unwrap_or(0);
+                    app_epoch.set(epoch.max(app_epoch.get()));
+                    event(&format!("app-ready {ready}"), &[])?;
+                    continue;
+                }
+                if v == "SwitchRejected" { event("switch-denied", &[])?; continue; }
             }
             if v.is_object()
                 && (!single_app
@@ -804,12 +870,12 @@ async fn control_phase(
         loop {
             let (mut ack, mut stream) = c.accept_bi().await?;
             let header = match read(&mut stream).await {
-                Ok(header) if !parked || header["app_media"] == true => header,
-                _ if parked || parking.get() => continue,
+                Ok(header) if !hot && !parked || (header["app_media"] == true) == single_app => header,
+                Ok(_) => continue,
+                Err(_) if parked || parking.get() || hot && c.close_reason().is_none() => continue,
                 // Rotation may reset a superseded stream before its header arrives.
                 Err(_) if single_app && focus_recovery && c.close_reason().is_none() => continue,
                 Err(e) => return Err::<(), anyhow::Error>(e),
-                _ => unreachable!(),
             };
             *generation += 1;
             let generation = *generation;
@@ -864,9 +930,10 @@ async fn control_phase(
     tokio::select! {
         biased;
         res=replies=>res,
-        res=controls=>res.map(|_| false),
-        res=video=>res.map(|_| false),
-        res=audio, if !single_app && !unlock =>res.map(|_| false),
+        res=controls=>res.map(|_| Phase::Done),
+        res=video=>res.map(|_| Phase::Done),
+        res=audio, if !single_app && !unlock =>res.map(|_| Phase::Done),
+        res=picker, if hot =>res.map(|_| Phase::Done),
         _=clipboard, if !single_app && !unlock =>unreachable!(),
         _=bulk, if !single_app && !unlock =>unreachable!()
     }
@@ -968,17 +1035,19 @@ async fn app_catalog_request(
 }
 
 async fn negotiate_app(
+    c: &quinn::Connection,
     tx: &mut quinn::SendStream,
     rx: &mut quinn::RecvStream,
     actions: &mut mpsc::Receiver<String>,
     mut settings: Value,
     event: &Event<'_>,
     allow_unlock: bool,
-) -> Result<(Option<[u32; 2]>, bool, bool, bool, bool)> {
+) -> Result<(Option<[u32; 2]>, bool, bool, bool, bool, bool)> {
     use protocol::app_window::{Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION, Viewport, valid_catalog_id};
     let options = settings.as_object_mut().ok_or_else(|| anyhow::anyhow!("应用参数无效"))?;
     let viewport = options.remove("viewport")
         .and_then(|v| serde_json::from_value::<Viewport>(v).ok()).filter(Viewport::valid);
+    let selection = options.remove("selection").map(serde_json::from_value::<Selection>).transpose()?;
     let mut hello = if let Some(id) = options.remove("app_launch") {
         let id = id.as_str().filter(|s| valid_catalog_id(s))
             .ok_or_else(|| anyhow::anyhow!("应用快捷入口已失效，请重新扫描添加"))?;
@@ -990,7 +1059,10 @@ async fn negotiate_app(
         request.window_art = true;
         request
     };
-    let opening = hello.choose_on_open;
+    hello.hot_switch = true;
+    hello.selection = selection;
+    hello.window_art &= selection.is_none();
+    let opening = hello.choose_on_open || selection.is_some();
     hello.viewport = viewport;
     hello.keyboard_hints = true;
     hello.focus_recovery = true;
@@ -1022,7 +1094,7 @@ async fn negotiate_app(
     if opening && let Ok(ready) = serde_json::from_value::<Ready>(packet.clone()) {
         ensure!(ready.single_app == VERSION, "远端未确认单应用模式");
         event(&format!("app-ready {}", serde_json::to_string(&ready)?), &[])?;
-        return Ok((None, ready.interactive, ready.text_input, ready.focus_recovery, ready.viewport_updates));
+        return Ok((None, ready.interactive, ready.text_input, ready.focus_recovery, ready.viewport_updates, ready.hot_switch));
     }
     let offer = serde_json::from_value::<Offer>(packet).ok()
         .filter(|offer| offer.single_app == VERSION)
@@ -1059,9 +1131,25 @@ async fn negotiate_app(
             }
         }
     };
-    let (selected, window) = timeout(Duration::from_secs(90), choose)
+    let previews = async {
+        window_picker::request(c,window_picker::INITIAL).await?;
+        window_picker::receive(c, |id, update| {
+            if id == window_picker::INITIAL && let protocol::app_window::PickerUpdate::Art(items) = update {
+                event(&format!("app-art {}",serde_json::to_string(&items)?), &[])?;
+            }
+            Ok(())
+        }).await
+    };
+    let picking = async {
+        tokio::select! {
+            choice = choose => choice,
+            result = previews, if offer.async_art => { result?; bail!("窗口列表已失效") }
+        }
+    };
+    let (selected, window) = timeout(Duration::from_secs(90), picking)
         .await
         .map_err(|_| anyhow::anyhow!("选择远程窗口超时"))??;
+    if offer.async_art { window_picker::request(c,0).await?; }
     write(tx, &serde_json::to_string(&selected)?).await?;
     let packet = timeout(Duration::from_secs(15), read(rx)).await??;
     let ready: Ready = serde_json::from_value(check_app_response(packet)?)?;
@@ -1071,7 +1159,7 @@ async fn negotiate_app(
         &[],
     )?;
     Ok((Some([window.width, window.height]), ready.interactive, ready.text_input,
-        ready.focus_recovery, ready.viewport_updates))
+        ready.focus_recovery, ready.viewport_updates, ready.hot_switch))
 }
 
 #[cfg(test)]

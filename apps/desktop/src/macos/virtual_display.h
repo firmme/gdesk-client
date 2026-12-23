@@ -107,7 +107,7 @@ void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t 
     }
 }
 
-static bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
+bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
                               uint32_t width, uint32_t height, uint32_t dpi) {
     @autoreleasepool {
         if (!handle || !gd_virtual_mode_valid(width, height) || !gd_extended(display) ||

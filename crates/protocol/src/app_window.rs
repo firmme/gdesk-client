@@ -33,7 +33,7 @@ pub struct Hello<T> {
     pub focus_recovery: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub choose_on_open: bool,
-    /// Usable controller area in logical units. Absent on desktop and legacy clients.
+    /// Usable controller area in logical units with optional pixel and density metrics.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub viewport: Option<Viewport>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -41,6 +41,10 @@ pub struct Hello<T> {
     /// Viewer understands epoch-bound soft keyboard hints after a click.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyboard_hints: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hot_switch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<Selection>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +114,8 @@ impl<T> Hello<T> {
             viewport: None,
             wait_for_unlock: false,
             keyboard_hints: false,
+            hot_switch: false,
+            selection: None,
         }
     }
 
@@ -220,6 +226,8 @@ pub struct AppWindow {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Offer {
     pub single_app: u8,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub async_art: bool,
     pub windows: Vec<AppWindow>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub art: Vec<WindowArt>,
@@ -268,6 +276,8 @@ pub struct Ready {
     /// The selected document was placed on an extended virtual display.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub virtual_display: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hot_switch: bool,
 }
 
 pub fn valid_app_text(text: &str) -> bool {
@@ -275,7 +285,25 @@ pub fn valid_app_text(text: &str) -> bool {
         && !text.chars().any(char::is_control)
 }
 
+/// A fresh picker stream publishes window metadata before any previews.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum PickerUpdate {
+    Windows(Vec<AppWindow>),
+    Art(Vec<WindowArt>),
+    Unavailable,
+}
+
 impl Offer {
+    pub fn merge_art(&mut self, updates: Vec<WindowArt>) {
+        for mut item in updates.into_iter().take(MAX_WINDOW_ART) {
+            if self.accepts(Selection { id: item.id, pid: item.pid }) {
+                item.sanitize();
+                self.art.retain(|a| (a.id, a.pid) != (item.id, item.pid));
+                self.art.push(item);
+            }
+        }
+    }
+
     pub fn accepts(&self, selection: Selection) -> bool {
         self.single_app == VERSION
             && self

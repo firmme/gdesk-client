@@ -172,10 +172,10 @@ int main(void) {
     }).await.expect("click did not focus text field");
     input.apply(Action::AppText("输入成功".into()));
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(find().await?.title, "Success");
+    assert!(find().await?.title.ends_with("Success"));
     input.apply(Action::Scroll(0, 60, point));
     tokio::time::sleep(Duration::from_millis(150)).await;
-    assert_eq!(find().await?.title, "Scrolled");
+    assert!(find().await?.title.ends_with("Scrolled"));
     let popup_pixel = 111 * width as usize + 4;
     let background = rx.borrow().1[popup_pixel];
     input.apply(Action::Button(1, true, point));
@@ -205,7 +205,7 @@ int main(void) {
     input.apply(Action::Button(0, true, choice));
     input.apply(Action::Button(0, false, choice));
     tokio::time::sleep(Duration::from_millis(220)).await;
-    assert_eq!(find().await?.title, "Popup selected");
+    assert!(find().await?.title.ends_with("Popup selected"));
     drop(input);
     drop(stream);
     layout.prepare(false, Some(Viewport::logical(390, 822))).await?;

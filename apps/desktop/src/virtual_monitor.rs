@@ -129,6 +129,8 @@ pub struct AppScreen {
     pub width: u32,
     pub height: u32,
     device: GdiName,
+    // Left/top offsets and extent relative to the full WGC surface.
+    pub view: [u32; 4],
 }
 
 impl AppScreen {
@@ -144,11 +146,21 @@ impl AppScreen {
         let width: u32 = r.right.checked_sub(r.left)?.try_into().ok()?;
         let height: u32 = r.bottom.checked_sub(r.top)?.try_into().ok()?;
         if !(1..=8192).contains(&width) || !(1..=8192).contains(&height) { return None; }
-        Some(Self { monitor: monitor as _, x: r.left, y: r.top, width, height, device })
+        Some(Self { monitor: monitor as _, x: r.left, y: r.top, width, height, device, view: [0, 0, width, height] })
     }
 
-    pub fn still_current(self) -> bool {
+    pub fn still_current(mut self) -> bool {
+        self.view = [0, 0, self.width, self.height];
         Self::snapshot(self.monitor as HMONITOR, self.device) == Some(self)
+    }
+
+    pub fn with_window(mut self, x: i32, y: i32, w: u32, h: u32) -> Self {
+        // Never sample outside the validated monitor, even on a DPI transition.
+        if let (Ok(dx), Ok(dy)) = (u32::try_from(x.saturating_sub(self.x)), u32::try_from(y.saturating_sub(self.y)))
+            && w >= 64 && h >= 64 && dx.saturating_add(w) <= self.width && dy.saturating_add(h) <= self.height {
+            self.view = [dx, dy, w, h];
+        }
+        self
     }
 
     pub fn contains(self, x: i32, y: i32) -> bool {
@@ -160,7 +172,9 @@ impl AppScreen {
 
 #[test]
 fn screen_coordinates_include_negative_origin_but_exclude_edges() {
-    let screen = AppScreen { monitor: 1, x: -1080, y: -25, width: 1080, height: 2400, device: [0; 32] };
+    let screen = AppScreen { monitor: 1, x: -1080, y: -25, width: 1080, height: 2400, device: [0; 32], view: [0, 0, 1080, 2400] };
+    assert_eq!(screen.with_window(-1070, -25, 1024, 2200).view, [10, 0, 1024, 2200]);
+    assert_eq!(screen.with_window(-1070, -25, 1080, 2400).view, screen.view);
     assert!(screen.contains(-1080, -25));
     assert!(screen.contains(-1, 2374));
     assert!(!screen.contains(0, 0));
@@ -406,6 +420,7 @@ pub(super) struct SessionOutput {
     last_viewport: Option<protocol::app_window::Viewport>,
     old_scale: Option<(GdiName, u32, u32)>,
     _slot: SessionSlot,
+    lease: Option<crate::layout_journal::Lease>,
 }
 
 impl SessionOutput {
@@ -422,7 +437,9 @@ impl SessionOutput {
         path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
         path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
         active.push(path);
+        let lease = crate::layout_journal::Lease::save("output", &key).ok()?;
         if !apply(&active, &modes) {
+            lease.clear();
             return None;
         }
         let session = Self {
@@ -430,6 +447,7 @@ impl SessionOutput {
             last_viewport: None,
             old_scale: None,
             _slot: slot,
+            lease: Some(lease),
         };
         for attempt in 0..8 {
             if attempt != 0 {
@@ -601,13 +619,26 @@ impl SessionOutput {
     }
 }
 
+pub(super) fn recover_output() {
+    crate::layout_journal::recover("output", |key: Target| {
+        let Some(slot) = SessionSlot::acquire() else { return false };
+        let mut session = SessionOutput {
+            target: key, last_viewport: None, old_scale: None, _slot: slot, lease: None,
+        };
+        session.close().is_some()
+    });
+}
+
 impl Drop for SessionOutput {
     fn drop(&mut self) {
+        // Recovery explicitly closes its borrowed record under the journal lock.
+        if self.lease.is_none() { return; }
         for attempt in 0..3 {
             if attempt != 0 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             if self.close().is_some() {
+                if let Some(lease) = self.lease.take() { lease.clear(); }
                 return;
             }
         }

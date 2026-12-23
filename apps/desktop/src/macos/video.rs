@@ -57,12 +57,17 @@ unsafe extern "C" {
     ) -> *mut std::ffi::c_void;
     fn uh_app_process_start(pid: i32) -> u64;
     fn uh_app_window_presence(id: u32, pid: i32) -> i32;
+    fn gd_virtual_resize(handle: *mut std::ffi::c_void, display: u32, width: u32, height: u32, dpi: u32) -> bool;
     fn gd_virtual_create(width: u32, height: u32, dpi: u32, display: *mut u32) -> *mut std::ffi::c_void;
     fn gd_layout_virtual_resize(handle: *mut std::ffi::c_void, display: u32,
         window: u32, pid: i32, started: u64, state: *mut LayoutState, width: u32, height: u32,
         dpi: u32) -> bool;
     fn gd_virtual_release(handle: *mut std::ffi::c_void);
     fn gd_virtual_contains(display: u32, id: u32, pid: i32) -> bool;
+    fn gd_window_snapshot(id: u32, pid: i32, started: u64, original: *mut [f64; 4],
+        display: *mut u32, minimized: *mut bool) -> bool;
+    fn gd_window_restore(id: u32, pid: i32, started: u64, original: *const [f64; 4],
+        display: u32, minimized: bool) -> bool;
     fn uh_layout_window(
         id: u32, pid: i32, started: u64, state: *mut LayoutState,
         activate: bool, restore: bool, width: u32, height: u32, display: u32, initial_screen: *mut std::ffi::c_void,
@@ -70,7 +75,7 @@ unsafe extern "C" {
     fn uh_app_catalog(with_icons: bool) -> *const std::ffi::c_void;
     fn uh_app_running(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
     fn uh_app_launch(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
-    fn uh_app_windows() -> *const std::ffi::c_void;
+    fn uh_app_windows(target: u32) -> *const std::ffi::c_void;
     fn uh_window_picker_art(pairs: *const u32, count: usize) -> *const std::ffi::c_void;
     fn uh_app_window_json(json: *const std::ffi::c_void, len: *mut usize) -> *const u8;
     fn uh_app_window_json_release(json: *const std::ffi::c_void);
@@ -301,7 +306,13 @@ pub(super) async fn capture(
 }
 
 pub(super) async fn app_windows() -> Result<Vec<protocol::app_window::AppWindow>> {
-    tokio::task::spawn_blocking(|| {
+    matching_windows(0).await
+}
+
+// AX queries for unrelated minimized apps can take hundreds of milliseconds.
+// During a switch only revalidate the requested WindowServer ID and owner.
+pub(super) async fn matching_windows(target: u32) -> Result<Vec<protocol::app_window::AppWindow>> {
+    tokio::task::spawn_blocking(move || {
         anyhow::ensure!(
             crate::service::screen_access(),
             "Screen recording permission is required"
@@ -312,7 +323,7 @@ pub(super) async fn app_windows() -> Result<Vec<protocol::app_window::AppWindow>
                 unsafe { uh_app_window_json_release(self.0) };
             }
         }
-        let json = Json(unsafe { uh_app_windows() });
+        let json = Json(unsafe { uh_app_windows(target) });
         anyhow::ensure!(
             !json.0.is_null(),
             "ScreenCaptureKit did not return a window list"
@@ -379,7 +390,24 @@ impl Drop for VirtualDisplay {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Placement {
+    id: u32, pid: i32, started: u64,
+    original: [f64; 4], display: u32, minimized: bool,
+}
+
+impl Placement {
+    fn restore(self) -> bool {
+        unsafe { gd_window_restore(self.id, self.pid, self.started, &self.original, self.display, self.minimized) }
+    }
+}
+
+pub(crate) fn recover_layouts() {
+    crate::layout_journal::recover("mac-window", Placement::restore);
+}
+
 pub(super) struct AppLayout {
+    saved: Option<(Placement, crate::layout_journal::Lease)>,
     screen: Option<VirtualDisplay>,
     mode: (u32, u32, u32),
     minimum_width: u32,
@@ -402,10 +430,18 @@ fn virtual_mode(width: u32, height: u32, density_dpi: Option<u16>) -> (u32, u32,
 // Aim for one backing pixel per phone pixel on Retina. When an app
 // requires more width, extend both axes so fit-to-screen keeps its aspect.
 fn phone_size(v: protocol::app_window::Viewport, minimum_width: u32) -> (u32, u32) {
-    let [w, h] = v.physical().map(|p| p.map(|n| n.div_ceil(2)))
-        .unwrap_or([v.width.into(), v.height.into()]);
+    // Desktop controllers also report 160 dpi at 1x. Halving a 720p
+    // desktop would ask WindowServer for an unsupported 640x360 mode.
+    let [w, h] = v.physical().map(|p| {
+        if v.density_dpi.is_some_and(|dpi| dpi <= 160) { p }
+        else { p.map(|n| n.div_ceil(2)) }
+    }).unwrap_or([v.width.into(), v.height.into()]);
     let scale = (2304.0 / w.max(h).max(1) as f64).min(1.0);
-    let width = ((w as f64 * scale).round() as u32).max(minimum_width).max(320);
+    let min_landscape = if w > h && h < 480 && v.physical().is_some() {
+        (w * 480).div_ceil(h.max(1))
+    } else { 0 };
+    let width = ((w as f64 * scale).round() as u32)
+        .max(minimum_width).max(min_landscape).clamp(320, 2304);
     (width, ((width * h + w / 2) / w.max(1)).clamp(240, 2304))
 }
 
@@ -421,6 +457,7 @@ impl AppLayout {
             tokio::task::block_in_place(|| unsafe { gd_virtual_create(mode.0, mode.1, mode.2, &mut id) })
         } else { std::ptr::null_mut() };
         Self {
+            saved: None,
             screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id }),
             mode,
             minimum_width: 0,
@@ -451,14 +488,33 @@ impl AppLayout {
     ) -> Result<protocol::app_window::AppWindow> {
         let display = self.display();
         anyhow::ensure!(display != 0, "无法创建专用虚拟屏；可改用远程桌面");
+        if self.saved.is_none() {
+            let mut original = Placement { id: self.id, pid: self.pid, started: self.started,
+                original: [0.;4], display: 0, minimized: false };
+            for attempt in 0..4 {
+                if unsafe { gd_window_snapshot(self.id, self.pid, self.started,
+                    &mut original.original, &mut original.display, &mut original.minimized) } {
+                    break;
+                }
+                anyhow::ensure!(attempt < 3, "无法读取窗口布局，请检查辅助功能权限");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let lease = crate::layout_journal::Lease::save("mac-window", &original)?;
+            self.saved = Some((original, lease));
+        }
         let fallback = if display != 0 && !self.state.changed { self.initial } else { (0, 0) };
         let viewport = viewport.filter(|v| v.valid());
         let (w, h) = viewport.map_or(fallback, |v| phone_size(v, self.minimum_width));
         if let (Some(screen), Some(viewport)) = (&self.screen, viewport) {
             let next = virtual_mode(w, h, viewport.density_dpi);
-            if self.state.changed && next != self.mode && tokio::task::block_in_place(|| unsafe {
-                gd_layout_virtual_resize(screen.handle, screen.id, self.id, self.pid,
-                    self.started, &mut self.state, next.0, next.1, next.2)
+            if next != self.mode && tokio::task::block_in_place(|| unsafe {
+                if self.state.changed {
+                    gd_layout_virtual_resize(screen.handle, screen.id, self.id, self.pid,
+                        self.started, &mut self.state, next.0, next.1, next.2)
+                } else {
+                    // The previous window has already been restored. Drop its minimum width.
+                    gd_virtual_resize(screen.handle, screen.id, next.0, next.1, next.2)
+                }
             }) {
                 self.mode = next;
             }
@@ -505,14 +561,27 @@ impl AppLayout {
         }
         // WindowServer and ScreenCaptureKit may lag activation or an unlock
         // animation. Re-read actual dimensions and never substitute another ID.
+        let mut layout_retries = 0;
         for _ in 0..8 {
             if app_desktop_state() != DesktopState::Ready { break; }
-            if let Ok(windows) = app_windows().await
+            if let Ok(windows) = matching_windows(self.id).await
                 && let Some(window) = windows.into_iter().find(|window|
                     window.id == u64::from(self.id) && window.pid == self.pid as u32)
                 && self.started != 0 && unsafe { uh_app_process_start(self.pid) } == self.started
             {
                 if self.screen.is_some() && !unsafe { gd_virtual_contains(display, self.id, self.pid) } {
+                    if !self.state.detached && layout_retries < 2 {
+                        layout_retries += 1;
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        if app_desktop_state() != DesktopState::Ready || self.window_missing() { break; }
+                        let initial_screen = self.screen.as_ref().filter(|_| !self.state.changed)
+                            .map_or(std::ptr::null_mut(), |screen| screen.handle);
+                        tokio::task::block_in_place(|| unsafe {
+                            uh_layout_window(self.id, self.pid, self.started, &mut self.state,
+                                false, false, w.max(self.mode.0), h.max(self.mode.1), display, initial_screen);
+                        });
+                        continue;
+                    }
                     // The app may be fixed-size, or AX may have resized it but
                     // refused the move. Restore our partial change before retrying.
                     if self.state.changed && !self.state.detached {
@@ -535,11 +604,21 @@ impl AppLayout {
 }
 
 impl Drop for AppLayout {
-    fn drop(&mut self) {
-        if self.state.changed && !self.state.detached {
-            unsafe { uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                false, true, 0, 0, 0, std::ptr::null_mut()) };
-        }
+    fn drop(&mut self) { self.restore(); }
+}
+
+impl AppLayout {
+    pub(super) fn retarget(&mut self, window: &protocol::app_window::AppWindow) {
+        self.id = window.id as u32;
+        self.pid = window.pid as i32;
+        self.started = unsafe { uh_app_process_start(self.pid) };
+        self.minimum_width = 0;
+    }
+
+    pub(super) fn restore(&mut self) {
+        if let Some((original, lease)) = self.saved.take()
+            && original.restore() { lease.clear(); }
+        self.state = LayoutState::default();
     }
 }
 
@@ -582,8 +661,12 @@ pub(super) async fn capture_window(
         biased;
         _ = errors.changed() => Err(capture_error(*errors.borrow(), "Selected window is no longer available; select it again")),
         result = async {
-            timeout(Duration::from_secs(6), rx.changed()).await??;
-            captured.store(true, std::sync::atomic::Ordering::Release);
+            // For scoped streams the decode acknowledgement gates input.
+            // Let the encoder start in parallel with ScreenCaptureKit.
+            if decoded.is_none() {
+                timeout(Duration::from_secs(6), rx.changed()).await??;
+                captured.store(true, std::sync::atomic::Ordering::Release);
+            }
             let encoders = mac_interactive_encoders(mode.hevc);
             encode_observed(c, mode, rate, &encoders, rx, delay, decoded).await
         } => result
@@ -838,6 +921,10 @@ mod tests {
             width_px: Some(1260), height_px: Some(2698), density_dpi: Some(525),
             ..protocol::app_window::Viewport::logical(384, 822)
         };
+        let desktop = protocol::app_window::Viewport {
+            width: 1280, height: 720, width_px: Some(1280), height_px: Some(720), density_dpi: Some(160),
+        };
+        assert_eq!(phone_size(desktop, 0), (1280, 720));
         assert_eq!(phone_size(phone, 0), (630, 1349));
         assert_eq!(phone_size(phone, 1001), (1001, 2143));
         assert_eq!(virtual_mode(390, 800, Some(220)), (390, 800, 220));

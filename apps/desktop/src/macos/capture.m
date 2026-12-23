@@ -306,6 +306,9 @@ void uh_stop(void *handle) {
     }
 }
 
+static id uh_input_ax(AXUIElementRef el, CFStringRef key);
+static id gd_window_element(CGWindowID wid, pid_t pid, CGRect *frame);
+
 static BOOL uh_app_window_eligible(SCWindow *w) {
     SCRunningApplication *app = w.owningApplication;
     CGRect r = w.frame;
@@ -317,22 +320,57 @@ static BOOL uh_app_window_eligible(SCWindow *w) {
 }
 
 // Called on a blocking worker. A timed-out caller owns no memory the SCK reply can access.
-CFTypeRef uh_app_windows(void) {
+CFTypeRef uh_app_windows(CGWindowID target) {
     @autoreleasepool {
+        if (target) {
+            // WindowServer can answer for one window without rebuilding the
+            // complete SCK catalog. Capture revalidates the SCWindow and PID.
+            NSArray *rows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, target));
+            NSDictionary *row = rows.firstObject;
+            pid_t pid = [row[(__bridge NSString *)kCGWindowOwnerPID] intValue];
+            CGRect frame;
+            if (pid > 0 && pid != getpid() &&
+                [row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == target &&
+                [row[(__bridge NSString *)kCGWindowLayer] intValue] == 0 &&
+                [row[(__bridge NSString *)kCGWindowSharingState] intValue] != kCGWindowSharingNone &&
+                [row[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] &&
+                CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)row[(__bridge NSString *)kCGWindowBounds], &frame) &&
+                frame.size.width >= 32 && frame.size.height >= 32 &&
+                frame.size.width <= 16384 && frame.size.height <= 16384) {
+                NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                if (app.bundleIdentifier.length) {
+                    NSString *title = row[(__bridge NSString *)kCGWindowName];
+                    NSDictionary *entry = @{@"id": @(target), @"pid": @(pid),
+                        @"title": title.length ? title : (app.localizedName ?: @"Untitled window"),
+                        @"width": @((uint32_t)frame.size.width), @"height": @((uint32_t)frame.size.height)};
+                    return CFBridgingRetain([NSJSONSerialization dataWithJSONObject:@[entry] options:0 error:NULL]);
+                }
+            }
+        }
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         __block NSData *json = nil;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
             completionHandler:^(SCShareableContent *content, NSError *error) {
             if (!error && content) {
                 NSMutableArray *windows = [NSMutableArray array];
                 for (SCWindow *w in content.windows) {
-                    if (!uh_app_window_eligible(w)) continue;
+                    if (target && w.windowID != target) continue;
+                    CGRect frame = w.frame;
+                    if (!uh_app_window_eligible(w)) {
+                        if (w.onScreen || w.windowLayer != 0 || !w.windowID ||
+                            w.owningApplication.processID <= 0 || w.owningApplication.processID == getpid() ||
+                            !w.owningApplication.bundleIdentifier.length) continue;
+                        id element = gd_window_element(w.windowID, w.owningApplication.processID, &frame);
+                        if (!element || ![uh_input_ax((__bridge AXUIElementRef)element, kAXMinimizedAttribute) boolValue]) continue;
+                    }
                     NSString *name = w.owningApplication.applicationName;
                     NSString *title = w.title;
                     NSString *label = title.length ? title : (name.length ? name : @"Untitled window");
+                    if (name.length && ![label localizedCaseInsensitiveContainsString:name])
+                        label = [NSString stringWithFormat:@"%@ · %@", name, label];
                     [windows addObject:@{@"id": @(w.windowID), @"pid": @(w.owningApplication.processID),
-                        @"title": label, @"width": @((uint32_t)w.frame.size.width),
-                        @"height": @((uint32_t)w.frame.size.height)}];
+                        @"title": label, @"width": @((uint32_t)frame.size.width),
+                        @"height": @((uint32_t)frame.size.height)}];
                     if (windows.count >= 128) break;
                 }
                 json = [NSJSONSerialization dataWithJSONObject:windows options:0 error:NULL];
@@ -465,6 +503,49 @@ static id uh_layout_match(AXUIElementRef app, CGRect frame) {
     return match;
 }
 
+// Resolve a specific WindowServer ID, including minimized documents. A
+// geometry-only fallback is permitted only for one unambiguous AX match.
+static id gd_window_element(CGWindowID wid, pid_t pid, CGRect *frame) {
+    if (!AXIsProcessTrusted() || uh_app_desktop_state() != 1) return nil;
+    NSArray *info = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+    NSDictionary *row = info.firstObject;
+    if ([row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != wid ||
+        [row[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
+        [row[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
+        !uh_input_rect(row, frame)) return nil;
+    id owner = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!owner) return nil;
+    AXUIElementRef app = (__bridge AXUIElementRef)owner;
+    AXUIElementSetMessagingTimeout(app, 0.25f);
+    typedef AXError (*WindowNumber)(AXUIElementRef, CGWindowID *);
+    WindowNumber number = (WindowNumber)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+    if (!number) return uh_layout_match(app, *frame);
+    NSArray *windows = uh_input_ax(app, kAXWindowsAttribute);
+    if (![windows isKindOfClass:NSArray.class]) return nil;
+    for (id item in windows) {
+        if (!uh_input_ax_type(item)) continue;
+        AXUIElementRef window = (__bridge AXUIElementRef)item;
+        CGWindowID current = 0;
+        if (number(window, &current) == kAXErrorSuccess && current == wid &&
+            uh_ax_rect(window, frame)) return item;
+    }
+    return nil;
+}
+
+bool gd_window_snapshot(CGWindowID wid, pid_t pid, uint64_t started, CGRect *original,
+                        uint32_t *display, bool *minimized) {
+    @autoreleasepool {
+        if (!started || uh_app_process_start(pid) != started) return false;
+        id element = gd_window_element(wid, pid, original);
+        if (!element) return false;
+        *minimized = [uh_input_ax((__bridge AXUIElementRef)element, kAXMinimizedAttribute) boolValue];
+        uint32_t count = 0;
+        if (CGGetDisplaysWithRect(*original, 1, display, &count) != kCGErrorSuccess || !count)
+            *display = CGMainDisplayID();
+        return true;
+    }
+}
+
 typedef struct {
     CGRect original, applied;
     bool changed, detached;
@@ -506,8 +587,8 @@ static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
     // AX clamps a titled window below the menu bar even when AppKit
     // cannot answer during startup. Leave room in the fallback as well.
     CGRect fallback = area;
-    fallback.origin.y += 40;
-    fallback.size.height -= 40;
+    fallback.origin.y += 24;
+    fallback.size.height -= 24;
     __block CGRect result = fallback;
     void (^readScreen)(void) = ^{
         for (NSScreen *screen in NSScreen.screens) {
@@ -532,28 +613,69 @@ static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
             readScreen();
             dispatch_semaphore_signal(done);
         });
-        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC)))
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_MSEC)))
             return fallback;
     }
     return result;
+}
+
+bool gd_window_restore(CGWindowID wid, pid_t pid, uint64_t started, const CGRect *saved,
+                       uint32_t display, bool minimized) {
+    @autoreleasepool {
+        if (uh_app_process_start(pid) != started || uh_app_window_presence(wid,pid) == 0) return true;
+        CGRect frame, wanted = *saved;
+        id element = gd_window_element(wid,pid,&frame);
+        if (!element || uh_app_process_start(pid) != started) return false;
+        AXUIElementRef window = (__bridge AXUIElementRef)element;
+        if (!CGDisplayIsActive(display) || !CGRectIntersectsRect(wanted, CGDisplayBounds(display))) {
+            CGRect area = uh_virtual_work_area(CGMainDisplayID());
+            wanted.size.width = MIN(wanted.size.width,area.size.width);
+            wanted.size.height = MIN(wanted.size.height,area.size.height);
+            wanted.origin = CGPointMake(CGRectGetMidX(area)-wanted.size.width/2, CGRectGetMidY(area)-wanted.size.height/2);
+        }
+        bool wasMinimized = [uh_input_ax(window,kAXMinimizedAttribute) boolValue];
+        if (wasMinimized && (!minimized || !uh_input_same_rect(frame,wanted)))
+            AXUIElementSetAttributeValue(window,kAXMinimizedAttribute,kCFBooleanFalse);
+        for (int attempt=0; attempt<8 && !uh_input_same_rect(frame,wanted); attempt++) {
+            if (uh_app_process_start(pid) != started || uh_app_desktop_state()!=1) return false;
+            id size = CFBridgingRelease(AXValueCreate(kAXValueCGSizeType,&wanted.size));
+            id pos = CFBridgingRelease(AXValueCreate(kAXValueCGPointType,&wanted.origin));
+            if (!size || !pos) return false;
+            AXUIElementSetAttributeValue(window,kAXSizeAttribute,(__bridge CFTypeRef)size);
+            AXUIElementSetAttributeValue(window,kAXPositionAttribute,(__bridge CFTypeRef)pos);
+            AXUIElementSetAttributeValue(window,kAXSizeAttribute,(__bridge CFTypeRef)size);
+            usleep(15000);
+            if (!uh_ax_rect(window,&frame)) return false;
+        }
+        if (minimized && ![uh_input_ax(window,kAXMinimizedAttribute) boolValue] &&
+            AXUIElementSetAttributeValue(window,kAXMinimizedAttribute,kCFBooleanTrue) != kAXErrorSuccess) return false;
+        return uh_input_same_rect(frame,wanted);
+    }
 }
 
 void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
                       bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination, void *initialScreen) {
     @autoreleasepool {
         CGRect frame;
-        if (!started || uh_app_process_start(pid) != started || uh_app_desktop_state() != 1 ||
-            !uh_layout_rect(wid, pid, &frame)) return;
+        if (!started || uh_app_process_start(pid) != started || uh_app_desktop_state() != 1) return;
         if (activate) {
-            NSRunningApplication *running = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-            [running activateWithOptions:0];
+            id element = gd_window_element(wid,pid,&frame);
+            if (!element) return;
+            AXUIElementRef target = (__bridge AXUIElementRef)element;
+            if ([uh_input_ax(target,kAXMinimizedAttribute) boolValue]) {
+                AXUIElementSetAttributeValue(target,kAXMinimizedAttribute,kCFBooleanFalse);
+                for (int i=0;i<32 && !uh_layout_rect(wid,pid,&frame);i++) usleep(15000);
+            }
         }
+        if (!uh_layout_rect(wid, pid, &frame)) return;
+        // AXFrontmost and AXRaise below target the exact document. Launch
+        // Services activation can block a background host for over a second.
         if (!AXIsProcessTrusted()) return;
         id application = CFBridgingRelease(AXUIElementCreateApplication(pid));
         if (!application) return;
         AXUIElementRef app = (__bridge AXUIElementRef)application;
         AXUIElementSetMessagingTimeout(app, 0.25f);
-        id match = uh_layout_match(app, frame);
+        id match = gd_window_element(wid,pid,&frame);
         if (!match || uh_app_process_start(pid) != started) return;
         AXUIElementRef window = (__bridge AXUIElementRef)match;
         if (activate) {
@@ -569,9 +691,9 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
         Boolean writable = false;
         if (![uh_input_ax(window, kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXStandardWindowSubrole] ||
             [uh_input_ax(window, CFSTR("AXFullScreen")) boolValue] ||
-            [uh_input_ax(window, kAXModalAttribute) boolValue] ||
-            AXUIElementIsAttributeSettable(window, kAXSizeAttribute, &writable) != kAXErrorSuccess ||
-            !writable) return;
+            [uh_input_ax(window, kAXModalAttribute) boolValue]) return;
+        bool resize = AXUIElementIsAttributeSettable(window, kAXSizeAttribute, &writable) == kAXErrorSuccess && writable;
+        if (!resize && !destination && !restore) return;
         CGRect wanted = layout->original;
         if (!restore) {
             CGDirectDisplayID display = destination;
@@ -589,11 +711,13 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
         }
         if (uh_input_same_rect(wanted, frame) || uh_app_desktop_state() != 1 ||
             uh_app_process_start(pid) != started) return;
-        AXValueRef size = AXValueCreate(kAXValueCGSizeType, &wanted.size);
-        if (!size) return;
-        AXError result = AXUIElementSetAttributeValue(window, kAXSizeAttribute, size);
-        CFRelease(size);
-        if (result != kAXErrorSuccess) return;
+        if (resize) {
+            AXValueRef size = AXValueCreate(kAXValueCGSizeType, &wanted.size);
+            if (!size) return;
+            AXError result = AXUIElementSetAttributeValue(window, kAXSizeAttribute, size);
+            CFRelease(size);
+            if (result != kAXErrorSuccess) return;
+        }
         // Measure the application's minimum width while it still belongs
         // to its original display. Moving it first can cause WindowServer
         // to snap it back to the main display during the mode change.
@@ -612,7 +736,7 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
                 CFRelease(pos);
                 // AppKit clamps an initial resize to the available space on
                 // the old display. Reapply after crossing to the new screen.
-                if ((destination || restore) && uh_app_process_start(pid) == started) {
+                if (resize && (destination || restore) && uh_app_process_start(pid) == started) {
                     AXValueRef finalSize = AXValueCreate(kAXValueCGSizeType, &wanted.size);
                     if (finalSize) {
                         AXUIElementSetAttributeValue(window, kAXSizeAttribute, finalSize);
@@ -624,7 +748,7 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
         if (restore) return;
         if (!layout->changed) layout->original = frame;
         for (int i = 0; i < 12; i++) {
-            usleep(20000);
+            usleep(8000);
             CGRect actual;
             if (uh_layout_rect(wid, pid, &actual) && !uh_input_same_rect(frame, actual)) {
                 bool stable = layout->changed && uh_input_same_rect(layout->applied, actual);
@@ -1125,13 +1249,12 @@ CFTypeRef uh_window_picker_art(const uint32_t *pairs, size_t count) {
         for (size_t i = 0; i < MIN(count, 8); ++i) selected[@(pairs[2*i])] = @(pairs[2*i+1]);
         NSMutableArray<NSMutableDictionary *> *art = [NSMutableArray new];
         dispatch_semaphore_t done = dispatch_semaphore_create(0);
-        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:NO
             completionHandler:^(SCShareableContent *content, NSError *error) {
             dispatch_group_t pending = dispatch_group_create();
             for (SCWindow *w in content.windows) {
                 NSNumber *wid = @(w.windowID), *pid = @(w.owningApplication.processID);
-                if (error || ![selected[wid] isEqual:pid] || !uh_app_window_eligible(w)
-                    || !uh_window_still_valid(w.windowID, pid.intValue, w.frame.size)) continue;
+                if (error || ![selected[wid] isEqual:pid]) continue;
                 NSMutableDictionary *entry = [@{@"id": wid, @"pid": pid} mutableCopy];
                 NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid.intValue];
                 if (app.bundleURL.path.length) {
@@ -1139,6 +1262,7 @@ CFTypeRef uh_window_picker_art(const uint32_t *pairs, size_t count) {
                     if (icon) entry[@"icon_png"] = icon;
                 }
                 @synchronized(art) { [art addObject:entry]; }
+                if (!uh_app_window_eligible(w) || !uh_window_still_valid(w.windowID, pid.intValue, w.frame.size)) continue;
                 if (@available(macOS 14.0, *)) {
                     SCStreamConfiguration *cfg = [SCStreamConfiguration new];
                     double scale = MIN(128.0 / w.frame.size.width, 80.0 / w.frame.size.height);

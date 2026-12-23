@@ -424,6 +424,11 @@ fn entries() -> Vec<Entry> {
     dedup(result)
 }
 
+pub(super) fn process_name(pid: u32) -> Option<String> {
+    let path = Process::open(pid)?.image()?;
+    Some(path.file_stem()?.to_string_lossy().into_owned())
+}
+
 pub(super) fn process_icon(pid: u32) -> Option<String> {
     let _com = ShellApartment::init().ok()?;
     let path = Process::open(pid)?.image()?;
