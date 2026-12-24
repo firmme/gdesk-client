@@ -167,3 +167,28 @@ check(!frameState.acceptVideo(gen1) && frameState.presented==1,"duplicate video 
 check(frameState.acceptVideo(gen2) && frameState.presented==nil,"a genuine new stream waits for a new drawable")
 frameState.video=nil
 check(!frameState.acceptVideo(gen1) && !frameState.acceptVideo(gen2),"late header after parking cannot revive discarded content")
+
+// Android receiver is a separate advertised role, not an implicit elevation of all phones.
+let androidRows=DeskWire.parse([DeskPeer].self,#"[{"id":"phone","name":"测试手机","role":"android-host","online":true},{"id":"old","name":"旧手机","role":"android","online":true,"controllerOnly":false},{"id":"no","name":"禁用共享","role":"android-host","online":true,"controllerOnly":true}]"#)!
+check(androidRows[0].isAndroidHost && !androidRows[0].isController && DeskToolKind.allCases.allSatisfy{!androidRows[0].allows($0)},"Android host is screen-only; no files/terminal/tunnels")
+check(androidRows[1].isController && androidRows[2].isController && !androidRows[2].isAndroidHost,"explicit role required; old mobile cannot be a host")
+let androidOpen=object(DeskOpenRequest.desktop(target:"phone",kind:.desktop,profile:newDefaults,viewport:q,androidHost:true)!)
+let controlOpen=object(DeskOpenRequest.desktop(target:"partnerNo",kind:.assist,profile:newDefaults,viewport:q,androidMode:.control)!)
+let desktopOpen=object(DeskOpenRequest.desktop(target:"desktop",kind:.desktop,profile:newDefaults,viewport:q)!)
+check((androidOpen[3] as? [String:Any])?["android_access"] as? String=="view" && (androidOpen[3] as? [String:Any])?["monitor"]==nil,"Android defaults view and never asks to change phone resolution")
+check((controlOpen[3] as? [String:Any])?["android_access"] as? String=="control","unrostered Assist number carries explicit Android mode")
+check((desktopOpen[3] as? [String:Any])?["android_access"]==nil && (desktopOpen[3] as? [String:Any])?["monitor"] != nil,"ordinary PC opening wire unchanged")
+check(DeskOpenRequest.desktop(target:"phone",kind:.desktop,profile:newDefaults,viewport:q,app:appID,androidHost:true)==nil,"Android window launching not exposed")
+let androidTap=#"{"Button":[0,true,{"seq":1,"x":6400,"y":3200}]}"#
+var ac=DeskAndroidSessionAccess(.control)
+check(ac.input(androidTap)==nil && ac.input(#""Release""#)==nil,"request alone cannot send input including release")
+ac.receive("control");check(!ac.allowsInput,"premature status cannot arm input")
+ac.handshake("view");check(!ac.allowsInput && ac.requested == .view && !ac.isPending,"host explicitly narrowed initial grant to view")
+ac.request(.control);check(ac.isPending && ac.input(androidTap)==nil,"upgrade waits for host confirmation")
+ac.receive("control");check(ac.input(androidTap)==androidTap && ac.allowsInput,"touch forwarded only with locally requested and host-granted control")
+check(ac.input(#"{"AppText":"你好🌍"}"#) == #"{"AndroidText":"你好🌍"}"#,"confirmed IME text mapped without loss")
+check(ac.input(#"{"Key":[8,true]}"#) != nil && ac.input(#"{"Key":[91,true]}"#)==nil && ac.input(#"{"Clipboard":"secret"}"#)==nil,"edit key allowed, PC shortcuts and clipboard unsupported")
+ac.request(.view);ac.receive("control");ac.handshake("control")
+check(!ac.allowsInput && ac.input(#"{"AppText":"stale"}"#)==nil,"late grant and repeated Screens cannot undo downgrade")
+ac.request(.control);ac.receive("unexpected")
+check(!ac.allowsInput && !ac.isPending,"unknown access value fails to view")

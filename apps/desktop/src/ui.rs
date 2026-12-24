@@ -1562,7 +1562,7 @@ impl View {
         }
     }
     fn follow_viewport(&mut self, ui: &egui::Ui, p: &mut Panel) {
-        if p.app_switch_intent.is_some() || !p.profile.match_remote_display || p.video.started.is_none() {
+        if p.android_host || p.app_switch_intent.is_some() || !p.profile.match_remote_display || p.video.started.is_none() {
             self.viewport_candidate = None;
             return;
         }
@@ -1592,7 +1592,7 @@ impl View {
 
     fn display_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         ui.set_min_width(208.);
-        ui.menu_button("切换显示器", |ui| {
+        if !p.android_host { ui.menu_button("切换显示器", |ui| {
             for (i, name) in &p.screens {
                 if ui.selectable_label(p.selected_screen == Some(*i), name).clicked() {
                     p.selected_screen = Some(*i);
@@ -1601,8 +1601,9 @@ impl View {
                 }
             }
         });
+        }
         let mut mode = p.video.mode;
-        if ui.checkbox(&mut p.profile.match_remote_display, "让远端显示器匹配本机")
+        if !p.android_host && ui.checkbox(&mut p.profile.match_remote_display, "让远端显示器匹配本机")
             .on_hover_text("临时改变被控设备的系统分辨率和缩放，断开后尝试还原。")
             .changed()
         {
@@ -1865,8 +1866,31 @@ impl View {
         }
     }
 
+    fn android_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
+        use protocol::{AndroidAccess::*, AndroidNavigation::*};
+        let control=p.android_grant.controls();
+        let waiting=!control && p.android_grant.requested()==Control;
+        ui.strong(if control {"Android · 可控制"} else if waiting {"等待手机同意控制"} else {"Android · 仅查看"});
+        let next=if control || waiting {View} else {Control};
+        if ui.button(if control {"切换为仅查看"} else if waiting {"取消控制请求"} else {"请求控制"}).clicked() {
+            p.android_grant.request(next);
+            p.view_only=true; self.view_only=true;
+            send(p,Action::AndroidAccess(next));
+        }
+        ui.add_enabled_ui(control, |ui| { ui.horizontal_wrapped(|ui| {
+            for (nav,label) in [(Back,"返回"),(Home,"主页"),(Recents,"最近任务")] {
+                if ui.button(label).clicked() { send(p,Action::AndroidNavigation(nav)); ui.close(); }
+            }
+        }); });
+    }
+
     fn desktop_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel, compact: bool) {
         ui.set_min_width(208.);
+        if p.android_host {
+            self.android_menu(ui,p);
+            ui.checkbox(&mut self.show_stats, "帧率、延迟与码率");
+            return;
+        }
         if compact {
             ui.weak("快捷控制");
             if ui.checkbox(&mut self.audio, "声音").changed() {
@@ -2275,7 +2299,11 @@ impl View {
         } else {
             ui.menu_button("显示", |ui| self.display_menu(ui, p));
         }
-        if !p.app_window && !compact {
+        if p.android_host {
+            let label = if p.android_grant.controls() {"可控制"} else if p.android_grant.requested()==protocol::AndroidAccess::Control {"等待确认"} else {"仅查看"};
+            ui.menu_button(label, |ui| self.android_menu(ui,p));
+        }
+        if !p.app_window && !p.android_host && !compact {
             let tip = if self.audio { "关闭远端声音" } else { "开启远端声音" };
             if toolbar_icon(ui, ToolbarIcon::Sound(self.audio), tip, self.audio).clicked() {
                 self.audio = !self.audio;
@@ -2921,12 +2949,15 @@ impl View {
             }
 
             p.view_only = self.view_only;
-            if !p.app_window && p.app_switch_intent.is_none() && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
+            if !p.android_host && !p.app_window && p.app_switch_intent.is_none() && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
                 self.audio = true;
                 send(p, Action::Sound(true));
             }
         }
-        self.initialize_protections(p);
+        if p.android_host {
+            self.view_only=!p.android_grant.controls(); p.view_only=self.view_only;
+            self.game.policy=MousePolicy::Desktop;
+        } else { self.initialize_protections(p); }
         let ToolbarFrame { full, was_open, released, exited, hotkey, toggle, over_button } = shell;
         let advanced_was_open = self.advanced_open;
         if self.advanced_open {
@@ -3279,7 +3310,7 @@ impl View {
                 y: xy.y.round() as u16,
             }
         };
-        let app_ime = p.app_window && p.app_text_input;
+        let app_ime = (p.app_window && p.app_text_input) || p.android_host;
         if app_ime {
             let anchor = ui.input(|i| i.pointer.hover_pos()).filter(|pt| rect.contains(*pt)).unwrap_or(rect.center());
             ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput {
@@ -3399,9 +3430,16 @@ impl View {
                     Ime(egui::ImeEvent::Commit(text)) if app_ime => {
                         self.app_composing = false;
                         if protocol::app_window::valid_app_text(text) {
-                            send(p, Action::AppText(text.clone()));
+                            send(p, if p.android_host { Action::AndroidText(text.clone()) } else { Action::AppText(text.clone()) });
                         }
                     }
+                    Text(text) | Paste(text) if p.android_host && !self.app_composing => {
+                        let also_ime = i.events.iter().any(|e| matches!(e, Ime(egui::ImeEvent::Commit(s)) if s == text));
+                        if !also_ime && !text.is_empty() && text.len() <= 8192 {
+                            send(p, Action::AndroidText(text.clone()));
+                        }
+                    }
+                    Key { key, .. } if p.android_host && !matches!(key, egui::Key::Backspace | egui::Key::Enter | egui::Key::Escape) => {}
                     Key { pressed: true, .. } if app_ime && self.app_composing => {}
                     Copy => route(ClipboardChord::consumed(67, i.modifiers, local_mac, None)),
                     Cut => route(ClipboardChord::consumed(88, i.modifiers, local_mac,

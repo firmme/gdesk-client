@@ -1,0 +1,4 @@
+<resources>
+    <string name="host_accessibility_label">GDesk · 远程协助控制</string>
+    <string name="host_accessibility_description">在你逐次同意共享并允许远程控制后，GDesk 才会代为点击、滑动、返回或在普通输入框输入文字。仅查看无需此服务。你可以随时从 GDesk 通知停止共享。</string>
+</resources>

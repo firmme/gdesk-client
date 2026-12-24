@@ -13,6 +13,7 @@ final class Artwork extends View {
 
         static Platform from(String role, boolean mobile, boolean service) {
             String value=role==null?"":role.toLowerCase(Locale.ROOT);
+            if(AndroidHostController.hostRole(value)) return ANDROID;
             if(service || "win".equals(value) || "windows".equals(value)) return WINDOWS;
             if("mac".equals(value) || "macos".equals(value) || "darwin".equals(value)) return MAC;
             if(mobile || "android".equals(value)) return ANDROID;

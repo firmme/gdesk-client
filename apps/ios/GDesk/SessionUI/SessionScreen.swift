@@ -80,7 +80,25 @@ struct SessionScreen:View {
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
                     visibleHeight:input.engine.camera.bottomOcclusion>0 ? input.engine.camera.visibleBottom:nil){width in
                     HStack(spacing:0){
-                        Button{
+                        if let android=s.android{
+                            Menu{
+                                Text(android.title)
+                                if android.confirmedHost{
+                                    Button(android.requested == .control ? "改为仅查看":"请求远程控制"){
+                                        toolbar.interact();input.closeKeyboard()
+                                        store.requestAndroid(android.requested == .control ? .view:.control)
+                                    }
+                                    if android.allowsInput{
+                                        Divider()
+                                        ForEach(DeskAndroidNavigation.allCases,id:\.self){action in
+                                            Button{toolbar.interact();store.androidNavigation(action)}label:{Label(action.title,systemImage:action.icon)}
+                                        }.disabled(!store.inputEnabled)
+                                    }
+                                }
+                            }label:{
+                                Image(systemName:android.allowsInput ? "hand.tap.fill":"eye").frame(width:44,height:44)
+                            }.accessibilityLabel("安卓屏幕共享："+android.title).accessibilityIdentifier("session.android.access")
+                        }else{Button{
                             toolbar.interact()
                             if s.kind == .desktop && s.hotSwitch{input.closeKeyboard();store.openPicker()}
                             else{panel = .controls}
@@ -93,9 +111,15 @@ struct SessionScreen:View {
                                 }
                             }.padding(.horizontal,8).frame(minWidth:44,minHeight:44)
                         }
-                        .accessibilityLabel(s.kind == .desktop && s.hotSwitch ? "切换应用或窗口":"会话详情")
-                        GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact)
-                            .frame(width:44,height:44).disabled(!store.inputEnabled)
+                        .accessibilityLabel(s.kind == .desktop && s.hotSwitch ? "切换应用或窗口":"会话详情")}
+                        if s.android != nil{
+                            Button{
+                                toolbar.interact()
+                                if input.showing{input.closeKeyboard()}else{input.choose(.system)}
+                            }label:{Image(systemName:input.showing ? "keyboard.fill":"keyboard").frame(width:44,height:44)}
+                            .disabled(!store.inputEnabled || !s.text).accessibilityLabel("本机输入法")
+                        }else{GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact)
+                            .frame(width:44,height:44).disabled(!store.inputEnabled)}
                         Button{toolbar.interact();input.closeKeyboard();panel = .controls}label:{Image(systemName:"ellipsis").frame(width:44,height:44)}
                             .accessibilityLabel("会话工具").accessibilityIdentifier("session.tools")
                         DeskRotateButton(orientation:orientation){toolbar.interact();input.releaseAll()}
@@ -114,7 +138,9 @@ struct SessionScreen:View {
         .onAppear{oldIdle=UIApplication.shared.isIdleTimerDisabled;UIApplication.shared.isIdleTimerDisabled=true}
         .onDisappear{input.releaseAll();UIApplication.shared.isIdleTimerDisabled=oldIdle}
         .onChange(of:phase){_,p in orientation.refresh();if p != .active{input.releaseAll()}}
-        .onChange(of:store.inputEnabled){_,ok in if !ok{input.releaseAll()}}
+        .onChange(of:store.inputEnabled){_,ok in if !ok{
+            if store.session?.android != nil{input.closeKeyboard()};input.releaseAll()
+        }}
         .sheet(item:$panel){p in
             NavigationStack{
                 switch p{
@@ -163,6 +189,21 @@ private struct SessionControls:View {
                         }
                     }
                 }}
+            if let android=s.android{
+                Section("安卓屏幕共享"){
+                    LabeledContent("当前权限",value:android.title)
+                    if android.confirmedHost{
+                        Button(android.requested == .control ? "改为仅查看":"请求远程控制"){
+                            store.requestAndroid(android.requested == .control ? .view:.control)
+                        }
+                    }
+                    if android.allowsInput{
+                        ForEach(DeskAndroidNavigation.allCases,id:\.self){action in
+                            Button{store.androidNavigation(action);dismiss()}label:{Label(action.title,systemImage:action.icon)}
+                        }.disabled(!store.inputEnabled)
+                    }
+                }
+            }
             Section("显示"){
                 Button{input.releaseAll();_ = orientation.toggle()}label:{
                     Label(orientation.actionTitle,systemImage:"rotate.right")
@@ -170,7 +211,7 @@ private struct SessionControls:View {
                 if let direction=orientation.direction{
                     LabeledContent("本机方向",value:direction.title)
                 }
-                Text("可主动切换横竖屏，也可正常自动旋转。远程应用按实际可视区域适配；整桌面仅在启用远端分辨率匹配时调整被控显示器。")
+                Text(s.android != nil ? "按安卓屏幕方向显示；旋转本机只会改变本机布局。" : "可主动切换横竖屏，也可正常自动旋转。远程应用按实际可视区域适配；整桌面仅在启用远端分辨率匹配时调整被控显示器。")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("画面布局",selection:Binding(get:{input.canvasLayout},set:input.setCanvasLayout)){
                     ForEach(GDeskCanvasLayout.allCases){mode in Text(mode.title).tag(mode)}
@@ -178,7 +219,7 @@ private struct SessionControls:View {
                 Text("默认完整显示；铺满时等比裁切，鼠标指针自动跟随。贴底键盘自动顶起画面，悬浮键盘保留原布局，两者均不改变远端分辨率。双指可缩放与平移。")
                     .font(.caption).foregroundStyle(.secondary)
                 if s.kind == .desktop && s.hotSwitch{Button(action:windows){Label("切换应用或桌面",systemImage:"macwindow.on.rectangle")}.disabled(s.parking || s.viewOnly)}
-                if !s.app && s.controlReady && !s.parking && !s.waitingUnlock{
+                if s.android==nil && !s.app && s.controlReady && !s.parking && !s.waitingUnlock{
                     Picker("画质",selection:Binding(get:{store.preferences.effective(s.preferencesKey).quality ?? .adaptive},set:store.setQuality)){
                         ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}
                     }
@@ -202,9 +243,9 @@ private struct SessionControls:View {
                 }
             }
             Section("操作"){
-                Toggle("仅观看",isOn:Binding(get:{s.viewOnly},set:store.setWatch))
-                Toggle("直接触控",isOn:Binding(get:{s.direct},set:store.setDirect)).disabled(s.viewOnly)
-                if !s.app {
+                if s.android==nil{Toggle("仅观看",isOn:Binding(get:{s.viewOnly},set:store.setWatch))}
+                Toggle("直接触控",isOn:Binding(get:{s.direct},set:store.setDirect)).disabled(s.viewOnly || s.android?.allowsInput==false)
+                if !s.app && s.android==nil {
                     Toggle("电脑声音",isOn:Binding(get:{s.audio},set:store.setAudio))
                     Button(action:clipboard){Label("剪贴板与文件",systemImage:"doc.on.clipboard")}.disabled(!store.clipboardAvailable)
                 }

@@ -114,6 +114,8 @@ struct Model {
     switch: Option<Switch>,
     failure: Option<String>,
     pending: HashMap<String, Instant>,
+    pending_android_control: std::collections::HashSet<String>,
+    android_control_sessions: std::collections::HashSet<String>,
     pending_kind: HashMap<String, Kind>,
     outbound_sessions: HashMap<String, (String, Kind)>,
     focus_requests: std::collections::HashSet<String>,
@@ -316,6 +318,8 @@ fn main() -> Result<()> {
                 v.desktop_request_pending.clear();
                 v.app_window_sessions.clear();
                 v.outbound_sessions.clear();
+                v.pending_android_control.clear();
+                v.android_control_sessions.clear();
                 v.focus_requests.clear();
                 v.codes.clear();
                 v.switch = None;
@@ -466,6 +470,7 @@ fn remove_session(state: &Shared, sid: &str) -> Option<String> {
     v.panels.remove(sid);
     v.outbound_sessions.remove(sid);
     v.app_window_sessions.remove(sid);
+    v.android_control_sessions.remove(sid);
     v.app_window_requests.remove(sid);
     v.focus_requests.remove(sid);
     v.session_peers.remove(sid);
@@ -710,6 +715,10 @@ async fn run(
                 } else {
                     model.peers.iter().find(|d|d.id==r.peer).map(|d|d.name.clone()).unwrap_or_else(||r.peer.clone())
                 };
+                let request_key = if confirm_only { assist_pending_key(&assist::machine(&r.peer)) } else { r.peer.clone() };
+                if kind.is_desktop() && model.pending_android_control.remove(&request_key) {
+                    model.android_control_sessions.insert(sid.clone());
+                }
                 let app_intent = if kind == Kind::Desktop {
                     model.desktop_request_pending.remove(&r.peer);
                     model.app_window_pending.remove(&r.peer)
@@ -802,6 +811,7 @@ async fn run(
             let mut v=state.lock().unwrap();
             v.pending.remove(&peer);
             v.pending_kind.remove(&peer);
+            v.pending_android_control.remove(&peer);
             v.desktop_request_pending.remove(&peer);
             if let Some(intent) = v.app_window_pending.remove(&peer) {
                 let message = "远程应用与现有会话冲突，请断开后重试。".to_owned();
@@ -819,6 +829,7 @@ async fn run(
             let mut v=state.lock().unwrap();
             v.pending.clear();
             v.pending_kind.clear();
+            v.pending_android_control.clear();
             v.desktop_request_pending.clear();
             let pending_apps: Vec<_> = v.app_window_pending.drain().collect();
             for (peer, intent) in pending_apps {

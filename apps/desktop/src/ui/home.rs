@@ -132,6 +132,7 @@ pub(super) struct Home {
     reveal: bool,
     page: Page,
     machine_input: String,
+    assist_android_access: protocol::AndroidAccess,
     code: String,
     fixed: String,
     feedback: String,
@@ -183,6 +184,7 @@ fn online(d: &Device) -> &'static str {
     if d.online { "在线" } else { "离线" }
 }
 fn role(d: &Device) -> &'static str {
+    if d.is_android_host() { return "Android 屏幕共享"; }
     if d.controller_only() {
         return "仅主控";
     }
@@ -199,7 +201,7 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
     let at = |x, y| center + vec2(x, y) * size;
     let line = Stroke::new((size / 16.).clamp(1.5, 2.5), accent(ui));
     let rect = |x, y, w, h| egui::Rect::from_min_size(at(x, y), vec2(w, h) * size);
-    if group[0].controller_only() && group[0].machine.is_none() {
+    if group[0].is_android_host() || group[0].controller_only() && group[0].machine.is_none() {
         p.rect_stroke(
             rect(-0.29, -0.49, 0.58, 0.98),
             3.,
@@ -1630,7 +1632,7 @@ impl App {
         });
         let mut start = false;
         card(ui, Icon::Route, "远控伙伴设备", |ui| {
-            ui.weak("输入对方的 12 位设备 ID。不同账号也能协助，由对方在电脑上确认。");
+            ui.weak("输入对方的 12 位设备 ID。不同账号也能协助，由对方在设备上确认。");
             let input = self
                 .home
                 .machine_input
@@ -1696,7 +1698,14 @@ impl App {
                         && input_box.lost_focus()
                         && ui.input(|i| i.key_pressed(Key::Enter)));
             });
-            if let Some(d) = target {
+            if !input.is_empty() && target.is_none_or(|d| d.is_android_host()) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak("对方是 Android 时：");
+                    ui.selectable_value(&mut self.home.assist_android_access, protocol::AndroidAccess::View, "仅查看");
+                    ui.selectable_value(&mut self.home.assist_android_access, protocol::AndroidAccess::Control, "请求控制");
+                });
+            }
+            if let Some(d) = target.filter(|d| !d.is_android_host()) {
                 let pending = self.state.lock().unwrap().pending.contains_key(&d.id);
                 ui.label(format!(
                     "{} · {}",
@@ -1732,6 +1741,8 @@ impl App {
                     ui.weak("正在发起协助，等待对方确认…");
                 } else if start && online {
                     if self.tx.try_send(Msg::OpenAssist { machine: input }).is_ok() {
+                        if self.home.assist_android_access == protocol::AndroidAccess::Control { m.pending_android_control.insert(key.clone()); }
+                        else { m.pending_android_control.remove(&key); }
                         m.connecting_viewport = monitor_pixels(ui.ctx());
                         m.pending.insert(key.clone(), Instant::now());
                         m.pending_kind.insert(key, Kind::Assist);
@@ -1893,12 +1904,12 @@ impl App {
     }
 
     fn connect_mode(
-        &self,
-        ctx: &egui::Context,
-        peer: &str,
-        kind: Kind,
-        replace: Vec<String>,
-        app_intent: Option<AppIntent>,
+        &self, ctx: &egui::Context, peer: &str, kind: Kind, replace: Vec<String>, app_intent: Option<AppIntent>,
+    ) -> bool { self.connect_mode_access(ctx, peer, kind, replace, app_intent, protocol::AndroidAccess::View) }
+
+    fn connect_mode_access(
+        &self, ctx: &egui::Context, peer: &str, kind: Kind, replace: Vec<String>,
+        app_intent: Option<AppIntent>, android_access: protocol::AndroidAccess,
     ) -> bool {
         let app_window = app_intent.is_some();
         if let Some(intent) = app_intent.as_ref().filter(|intent| **intent != AppIntent::Scan) {
@@ -1966,6 +1977,10 @@ impl App {
             );
             return false;
         }
+        let android = m.peers.iter().any(|d| d.id == peer && d.is_android_host());
+        if android && (kind != Kind::Desktop || app_window) {
+            m.failure = Some("Android 目前支持屏幕共享和经确认的远程控制。".into()); return false;
+        }
         let scan = app_intent == Some(AppIntent::Scan);
         if let Some(intent) = app_intent {
             m.app_window_pending.insert(peer.to_owned(), intent);
@@ -1985,6 +2000,8 @@ impl App {
         if kind == Kind::Desktop && !app_window {
             m.desktop_request_pending.insert(peer.to_owned());
         }
+        if android && android_access == protocol::AndroidAccess::Control { m.pending_android_control.insert(peer.to_owned()); }
+        else { m.pending_android_control.remove(peer); }
         m.pending.insert(peer.to_owned(), Instant::now());
         m.pending_kind.insert(peer.to_owned(), kind);
         if scan {
@@ -2760,6 +2777,19 @@ impl App {
                         }
                         ui.add_space(8.);
                         ui.horizontal_wrapped(|ui| {
+                            if peer.is_android_host() {
+                                let m = self.state.lock().unwrap();
+                                let current = existing_session(&m,&peer.id,Kind::Desktop).is_some();
+                                drop(m);
+                                for (mode,label) in [(protocol::AndroidAccess::View,if current {"返回共享窗口"} else {"仅查看屏幕"}), (protocol::AndroidAccess::Control,"请求控制")] {
+                                    if current && mode==protocol::AndroidAccess::Control {continue;}
+                                    if ui.add_enabled(online_local && peer.online && !pending.contains_key(&peer.id),egui::Button::new(label)).clicked() {
+                                        self.connect_mode_access(ui.ctx(), &peer.id, Kind::Desktop, vec![], None, mode);
+                                    }
+                                }
+                                ui.weak("由手机确认本次共享");
+                                return;
+                            }
                             for spec in DEVICE_ACTIONS {
                                 let target = peer;
                                 let (state, port_running) = {
@@ -2792,7 +2822,7 @@ impl App {
                                 }
                             }
                         });
-                        self.app_shelf(ui, key(d), peer, online_local, pending.contains_key(&peer.id));
+                        if !peer.is_android_host() { self.app_shelf(ui, key(d), peer, online_local, pending.contains_key(&peer.id)); }
                         let mut model = self.state.lock().unwrap();
                         if let Some(result) = model.benchmarks.get(&peer.id) {
                             Frame::new()
@@ -2820,11 +2850,9 @@ impl App {
                             }
                         }
                         ui.separator();
-                        self.permission_controls(
-                            ui,
-                            &peer.id,
-                            peer.permissions.unwrap_or_default(),
-                        );
+                        if !peer.is_android_host() {
+                            self.permission_controls(ui, &peer.id, peer.permissions.unwrap_or_default());
+                        }
                         ui.separator();
                         ui.collapsing("设备信息", |ui| {
                             if let Some(machine) = &d.machine {

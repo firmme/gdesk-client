@@ -118,11 +118,14 @@ struct DeviceListPage:View{
     @ViewBuilder private func group(_ title:String,_ devices:[DeskDevice])->some View{
         if !devices.isEmpty{Section(title){
             ForEach(devices){d in HStack(spacing:14) {
-                Button{store.start(d)} label:{
-                    Image(systemName:d.systemIcon).font(.title2).foregroundStyle(d.online ? Color.teal:.secondary)
-                        .frame(width:48,height:48).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+                Group{
+                    if d.representative.isAndroidHost{
+                        Menu{androidOpenButtons(d,store)}label:{deviceIcon(d)}
+                            .accessibilityLabel("连接安卓设备 "+d.name)
+                    }else{
+                        Button{store.start(d)}label:{deviceIcon(d)}.accessibilityLabel("连接 \(d.name) 的远程桌面")
+                    }
                 }.buttonStyle(.plain).disabled(d.host==nil || d.local || !store.isLoggedIn)
-                .accessibilityLabel("连接 \(d.name) 的远程桌面")
                 NavigationLink{DeviceDetails(deviceID:d.id)}label:{VStack(alignment:.leading,spacing:4){
                     Text(d.name).font(.headline)
                     Text(d.local ? "此设备" : d.host != nil ? "可远程连接" : d.online ? "仅主控端" : "离线").font(.caption).foregroundStyle(.secondary)
@@ -132,13 +135,27 @@ struct DeviceListPage:View{
     }
 }
 
+private func deviceIcon(_ d:DeskDevice)->some View{
+    Image(systemName:d.systemIcon).font(.title2).foregroundStyle(d.online ? Color.teal:.secondary)
+        .frame(width:48,height:48).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+}
+@MainActor @ViewBuilder private func androidOpenButtons(_ device:DeskDevice,_ store:DeskStore)->some View{
+    Button{store.start(device,androidMode:.view)}label:{Label("仅查看屏幕",systemImage:"eye")}
+        .accessibilityIdentifier("android.view")
+    Button{store.start(device,androidMode:.control)}label:{Label("请求远程控制",systemImage:"hand.tap")}
+        .accessibilityIdentifier("android.control")
+}
 struct DeviceDetails:View{
     @EnvironmentObject var store:DeskStore
     let deviceID:String
     var body:some View{
         if let d=store.devices.first(where:{$0.id==deviceID}){
             List{
-                if !d.local{Section("远程工具"){
+                if !d.local,d.representative.isAndroidHost{
+                    Section{androidOpenButtons(d,store).disabled(d.host==nil || !store.isLoggedIn)}
+                    header:{Text("安卓屏幕共享")}
+                    footer:{Text("每次连接由对方在手机上同意。仅查看不会发送触控或文字。")}
+                }else if !d.local{Section("远程工具"){
                     Button{store.start(d)}label:{Label("远程桌面",systemImage:"display")}
                     ForEach(DeskToolKind.allCases.filter{$0 != .benchmark}){kind in
                         let permitted=d.host?.allows(kind)==true
@@ -152,7 +169,7 @@ struct DeviceDetails:View{
                         }.accessibilityIdentifier("tool."+kind.rawValue.lowercased()).disabled(!permitted)
                     }
                 }.disabled(d.host==nil || !store.isLoggedIn)}
-                if !d.local{
+                if !d.local,!d.representative.isAndroidHost{
                     Section("应用"){
                         ShortcutGrid(device:d).disabled(d.host==nil || !store.isLoggedIn)
                     }
@@ -175,7 +192,7 @@ struct DeviceDetails:View{
                     }
                 }
                 Section{NavigationLink("此设备的连接设置"){PreferencesPage(device:d.id,name:d.name)}}
-                if !d.local{
+                if !d.local,!d.representative.isAndroidHost{
                     Section{
                         NavigationLink{BenchmarkEntry(device:d)}label:{Label("上传测速",systemImage:"speedometer")}
                             .disabled(d.host==nil || !store.isLoggedIn)
@@ -278,14 +295,26 @@ struct AssistPage:View{
     @EnvironmentObject var store:DeskStore
     @State private var number=""
     @State private var code=""
+    @State private var androidMode:DeskAndroidMode = .view
+    private var partner:DeskPeer? {
+        let n=number.replacingOccurrences(of:" ",with:"").uppercased()
+        return store.peers.first{$0.number==n && !$0.isController && $0.role != "svc"}
+    }
     var body:some View{
         Form{
             Section{
                 TextField("12 位设备 ID",text:$number).textInputAutocapitalization(.characters).autocorrectionDisabled()
-                SecureField("同账号协助验证码（可选）",text:$code).textInputAutocapitalization(.never).autocorrectionDisabled()
-                Button("发起远程协助"){store.assist(number:number,code:code);code=""}
+                if partner?.isAndroidHost != true{
+                    SecureField("同账号协助验证码（可选）",text:$code).textInputAutocapitalization(.never).autocorrectionDisabled()
+                }
+                if number.replacingOccurrences(of:" ",with:"").count==12,(partner?.isAndroidHost ?? true){
+                    Picker("连接安卓时",selection:$androidMode){
+                        ForEach(DeskAndroidMode.allCases,id:\.self){mode in Text(mode.title).tag(mode)}
+                    }
+                }
+                Button("发起远程协助"){store.assist(number:number,code:partner?.isAndroidHost==true ? "":code,androidMode:androidMode);code="";androidMode = .view}
                     .disabled(!store.connected || !store.isLoggedIn || number.trimmingCharacters(in:.whitespacesAndNewlines).count != 12)
-            } header: { Text("伙伴设备") } footer:{Text("请对方提供桌面端显示的设备 ID。跨账号协助由对方确认。此模式不提供隐私屏、断开锁屏和单应用。")}
+            } header: { Text("伙伴设备") } footer:{Text("请对方提供设备 ID。安卓共享和跨账号协助均由对方确认。此模式不提供隐私屏、断开锁屏和单应用。")}
         }.navigationTitle("远程协助")
     }
 }

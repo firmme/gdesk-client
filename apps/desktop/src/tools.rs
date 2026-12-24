@@ -46,6 +46,9 @@ pub enum Action {
     Delete(String),
     Text(String),
     AppText(String),
+    AndroidAccess(protocol::AndroidAccess),
+    AndroidNavigation(protocol::AndroidNavigation),
+    AndroidText(String),
     AppRecoverFocus,
     SwitchWindow(Option<protocol::app_window::Selection>),
     #[serde(skip)]
@@ -174,6 +177,8 @@ pub struct Panel {
     pub clip_request: Option<crate::clipboard::Request>,
     pub enhanced: bool,
     pub mac_host: bool,
+    pub android_host: bool,
+    pub android_grant: protocol::AndroidGrant,
     pub view_only: bool,
     pub clip_status: String,
     pub video: crate::video::Status,
@@ -209,11 +214,11 @@ impl Panel {
     /// The hub local session kind (not a peer capability bit) is set only after
     /// the consent/code flow. Clipboard sharing never grants the owner-only controls.
     pub(crate) fn can_share_clipboard(&self) -> bool {
-        self.owner_desktop || self.requested_kind == Some(Kind::Assist)
+        !self.android_host && (self.owner_desktop || self.requested_kind == Some(Kind::Assist))
     }
 
     fn remembered_clipboard(&self) -> (u8, bool) {
-        if self.view_only || self.clip_closed || !self.enhanced {
+        if self.android_host || self.view_only || self.clip_closed || !self.enhanced {
             return (0, false);
         }
         if self.requested_kind == Some(Kind::Assist) && self.assist_clipboard_opt_in {
@@ -350,7 +355,11 @@ pub async fn run(
             r.kind
         });
         if r.caller && r.kind.is_desktop() {
-            let model = state.lock().unwrap();
+            let mut model = state.lock().unwrap();
+            panel.android_host = model.peers.iter().any(|d| d.id == r.peer && d.is_android_host());
+            if model.android_control_sessions.remove(&r.sid) {
+                panel.android_grant.request(protocol::AndroidAccess::Control);
+            }
             panel.app_window = model.app_window_sessions.contains(&r.sid);
             panel.app_intent = model.app_window_requests.get(&r.sid).cloned();
             panel.profile = model.preferences.profile(&r.peer);

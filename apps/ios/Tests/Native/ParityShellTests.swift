@@ -5,6 +5,50 @@ import UIKit
 @testable import GDesk
 
 final class ParityShellTests:XCTestCase {
+    /// Offline frames/host responses through the production reducer. No account or personal phone is used.
+    @MainActor func testAndroidHostConsentDowngradeRotationAndPCIsolation()throws{
+        let namespace="fun.gblg.gdesk.ios.tests.androidhost."+UUID().uuidString
+        let d=try XCTUnwrap(UserDefaults(suiteName:namespace));defer{d.removePersistentDomain(forName:namespace)}
+        let store=DeskStore(defaults:d)
+        let peer="android-test"
+        store.consumeBridgeEvent(0,"peers "+#"[{"id":"android-test","name":"Pixel","role":"android-host","online":true}]"#,Data())
+        let device=try XCTUnwrap(store.devices.first)
+        XCTAssertTrue(device.host?.isAndroidHost==true);XCTAssertFalse(device.host?.allows(.files) ?? true)
+        for size in [CGSize(width:393,height:810),CGSize(width:820,height:1180)]{
+            let details=UIHostingController(rootView:NavigationStack{DeviceDetails(deviceID:device.id)}.environmentObject(store))
+            details.loadViewIfNeeded();details.view.frame=CGRect(origin:.zero,size:size);details.view.layoutIfNeeded()
+            XCTAssertEqual(details.view.bounds.size,size)
+        }
+        // Unknown destination identified by negotiated Screens acknowledgement after connecting by number.
+        var fixture=DeskSession(target:peer,name:"安卓",preferencesKey:peer,kind:.assist)
+        fixture.requestedAndroid = .view;store.session=fixture
+        let viewScreen=#"screens {"screens":[[0,"设备屏幕"]],"android_host":true,"android_access":"view","desktop_text_input":true,"hot_switch":true,"clipboard_bulk":true}"#
+        store.consumeBridgeEvent(0,viewScreen,Data())
+        store.consumeBridgeEvent(0,"video 1 720 1280",Data());store.session?.presented=1
+        XCTAssertTrue(store.session?.android?.confirmedHost==true);XCTAssertFalse(store.inputEnabled)
+        XCTAssertFalse(store.clipboardAvailable);XCTAssertFalse(store.session?.hotSwitch ?? true)
+        XCTAssertTrue(store.session?.direct==true)
+        store.consumeBridgeEvent(0,#"status {"AndroidAccess":"control"}"#,Data())
+        XCTAssertFalse(store.inputEnabled) // delayed / unsolicited elevation in view mode
+        store.session?.android?.request(.control)
+        XCTAssertFalse(store.inputEnabled)
+        store.consumeBridgeEvent(0,#"status {"AndroidAccess":"control"}"#,Data())
+        XCTAssertTrue(store.inputEnabled);XCTAssertFalse(store.clipboardAvailable)
+        store.consumeBridgeEvent(0,"video 2 1280 720",Data())
+        XCTAssertFalse(store.inputEnabled) // previous frame geometry may not authorize a click after rotate
+        store.session?.presented=2;XCTAssertTrue(store.inputEnabled)
+        store.consumeBridgeEvent(0,#"status {"AndroidAccess":"view"}"#,Data())
+        XCTAssertFalse(store.inputEnabled)
+        store.consumeBridgeEvent(0,#"screens {"screens":[[0,"设备屏幕"]],"android_host":true,"android_access":"control"}"#,Data())
+        XCTAssertFalse(store.inputEnabled) // rotation must not regrant
+        store.session=DeskSession(target:"mac",name:"Mac",preferencesKey:"mac",kind:.desktop)
+        store.consumeBridgeEvent(0,#"screens {"screens":[[0,"Mac"]],"mac":true,"hot_switch":true,"desktop_text_input":true}"#,Data())
+        store.consumeBridgeEvent(0,"video 1 800 600",Data());store.session?.presented=1
+        store.consumeBridgeEvent(0,#"status {"AndroidAccess":"view"}"#,Data())
+        XCTAssertNil(store.session?.android);XCTAssertTrue(store.session?.hotSwitch==true)
+        XCTAssertTrue(store.inputEnabled);XCTAssertTrue(store.clipboardAvailable)
+    }
+
     @MainActor func testPreferenceMigrationAndResetSurviveReload()throws{
         let namespace="fun.gblg.gdesk.ios.tests.parity."+UUID().uuidString
         let d=try XCTUnwrap(UserDefaults(suiteName:namespace))

@@ -50,6 +50,7 @@ pub struct PrivacyScreenReply {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 enum Reply {
+    AndroidAccess(protocol::AndroidAccess),
     Clipboard(String),
     Delay(u64),
     Blocked(bool),
@@ -76,6 +77,8 @@ pub enum CaptureIssue {
 // Older hosts ignore the capability, and older viewers only receive Paused.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct VideoHello {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    android_access: Option<protocol::AndroidAccess>,
     #[serde(flatten)]
     mode: Settings,
     #[serde(default)]
@@ -2378,7 +2381,7 @@ pub async fn run(
     state: &Shared,
     sid: &str,
 ) -> Result<()> {
-    let owner = p.lock().unwrap().owner_desktop;
+    let owner = { let p = p.lock().unwrap(); p.owner_desktop && !p.android_host };
     tokio::select! {
         result = phases(caller, c, p, rx, state, sid) => result,
         result = app::picker(c, caller, p), if owner => result,
@@ -2394,6 +2397,18 @@ async fn phases(
         viewer_phases(c, p, rx, state, sid, owner).await
     } else {
         host_phases(c, p, state, owner).await
+    }
+}
+
+fn android_viewer_action(android: bool, control: bool, action: &Action) -> bool {
+    if !android {
+        return !matches!(action, Action::AndroidAccess(_) | Action::AndroidNavigation(_) | Action::AndroidText(_));
+    }
+    match action {
+        Action::AndroidAccess(_) | Action::Refresh | Action::Mode(_) => true,
+        Action::Move(pos) | Action::Button(_,_,pos) | Action::Wheel(_,pos) | Action::Scroll(_,_,pos) => control && !pos.relative,
+        Action::Key(..) | Action::Release | Action::AndroidText(_) | Action::AndroidNavigation(_) => control,
+        _ => false,
     }
 }
 
@@ -2429,9 +2444,11 @@ async fn viewer_phases(
             mode = mode.preset(mode.size);
         }
         mode = mode.with_monitor(monitor);
+        let requested = p.lock().unwrap().android_grant.requested();
         write(
             &mut tx,
             &VideoHello {
+                android_access: Some(requested),
                 mode,
                 capture_issues: true,
                 enhanced: true,
@@ -2446,12 +2463,20 @@ async fn viewer_phases(
         )
         .await?;
         // The host can spend up to 60 seconds waiting for local consent.
-        let screens = tokio::time::timeout(Duration::from_secs(70), read(&mut b))
+        let raw: serde_json::Value = tokio::time::timeout(Duration::from_secs(70), read(&mut b))
             .await
             .map_err(|_| anyhow::anyhow!("等待对端确认桌面连接超时"))??;
         {
             let mut panel = p.lock().unwrap();
-            panel.screens = match screens {
+            let android = raw["android_host"] == true;
+            anyhow::ensure!(!panel.android_host || android, "Android 设备没有协商本次屏幕共享");
+            panel.android_host = android;
+            if android {
+                let actual = serde_json::from_value(raw["android_access"].clone()).unwrap_or_default();
+                panel.android_grant.reply(actual);
+                panel.view_only = !panel.android_grant.controls();
+            }
+            panel.screens = match serde_json::from_value::<Screens>(raw)? {
                 Screens::Legacy(names) => names,
                 Screens::Enhanced {
                     screens,
@@ -2467,10 +2492,10 @@ async fn viewer_phases(
                     desktop_text_input: _,
                     hot_switch,
                 } => {
-                    panel.app_handoff = owner_desktop && app_handoff;
+                    panel.app_handoff = !android && owner_desktop && app_handoff;
                     panel.hot_switch = panel.app_handoff && hot_switch;
-                    panel.clip_files = clip_files;
-                    panel.clip_bulk = can_share_clipboard && clipboard_bulk;
+                    panel.clip_files = !android && clip_files;
+                    panel.clip_bulk = !android && can_share_clipboard && clipboard_bulk;
                     panel.clip_copy.negotiated = panel.clip_bulk && clipboard_copy_gesture;
                     panel.clip_copy.offers = panel.clip_bulk && clipboard_changes;
                     panel.enhanced = true;
@@ -2509,6 +2534,11 @@ async fn viewer_phases(
                     },
                     Ok(())=moves.changed(), if !*parking.borrow()=>{
                         let pos=*moves.borrow_and_update();
+                        let (android,granted)={let p=p.lock().unwrap();(p.android_host,p.android_grant.controls())};
+                        if android {
+                            if granted && !pos.relative { write(&mut tx,&Action::Move(pos)).await?; }
+                            continue;
+                        }
                         let packet=pos.packet();
                         let size=if pos.relative {13} else {12};
                         if c.send_datagram(packet[..size].to_vec().into()).is_err(){write(&mut tx,&Action::Move(pos)).await?;tail=None;continue;}
@@ -2517,6 +2547,10 @@ async fn viewer_phases(
                     }
                     _=tokio::time::sleep(Duration::from_millis(12)),if tail.is_some()=>Action::Move(tail.take().unwrap()),
                 };
+                {
+                    let panel = p.lock().unwrap();
+                    if !android_viewer_action(panel.android_host, panel.android_grant.controls(), &a) { continue; }
+                }
                 if let Action::ListWindows(id) = a {
                     if owner_desktop { window_picker::request(c, id).await?; }
                     continue;
@@ -2553,6 +2587,14 @@ async fn viewer_phases(
         let replies = async {
             loop {
                 match read::<Reply>(&mut b).await? {
+                    Reply::AndroidAccess(mode) => {
+                        let mut p = p.lock().unwrap();
+                        if p.android_host {
+                            p.android_grant.reply(mode);
+                            p.view_only = !p.android_grant.controls();
+                            if let Some((ctx, id)) = &p.repaint { ctx.request_repaint_of(*id); }
+                        }
+                    }
                     Reply::Cursor(shape) => {
                         let mut panel = p.lock().unwrap();
                         panel.video.cursor = shape;
@@ -2588,7 +2630,7 @@ async fn viewer_phases(
                     Reply::Clipboard(text) => {
                         if {
                             let panel = p.lock().unwrap();
-                            !panel.view_only && !panel.app_parked
+                            !panel.android_host && !panel.view_only && !panel.app_parked
                         } {
                             let status = crate::clipboard::legacy_write(text);
                             p.lock().unwrap().clip_status = status;
@@ -2664,6 +2706,7 @@ async fn viewer_phases(
             // and trigger lock-on-disconnect. Keep both futures for rejection.
             let video = render(c, p);
             let staged = state.lock().unwrap().clipboard_staged.clone();
+            let can_receive_clips = p.lock().unwrap().can_share_clipboard();
             let clips = crate::clipboard::run(c, p, true, staged);
             tokio::pin!(video, clips);
             loop {
@@ -2675,7 +2718,7 @@ async fn viewer_phases(
                 tokio::select! {
                     biased;
                     changed = media_parked.changed() => changed?,
-                    _ = &mut clips => unreachable!(),
+                    _ = &mut clips, if can_receive_clips => unreachable!(),
                     res = &mut video => return res,
                 }
             }
@@ -3430,6 +3473,57 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn android_viewer_waits_for_approval_and_stops_input_on_revocation() -> Result<()> {
+        use protocol::{AndroidAccess::*,AndroidNavigation::Back};
+        use serde_json::{Value,json};
+        let (_a,_b,viewer,host)=crate::tests::pair().await?;
+        let panel=PanelRef::default();
+        panel.lock().unwrap().requested_kind=Some(Kind::Assist);
+        let state=Shared::default();
+        let (actions,mut events)=mpsc::unbounded_channel();
+        let drive=async {
+            let (mut tx,mut rx)=host.accept_bi().await?;
+            let hello=read::<Value>(&mut rx).await?;
+            assert_eq!(hello["android_access"],"view");
+            write(&mut tx,&json!({"android_host":true,"android_access":"control","screens":[[0,"Android · 1080×2400"]],"mac":false})).await?;
+            while !panel.lock().unwrap().enhanced {tokio::task::yield_now().await;}
+            assert!(panel.lock().unwrap().view_only, "a phone cannot upgrade an unrequested view");
+            actions.send(Action::AndroidText("not submitted".into()))?;
+            actions.send(Action::Clipboard("private".into()))?;
+            actions.send(Action::Refresh)?;
+            assert_eq!(read::<Value>(&mut rx).await?, "Refresh");
+            panel.lock().unwrap().android_grant.request(Control);
+            actions.send(Action::AndroidAccess(Control))?;
+            actions.send(Action::AndroidNavigation(Back))?;
+            actions.send(Action::Refresh)?;
+            assert_eq!(read::<Value>(&mut rx).await?,json!({"AndroidAccess":"control"}));
+            assert_eq!(read::<Value>(&mut rx).await?,"Refresh");
+            write(&mut tx,&json!({"AndroidAccess":"control"})).await?;
+            while panel.lock().unwrap().view_only {tokio::task::yield_now().await;}
+            actions.send(Action::AndroidText("测试".into()))?;
+            assert_eq!(read::<Value>(&mut rx).await?,json!({"AndroidText":"测试"}));
+            actions.send(Action::AndroidNavigation(Back))?;
+            assert_eq!(read::<Value>(&mut rx).await?,json!({"AndroidNavigation":"back"}));
+            write(&mut tx,&json!({"AndroidAccess":"view"})).await?;
+            while !panel.lock().unwrap().view_only {tokio::task::yield_now().await;}
+            actions.send(Action::AndroidText("blocked after revoke".into()))?;
+            panel.lock().unwrap().android_grant.request(View);
+            actions.send(Action::AndroidAccess(View))?;
+            assert_eq!(read::<Value>(&mut rx).await?,json!({"AndroidAccess":"view"}));
+            Ok::<(),anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(5),async {
+            tokio::select! {
+                result=drive=>result,
+                result=viewer_phases(&viewer,&panel,&mut events,&state,"android-test",false)=> {
+                    result?; anyhow::bail!("unexpected end of active Android session")
+                }
+            }
+        }).await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn assistance_receiver_grants_clipboard_not_single_app() -> Result<()> {
         use protocol::app_window::Hello;
         let (_a, _b, viewer, host) = crate::tests::pair().await?;
@@ -3841,6 +3935,7 @@ mod tests {
         let driver = async {
             let (mut send, mut receive) = viewer.open_bi().await?;
             write(&mut send, &VideoHello {
+                android_access: None,
                 mode: Settings::default(),
                 capture_issues: false,
                 enhanced: true,

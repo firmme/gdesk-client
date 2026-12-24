@@ -50,6 +50,7 @@ try {
     java -cp "$bt/lib/d8.jar" com.android.tools.r8.D8 --min-api 28 --lib $platform --output . app.jar
     New-Item -ItemType Directory -Force res/drawable-nodpi | Out-Null
     Copy-Item "$root/apps/desktop/assets/gdesk-original.png" res/drawable-nodpi/gdesk.png
+    Copy-Item "$PSScriptRoot/res/*" res/ -Recurse -Force
     & "$bt/aapt2.exe" compile --dir res -o icons.zip
     & "$bt/aapt2.exe" link icons.zip -I $platform --manifest "$PSScriptRoot/AndroidManifest.xml" -o unsigned.apk
     jar uf unsigned.apk classes.dex

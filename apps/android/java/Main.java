@@ -138,6 +138,7 @@ public final class Main extends Activity {
     private EditText search;
     android.app.Dialog dialog;
     private LinearLayout tools;
+    private final AndroidHostController androidPeer = new AndroidHostController();
     private boolean viewOnly, mac, paused, blocked, hasFrame, waitingCopy;
     private boolean hotSwitch, pickerPending;
     private long pickerId;
@@ -802,7 +803,8 @@ public final class Main extends Activity {
         guidePanel.removeAllViews();
         LinearLayout card=lightCard(guidePanel);
         label(card,android.os.Build.MODEL,17,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
-        label(card,"Android "+android.os.Build.VERSION.RELEASE+" · 仅发起连接",13,SUB);
+        label(card,"Android "+android.os.Build.VERSION.RELEASE+" · 支持本机确认后共享屏幕",13,SUB);
+        profileAction(card,Symbol.Kind.USER,"本机屏幕共享","",()->HostSession.settings(this));
         label(card,"本机公钥",13,SUB).setPadding(0,dp(16),0,dp(6));
         localIdentityValue=label(card,localKey,13,TEXT);
         localIdentityValue.setTypeface(Typeface.MONOSPACE);
@@ -926,7 +928,7 @@ public final class Main extends Activity {
             default: platform="客户端"; break;
         }
         detail.addView(new Artwork(this,deviceIcon,iconColor),dp(18),dp(18));
-        String meta=platform+(mobile?" · 仅主控":service?" · 服务":"");
+        String meta=platform+(mobile?" · 仅主控":AndroidHostController.hostRole(role)?" · 协助需确认":service?" · 服务":"");
         if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
         TextView caption=label(detail,"  "+meta,11,SUB);
         caption.setSingleLine();
@@ -953,8 +955,9 @@ public final class Main extends Activity {
         box.setOnClickListener(v->more.performClick());
         cover.setContentDescription(name+(online?"，连接远程桌面":"，设备离线"));
         cover.setOnClickListener(v->{
-            if(online) connect(key,false);
-            else toast("设备离线，无法连接");
+            if(!online) toast("设备离线，无法连接");
+            else if(AndroidHostController.hostRole(role)) chooseAccess(key,false,false);
+            else connect(key,false);
         });
     }
     private void openExternalDeviceSheet(String machine,java.util.List<JSONObject> members,
@@ -1050,15 +1053,23 @@ public final class Main extends Activity {
         TextView title=label(header,name,21,TEXT);
         grow(title);
         JSONObject appHost=accountReady && user!=0 && online && !device.optBoolean("controllerOnly") ? device : null;
+        boolean androidTarget=AndroidHostController.hostRole(device.optString("role"));
         title.setPadding(0,dp(12),0,dp(3));
-        label(body,(online?"在线":"离线")+" · "+platform+" · "+(service?"后台服务":"前台客户端"),13,online?BLUE:SUB);
+        label(body,(online?"在线":"离线")+" · "+platform+" · "+(androidTarget?"本次连接须由对方同意":service?"后台服务":"前台客户端"),13,online?BLUE:SUB);
         showOfflinePresence(body,device);
         Runnable refresh=()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,advanced);
 
         if(online){
             LinearLayout launch=row(body);
-            externalDeviceTile(launch,null,"连接桌面",true,true,()->{sheet.dismiss();connect(key,false);});
-            externalDeviceTile(launch,null,"仅观看",false,true,()->{sheet.dismiss();connect(key,true);});
+            if(androidTarget) {
+                externalDeviceTile(launch,null,"仅查看",true,true,()->{sheet.dismiss();connect(key,true);});
+                externalDeviceTile(launch,null,"请求控制",false,true,()->{sheet.dismiss();connect(key,false);});
+            } else {
+                externalDeviceTile(launch,null,"连接桌面",true,true,()->{sheet.dismiss();connect(key,false);});
+                externalDeviceTile(launch,null,"仅观看",false,true,()->{sheet.dismiss();connect(key,true);});
+            }
+        }
+        if(online && !androidTarget){
 
             label(body,"远程工具",13,SUB);
             LinearLayout actions=row(body);
@@ -1089,7 +1100,7 @@ public final class Main extends Activity {
             saveResolution(key,n);
             refresh.run();
         });
-        externalDeviceChoice(body,Symbol.Kind.DISPLAY,"远端系统分辨率",DISPLAY_MATCH,savedDisplayMatch(key)?1:0,n->{
+        if(!androidTarget) externalDeviceChoice(body,Symbol.Kind.DISPLAY,"远端系统分辨率",DISPLAY_MATCH,savedDisplayMatch(key)?1:0,n->{
             prefs.edit().putBoolean("matchRemoteDisplay"+key,n==1).apply();
             refresh.run();
         });
@@ -1123,9 +1134,9 @@ public final class Main extends Activity {
             label(guidePanel,key,14,TEXT).setTextIsSelectable(true);
             profileAction(guidePanel,Symbol.Kind.CLIP,"复制公钥","",()->{copy(key);toast("已复制设备公钥");});
         });
-        profileAction(body,Symbol.Kind.SETTINGS,advanced?"收起高级选项":"高级选项","",()->
+        if(!androidTarget) profileAction(body,Symbol.Kind.SETTINGS,advanced?"收起高级选项":"高级选项","",()->
                 renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,!advanced));
-        if(advanced){
+        if(advanced && !androidTarget){
             if(online) profileAction(body,Symbol.Kind.SPEED,"上传测速",lastSpeed(key),()->{
                 sheet.dismiss();
                 openTool(key,"Benchmark",name);
@@ -1216,11 +1227,11 @@ public final class Main extends Activity {
                     number.requestFocus();
                     return;
                 }
-                assistCode=null;
-                connect(machine,false,true);
+                chooseAccess(machine,true,false);
                 return;
             }
             String key=target.optString("id");
+            if(AndroidHostController.hostRole(target.optString("role"))) { chooseAccess(key,false,true); return; }
             EditText code=new EditText(this);
             code.setSingleLine();
             code.setHint("伙伴的验证码");
@@ -1248,7 +1259,14 @@ public final class Main extends Activity {
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(52));
         lp.topMargin=dp(24);
         submit.setLayoutParams(lp);
-        label(assistance,"请在对方桌面端的「远程协助」中查看设备 ID。不同账号也能协助，由对方确认。",13,SUB);
+        label(assistance,"请输入对方的 GDesk 设备 ID。不同账号也能协助；安卓屏幕共享每次均由对方确认。",13,SUB);
+    }
+
+    private void chooseAccess(String key,boolean byAssistId,boolean sameAccountAssist) {
+        choose("选择连接方式",new String[]{"仅查看画面","请求控制"},n->{
+            assistCode=sameAccountAssist?"":null;
+            connect(key,n==0,byAssistId);
+        });
     }
 
     private String assistNumber() {
@@ -1259,7 +1277,7 @@ public final class Main extends Activity {
         String value=assistNumber();
         match.setTextColor(SUB);
         if(!value.matches("[A-F0-9]{12}")) {
-            match.setText(value.isEmpty()?"请输入对方电脑的设备 ID":"设备 ID 应为 12 位数字或 A–F 字母");
+            match.setText(value.isEmpty()?"请输入对方的设备 ID":"设备 ID 应为 12 位数字或 A–F 字母");
             return null;
         }
         JSONObject result=null;
@@ -1666,36 +1684,40 @@ public final class Main extends Activity {
         metrics = new SessionMetrics();
         route = delay = issue = "";
         mediaEnabled = mediaBulk = mediaBusy = mediaDiscard = mediaPreparing = paused = blocked = hasFrame = mac = waitingCopy = false;
+        boolean androidTarget=false;
         for(int i=0;i<peers.length();i++) {
             JSONObject device=peers.optJSONObject(i);
             if(device!=null && key.equals(device.optString("id"))) {
+                androidTarget=AndroidHostController.hostRole(device.optString("role"));
                 mac=Artwork.Platform.from(device.optString("role"),false,false)==Artwork.Platform.MAC;
                 break;
             }
         }
+        androidPeer.begin(androidTarget,byAssistId,!only);
+        if(androidTarget) ownerDesktop=false;
         autoRead=false;
         updateClipAction();
         tools.setVisibility(View.GONE);
         screens = new JSONArray();
         quality = connectionChoice(key,"quality",QUALITY,singleApp && mac?4:1);
         resolution = savedResolution(key);
-        matchRemoteDisplay = !singleApp && desktopApp==null && savedDisplayMatch(key);
+        matchRemoteDisplay = androidPeer.desktop() && !singleApp && desktopApp==null && savedDisplayMatch(key);
         sentVideoMode = "";
         color = connectionChoice(key,"color",COLORS,0);
-        pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",false);
-        listening = !singleApp && desktopApp==null && connectionToggle(null,"sound",false);
+        pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",androidTarget);
+        listening = androidPeer.desktop() && !singleApp && desktopApp==null && connectionToggle(null,"sound",false);
         pad.pointer.x = pad.pointer.y = .5f;
         panel.setVisibility(View.GONE);
         handle.setVisibility(View.GONE);
         rail.setVisibility(View.VISIBLE);
-        setRequestedOrientation(singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
+        setRequestedOrientation(!androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         setWatch(only);
         if(singleApp) foldRail();
         coverVideo();
         resetZoom();
         path.setText("正在连接…");
-        waiting.setText(singleApp?"正在获取远端窗口…":"正在连接远程桌面…");
+        waiting.setText(singleApp?"正在获取远端窗口…":androidTarget?"等待安卓设备允许本次共享…":"正在连接远程桌面…");
         waiting.setVisibility(View.VISIBLE);
         showHome(false);
         remote.setVisibility(View.VISIBLE);
@@ -1761,6 +1783,7 @@ public final class Main extends Activity {
         requested=true;
         String options=settings();
         sentVideoMode=options;
+        if(!appSession && !androidPeer.desktop()) options=options.substring(0,options.length()-1)+",\"android_access\":"+JSONObject.quote(androidPeer.requestedMode())+"}";
         if(appSession) {
             String launch=singleApp?appLaunch:desktopApp.catalog;
             sentAppViewport=viewport;
@@ -1780,13 +1803,41 @@ public final class Main extends Activity {
     }
 
     private void setWatch(boolean only) {
-        only=only || (singleApp && !appInteractive);
+        only=only || !androidPeer.inputsAllowed() || (singleApp && !appInteractive);
         if (only) { releaseHardwareKeys(); keyboardPassthrough=false; pad.release(); keyboard.close(); }
         viewOnly = only;
         if(only)cancelClipboard();
         waitingCopy = false;
         updateControls();
         pad.invalidate();
+    }
+
+    private void toggleWatch() {
+        if(androidPeer.desktop()) { setWatch(!viewOnly); showStatus(); return; }
+        if(!androidPeer.request(viewOnly && !androidPeer.pending())) return;
+        setWatch(true);
+        command(session,"{\"AndroidAccess\":"+JSONObject.quote(androidPeer.requestedMode())+"}");
+        showStatus();
+    }
+
+    private void reconcileAccess(boolean androidHeader,String mode) {
+        boolean unknown=!androidPeer.desktop() && !androidPeer.android();
+        if(!androidPeer.screens(androidHeader,mode)) return;
+        if(androidPeer.android()) {
+            ownerDesktop=hotSwitch=listening=matchRemoteDisplay=false;
+            if(unknown) pad.pointer.direct=connectionToggle(peer,"direct",true);
+        } else if(unknown) {
+            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            listening=connectionToggle(null,"sound",false);
+        }
+        setWatch(!androidPeer.wantsControl() || !androidPeer.inputsAllowed());
+    }
+
+    private void androidNav(String action) {
+        if(androidPeer.android() && androidPeer.inputsAllowed() && canInput()) {
+            panel.setVisibility(View.GONE);
+            sendInput("{\"AndroidNavigation\":"+JSONObject.quote(action)+"}");
+        }
     }
 
     private void coverVideo() {
@@ -1824,12 +1875,13 @@ public final class Main extends Activity {
                 !hasFrame ? "等待画面" : width+"×"+height+delay;
         if(desktopApp!=null && desktopApp.unlock)state="解锁后自动打开应用";
         path.setText((appTitle.isEmpty()?"":appTitle+" · ")+route+"  "+state
-                +(viewOnly ? " · 观看" : blocked ? " · 输入受限" : ""));
+                +(androidPeer.android() ? (!androidPeer.identified() || androidPeer.pending() ? " · 等待对方确认" : viewOnly ? " · 仅查看" : " · 可控制")
+                : viewOnly ? " · 观看" : blocked ? " · 输入受限" : ""));
         updateAppActions();
         pad.invalidate();
     }
 
-    private LinearLayout panel, sessionInputActions;
+    private LinearLayout panel, sessionInputActions, androidNavigation;
     private ScrollView sessionScroll;
     private LinearLayout rail;
     private TextView handle;
@@ -1884,18 +1936,27 @@ public final class Main extends Activity {
         sessionKeyboard.setEnabled(!viewOnly);
         sessionInputMode.setAlpha(viewOnly?.45f:1f);
         sessionKeyboard.setAlpha(viewOnly?.45f:1f);
-        sessionWatch.setText(viewOnly?"恢复控制":"仅观看");
+        boolean android=androidPeer.android();
+        boolean mayChange=androidPeer.desktop() || (android && androidPeer.identified());
+        sessionWatch.setText(android ? (!mayChange?"等待确认":androidPeer.pending()?"取消控制请求":viewOnly?"请求控制":"改为仅查看") : viewOnly?"恢复控制":"仅观看");
+        sessionWatch.setEnabled(mayChange);
+        sessionWatch.setAlpha(mayChange?1f:.5f);
+        androidNavigation.setVisibility(android && !viewOnly?View.VISIBLE:View.GONE);
         sessionSound.setText(listening?"声音开":"声音关");
         style(sessionWatch,viewOnly?ACTIVE:TILE,10);
         style(sessionSound,listening?ACTIVE:TILE,10);
-        sessionInputActions.setVisibility(viewOnly || singleApp?View.GONE:View.VISIBLE);
-        sessionSound.setVisibility(singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
+        sessionInputActions.setVisibility(!androidPeer.desktop() || viewOnly || singleApp?View.GONE:View.VISIBLE);
+        sessionSound.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
         sessionWatch.setVisibility(singleApp && !appInteractive?View.GONE:View.VISIBLE);
         for(View option:new View[]{sessionQuality,sessionResolution,sessionRemoteDisplay,
                 sessionColor,refreshScreen,blackScreenHelp})
             option.setVisibility(singleApp?View.GONE:View.VISIBLE);
-        sessionRemoteDisplay.setVisibility(singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
-        clipAction.setVisibility(!singleApp && desktopApp==null?View.VISIBLE:View.GONE);
+        sessionRemoteDisplay.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
+        if(android) {
+            sessionColor.setVisibility(View.GONE);
+            blackScreenHelp.setVisibility(View.GONE);
+        }
+        clipAction.setVisibility(androidPeer.desktop() && !singleApp && desktopApp==null?View.VISIBLE:View.GONE);
         appReading.setVisibility(singleApp?View.VISIBLE:View.GONE);
         updateAppActions();
         updatePrivacyActions();
@@ -2021,7 +2082,7 @@ public final class Main extends Activity {
             updateControls();
             command(session,"{\"Sound\":"+listening+"}");
         });
-        sessionWatch=tile(quick,"仅观看",Symbol.Kind.EYE,()->{setWatch(!viewOnly); showStatus();});
+        sessionWatch=tile(quick,"仅观看",Symbol.Kind.EYE,this::toggleWatch);
         tile(quick,"旋转手机",Symbol.Kind.ROTATE,()->{
             boolean landscape=remote.getWidth()>remote.getHeight();
             foldRail();
@@ -2092,6 +2153,14 @@ public final class Main extends Activity {
             sendColor();
             updateControls();
         }));
+        androidNavigation=column();
+        bar.addView(androidNavigation,new LinearLayout.LayoutParams(-1,-2));
+        sessionHeading(androidNavigation,"安卓导航");
+        LinearLayout nav=row(androidNavigation);
+        tile(nav,"返回",Symbol.Kind.BACK,()->androidNav("back"));
+        tile(nav,"主页",Symbol.Kind.HOME,()->androidNav("home"));
+        tile(nav,"最近任务",Symbol.Kind.RECENTS,()->androidNav("recents"));
+        androidNavigation.setVisibility(View.GONE);
         sessionInputActions=column();
         bar.addView(sessionInputActions,new LinearLayout.LayoutParams(-1,-2));
         sessionHeading(sessionInputActions,"操作");
@@ -2142,20 +2211,20 @@ public final class Main extends Activity {
             toast("请输入 1 至 256 个字符，不含换行或控制字符");
             return false;
         }
-        sendInput("{\"AppText\":"+JSONObject.quote(text)+"}");
+        sendInput("{"+JSONObject.quote(androidPeer.android()?"AndroidText":"AppText")+":"+JSONObject.quote(text)+"}");
         return true;
     }
 
     boolean sendText(String text, boolean paste) {
         if (!canInput()) return false;
-        if (singleApp) return sendDirectText(text);
+        if (singleApp || androidPeer.android()) return sendDirectText(text);
         if (text.isEmpty() || text.length()>100000) {toast("请发送 1 至 10 万字符的文本"); return false;}
         command(session,"{\"Clipboard\":"+JSONObject.quote(text)+"}");
         if (paste) chord(mac ? 91 : 17,86);
         return true;
     }
     private boolean clipboardEnabled() {
-        return !singleApp && desktopApp==null && peer!=null && connectionToggle(peer,"syncClipboard",true);
+        return androidPeer.desktop() && !singleApp && desktopApp==null && peer!=null && connectionToggle(peer,"syncClipboard",true);
     }
 
     private long clipboardStamp() {
@@ -2301,6 +2370,7 @@ public final class Main extends Activity {
         });
     }
     private void sendInput(String event) {
+        if(!androidPeer.inputsAllowed()) return;
         if(singleApp && appFrameEpoch!=0)
             event="{\"AppScoped\":{\"epoch\":"+Long.toUnsignedString(appFrameEpoch)+",\"action\":"+event+"}}";
         command(session,event);
@@ -2308,10 +2378,12 @@ public final class Main extends Activity {
     void chord(int... keys) {
         pasteIntent.cancel();
         if (!canInput()) return;
+        if(androidPeer.android() && (keys.length!=1 || (keys[0]!=8 && keys[0]!=46 && keys[0]!=13))) return;
         for (int k:keys) sendInput("{\"Key\":["+k+",true]}");
         for (int i=keys.length-1;i>=0;i--) sendInput("{\"Key\":["+keys[i]+",false]}");
     }
     boolean repeatKey(int key) {
+        if(!androidPeer.desktop()) return false;
         if(!foreground || !resumed || !hasWindowFocus() || peer==null || !ready || viewOnly || blocked || paused)
             return false;
         command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
@@ -2349,6 +2421,7 @@ public final class Main extends Activity {
 
     private void keyboardTap() {
         if(viewOnly || !resumed || !foreground) return;
+        if(androidPeer.android()) { if(keyboard.isShown()) keyboard.close(); else openKeyboard(3); return; }
         if(keyboardPassthrough || keyboard.isShown()) { keyboard(); return; }
         int page=prefs.getInt("sessionKeyboardType",1);
         if(page<0 || page>4) page=1;
@@ -2357,6 +2430,7 @@ public final class Main extends Activity {
 
     private void keyboard() {
         if(viewOnly) return;
+        if(androidPeer.android()) { keyboardTap(); return; }
         pad.release();
         boolean shown=keyboard.isShown();
         boolean canText=directTextAvailable();
@@ -2422,6 +2496,7 @@ public final class Main extends Activity {
         releaseHardwareKeys();
         pad.release();
         foldRail();
+        if(androidPeer.android()) page=3;
         keyboardPassthrough=page==4;
         if(keyboardPassthrough) {
             keyboard.close();
@@ -2757,7 +2832,10 @@ public final class Main extends Activity {
                 // Keep only the already accepted connection. Expiry or network loss still requires fresh assistance consent.
                 && !mediaBusy && !singleApp && desktopApp==null && hasFrame && peer!=null && !protectedDesktop()
                 && surface!=null && surface.isValid();
-        if (canKeep) {
+        if (!isFinishing() && HostSession.retain(this)) {
+            // Preserve the authenticated incoming offer while the local system consent UI is open,
+            // and the current socket while the projection foreground service shares other apps.
+        } else if (canKeep) {
             keyboard.close();
             waitingCopy=mediaBusy=false;
             backgroundSound=listening;
@@ -2769,6 +2847,7 @@ public final class Main extends Activity {
     }
 
     @Override protected void onDestroy() {
+        HostSession.reset(this);
         sessionTimer.removeCallbacksAndMessages(null);
         clearAppViewportLayout();
         if (stage != null) stage.removeCallbacks(updateViewportMode);
@@ -2817,6 +2896,7 @@ public final class Main extends Activity {
     }
 
     private void reset() {
+        HostSession.reset(this);
         sessionTimer.removeCallbacks(backgroundExpiry);
         sessionTimer.removeCallbacks(refreshStats);
         backgroundSound=false;
@@ -2865,6 +2945,8 @@ public final class Main extends Activity {
         clearStagedClipboard();
         ready = false;
         peer = null;
+        androidPeer.begin(false,true,false); // discard all grants before a new connection
+        viewOnly=true;
         requested=false;
         remote.setVisibility(View.GONE);
         remote.setKeepScreenOn(false);
@@ -2959,7 +3041,7 @@ public final class Main extends Activity {
             boolean transientNetwork="网络中断，远程连接超时".equals(reason)
                     || "当前网络不可用，请检查 Wi-Fi 或移动数据".equals(reason)
                     || "与服务器的连接已中断".equals(reason);
-            if (!revoked && transientNetwork && foreground && ownerDesktop && desktopApp==null && hasFrame && !protectedDesktop()
+            if (!revoked && transientNetwork && foreground && androidPeer.desktop() && ownerDesktop && desktopApp==null && hasFrame && !protectedDesktop()
                     && peer!=null && user!=0 && now>=nextRetryAllowed) {
                 String destination=peer;
                 long account=user;
@@ -3150,6 +3232,7 @@ public final class Main extends Activity {
     }
 
     private void update(long id, String s) throws JSONException {
+        if(s.startsWith("host ")) {HostSession.handle(this,id,new JSONObject(s.substring(5)));return;}
         if(s.equals("auditSupported") || s.equals("auditUnsupported")){
             auditSupported=s.equals("auditSupported");
             connectionAudit=null;
@@ -3463,24 +3546,31 @@ public final class Main extends Activity {
             if(singleApp) return;
             waiting.setText("正在接收桌面画面…");
             Object info = new JSONTokener(s.substring(8)).nextValue();
-            if (info instanceof JSONObject) {
-                JSONObject obj = (JSONObject)info;
+            JSONObject header=info instanceof JSONObject?(JSONObject)info:null;
+            reconcileAccess(header!=null && header.optBoolean("android_host"),header==null?"view":header.optString("android_access","view"));
+            if (header!=null) {
+                JSONObject obj = header;
                 hotSwitch=ownerDesktop && obj.optBoolean("hot_switch");
                 screens=obj.getJSONArray("screens");
                 mac=obj.optBoolean("mac");
                 desktopTextInput=obj.optBoolean("desktop_text_input");
-                mediaBulk=desktopApp==null && obj.optBoolean("clipboard_bulk");
-                mediaEnabled=mediaBulk || obj.optBoolean("clip_files");
+                mediaBulk=androidPeer.desktop() && desktopApp==null && obj.optBoolean("clipboard_bulk");
+                mediaEnabled=mediaBulk || (androidPeer.desktop() && obj.optBoolean("clip_files"));
                 privacyAllowed=ownerDesktop && obj.optBoolean("privacy_screen_supported") && obj.optBoolean("privacy_screen_allowed");
                 lockSupported=ownerDesktop && obj.optBoolean("lock_on_disconnect_supported");
             } else screens=new JSONArray(s.substring(8));
             tools.setVisibility(View.VISIBLE);
             updateControls();
-            if (color!=0) sendColor();
+            if (color!=0 && androidPeer.desktop()) sendColor();
             if(listening && foreground) command(session,"{\"Sound\":true}");
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));
+            if(androidPeer.android() && v.has("AndroidAccess")) {
+                androidPeer.status(v.optString("AndroidAccess","view"));
+                setWatch(!androidPeer.inputsAllowed());
+                toast(viewOnly?"本次连接仅查看":"对方已允许控制");
+            }
             if(desktopApp!=null && desktopApp.unlock && v.has("DesktopState")){
                 unlockReady="ready".equals(v.optString("DesktopState"));
                 resumeUnlockedApp();
@@ -3651,7 +3741,7 @@ public final class Main extends Activity {
                 return true;
             }
             boolean remoteInput=acceptsInput();
-            boolean localOnly=singleApp && foreground && resumed && ready && !paused && !remoteInput;
+            boolean localOnly=(singleApp || androidPeer.android()) && foreground && resumed && ready && !paused && !remoteInput;
             if((singleApp && (!appViewportLayoutReady || video.isLayoutRequested())) || (!remoteInput && !localOnly)) {
                 if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_POINTER_UP) release();
                 return true;
@@ -3756,7 +3846,10 @@ public final class Main extends Activity {
                         if(gesture==MultiFinger.Action.RIGHT_CLICK)
                             pointer.rightClick(shortcuts.midpointX()-videoLeft(),shortcuts.midpointY()-videoTop(),
                                     video.getWidth(),video.getHeight());
-                        else {
+                        else if(androidPeer.android()) {
+                            if(gesture==MultiFinger.Action.BACK) androidNav("back");
+                            else if(gesture==MultiFinger.Action.TASKS) androidNav("recents");
+                        } else {
                             int[] keys=MultiFinger.shortcut(gesture,mac,singleApp);
                             if(keys!=null) chord(keys);
                         }

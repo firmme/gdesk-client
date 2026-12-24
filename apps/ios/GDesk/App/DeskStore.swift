@@ -215,7 +215,7 @@ final class DeskStore: ObservableObject {
     }
     func scanApps(_ device:DeskDevice) {
         guard permitNewOperation(),let user=account?.user,
-              let currentDevice=devices.first(where:{$0.id==device.id}),let host=currentDevice.host,!currentDevice.local else{return}
+              let currentDevice=devices.first(where:{$0.id==device.id}),let host=currentDevice.host,!host.isAndroidHost,!currentDevice.local else{return}
         catalog=DeskCatalogState(machine:device.id,target:host.id,deviceName:device.name,user:user)
         guard let command=DeskOpenRequest.scan(target:host.id,profile:preferences.effective(device.id)),cmd(command) else{
             catalog?.loading=false;catalog?.error="应用扫描请求未送出。";return
@@ -344,7 +344,7 @@ final class DeskStore: ObservableObject {
         case .inactive:
             if let s=session, s.video != nil {
                 if s.app,let epoch=s.video?.epoch,epoch != 0 {_=sendJSON(["AppScoped":["epoch":epoch,"action":"Release"] as [String:Any]])}
-                else {_=cmd("\"Release\"")}
+                else if session?.android?.allowsInput != false {_=cmd("\"Release\"")}
             }
             foreground=false
         case .active:
@@ -356,7 +356,11 @@ final class DeskStore: ObservableObject {
     @discardableResult func cmd(_ value:String)->Bool {current != 0 && transport.command(current,value)}
     private func sendJSON(_ object:[String:Any])->Bool {DeskWire.json(object).map{cmd($0)} ?? false}
     func input(_ command:String) {
-        guard session != nil,foreground else{return}
+        guard let active=session,foreground else{return}
+        if let android=active.android {
+            guard inputEnabled,let allowed=android.input(command) else{return}
+            _=cmd(allowed);return
+        }
         // Explicit release is safe even if the active viewport has disappeared.
         guard inputEnabled || command.contains("\"Release\"") || command.contains(",false]") else{return}
         _=cmd(command)
@@ -397,33 +401,40 @@ final class DeskStore: ObservableObject {
         else {preferences.defaults=value}
         if let bytes=try? JSONEncoder().encode(preferences){defaults.set(bytes,forKey:"desk.preference.v1")}
     }
-    func start(_ device:DeskDevice,windows:Bool=false,app:DeskCatalogEntry?=nil){
+    func start(_ device:DeskDevice,windows:Bool=false,app:DeskCatalogEntry?=nil,androidMode:DeskAndroidMode = .view){
         guard let currentDevice=devices.first(where:{$0.id==device.id}),let peer=currentDevice.host,!currentDevice.local else{show("这台设备当前不能接受远程连接。");return}
         guard isLoggedIn,connected else{show("请先登录 GDesk。");return}
+        guard !peer.isAndroidHost || (!windows && app==nil) else{show("安卓设备仅支持屏幕共享。");return}
         if let app {
             guard shortcutsFor(device.id).contains(where:{$0.id==app.id}) else{show("快捷入口已失效，请重新添加。");return}
         }
-        open(target:peer.id,name:device.name,preferenceKey:device.id,kind:.desktop,windows:windows,appLaunch:app?.id)
+        open(target:peer.id,name:device.name,preferenceKey:device.id,kind:.desktop,windows:windows,appLaunch:app?.id,androidMode:peer.isAndroidHost ? androidMode:nil)
     }
-    func assist(number:String,code:String){
+    func assist(number:String,code:String,androidMode:DeskAndroidMode = .view){
         let n=number.replacingOccurrences(of:" ",with:"").uppercased()
         guard n.utf8.count==12,n.utf8.allSatisfy({(48...57).contains($0)||(65...70).contains($0)}) else{show("设备 ID 为 12 位数字或 A–F 字母。");return}
         guard connected,isLoggedIn else{show("请先登录后发起协助。");return}
         let matches=peers.filter{$0.number==n && !$0.isController && $0.role != "svc"}
         if matches.count==1,let p=matches.first {
             guard p.online else{show("对方设备离线。");return}
+            guard !p.isAndroidHost || code.isEmpty else{show("请清空验证码，安卓屏幕共享由对方在手机上确认。");return}
             guard code.isEmpty || ((8...64).contains(code.utf8.count) && code.utf8.allSatisfy({(33...126).contains($0)})) else{show("验证码为 8 至 64 位英文字符。");return}
-            open(target:p.id,name:p.name,preferenceKey:p.machine ?? p.id,kind:.assist,code:code)
+            open(target:p.id,name:p.name,preferenceKey:p.machine ?? p.id,kind:.assist,code:p.isAndroidHost ? nil:code,androidMode:p.isAndroidHost ? androidMode:nil)
         } else if matches.isEmpty && crossAssist {
             guard code.isEmpty else{show("跨账号协助由对方确认，无需输入验证码。");return}
-            open(target:n,name:n,preferenceKey:n,kind:.assist)
+            open(target:n,name:n,preferenceKey:n,kind:.assist,androidMode:androidMode)
         } else {show(matches.isEmpty ? "未找到设备，当前协调服务不支持跨账号协助。":"设备 ID 不唯一，请核对。")}
     }
-    private func open(target:String,name:String,preferenceKey:String,kind:DeskSessionKind,windows:Bool=false,code:String?=nil,appLaunch:String?=nil) {
+    private func open(target:String,name:String,preferenceKey:String,kind:DeskSessionKind,windows:Bool=false,code:String?=nil,appLaunch:String?=nil,androidMode:DeskAndroidMode?=nil) {
         guard permitNewOperation() else{return}
         let p=preferences.effective(preferenceKey)
         var s=DeskSession(target:target,name:name,preferencesKey:preferenceKey,kind:kind)
         s.viewOnly=p.viewOnly ?? false;s.audio=p.audio ?? false;s.direct=p.direct ?? false
+        s.requestedAndroid=androidMode
+        if peers.first(where:{$0.id==target})?.isAndroidHost==true{
+            s.android=DeskAndroidSessionAccess(androidMode ?? .view);s.status=s.android!.title
+            s.viewOnly=false;s.audio=false;s.direct=preferences.overrides[preferenceKey]?.direct ?? true
+        }
         s.requestedWindows=windows;s.initialApp=appLaunch != nil;s.appLaunch=appLaunch
         // Initial app Ready has no platform field; canonical Mac host role is "mac".
         // A later desktop Screens response provides the negotiated platform.
@@ -439,7 +450,7 @@ final class DeskStore: ObservableObject {
         let p=preferences.effective(s.preferencesKey)
         let app=s.initialApp ? s.appLaunch:nil
         if app != nil{lastViewport=v}
-        let request=DeskOpenRequest.desktop(target:s.target,kind:s.kind,profile:p,viewport:v,app:app,code:pendingOpenCode)
+        let request=DeskOpenRequest.desktop(target:s.target,kind:s.kind,profile:p,viewport:v,app:app,code:pendingOpenCode,androidMode:s.requestedAndroid,androidHost:s.android != nil)
         pipeline.markConnectRequested(handle:current)
         pendingOpen=false;pendingOpenCode=nil
         guard let request,cmd(request) else{endSession("未能发起连接，请重试。");return}
@@ -464,13 +475,13 @@ final class DeskStore: ObservableObject {
             if s.app {
                 guard s.viewportUpdates,lastViewport != v,let json=DeskWire.json(v.dictionary),cmd("app-viewport "+json) else{return}
                 lastViewport=v
-            }else if s.controlReady,preferences.effective(s.preferencesKey).matchDisplay==true{
+            }else if s.android==nil,s.controlReady,preferences.effective(s.preferencesKey).matchDisplay==true{
                 _=applyMode(preferences.effective(s.preferencesKey))
             }
         }
     }
     @discardableResult private func applyMode(_ profile:DeskPreference)->Bool{
-        guard let s=session,!s.app,!s.parking,s.controlReady,let json=DeskWire.json(profile.mode(viewport:viewport,allowDisplayMatch:true)) else{return false}
+        guard let s=session,s.android==nil,!s.app,!s.parking,s.controlReady,let json=DeskWire.json(profile.mode(viewport:viewport,allowDisplayMatch:true)) else{return false}
         if lastSentMode==json{return true}
         guard cmd("{\"Mode\":"+json+"}") else{return false}
         noteModeSent(json)
@@ -502,14 +513,29 @@ final class DeskStore: ObservableObject {
     func setResolution(_ r:DeskResolution){changeMode(forNextApp:true){$0.resolution=r}}
     func setMatchDisplay(_ match:Bool){changeMode{$0.matchDisplay=match}}
     func setColor(_ color:DeskColor){
-        guard let s=session,!s.app,!s.parking,s.controlReady else{return}
+        guard let s=session,s.android==nil,!s.app,!s.parking,s.controlReady else{return}
         guard sendJSON(["Color":color.rawValue]) else{show("色彩请求未送出。");return}
         if s.presented != nil {session?.status="已请求切换色彩"}
         var p=preferences.overrides[s.preferencesKey] ?? .init();p.color=color;persist(p,device:s.preferencesKey)
     }
-    func setWatch(_ value:Bool){guard session != nil else{return};if value{_=cmd("\"Release\"");cancelClipboard()};session?.viewOnly=value}
+    func requestAndroid(_ mode:DeskAndroidMode){
+        guard let s=session,var access=s.android,access.confirmedHost,s.controlReady,foreground else{return}
+        guard mode != access.requested || (mode == .control && !access.isPending && !access.allowsInput) else{return}
+        // Local input is revoked before the network request; a failed downgrade ends the session.
+        let previous=access;access.request(mode);session?.android=access
+        guard sendJSON(["AndroidAccess":mode.rawValue]) else{
+            if mode == .view{endSession("仅查看请求未送达，已结束连接。")}
+            else{session?.android=previous;show("控制请求未送出，请重试。")}
+            return
+        }
+    }
+    func androidNavigation(_ action:DeskAndroidNavigation){
+        guard inputEnabled,session?.android?.allowsInput==true else{return}
+        _=sendJSON(["AndroidNavigation":action.rawValue])
+    }
+    func setWatch(_ value:Bool){guard session?.android==nil,session != nil else{return};if value{_=cmd("\"Release\"");cancelClipboard()};session?.viewOnly=value}
     func setDirect(_ value:Bool){guard let s=session else{return};session?.direct=value;var p=preferences.overrides[s.preferencesKey] ?? .init();p.direct=value;persist(p,device:s.preferencesKey)}
-    func setAudio(_ value:Bool){guard session?.app == false else{return}
+    func setAudio(_ value:Bool){guard session?.android==nil,session?.app == false else{return}
         if sendJSON(["Sound":value]){session?.audio=value;pipeline.setAudioEnabled(value)}else{show("声音请求未送出。")}
     }
     func screen(_ id:UInt32){guard session?.displays.contains(where:{$0.id==id})==true else{return};_=sendJSON(["Screen":id])}
@@ -525,7 +551,7 @@ final class DeskStore: ObservableObject {
     }
     func recover(){guard let s=session,s.app,s.recover,s.blocked,!s.viewOnly else{return};_=cmd("app-recover "+String(UInt64(Date().timeIntervalSince1970*1000)))}
     func openPicker(){
-        guard let s=session,s.kind == .desktop,s.hotSwitch,!s.parking,!s.viewOnly else{return}
+        guard let s=session,s.kind == .desktop,s.android==nil,s.hotSwitch,!s.parking,!s.viewOnly else{return}
         pickerEpoch &+= 1;let id=pickerEpoch
         windows=[];art=[:];pickerError="";pickerLoading=true;pickerShown=true
         guard cmd("list-windows \(id)") else{pickerLoading=false;pickerError="窗口请求未送出。";return}
@@ -736,7 +762,7 @@ final class DeskStore: ObservableObject {
             let keys=Set(windows.map(\.key))
             for item in items.prefix(8) where keys.contains(item.key){art[item.key]=item}
         case "app-ready":
-            guard session?.kind == .desktop,let info=DeskWire.parse(DeskAppInfo.self,arg) else{return}
+            guard session?.android==nil,session?.kind == .desktop,let info=DeskWire.parse(DeskAppInfo.self,arg) else{return}
             session?.app=true;session?.blocked=false;session?.waitingUnlock=false;session?.controlReady=true
             session?.appTitle=info.title;session?.appInteractive=info.interactive
             session?.text=(info.text_input ?? false) && info.interactive;session?.hotSwitch=info.hot_switch ?? false
@@ -749,6 +775,18 @@ final class DeskStore: ObservableObject {
             let info=DeskWire.parse(DeskScreenInfo.self,arg)
             guard let displays=info?.screens ?? DeskWire.parse([DeskDisplay].self,arg) else{return}
             session?.parking=false;session?.app=false;session?.controlReady=true;session?.blocked=false;session?.displays=displays;pendingSwitch=nil
+            if active.android != nil || info?.android_host==true {
+                var state=active.android ?? DeskAndroidSessionAccess(active.requestedAndroid ?? .view)
+                if info?.android_host==true { state.handshake(info?.android_access) }
+                session?.android=state
+                session?.viewOnly=false;session?.audio=false;session?.mac=false;session?.hotSwitch=false
+                session?.text=info?.android_host==true && info?.desktop_text_input==true
+                if active.android==nil{session?.direct=preferences.overrides[active.preferencesKey]?.direct ?? true}
+                session?.clipBulk=false;session?.clipLegacy=false;session?.privacyAllowed=false;session?.lockAllowed=false
+                reconcileDisplayReady(handle:h)
+                if info?.android_host != true{session?.status="安卓端未确认共享权限，请更新对端后重连。"}
+                break
+            }
             session?.mac=info?.mac ?? false;session?.hotSwitch=active.kind == .desktop && (info?.hot_switch ?? false)
             session?.text=info?.desktop_text_input ?? false;session?.clipBulk=info?.clipboard_bulk ?? false
             session?.clipLegacy=info?.clip_files ?? false
@@ -787,6 +825,9 @@ final class DeskStore: ObservableObject {
             reconcileDisplayReady(handle:h,generation:v.gen)
         case "status":
             guard let status=(try? JSONSerialization.jsonObject(with:Data(arg.utf8))) as? [String:Any] else{return}
+            if status["AndroidAccess"] != nil,session?.android != nil{
+                session?.android?.receive(status["AndroidAccess"] as? String)
+            }
             if let b=status["Blocked"] as? Bool{session?.blocked=b}
             if let b=status["Paused"] as? Bool{session?.paused=b}
             if let ms=status["Delay"] as? Int{session?.ping=ms}
@@ -810,7 +851,7 @@ final class DeskStore: ObservableObject {
 
 extension DeskStore {
     var clipboardAvailable:Bool {
-        guard let s=session,inputEnabled,!s.app,!s.viewOnly else{return false}
+        guard let s=session,s.android==nil,inputEnabled,!s.app,!s.viewOnly else{return false}
         return !s.parking && preferences.effective(s.preferencesKey).clipboard==true
     }
     private func beginClipboard()->UUID? {

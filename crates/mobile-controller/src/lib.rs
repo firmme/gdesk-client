@@ -15,6 +15,9 @@ use tokio::{
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
+mod android_host;
+mod host_nut;
+pub use android_host::HostFrame;
 mod client;
 mod clipboard;
 mod clipboard_bulk;
@@ -30,7 +33,14 @@ mod port_forward;
 #[path = "../../../apps/desktop/src/punch.rs"]
 mod punch;
 mod terminal;
+#[cfg(not(test))]
 use protocol::endpoints::{COORDINATOR as URL, HOST};
+// Unit tests never open the stock relay. The opt-in integration fixture binds
+// a real in-memory coordinator and its WebSocket relay to loopback exclusively.
+#[cfg(test)]
+const URL:&str="ws://127.0.0.1:19867";
+#[cfg(test)]
+const HOST:&str="127.0.0.1";
 type Shared = ();
 fn note(_: &Shared, _: impl Into<String>) {}
 pub(crate) fn observed_peer_ip(_: &Shared, _: &str) -> Option<std::net::IpAddr> {
@@ -46,12 +56,14 @@ pub struct ControllerTx {
     tx: mpsc::Sender<String>,
     cancelled: tokio::sync::watch::Sender<bool>,
     transfer_cancel:tokio::sync::watch::Sender<u64>,
+    android_host:android_host::Bridge,
 }
 pub struct ControllerRx {
     id: i64,
     rx: mpsc::Receiver<String>,
     cancel: tokio::sync::watch::Receiver<bool>,
     transfer_cancel:tokio::sync::watch::Sender<u64>,
+    android_host:android_host::Bridge,
 }
 impl Drop for ControllerRx {
     fn drop(&mut self) {
@@ -63,12 +75,20 @@ pub fn commands(id: i64) -> (ControllerTx, ControllerRx) {
     let (tx, rx) = mpsc::channel(256);
     let (cancelled, cancel) = tokio::sync::watch::channel(false);
     let (transfer_cancel, _) = tokio::sync::watch::channel(0);
-    (ControllerTx { id, tx, cancelled, transfer_cancel:transfer_cancel.clone() }, ControllerRx { id, rx, cancel, transfer_cancel })
+    let android_host=android_host::Bridge::default();
+    (ControllerTx { id, tx, cancelled, transfer_cancel:transfer_cancel.clone(), android_host:android_host.clone() }, ControllerRx { id, rx, cancel, transfer_cancel, android_host })
 }
 #[derive(Copy,Clone,Debug,Eq,PartialEq)]
 pub enum SubmitError { Closed, Full, Invalid }
 impl ControllerTx {
-    pub fn stop(&self) { self.cancelled.send_replace(true); }
+    pub fn stop(&self) { self.android_host.revoke(); self.cancelled.send_replace(true); }
+    /// Only for Android's local system consent/capture callbacks; not a remote command.
+    pub fn host_signal(&self,sid:&str,kind:&str,json:&str)->bool {
+        !*self.cancelled.borrow() && self.android_host.signal(sid,kind,json)
+    }
+    pub fn host_video(&self,sid:&str,frame:HostFrame)->bool {
+        !*self.cancelled.borrow() && self.android_host.video(sid,frame)
+    }
     pub fn send(&self, command: String) -> std::result::Result<(),SubmitError> {
         if command == "stop" { self.stop(); return Ok(()); }
         if *self.cancelled.borrow() { return Err(SubmitError::Closed); }
@@ -96,7 +116,10 @@ pub enum Identity { Android, IPhone, IPad }
 impl Identity {
     fn name(self, key:&SigningKey)->String {
         match self {
-            Self::Android => "Android".to_string(),
+            Self::Android => {
+                let machine=blake3::hash(key.verifying_key().as_bytes()).to_hex();
+                format!("Android|android-host|{}",&machine[..32])
+            },
             Self::IPhone|Self::IPad => {
                 let machine=blake3::hash(key.verifying_key().as_bytes()).to_hex();
                 format!("{}|ctrl|{}", if self==Self::IPad {"iPad"} else {"iPhone"}, &machine[..32])
@@ -126,7 +149,7 @@ impl ControllerRx {
             tokio::select!{
                 biased;
                 _ = self.cancel.wait_for(|v| *v) => Ok(()),
-                res = coordinate(key,&name,version,&url,self.transfer_cancel.clone(),cmds,event) => res,
+                res = coordinate(key,&name,version,&url,self.transfer_cancel.clone(),cmds,event,(identity==Identity::Android).then(||self.android_host.clone())) => res,
             }
         }).map_err(|e|friendly_error(&e))
     }
@@ -139,12 +162,14 @@ async fn coordinate(
     cancel_bulk: tokio::sync::watch::Sender<u64>,
     mut cmd: mpsc::Receiver<String>,
     event: &Event<'_>,
+    host: Option<android_host::Bridge>,
 ) -> Result<()> {
     event(&format!("id {}", hex::encode(key.verifying_key())), &[])?;
     let (mut ws, _) = timeout(Duration::from_secs(10),connect_async(url)).await??;
     let (out, mut outgoing) = mpsc::channel(16);
-    let (route, routes) = mpsc::channel(16);
-    let mut routes = Some(routes);
+    let mut route:Option<mpsc::Sender<Msg>>=None;
+    let mut incoming:Option<(String,bool)>=None;
+    let mut online=std::collections::HashMap::<String,String>::new();
     let (input, actions) = mpsc::channel(256);
     let mut actions = Some(actions);
     let mut tick = tokio::time::interval(Duration::from_secs(3));
@@ -189,11 +214,15 @@ async fn coordinate(
                 } else if cmd=="connection-audit" {
                     if !audit_supported {continue;}
                     Msg::GetConnectionAudit
-                } else if cmd=="logout" {Msg::Logout}
+                } else if cmd=="logout" {
+                    if let Some(h)=host.as_ref(){h.revoke();}
+                    session=None; incoming=None; route=None; sid.clear(); online.clear(); app_account=None;
+                    Msg::Logout
+                }
                 else if let Some(peer)=cmd.strip_prefix("remove ") {Msg::RemoveDevice(peer.into())}
                 else if let Some(options)=cmd.strip_prefix("open ") {
                     let (peer,path,kind,settings): (String,String,Kind,Value)=serde_json::from_str(options)?;
-                    ensure!(requested.is_none());
+                    if incoming.is_some(){continue;} ensure!(requested.is_none());
                     requested_confirm_only = kind == Kind::Assist && peer.len() == 12
                         && peer.bytes().all(|x| x.is_ascii_hexdigit());
                     ensure!(peer.len() == 64 || requested_confirm_only);
@@ -213,7 +242,7 @@ async fn coordinate(
                     let Some(peer)=requested.clone() else {continue};
                     Msg::Connect{peer,replace}
                 } else {
-                    if session.is_some() {
+                    if session.is_some() && incoming.is_none() {
                         if cmd.starts_with("repeat-key ") {
                             if input.capacity() > input.max_capacity() - 4 {
                                 let _ = input.try_send(cmd);
@@ -235,8 +264,11 @@ async fn coordinate(
             },
             Some(msg)=outgoing.recv()=>msg,
             result=async {session.as_mut().unwrap().await},if session.is_some()=>{
-                result?;
-                return Ok(())
+                if incoming.take().is_some(){
+                    session=None; route=None;
+                    let _=result; // peer refusals/disconnects end this session, not the signed-in host
+                    Msg::Closed(std::mem::take(&mut sid))
+                }else{result?;return Ok(())}
             },
             frame=ws.next()=>{
                 let t = match frame {
@@ -289,7 +321,12 @@ async fn coordinate(
                     }
                     Msg::Account{user,providers}=>{
                         if app_account != user && (app_account.is_some() || user.is_none()) {
-                            own_hosts.clear();
+                            own_hosts.clear(); online.clear();
+                            if let Some(h)=host.as_ref(){h.revoke();}
+                            if incoming.take().is_some(){
+                                session=None;route=None;
+                                let _=out.try_send(Msg::Closed(std::mem::take(&mut sid)));
+                            }
                         }
                         app_account=user;
                         event(&format!("account {}",json!({"user":user,"providers":providers})),&[])?;
@@ -303,6 +340,12 @@ async fn coordinate(
                     Msg::AuthError(error)=>{event(&format!("authError {error}"),&[])?;continue}
                     Msg::Revoked=>{event("revoked",&[])?;return Ok(())},
                     Msg::Peers(p)=>{
+                        online=p.iter().filter(|d|d.online).map(|d|(d.id.clone(),d.name.chars().filter(|c|!c.is_control()).take(80).collect())).collect();
+                        if incoming.as_ref().is_some_and(|(peer,same)|*same&&!online.contains_key(peer)){
+                            if let Some(h)=host.as_ref(){h.revoke();}
+                            session=None;incoming=None;route=None;
+                            let _=out.try_send(Msg::Closed(std::mem::take(&mut sid)));
+                        }
                         own_hosts = p.iter().filter(|d| d.online && !d.controller_only())
                             .map(|d| d.id.clone()).collect();
                         let mut devices = serde_json::to_value(&p)?;
@@ -314,7 +357,14 @@ async fn coordinate(
                             }
                         }
                         event(&format!("peers {devices}"),&[])?;
-                        if initial {initial=false;Msg::AccountStatus}else{continue}
+                        if initial {
+                            initial=false;
+                            if host.is_some(){
+                                let id=hex::encode(key.verifying_key());
+                                event(&format!("assist-id {}",blake3::hash(id.as_bytes()).to_hex()[..12].to_ascii_uppercase()),&[])?;
+                            }
+                            Msg::AccountStatus
+                        }else{continue}
                     },
                     Msg::Prepare{sid:id,peer,ticket,kind,caller:true,confirm_only} if kind==requested_kind
                         && session.is_none() && confirm_only==requested_confirm_only
@@ -324,13 +374,30 @@ async fn coordinate(
                         }) => {
                         sid=id.clone();
                         let request=net::Request{sid:id,peer,ticket,kind,caller:true,key:key.clone(),out:out.clone(),route:route_mode.clone()};
-                        session=Some(Box::pin(outbound(request,routes.take().unwrap(),actions.take().unwrap(),mode.take(),event,confirm_only,cancel_bulk.clone())));
+                        let (sender,receiver)=mpsc::channel(16); route=Some(sender);
+                        session=Some(Box::pin(outbound(request,receiver,actions.take().unwrap(),mode.take(),event,confirm_only,cancel_bulk.clone())));
+                        continue
+                    }
+                    Msg::Prepare{sid:id,peer,ticket,kind,caller:false,confirm_only}
+                        if !id.is_empty() && id.len()<=128 && peer.len()==64 && peer.bytes().all(|b|b.is_ascii_hexdigit())
+                        && session.is_none() && requested.is_none() && peer!=hex::encode(key.verifying_key())
+                        && android_host::inbound_allowed(host.is_some(),app_account.is_some(),online.contains_key(&peer),cross_supported,kind,confirm_only) => {
+                        let (sender,receiver)=mpsc::channel(16); route=Some(sender);sid=id.clone();
+                        let label=online.get(&peer).cloned().unwrap_or_else(||"GDesk".into());
+                        incoming=Some((peer.clone(),kind==Kind::Desktop));
+                        #[allow(unused_mut)] let mut request=net::Request{sid:id,peer,ticket,kind,caller:false,key:key.clone(),out:out.clone(),route:"auto".into()};
+                        #[cfg(test)] if url==format!("{URL}/v1/ws"){request.route="ws".into();}
+                        session=Some(Box::pin(android_host::inbound(request,receiver,label,host.as_ref().unwrap().clone(),event)));
                         continue
                     }
                     Msg::Prepare{sid,..}=>Msg::Closed(sid),
+                    Msg::Stop(id) if id==sid && incoming.is_some()=>{
+                        if let Some(h)=host.as_ref(){h.revoke();}
+                        session=None;incoming=None;route=None;sid.clear();continue
+                    }
                     Msg::Stop(id) if id==sid=>bail!("会话已结束"),
                     m@Msg::Route{..}|m@Msg::Start(_)=>{
-                        if matches!(&m,Msg::Route{sid:s,..}|Msg::Start(s) if *s==sid){let _ = route.try_send(m);}
+                        if matches!(&m,Msg::Route{sid:s,..}|Msg::Start(s) if *s==sid) && let Some(route)=&route{let _ = route.try_send(m);}
                         continue
                     }
                     Msg::Error(e)=>bail!("{e}"),
@@ -623,6 +690,38 @@ enum Phase {
     Desktop,
 }
 
+fn android_controller_action(action: &Value, grant: &Cell<protocol::AndroidGrant>) -> bool {
+    if action == "Refresh" { return true; }
+    if action == "Release" { return grant.get().controls(); }
+    let Some(object) = action.as_object().filter(|m| m.len() == 1) else { return false; };
+    let (kind, data) = object.iter().next().unwrap();
+    match kind.as_str() {
+        "AndroidAccess" => {
+            let Ok(mode) = serde_json::from_value::<protocol::AndroidAccess>(data.clone()) else { return false; };
+            let mut state=grant.get(); state.request(mode); grant.set(state); true
+        }
+        "Mode" => true,
+        "AndroidNavigation" => grant.get().controls() && serde_json::from_value::<protocol::AndroidNavigation>(data.clone()).is_ok(),
+        "AndroidText" | "Text" => grant.get().controls() && data.as_str().is_some_and(|s| !s.is_empty() && s.len()<=8192),
+        "Move" | "Button" | "Key" | "Wheel" | "Scroll" => grant.get().controls(),
+        _ => false,
+    }
+}
+
+#[test]
+fn android_viewer_rejects_input_and_unsupported_tools_on_each_session() {
+    let grant=Cell::new(protocol::AndroidGrant::default());
+    let input=json!({"AndroidNavigation":"home"});
+    assert!(!android_controller_action(&input,&grant));
+    assert!(android_controller_action(&json!({"AndroidAccess":"control"}),&grant));
+    assert!(!android_controller_action(&input,&grant));
+    let mut state=grant.get();state.reply(protocol::AndroidAccess::Control);grant.set(state);
+    assert!(android_controller_action(&input,&grant));
+    assert!(!android_controller_action(&json!({"Clipboard":"private"}),&grant));
+    assert!(android_controller_action(&json!({"AndroidAccess":"view"}),&grant));
+    assert!(!android_controller_action(&input,&grant));
+}
+
 async fn control_phase(
     c: &quinn::Connection,
     actions: &mut mpsc::Receiver<String>,
@@ -636,6 +735,10 @@ async fn control_phase(
 ) -> Result<Phase> {
     let (mut tx, mut rx) = c.open_bi().await?;
     let single_app = hello.get("single_app").and_then(Value::as_bool) == Some(true);
+    let grant = Cell::new(protocol::AndroidGrant::default());
+    let mut requested = grant.get();
+    requested.request(serde_json::from_value(hello["android_access"].clone()).unwrap_or_default());
+    grant.set(requested);
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
     let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates, hot) = if single_app {
         use protocol::app_window::{Catalog, Hello, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
@@ -681,16 +784,21 @@ async fn control_phase(
         hello["enhanced"] = json!(true);
         hello["capture_issues"] = json!(true);
         write(&mut tx, &hello.to_string()).await?;
-        let screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
+        let mut screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
+        if screens["android_host"] == true {
+            let mut state=grant.get();state.reply(serde_json::from_value(screens["android_access"].clone()).unwrap_or_default());
+            screens["android_access"] = json!(if state.controls() {"control"} else {"view"});grant.set(state);
+        }
         ensure!(!unlock || screens["app_handoff"] == true, "远端不支持解锁后切换应用，请更新被控端");
         event(&format!("screens {screens}"), &[])?;
-        let hot = owner_desktop && screens["hot_switch"] == true;
+        let hot = screens["android_host"] != true && owner_desktop && screens["hot_switch"] == true;
         (screens, true, None, false, false, false, hot)
     };
     let (acks, mut decoded) = mpsc::channel::<String>(16);
-    let media_enabled = screens["clip_files"] == true;
+    let android = screens["android_host"] == true;
+    let media_enabled = !android && screens["clip_files"] == true;
     let (jobs, media) = mpsc::channel(1);
-    let bulk_enabled = !single_app && !unlock && screens["clipboard_bulk"] == true;
+    let bulk_enabled = !android && !single_app && !unlock && screens["clipboard_bulk"] == true;
     let (bulk_jobs, bulk_rx) = mpsc::channel(1);
     let cancelled_bulk = cancel_bulk.subscribe();
     let bulk = async {
@@ -713,6 +821,19 @@ async fn control_phase(
     let unlocked = Cell::new(false);
     let controls = async {
         while let Some(s) = actions.recv().await {
+            if android {
+                if s.starts_with("ack ") { let _=acks.try_send(s); continue; }
+                if let Some(id)=s.strip_prefix("clip-bulk ").and_then(|v| v.parse().ok()) { let _=clipboard_bulk::take(id); continue; }
+                if let Some(id)=s.strip_prefix("clip-send ").and_then(|v| v.parse().ok()) { let _=clipboard::take(id); continue; }
+                if s.starts_with("repeat-key ") {
+                    if !grant.get().controls() { continue; }
+                } else {
+                    if serde_json::from_str::<Value>(&s).is_ok_and(|a| android_controller_action(&a,&grant)) {
+                        write(&mut tx,&s).await?;
+                    }
+                    continue;
+                }
+            } else if s.starts_with("{\"Android") { continue; }
             if let Some(raw) = s.strip_prefix("list-windows ") {
                 if hot && let Ok(id) = raw.parse() { window_picker::request(c, id).await?; }
                 continue;
@@ -825,7 +946,12 @@ async fn control_phase(
     };
     let replies = async {
         loop {
-            let v = read(&mut rx).await?;
+            let mut v = read(&mut rx).await?;
+            if let Some(mode) = v.get("AndroidAccess") {
+                if !android {continue;}
+                let mut state=grant.get(); state.reply(serde_json::from_value(mode.clone()).unwrap_or_default());
+                v["AndroidAccess"]=json!(if state.controls(){"control"}else{"view"}); grant.set(state);
+            }
             if single_app && v.get("AppEnded").and_then(Value::as_bool) == Some(true) {
                 if hot { return Ok::<_, anyhow::Error>(Phase::Desktop); }
                 anyhow::bail!("所选应用窗口已关闭");
@@ -949,8 +1075,8 @@ async fn control_phase(
         res=video=>res.map(|_| Phase::Done),
         res=audio, if !single_app && !unlock =>res.map(|_| Phase::Done),
         res=picker, if hot =>res.map(|_| Phase::Done),
-        _=clipboard, if !single_app && !unlock =>unreachable!(),
-        _=bulk, if !single_app && !unlock =>unreachable!()
+        _=clipboard, if !android && !single_app && !unlock =>unreachable!(),
+        _=bulk, if !android && !single_app && !unlock =>unreachable!()
     }
 }
 

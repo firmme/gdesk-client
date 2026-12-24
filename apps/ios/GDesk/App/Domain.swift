@@ -45,10 +45,14 @@ struct DeskPeer: Decodable, Identifiable, Hashable {
     let last_ip:String?
     let permissions:DeskFeaturePermissions?
     let controllerOnly: Bool?
-    var isController: Bool { controllerOnly ?? ["ios","android","ctrl","mobile","win","ui"].contains(role ?? "") }
-    var roleTitle:String{role=="svc" ? "后台服务":isController ? "主控客户端":"被控客户端"}
+    var isAndroidHost:Bool { role == "android-host" && controllerOnly != true }
+    var isController:Bool {
+        if ["ios","android","mobile"].contains(role ?? ""){return true}
+        return controllerOnly ?? ["ctrl","win","ui"].contains(role ?? "")
+    }
+    var roleTitle:String{isAndroidHost ? "Android 屏幕共享":role=="svc" ? "后台服务":isController ? "主控客户端":"被控客户端"}
     var title:String{name.components(separatedBy:"|").first?.trimmingCharacters(in:.whitespacesAndNewlines).nonEmpty ?? "未命名设备"}
-    func allows(_ kind:DeskToolKind)->Bool{!isController && (permissions?.allows(kind) ?? true)}
+    func allows(_ kind:DeskToolKind)->Bool{!isAndroidHost && !isController && (permissions?.allows(kind) ?? true)}
 }
 struct DeskDevice: Identifiable, Hashable {
     let id: String
@@ -221,6 +225,8 @@ struct DeskDisplay: Decodable, Identifiable, Equatable {
 }
 struct DeskScreenInfo: Decodable {
     var screens: [DeskDisplay]
+    var android_host:Bool?
+    var android_access:String?
     var mac, hot_switch, desktop_text_input, clip_files, clipboard_bulk, privacy_screen_supported, privacy_screen_allowed, lock_on_disconnect_supported: Bool?
 }
 struct DeskAppInfo: Decodable {
@@ -301,12 +307,55 @@ struct DeskShortcutLibrary:Codable,Equatable {
         pins[key]=entries(user:user,machine:machine).filter{$0.id != id}
     }
 }
+enum DeskAndroidMode:String,CaseIterable { case view,control
+    var title:String { self == .view ? "仅查看" : "请求控制" }
+}
+enum DeskAndroidNavigation:String,CaseIterable { case back,home,recents
+    var title:String { switch self { case .back:"返回";case .home:"主屏幕";case .recents:"最近任务" } }
+    var icon:String { switch self { case .back:"chevron.backward";case .home:"house";case .recents:"rectangle.stack" } }
+}
+/// Intent and acknowledged capability are deliberately separate. A late grant cannot undo a downgrade.
+/// This state belongs to exactly one connection; neither the grant nor an upgrade request is persisted.
+struct DeskAndroidSessionAccess:Equatable {
+    private(set) var requested:DeskAndroidMode
+    private(set) var acknowledged:DeskAndroidMode?
+    private(set) var confirmedHost=false
+    init(_ mode:DeskAndroidMode = .view) {requested=mode}
+    var allowsInput:Bool {confirmedHost && requested == .control && acknowledged == .control}
+    var isPending:Bool {acknowledged==nil}
+    var title:String { if isPending { return requested == .control ? "等待安卓端同意控制" : "等待安卓端同意共享" };return allowsInput ? "已获准控制":"仅查看" }
+    mutating func request(_ mode:DeskAndroidMode){
+        requested=mode;acknowledged=mode == .view ? .view:nil
+    }
+    mutating func handshake(_ value:String?){
+        guard !confirmedHost else {return} // repeated Screens on rotation isn't a fresh authorization
+        confirmedHost=true;receive(value)
+    }
+    mutating func receive(_ value:String?){
+        guard confirmedHost else{return}
+        if value=="control",requested == .control{acknowledged = .control}
+        else{acknowledged = .view;requested = .view}
+    }
+    /// Inputs originate in the interaction engine, never in a received peer payload. Fail closed on unknown
+    /// actions, and translate committed UIKit IME text without subjecting high-frequency moves to JSON parsing.
+    func input(_ raw:String)->String? {
+        guard allowsInput else{return nil}
+        if raw.hasPrefix(#"{"AppText":"#){return #"{"AndroidText":"# + raw.dropFirst(#"{"AppText":"#.count)}
+        if raw == #""Release""# {return raw}
+        if raw.hasPrefix(#"{"Key":"#),let packet=(try? JSONSerialization.jsonObject(with:Data(raw.utf8))) as? [String:Any],
+           let pair=packet["Key"] as? [Any],pair.count==2,let key=pair[0] as? Int,[8,13,46].contains(key){return raw}
+        if raw.hasPrefix(#"{"Move":"#) || raw.hasPrefix(#"{"Button":"#) || raw.hasPrefix(#"{"Scroll":"#) {return raw}
+        return nil
+    }
+}
 enum DeskSessionKind: String, Identifiable { case desktop = "Desktop", assist = "Assist"; var id: Self { self } }
 /// Canonical wire builder shared by the actual connection entry points and offline
 /// tests. The host alone decides whether the requested peer and capability are allowed.
 enum DeskOpenRequest {
-    static func desktop(target:String,kind:DeskSessionKind,profile:DeskPreference,viewport:DeskViewport,app:String?=nil,code:String?=nil)->String?{
-        var settings=profile.mode(viewport:viewport,allowDisplayMatch:app==nil)
+    static func desktop(target:String,kind:DeskSessionKind,profile:DeskPreference,viewport:DeskViewport,app:String?=nil,code:String?=nil,androidMode:DeskAndroidMode?=nil,androidHost:Bool=false)->String?{
+        guard !androidHost || app==nil else{return nil}
+        var settings=profile.mode(viewport:viewport,allowDisplayMatch:app==nil && !androidHost)
+        if let mode=androidMode ?? (androidHost ? .view:nil){settings["android_access"]=mode.rawValue}
         if let code{settings["code"]=code}
         if let app{
             guard kind == .desktop,DeskCatalogEntry.validID(app) else{return nil}
@@ -345,14 +394,16 @@ struct DeskSession: Identifiable {
     var clipBulk = false, clipLegacy = false, privacy = false, privacyAllowed = false, lock = false, lockAllowed = false
     var viewOnly = false, audio = false, direct = false, pendingPrivacy = false, pendingLock = false
     var ping: Int?
-    var ownerDesktop: Bool { kind == .desktop && !app }
+    var requestedAndroid:DeskAndroidMode? // transmitted also when the platform of an Assist-number peer is unknown
+    var android:DeskAndroidSessionAccess?
+    var ownerDesktop: Bool { kind == .desktop && !app && android==nil }
     mutating func acceptVideo(_ info:DeskVideoInfo)->Bool{
         guard info.gen>max(highestVideoGeneration,video?.gen ?? 0) else{return false}
         highestVideoGeneration=info.gen;video=info;presented=nil;displayPixels = .zero
         return true
     }
     func canControl(viewport: DeskViewport?) -> Bool {
-        guard controlReady,let video, presented == video.gen, !blocked, !paused, !parking, !viewOnly else { return false }
+        guard controlReady,let video, presented == video.gen, !blocked, !paused, !parking, !viewOnly, android?.allowsInput != false else { return false }
         return !app || (appInteractive && video.epoch != 0 && video.fits(viewport))
     }
     func scoped(_ object: [String: Any]) -> [String: Any]? {

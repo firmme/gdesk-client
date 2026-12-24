@@ -136,3 +136,33 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_queueClipboardBulk(
     }))
     .unwrap_or(0)
 }
+
+/// Local-only callbacks on the concrete Android API grant. Never routed from a peer.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_fun_gblg_udphole_HostNative_signal(
+    mut env:JNIEnv,_:JObject,id:i64,sid:JString,kind:JString,body:JString
+)->u8{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let Some(tx)=active(id) else{return 0};
+        let (Ok(sid),Ok(kind),Ok(body))=(env.get_string(&sid),env.get_string(&kind),env.get_string(&body))else{return 0};
+        tx.host_signal(&String::from(sid),&String::from(kind),&String::from(body)) as u8
+    })).unwrap_or(0)
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_fun_gblg_udphole_HostNative_video(
+    mut env:JNIEnv,_:JObject,id:i64,sid:JString,epoch:i32,sw:i32,sh:i32,w:i32,h:i32,
+    key:u8,csd:JByteArray,data:JByteArray,
+)->u8{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||{
+        let Some(tx)=active(id) else{return 0};
+        if epoch<=0 || !(1..=16384).contains(&sw)||!(1..=16384).contains(&sh)||
+            !(2..=4096).contains(&w)||!(2..=4096).contains(&h)||
+            !matches!(env.get_array_length(&csd),Ok(0..=65536))||
+            !matches!(env.get_array_length(&data),Ok(1..=4194304)){return 0}
+        let Ok(sid)=env.get_string(&sid) else{return 0};
+        let(Ok(csd),Ok(bytes))=(env.convert_byte_array(&csd),env.convert_byte_array(&data))else{return 0};
+        tx.host_video(&String::from(sid),mobile_controller::HostFrame{
+            epoch:epoch as u32,source:[sw as u32,sh as u32],size:[w as u32,h as u32],key:key!=0,csd,bytes,
+        }) as u8
+    })).unwrap_or(0)
+}

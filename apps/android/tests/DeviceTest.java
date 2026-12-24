@@ -13,7 +13,7 @@ import java.util.Arrays;
 // Separate instrumentation APK. No special launch intents or test endpoints in Main.
 public final class DeviceTest extends Instrumentation {
     private Activity app;
-    private boolean keyboardOnly, viewportIme;
+    private boolean keyboardOnly, viewportIme, androidController;
 
     private void tap(View v) {
         runOnMainSync(v::performClick);
@@ -236,6 +236,7 @@ public final class DeviceTest extends Instrumentation {
     }
 
     @Override public void onCreate(Bundle args) {
+        androidController="true".equals(args.getString("androidController"));
         keyboardOnly="true".equals(args.getString("keyboardOnly"));
         viewportIme="true".equals(args.getString("viewportIme"));
         super.onCreate(args);
@@ -308,6 +309,49 @@ public final class DeviceTest extends Instrumentation {
         Method method=app.getClass().getDeclaredMethod(name,types);
         method.setAccessible(true);
         return method.invoke(app,args);
+    }
+
+    // Exercise the real Activity and its buttons with synthetic events only. The
+    // coordinator is stopped by onStart before this runs; no device is contacted.
+    private void checkAndroidController() throws Exception {
+        final java.util.concurrent.atomic.AtomicReference<Throwable> failed=new java.util.concurrent.atomic.AtomicReference<>();
+        runOnMainSync(()->{
+            try {
+                final String key="synthetic-android-host";
+                org.json.JSONObject target=new org.json.JSONObject().put("id",key).put("role","android-host")
+                    .put("online",true).put("controllerOnly",false).put("name","Android host");
+                setField("peers",new org.json.JSONArray().put(target));
+                setField("connState",1);
+                call("connect",new Class<?>[]{String.class,boolean.class},key,false);
+                Button mode=(Button)get(app,"sessionWatch");
+                View keyboard=(View)get(app,"sessionKeyboard"), nav=(View)get(app,"androidNavigation");
+                if(!(boolean)get(app,"viewOnly") || keyboard.isEnabled() || mode.isEnabled())
+                    throw new AssertionError("input before peer consent");
+                long id=(long)get(app,"session");
+                String header="screens "+new org.json.JSONObject().put("android_host",true).put("android_access","view")
+                    .put("desktop_text_input",true).put("screens",new org.json.JSONArray().put(new org.json.JSONArray().put(0).put("Android")));
+                Class<?>[] signature={long.class,String.class};
+                call("update",signature,id,header);
+                if(!(boolean)get(app,"viewOnly") || !mode.isEnabled() || nav.getVisibility()==View.VISIBLE)
+                    throw new AssertionError("incorrect view state");
+                mode.performClick();
+                if(!(boolean)get(app,"viewOnly") || keyboard.isEnabled()) throw new AssertionError("unapproved upgrade");
+                call("update",signature,id,"status {\"AndroidAccess\":\"view\"}");
+                mode.performClick();
+                call("update",signature,id,"status {\"AndroidAccess\":\"control\"}");
+                if((boolean)get(app,"viewOnly") || !keyboard.isEnabled() || nav.getVisibility()!=View.VISIBLE
+                    || findView(nav,"返回",false)==null || findView(nav,"主页",false)==null || findView(nav,"最近任务",false)==null
+                    || ((View)get(app,"sessionInputActions")).getVisibility()!=View.GONE
+                    || ((View)get(app,"sessionRemoteDisplay")).getVisibility()!=View.GONE)
+                    throw new AssertionError("control grant did not expose only Android controls");
+                mode.performClick();
+                call("update",signature,id,"status {\"AndroidAccess\":\"control\"}");
+                if(!(boolean)get(app,"viewOnly") || keyboard.isEnabled())throw new AssertionError("late grant after downgrade");
+                call("reset",new Class<?>[0]);
+                if(!(boolean)get(app,"viewOnly") || (boolean)get(app,"ready"))throw new AssertionError("grant retained at disconnect");
+            }catch(Throwable t){failed.set(t);}
+        });
+        if(failed.get()!=null)throw new Exception("Android controller instrumentation",failed.get());
     }
 
     private String checkViewportIme() throws Exception {
@@ -430,6 +474,12 @@ public final class DeviceTest extends Instrumentation {
                 try { reset.invoke(app); } catch(Exception e) {throw new RuntimeException(e);}
             });
             ((java.util.concurrent.ExecutorService)get(app,"NETWORK")).submit(()->{}).get();
+            if(androidController) {
+                checkAndroidController();
+                result.putString("result","PASS Android controller consent, denial, upgrade, navigation, revoke and disconnect");
+                code=Activity.RESULT_OK;
+                return;
+            }
             if(viewportIme) {
                 result.putString("result", checkViewportIme());
                 code=Activity.RESULT_OK;

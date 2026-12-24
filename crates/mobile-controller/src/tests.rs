@@ -1,7 +1,7 @@
 use super::*;
 use rustls::pki_types::PrivatePkcs8KeyDer;
 
-async fn pair() -> Result<(
+pub(super) async fn pair() -> Result<(
     quinn::Endpoint,
     quinn::Endpoint,
     quinn::Connection,

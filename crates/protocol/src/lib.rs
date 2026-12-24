@@ -3,6 +3,50 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 pub mod app_window;
+/// Android grants last only for the current projection. Never derive a grant from a roster or a request.
+#[derive(Serialize, Deserialize, Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all="lowercase")]
+pub enum AndroidAccess { #[default] View, Control }
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all="lowercase")]
+pub enum AndroidNavigation { Back, Home, Recents }
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct AndroidGrant {
+    requested: AndroidAccess,
+    allowed: bool,
+}
+impl AndroidGrant {
+    pub fn request(&mut self, mode: AndroidAccess) {
+        self.requested = mode;
+        self.allowed = false;
+    }
+    pub fn reply(&mut self, mode: AndroidAccess) {
+        self.allowed = self.requested == AndroidAccess::Control && mode == AndroidAccess::Control;
+        if !self.allowed { self.requested = AndroidAccess::View; }
+    }
+    pub fn controls(self) -> bool { self.allowed }
+    pub fn requested(self) -> AndroidAccess { self.requested }
+}
+
+#[test]
+fn android_control_requires_a_live_request_and_matching_approval() {
+    use AndroidAccess::*;
+    let mut grant = AndroidGrant::default();
+    grant.reply(Control);
+    assert!(!grant.controls());
+    grant.request(Control);
+    assert!(!grant.controls());
+    grant.reply(Control);
+    assert!(grant.controls());
+    grant.reply(View);
+    assert!(!grant.controls());
+    grant.request(Control);
+    grant.request(View);
+    grant.reply(Control);
+    assert!(!grant.controls());
+}
 pub mod endpoints;
 /// Marker in the otherwise opaque challenge understood by existing clients.
 pub const CONNECTION_AUDIT_MARKER: &str = "audit1:";
@@ -149,6 +193,12 @@ pub struct Device {
     pub permissions: Option<FeaturePermissions>,
 }
 impl Device {
+    /// A UI capability, not authority. An older hub may return the unparsed signed name.
+    pub fn is_android_host(&self) -> bool {
+        self.role.as_deref() == Some("android-host") || self.role.is_none() &&
+            self.name.strip_prefix("Android|android-host|").is_some_and(|s|
+                s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
     pub fn controller_only(&self) -> bool {
         // Older hubs forward Android's fixed Hello name without a role.
         matches!(self.role.as_deref(), Some("android" | "ios" | "mobile" | "ctrl" | "win" | "ui"))
