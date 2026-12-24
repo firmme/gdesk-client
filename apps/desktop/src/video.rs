@@ -2879,6 +2879,16 @@ async fn host_phases(
             if let Some(output) = settle_display(screen.index, screen, expected).await {
                 screen = output;
             }
+            // Releasing a dedicated virtual screen on a headless Mac can give
+            // the ordinary desktop a new WindowServer display ID. This is
+            // already a full-desktop phase; never substitute it in app capture.
+            #[cfg(target_os = "macos")]
+            if let Ok(active) = displays()
+                && !active.iter().any(|d| d.index == screen.index)
+                && let Some(main) = active.iter().find(|d| d.index == core_graphics::display::CGDisplay::main().id)
+            {
+                screen = *main;
+            }
             let mut issue = CaptureIssue::Video;
             let capture = async {
                 if retry > tokio::time::Instant::now() {
@@ -3579,6 +3589,155 @@ mod tests {
                 res?; anyhow::bail!("host exited");
             }
             res = driver => res,
+        }
+    }
+
+    // Read only selection extent from the exact PID returned for the opt-in
+    // scratch TextEdit window. Never inspect clipboard or user document text.
+    #[cfg(target_os = "macos")]
+    fn fixture_selection_length(pid: u32) -> Option<isize> {
+        use std::ffi::{c_char, c_void};
+        type Obj = *mut c_void;
+        unsafe extern "C" {
+            fn CFRelease(p: Obj);
+            fn CFStringCreateWithCString(a: Obj, s: *const c_char, e: u32) -> Obj;
+            fn CFGetTypeID(p: Obj) -> usize;
+            fn AXUIElementCreateApplication(pid: i32) -> Obj;
+            fn AXUIElementCopyAttributeValue(el: Obj, key: Obj, out: *mut Obj) -> i32;
+            fn AXValueGetTypeID() -> usize;
+            fn AXValueGetValue(value: Obj, kind: u32, result: *mut [isize; 2]) -> bool;
+        }
+        struct Owned(Obj);
+        impl Drop for Owned { fn drop(&mut self) { if !self.0.is_null() { unsafe { CFRelease(self.0); } } } }
+        let attr = |el: Obj, key: &std::ffi::CStr| {
+            let key = Owned(unsafe { CFStringCreateWithCString(std::ptr::null_mut(),key.as_ptr(),0x08000100) });
+            let mut out = std::ptr::null_mut();
+            (!el.is_null() && !key.0.is_null() && unsafe { AXUIElementCopyAttributeValue(el,key.0,&mut out) } == 0 &&
+                !out.is_null()).then_some(Owned(out))
+        };
+        let app = Owned(unsafe { AXUIElementCreateApplication(i32::try_from(pid).ok()?) });
+        let focus = attr(app.0,c"AXFocusedUIElement")?;
+        let value = attr(focus.0,c"AXSelectedTextRange")?;
+        let mut range = [0isize; 2];
+        (unsafe { CFGetTypeID(value.0) == AXValueGetTypeID() && AXValueGetValue(value.0,4,&mut range) }).then_some(range[1])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "two named test-owned real macOS document windows; an unlocked interactive session"]
+    async fn native_mac_picker_switches_real_documents() -> Result<()> {
+        use protocol::app_window::Viewport;
+        let names = std::env::var("GDESK_MAC_SWITCH_FIXTURES")?;
+        let names: Vec<_> = names.split(',').collect();
+        anyhow::ensure!(names.len()==2 && names[0]!=names[1]
+            && names.iter().all(|s| s.starts_with("GDesk-QA-") && s.len()>10));
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let panel = PanelRef::default(); let server = PanelRef::default();
+        let shared = Shared::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_unused_tx, mut unused_rx) = mpsc::unbounded_channel();
+        server.lock().unwrap().owner_desktop = true;
+        {
+            let mut p = panel.lock().unwrap(); p.owner_desktop=true; p.controls=Some(tx.clone());
+            p.profile.mode = Some(Settings::default().preset(2));
+            p.app_viewport = Some(Viewport { width: 1280, height: 720,
+                width_px: Some(1280), height_px: Some(720), density_dpi: Some(160) });
+        }
+        let wait_for = |name: Option<String>| { let panel = panel.clone(); async move {
+            timeout(Duration::from_secs(15), async {
+                loop {
+                    let ok = { let p = panel.lock().unwrap();
+                        !p.switching && p.frame.as_ref().is_some_and(|f| !f.data.is_empty()) &&
+                        if let Some(name)=name.as_ref() {
+                            p.app_window && !p.video.blocked && p.video.actual.app_epoch >= Some(p.app_min_epoch.max(1))
+                                && p.app_window_title.as_ref().is_some_and(|t| t.contains(name))
+                        } else {
+                            !p.app_window && p.hot_switch && p.remote_desktop_state == Some(DesktopState::Ready) && !p.video.actual.app_media
+                        }
+                    };
+                    if ok { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.map_err(|_| {
+                let p=panel.lock().unwrap();
+                anyhow::anyhow!("target not ready: app={} frames={} epoch={:?} blocked={} notice={:?}",
+                    p.app_window, p.decoded, p.video.actual.app_epoch,p.video.blocked,p.switch_notice)
+            })
+        }};
+        let driver = async {
+            wait_for(None).await?;
+            let baseline = displays()?;
+            eprintln!("display topology before: {baseline:?}");
+            if std::env::var_os("GDESK_MAC_QA_NO_VIRTUAL").is_some() {
+                crate::ui::click_fixture_window(&panel,names[0]).await?;
+                timeout(Duration::from_secs(8),async {
+                    loop {
+                        if panel.lock().unwrap().switch_notice.as_ref().is_some_and(|(_,notice)|
+                            notice.contains("已返回远程桌面") && notice.contains("无法创建专用虚拟屏")) {break;}
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }).await?;
+                wait_for(None).await?;
+                anyhow::ensure!(displays()?==baseline,"unavailable provider changed topology");
+                let before=panel.lock().unwrap().decoded;
+                tx.send(Action::Refresh)?;
+                timeout(Duration::from_secs(8),async {
+                    while panel.lock().unwrap().decoded<=before {tokio::time::sleep(Duration::from_millis(10)).await;}
+                }).await?;
+                eprintln!("missing display provider: visible error, same desktop restored and fresh frame decoded");
+                return Ok(());
+            }
+            let mut samples=Vec::new();
+            let mut click_samples=Vec::new();
+            let count=std::env::var("GDESK_SWITCH_COUNT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(6).clamp(2,50);
+            for index in 0..count {
+                let name=names[index%2];
+                let t=Instant::now();
+                let (pid, click)=crate::ui::click_fixture_window(&panel, name).await?;
+                wait_for(Some(name.to_owned())).await?;
+                let epoch = { let p=panel.lock().unwrap(); let f=p.frame.as_ref().unwrap();
+                    let [w,h]=f.size; let luma=&f.data[..w*h];
+                    anyhow::ensure!(luma.iter().step_by(64).any(|&n| n>64), "empty/black frame");
+                    let epoch=p.video.actual.app_epoch.unwrap();
+                    samples.push(t.elapsed().as_millis()); click_samples.push(click.elapsed().as_millis());
+                    eprintln!("fixture-switch {}: {}ms (click {}ms), {}x{}, epoch={epoch}",index+1,samples.last().unwrap(),click_samples.last().unwrap(),w,h); epoch
+                };
+                {
+                    let send = |action| tx.send(Action::AppScoped{epoch,action:Box::new(action)});
+                    let pos = Position{seq:index as u64*8+1,x:24000,y:24000,relative:false};
+                    send(Action::Button(0,true,pos))?; send(Action::Button(0,false,pos))?;
+                    tokio::time::sleep(Duration::from_millis(65)).await; // allow a posted click to take focus
+                    for (key,down) in [(37,true),(37,false),(16,true),(39,true),(39,false),(16,false)] { send(Action::Key(key,down))?; }
+                    timeout(Duration::from_secs(3),async { loop {
+                        if fixture_selection_length(pid).is_some_and(|len|len>0){break}
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }}).await.map_err(|_|anyhow::anyhow!("remote Shift+Right did not select text in fixture {} ({pid}), range={:?}",index%2,fixture_selection_length(pid)))?;
+                    let pos=Position{seq:pos.seq+1,..pos};
+                    send(Action::Button(0,true,pos))?; send(Action::Button(0,false,pos))?;
+                    timeout(Duration::from_secs(3),async { loop {
+                        if fixture_selection_length(pid)==Some(0){break}
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }}).await.map_err(|_|anyhow::anyhow!("remote click did not clear selection in fixture {}",index%2))?;
+                }
+            }
+            eprintln!("display topology while: {:?}", displays()?);
+            tx.send(Action::SwitchWindow(None))?;
+            let result = wait_for(None).await;
+            let final_displays = displays()?;
+            eprintln!("display topology after: {final_displays:?}");
+            result?;
+            let shape = |d: &[Display]| { let mut x:Vec<_>=d.iter().map(|s|(s.x,s.y,s.w,s.h)).collect(); x.sort(); x };
+            anyhow::ensure!(shape(&final_displays)==shape(&baseline),"display geometry not restored");
+            let cold=click_samples.remove(0); samples.remove(0);
+            samples.sort(); click_samples.sort();
+            let p95=((count-1)*95).div_ceil(100)-1;
+            eprintln!("cold click={}ms; warm click-to-controllable P95={}ms; warm complete picker path P95={}ms (N={})",cold,click_samples[p95],samples[p95],count-1);
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res=run(true,&viewer,&panel,&mut rx,&shared,"mac-viewer")=>{res?; anyhow::bail!("viewer exited")},
+            res=run(false,&host,&server,&mut unused_rx,&shared,"mac-host")=>{res?; anyhow::bail!("host exited")},
+            res=driver=>res,
         }
     }
 

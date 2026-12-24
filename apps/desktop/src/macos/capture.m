@@ -459,24 +459,17 @@ static bool uh_input_ax_type(id v) {
 // Bind AX changes to one unambiguous on-screen WindowServer rectangle. An
 // application can expose multiple document windows with identical bounds.
 static bool uh_layout_rect(CGWindowID wid, pid_t pid, CGRect *rect) {
-    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
-        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
-    BOOL found = NO;
-    for (NSDictionary *w in windows) {
-        if ([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == wid &&
-            [w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid &&
-            [w[(__bridge NSString *)kCGWindowLayer] intValue] == 0 &&
-            [w[(__bridge NSString *)kCGWindowSharingState] intValue] != kCGWindowSharingNone &&
-            uh_input_rect(w, rect)) { found = YES; break; }
-    }
-    if (!found) return false;
-    for (NSDictionary *w in windows) {
-        CGRect other;
-        if ([w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != wid &&
-            [w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid &&
-            uh_input_rect(w, &other) && uh_input_same_rect(*rect, other)) return false;
-    }
-    return true;
+    // Layout addresses an exact WindowServer ID and verifies its owner. Two
+    // stacked browser/document windows can legitimately share all four bounds.
+    // Geometry-only AX lookup still separately rejects ambiguous matches.
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
+    NSDictionary *w = windows.firstObject;
+    return w && [w[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] == wid &&
+        [w[(__bridge NSString *)kCGWindowOwnerPID] intValue] == pid &&
+        [w[(__bridge NSString *)kCGWindowIsOnscreen] boolValue] &&
+        [w[(__bridge NSString *)kCGWindowLayer] intValue] == 0 &&
+        [w[(__bridge NSString *)kCGWindowSharingState] intValue] != kCGWindowSharingNone &&
+        uh_input_rect(w, rect);
 }
 
 static bool uh_ax_rect(AXUIElementRef element, CGRect *rect) {
@@ -654,7 +647,7 @@ bool gd_window_restore(CGWindowID wid, pid_t pid, uint64_t started, const CGRect
 }
 
 void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
-                      bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination, void *initialScreen) {
+                      bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination, void *initialScreen, uint32_t density) {
     @autoreleasepool {
         CGRect frame;
         if (!started || uh_app_process_start(pid) != started || uh_app_desktop_state() != 1) return;
@@ -716,18 +709,28 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
             if (!size) return;
             AXError result = AXUIElementSetAttributeValue(window, kAXSizeAttribute, size);
             CFRelease(size);
-            if (result != kAXErrorSuccess) return;
+            // Some apps reject sizes constrained by their old monitor; moving
+            // first and sizing again on the owned display is still meaningful.
+            if (result != kAXErrorSuccess && !destination) return;
         }
         // Measure the application's minimum width while it still belongs
         // to its original display. Moving it first can cause WindowServer
         // to snap it back to the main display during the mode change.
         CGRect measured;
         if (initialScreen && destination && !layout->changed && !restore &&
-            uh_ax_rect(window, &measured) && measured.size.width > CGDisplayBounds(destination).size.width &&
-            measured.size.width <= 2304 && uh_app_process_start(pid) == started &&
-            gd_virtual_resize(initialScreen, destination, ceil(measured.size.width),
-                              MIN(2304, round(ceil(measured.size.width) * height / MAX(width, 1))), 220)) {
-            wanted = uh_virtual_work_area(destination);
+            uh_ax_rect(window, &measured) && uh_app_process_start(pid) == started) {
+            CGRect full = CGDisplayBounds(destination);
+            // Apps enforce both minimum width and minimum height (e.g. Calendar).
+            // Budget the menu bar/dock too. A partially overhanging 375×800
+            // document is not a valid result on a landscape phone.
+            double sx = (measured.size.width + full.size.width - wanted.size.width) / MAX(1.,full.size.width);
+            double sy = (measured.size.height + full.size.height - wanted.size.height) / MAX(1.,full.size.height);
+            double growth = MAX(sx,sy);
+            if (growth > 1.001 && ceil(full.size.width * growth) <= 2304 && ceil(full.size.height * growth) <= 2304 &&
+                gd_virtual_resize(initialScreen, destination, ceil(full.size.width * growth),
+                                  ceil(full.size.height * growth), density)) {
+                wanted = uh_virtual_work_area(destination);
+            }
         }
         if (!CGPointEqualToPoint(frame.origin, wanted.origin)) {
             AXValueRef pos = AXValueCreate(kAXValueCGPointType, &wanted.origin);
@@ -1069,10 +1072,48 @@ bool gd_virtual_input_screen(CGDirectDisplayID display) {
         AXIsProcessTrusted() && CGPreflightPostEventAccess();
 }
 
-int32_t gd_virtual_key_target(CGDirectDisplayID display) {
+// NSWorkspace's cached frontmost process can lag after an AX-initiated
+// switch (especially for two documents in separate instances of one app).
+// Ask Accessibility for the live frontmost process; keep the existing
+// secure-field and dedicated-display geometry checks below.
+static pid_t gd_front_pid(void) {
+    id sys = CFBridgingRelease(AXUIElementCreateSystemWide());
+    if (!sys) return 0;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)sys, 0.04f);
+    id app = uh_input_ax((__bridge AXUIElementRef)sys, kAXFocusedApplicationAttribute);
+    pid_t pid = 0;
+    if (uh_input_ax_type(app) && AXUIElementGetPid((__bridge AXUIElementRef)app, &pid) == kAXErrorSuccess)
+        return pid;
+    pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (pid <= 0) return 0;
+    app = CFBridgingRelease(AXUIElementCreateApplication(pid));
+    if (!app) return 0;
+    AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app, 0.04f);
+    return [uh_input_ax((__bridge AXUIElementRef)app, kAXFrontmostAttribute) isEqual:@YES] ? pid : 0;
+}
+
+bool gd_activate_scoped_window(CGWindowID wid, pid_t pid, uint64_t started) {
+    @autoreleasepool {
+        CGRect frame;
+        if (!started || uh_app_process_start(pid)!=started || uh_app_desktop_state()!=1 || !AXIsProcessTrusted()) return false;
+        id win=gd_window_element(wid,pid,&frame);
+        if (!win) return false;
+        NSRunningApplication *application=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        [application activateWithOptions:0];
+        id app=CFBridgingRelease(AXUIElementCreateApplication(pid));
+        if (!app) return false;
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app,0.08f);
+        AXUIElementSetAttributeValue((__bridge AXUIElementRef)app,kAXFrontmostAttribute,kCFBooleanTrue);
+        AXUIElementSetAttributeValue((__bridge AXUIElementRef)win,kAXMainAttribute,kCFBooleanTrue);
+        AXUIElementPerformAction((__bridge AXUIElementRef)win,kAXRaiseAction);
+        return true;
+    }
+}
+
+static int32_t gd_virtual_focused_pid(CGDirectDisplayID display, bool keyboard) {
     @autoreleasepool {
         if (!gd_virtual_input_screen(display)) return 0;
-        pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+        pid_t pid = gd_front_pid();
         if (pid <= 0) return 0;
         AXUIElementRef app = AXUIElementCreateApplication(pid);
         AXUIElementSetMessagingTimeout(app, 0.04f);
@@ -1080,7 +1121,7 @@ int32_t gd_virtual_key_target(CGDirectDisplayID display) {
         id focus = uh_input_ax(app, kAXFocusedUIElementAttribute);
         CFRelease(app);
         if (!uh_input_ax_type(window) ||
-            (uh_input_ax_type(focus) && [uh_input_ax((__bridge AXUIElementRef)focus,
+            (keyboard && uh_input_ax_type(focus) && [uh_input_ax((__bridge AXUIElementRef)focus,
                 kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole])) return 0;
         CGRect area;
         id p = uh_input_ax((__bridge AXUIElementRef)window, kAXPositionAttribute);
@@ -1090,9 +1131,16 @@ int32_t gd_virtual_key_target(CGDirectDisplayID display) {
             !AXValueGetValue((__bridge AXValueRef)p, kAXValueCGPointType, &area.origin) ||
             !AXValueGetValue((__bridge AXValueRef)z, kAXValueCGSizeType, &area.size) ||
             CGRectIsEmpty(area) || !CGRectContainsRect(CGDisplayBounds(display), area) ||
-            NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != pid) return 0;
+            gd_front_pid() != pid) return 0;
         return pid;
     }
+}
+
+int32_t gd_virtual_key_target(CGDirectDisplayID display) {
+    return gd_virtual_focused_pid(display, true);
+}
+int32_t gd_virtual_focus_owner(CGDirectDisplayID display) {
+    return gd_virtual_focused_pid(display, false);
 }
 
 void gd_virtual_scroll(CGDirectDisplayID display, double x, double y,

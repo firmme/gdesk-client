@@ -36,7 +36,45 @@ final class RemoteKeyboard extends LinearLayout {
     private float startRawX, startRawY, startX, startY;
     private int dragPointer=-1;
     private int page=1;
-    private boolean awaitingIme;
+    private boolean awaitingIme, sawSystemIme;
+    private final Runnable showIme=this::requestIme;
+    private final Runnable checkImeOpen=()->{
+        if(!awaitingIme || !isShown() || !phoneIme() || !hasWindowFocus() || android.os.Build.VERSION.SDK_INT<30)return;
+        WindowInsets insets=getRootWindowInsets();
+        if(insets!=null && insets.isVisible(WindowInsets.Type.ime()))systemImeVisibility(true);
+        else dismiss(false); // System rejected the request. Keep the toolbar usable.
+    };
+
+    private void openIme() {
+        removeCallbacks(showIme);
+        removeCallbacks(checkImeOpen);
+        awaitingIme=true;
+        // Switching between two local IME editors can keep the same visible
+        // input method without a new inset callback.
+        WindowInsets i=getRootWindowInsets();
+        sawSystemIme=android.os.Build.VERSION.SDK_INT>=30 && i!=null && i.isVisible(WindowInsets.Type.ime());
+        editor().requestFocus();
+        post(showIme);
+        postDelayed(showIme,180);
+        postDelayed(checkImeOpen,1800);
+    }
+
+    // Observe the system, rather than treating an old EditText as evidence a
+    // soft keyboard is still open. Ignore the initial hidden notification
+    // while showSoftInput is being dispatched and never close another deck.
+    void systemImeVisibility(boolean visible) {
+        if(getVisibility()!=VISIBLE || !phoneIme())return;
+        if(visible) { sawSystemIme=true; awaitingIme=false; }
+        else if(sawSystemIme) dismiss(false);
+    }
+
+    @Override public boolean dispatchKeyEventPreIme(KeyEvent event) {
+        // Older APIs have no isVisible(ime), notably for a floating keyboard.
+        if(android.os.Build.VERSION.SDK_INT<30 && phoneIme() && isShown()
+                && event.getKeyCode()==KeyEvent.KEYCODE_BACK && event.getAction()==KeyEvent.ACTION_UP
+                && !event.isCanceled()) { close(); return true; }
+        return super.dispatchKeyEventPreIme(event);
+    }
 
     private void requestIme() {
         EditText field=editor();
@@ -44,9 +82,9 @@ final class RemoteKeyboard extends LinearLayout {
         field.requestFocus();
         if(!field.hasFocus()) return;
         InputMethodManager manager=host.getSystemService(InputMethodManager.class);
-        if(android.os.Build.VERSION.SDK_INT>=30 && field.getWindowInsetsController()!=null)
+        if(android.os.Build.VERSION.SDK_INT>=30 && field.getWindowInsetsController()!=null) {
             field.getWindowInsetsController().show(WindowInsets.Type.ime());
-        if(manager.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)) awaitingIme=false;
+        } else if(manager.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)) awaitingIme=false;
     }
 
     RemoteKeyboard(Main host) {
@@ -174,22 +212,23 @@ final class RemoteKeyboard extends LinearLayout {
         setVisibility(VISIBLE);
         renderTabs(next);
         if(!same) select(next);
-        else if(phoneIme()) {
-            awaitingIme=true;
-            editor().post(this::requestIme);
-        }
+        else if(phoneIme()) openIme();
     }
 
-    private void hideIme() {
-        awaitingIme=false;
+    private void hideIme(boolean requestHide) {
+        awaitingIme=sawSystemIme=false;
+        removeCallbacks(showIme);
+        removeCallbacks(checkImeOpen);
         direct.reset();
         editor().clearFocus();
-        host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
+        if(requestHide)host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
     }
 
-    void close() {
+    void close() { dismiss(true); }
+
+    private void dismiss(boolean requestHide) {
         if(getVisibility()!=VISIBLE) return;
-        if(phoneIme()) hideIme();
+        if(phoneIme()) hideIme(requestHide);
         field.setText("");
         resetModifiers();
         setVisibility(GONE);
@@ -217,7 +256,7 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     private void select(int index) {
-        if(phoneIme() && index!=page) hideIme();
+        if(phoneIme() && index!=page) hideIme(true);
         page=index;
         renderTabs(page);
         resetModifiers();
@@ -233,12 +272,7 @@ final class RemoteKeyboard extends LinearLayout {
                 line.addView(field,new LayoutParams(0,dp(44),3));
                 key(line,"粘贴",1,44,ACCENT,this::paste);
             }
-            awaitingIme=true;
-            field.requestFocus();
-            editor().post(this::requestIme);
-            // SurfaceView re-layout or dismissal of the window picker can
-            // delay the IME connection beyond the first posted callback.
-            field.postDelayed(this::requestIme,180);
+            openIme();
         } else if(page==1) shortcuts();
         else computer();
     }

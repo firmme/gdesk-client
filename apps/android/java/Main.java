@@ -152,7 +152,8 @@ public final class Main extends Activity {
     private boolean appViewportUpdates, autoRead, appViewportLayoutReady;
     private int appViewportOrientation;
     private ViewTreeObserver.OnPreDrawListener appViewportLayout;
-    private String sentAppViewport="";
+    private String sentAppViewport="", switchingViewport="";
+    private boolean remoteInsets;
     private int frameAreaWidth, frameAreaHeight, frameDensity;
     private boolean framePresented;
     private int appDpi=96;
@@ -1500,7 +1501,8 @@ public final class Main extends Activity {
             if(recentWindows.size()>128)recentWindows.remove(128);
             choice="{\"id\":"+selectedWindow+",\"pid\":"+selectedPid+"}";
         }
-        command(session,"switch-window {\"selection\":"+choice+",\"viewport\":"+appViewport()
+        switchingViewport=appViewport();
+        command(session,"switch-window {\"selection\":"+choice+",\"viewport\":"+switchingViewport
                 +",\"privacy\":"+privacyActive+",\"lock_after\":"+lockActive+"}");
         foldRail();
     }
@@ -1679,6 +1681,7 @@ public final class Main extends Activity {
         waiting.setVisibility(View.VISIBLE);
         showHome(false);
         remote.setVisibility(View.VISIBLE);
+        setRemoteInsets(true);
         remote.setKeepScreenOn(true);
         immersive();
         if(hasAppViewport()) awaitAppViewportLayout();
@@ -1690,8 +1693,11 @@ public final class Main extends Activity {
     }
 
     private String appViewport() {
-        int width=stage.getWidth(), height=stage.getHeight();
-        if(width<=0 || height<=0) return null;
+        // The host display follows the safe session window, not a transient local
+        // input surface. The stage may briefly be one pixel smaller even for a
+        // floating phone IME (its invisible InputConnection still has a view).
+        int width=remote.getWidth(), height=remote.getHeight();
+        if(stage.getWidth()<=0 || stage.getHeight()<=0 || width<=0 || height<=0) return null;
         android.util.DisplayMetrics m=getResources().getDisplayMetrics();
         return GestureMotion.viewportJson(width,height,m.density,m.densityDpi);
     }
@@ -1773,8 +1779,8 @@ public final class Main extends Activity {
     // releases encoder backpressure. Keep input and the surface gated together.
     private void syncAppFrame() {
         if(!singleApp || !framePresented || frameAreaWidth==0) return;
-        boolean matches=appViewportLayoutReady && stage.getWidth()==frameAreaWidth
-                && stage.getHeight()==frameAreaHeight
+        boolean matches=appViewportLayoutReady && remote.getWidth()==frameAreaWidth
+                && remote.getHeight()==frameAreaHeight
                 && getResources().getDisplayMetrics().densityDpi==frameDensity;
         if(!matches && hasFrame) {
             pad.release();
@@ -2428,8 +2434,40 @@ public final class Main extends Activity {
             }
         } else {
             getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN |
-                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY |
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN |
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         }
+    }
+
+    private void setRemoteInsets(boolean active) {
+        if(remoteInsets==active)return;
+        remoteInsets=active;
+        if(android.os.Build.VERSION.SDK_INT>=30) {
+            // Draw into the full window. Only our local viewport moves above
+            // docked keyboards; Android must not also shrink the host viewport.
+            getWindow().setDecorFitsSystemWindows(!active);
+        }
+        getWindow().setSoftInputMode(active ? WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+                : WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        if(!active) remote.setPadding(0,0,0,0);
+        ((View)remote.getParent()).requestApplyInsets();
+    }
+
+    // API 28/29 have no typed IME insets. Some OEMs update the visible frame
+    // on IME animation without dispatching a fresh set of system insets.
+    private final Rect legacyVisibleFrame=new Rect();
+    private final int[] legacyRootOnScreen=new int[2];
+    private void applyLegacyIme(View root,WindowInsets i) {
+        root.getWindowVisibleDisplayFrame(legacyVisibleFrame);
+        root.getLocationOnScreen(legacyRootOnScreen);
+        int inset=Math.max(0,i.getSystemWindowInsetBottom()-i.getStableInsetBottom());
+        int visibleGap=Math.max(0,legacyRootOnScreen[1]+root.getHeight()-legacyVisibleFrame.bottom);
+        int covered=Math.max(inset,Math.max(0,visibleGap-i.getStableInsetBottom()));
+        boolean visible=covered>dp(50);
+        int bottom=visible?Math.max(0,Math.max(i.getSystemWindowInsetBottom(),visibleGap)-root.getPaddingBottom()):0;
+        if(remote.getPaddingBottom()!=bottom) remote.setPadding(0,0,0,bottom);
+        keyboard.systemImeVisibility(visible);
     }
 
     private void anchorReading() {
@@ -2470,14 +2508,28 @@ public final class Main extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(BG);
         root.setOnApplyWindowInsetsListener((v, i) -> {
-            int bottom=i.getSystemWindowInsetBottom();
-            if(android.os.Build.VERSION.SDK_INT>=30)
-                bottom=Math.max(bottom,i.getInsets(WindowInsets.Type.ime()).bottom);
-            v.setPadding(i.getSystemWindowInsetLeft(), i.getSystemWindowInsetTop(),
-                    i.getSystemWindowInsetRight(), bottom);
-            if(android.os.Build.VERSION.SDK_INT>=30 && remote.isShown()
-                    && !i.isVisible(WindowInsets.Type.ime()) && i.isVisible(WindowInsets.Type.navigationBars()))
-                v.post(this::immersive);
+            if(remoteInsets) {
+                DisplayCutout cut=i.getDisplayCutout();
+                int left=cut==null?0:cut.getSafeInsetLeft(), top=cut==null?0:cut.getSafeInsetTop(),
+                        right=cut==null?0:cut.getSafeInsetRight(), bottom=cut==null?0:cut.getSafeInsetBottom();
+                v.setPadding(left,top,right,bottom);
+                if(android.os.Build.VERSION.SDK_INT>=30) {
+                    android.graphics.Insets ime=i.getInsets(WindowInsets.Type.ime());
+                    boolean visible=i.isVisible(WindowInsets.Type.ime());
+                    // Insets measure occlusion from the window edge. A floating
+                    // IME can be visible with zero occupied pixels.
+                    remote.setPadding(Math.max(0,ime.left-left),Math.max(0,ime.top-top),
+                            Math.max(0,ime.right-right),Math.max(0,ime.bottom-bottom));
+                    keyboard.systemImeVisibility(visible);
+                    if(!visible && i.isVisible(WindowInsets.Type.navigationBars())) v.post(this::immersive);
+                } else {
+                    applyLegacyIme(v,i);
+                }
+            } else {
+                int bottom=i.getSystemWindowInsetBottom();
+                if(android.os.Build.VERSION.SDK_INT>=30) bottom=Math.max(bottom,i.getInsets(WindowInsets.Type.ime()).bottom);
+                v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),i.getSystemWindowInsetRight(),bottom);
+            }
             return i;
         });
         home = column();
@@ -2493,7 +2545,20 @@ public final class Main extends Activity {
         remote.setVisibility(View.GONE);
         root.addView(remote);
         pad = new Pad();
-        stage = new FrameLayout(this);
+        stage = new FrameLayout(this) {
+            @Override protected void onMeasure(int widthSpec,int heightSpec) {
+                // IME docking changes the stage in this very layout pass. A
+                // posted fit leaves a too-large SurfaceView (and hit map) for
+                // one or more frames; apply its bounds before measuring it.
+                int w=View.MeasureSpec.getSize(widthSpec), h=View.MeasureSpec.getSize(heightSpec);
+                if(w>0 && h>0 && video!=null && video.getParent()==this && keyboard!=null
+                        && View.MeasureSpec.getMode(widthSpec)==View.MeasureSpec.EXACTLY
+                        && View.MeasureSpec.getMode(heightSpec)==View.MeasureSpec.EXACTLY) {
+                    fitVideo(w,h,true);
+                }
+                super.onMeasure(widthSpec,heightSpec);
+            }
+        };
         stage.setBackgroundColor(Color.BLACK);
         remote.addView(stage, new LinearLayout.LayoutParams(-1,0,1));
         video = new SurfaceView(this);
@@ -2526,6 +2591,10 @@ public final class Main extends Activity {
         sessionMenu();
         keyboard=new RemoteKeyboard(this);
         remote.addView(keyboard,new LinearLayout.LayoutParams(-1,-2));
+        if(android.os.Build.VERSION.SDK_INT<30) root.getViewTreeObserver().addOnGlobalLayoutListener(()->{
+            WindowInsets i=root.getRootWindowInsets();
+            if(remoteInsets && i!=null) applyLegacyIme(root,i);
+        });
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
             if(r-l!=or-ol || b-t!=ob-ot) {
                 syncAppFrame();
@@ -2567,6 +2636,11 @@ public final class Main extends Activity {
             menu.setMarginEnd(side);
             panel.setLayoutParams(menu);
         }
+        fitVideo(sw,sh,false);
+        pad.invalidate();
+    }
+
+    private void fitVideo(int sw,int sh,boolean measuring) {
         float scale=GestureMotion.fitScale(displayWidth,displayHeight,sw,sh);
         if (scale <= 0) return;
         if(singleApp) zoom=autoRead
@@ -2575,13 +2649,18 @@ public final class Main extends Activity {
         int w=Math.round(displayWidth*scale*zoom), h=Math.round(displayHeight*scale*zoom);
         offsetX=GestureMotion.offset(centerX,w,sw);
         offsetY=GestureMotion.offset(centerY,h,sh);
-        ViewGroup.LayoutParams old=video.getLayoutParams();
-        if (old.width!=w || old.height!=h)
-            video.setLayoutParams(new FrameLayout.LayoutParams(w,h,Gravity.CENTER));
+        FrameLayout.LayoutParams layout=(FrameLayout.LayoutParams)video.getLayoutParams();
+        if(layout.width!=w || layout.height!=h || layout.gravity!=Gravity.CENTER) {
+            layout.width=w;
+            layout.height=h;
+            layout.gravity=Gravity.CENTER;
+            if(!measuring)video.setLayoutParams(layout);
+        }
         video.setTranslationX(offsetX);
-        float dock=keyboard.isShown() && !keyboard.floating()?Math.max(0,(sh-h)/2f):0;
+        // The tiny, transparent phone-IME editor is not a dock. In particular
+        // a floating IME should leave every pixel of the video where it was.
+        float dock=keyboard.isShown() && !keyboard.phoneIme() && !keyboard.floating()?Math.max(0,(sh-h)/2f):0;
         video.setTranslationY(offsetY+dock);
-        pad.invalidate();
     }
 
     private void positionViewport(float x,float y,float nextZoom,boolean changeX,boolean changeY) {
@@ -2706,6 +2785,7 @@ public final class Main extends Activity {
     }
 
     private void showHome(boolean show) {
+        if(show) setRemoteInsets(false);
         if(show && android.os.Build.VERSION.SDK_INT>=30 && getWindow().getInsetsController()!=null)
             getWindow().getInsetsController().show(WindowInsets.Type.systemBars());
         home.setVisibility(show?View.VISIBLE:View.GONE);
@@ -2742,6 +2822,7 @@ public final class Main extends Activity {
         singleApp=appInteractive=appTextInput=appCatalogScan=appOpened=appFocusRecovery=false;
         appAccount=selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=videoGeneration=0;
         freshPeers=returnWatch=false;
+        switchingViewport="";
         desktopApp=null;
         parkingApp=unlockReady=appViewportUpdates=autoRead=false;
         unlockCover.setVisibility(View.GONE);
@@ -3233,6 +3314,7 @@ public final class Main extends Activity {
             return;
         }
         if(s.equals("switch-denied")){
+            switchingViewport="";
             parkingApp=false;
             toast("窗口或桌面已不可用，请重新选择");
             return;
@@ -3251,7 +3333,11 @@ public final class Main extends Activity {
             desktopApp=null;
             appFrameEpoch=0;
             videoGeneration=-1;
-            appLaunch=appTitle=sentAppViewport="";
+            appLaunch=appTitle="";
+            // SwitchWindow already transmitted this viewport. A genuine rotation
+            // between selection and first frame is still sent as an update.
+            sentAppViewport=singleApp && switchingViewport!=null?switchingViewport:"";
+            switchingViewport="";
             appOpened=appInteractive=appFocusRecovery=appTextInput=desktopTextInput=false;
             appViewportUpdates=framePresented=hasFrame=ready=paused=autoRead=false;
             blocked=singleApp;

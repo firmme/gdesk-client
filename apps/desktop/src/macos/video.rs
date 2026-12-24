@@ -58,11 +58,13 @@ unsafe extern "C" {
     fn uh_app_process_start(pid: i32) -> u64;
     fn uh_app_window_presence(id: u32, pid: i32) -> i32;
     fn gd_virtual_resize(handle: *mut std::ffi::c_void, display: u32, width: u32, height: u32, dpi: u32) -> bool;
-    fn gd_virtual_create(width: u32, height: u32, dpi: u32, display: *mut u32) -> *mut std::ffi::c_void;
+    fn gd_virtual_create(width: u32, height: u32, dpi: u32, display: *mut u32, reason: *mut i32) -> *mut std::ffi::c_void;
     fn gd_layout_virtual_resize(handle: *mut std::ffi::c_void, display: u32,
         window: u32, pid: i32, started: u64, state: *mut LayoutState, width: u32, height: u32,
         dpi: u32) -> bool;
     fn gd_virtual_release(handle: *mut std::ffi::c_void);
+    fn gd_virtual_focus_owner(display: u32) -> i32;
+    fn gd_activate_scoped_window(window: u32, pid: i32, started: u64) -> bool;
     fn gd_virtual_contains(display: u32, id: u32, pid: i32) -> bool;
     fn gd_window_snapshot(id: u32, pid: i32, started: u64, original: *mut [f64; 4],
         display: *mut u32, minimized: *mut bool) -> bool;
@@ -70,7 +72,7 @@ unsafe extern "C" {
         display: u32, minimized: bool) -> bool;
     fn uh_layout_window(
         id: u32, pid: i32, started: u64, state: *mut LayoutState,
-        activate: bool, restore: bool, width: u32, height: u32, display: u32, initial_screen: *mut std::ffi::c_void,
+        activate: bool, restore: bool, width: u32, height: u32, display: u32, initial_screen: *mut std::ffi::c_void, density: u32,
     );
     fn uh_app_catalog(with_icons: bool) -> *const std::ffi::c_void;
     fn uh_app_running(path: *const std::ffi::c_char, identifier: *const std::ffi::c_char) -> i32;
@@ -409,6 +411,7 @@ pub(crate) fn recover_layouts() {
 pub(super) struct AppLayout {
     saved: Option<(Placement, crate::layout_journal::Lease)>,
     screen: Option<VirtualDisplay>,
+    creation_error: i32,
     mode: (u32, u32, u32),
     minimum_width: u32,
     initial: (u32, u32),
@@ -453,13 +456,22 @@ impl AppLayout {
             |v| phone_size(v, 0));
         let mode = virtual_mode(initial.0, initial.1, viewport.and_then(|v| v.density_dpi));
         let mut id = 0;
-        let handle = if started != 0 {
-            tokio::task::block_in_place(|| unsafe { gd_virtual_create(mode.0, mode.1, mode.2, &mut id) })
+        let mut creation_error = 12;
+        // Only the real-window integration test can force a missing provider.
+        #[cfg(test)]
+        let simulate_missing = std::env::var_os("GDESK_MAC_QA_NO_VIRTUAL").is_some();
+        #[cfg(not(test))]
+        let simulate_missing = false;
+        let handle = if simulate_missing && started != 0 {
+            creation_error = 7; std::ptr::null_mut()
+        } else if started != 0 {
+            tokio::task::block_in_place(|| unsafe { gd_virtual_create(mode.0, mode.1, mode.2, &mut id, &mut creation_error) })
         } else { std::ptr::null_mut() };
         Self {
             saved: None,
             screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id }),
             mode,
+            creation_error,
             minimum_width: 0,
             initial,
             id: target.id as u32, pid, started,
@@ -479,6 +491,7 @@ impl AppLayout {
 
     pub(super) fn screen_size(&self) -> [u32; 2] {
         // Capture and pointer coordinates must use the same logical bounds.
+        if self.display() == 0 { return [0, 0]; }
         let size = CGDisplay::new(self.display()).bounds().size;
         [size.width as u32, size.height as u32]
     }
@@ -487,7 +500,21 @@ impl AppLayout {
         &mut self, activate: bool, viewport: Option<protocol::app_window::Viewport>,
     ) -> Result<protocol::app_window::AppWindow> {
         let display = self.display();
-        anyhow::ensure!(display != 0, "无法创建专用虚拟屏；可改用远程桌面");
+        // A single-window capture can display a document while dropping
+        // clicks on ordinary content. Return to the existing authenticated
+        // desktop instead of claiming that partly functional mode is ready.
+        if display == 0 {
+            let why = match self.creation_error {
+                1 => "显示模式超出支持范围", 2 => "请授权被控 GDesk 使用辅助功能",
+                3 => "请授权被控 GDesk 录制屏幕", 4 => "被控 GDesk 缺少键鼠控制权限",
+                5 => "请先解锁被控 Mac", 6 => "隐私屏已启用，当前受保护桌面不能扩展显示器",
+                7 | 11 => "此 macOS 版本未提供兼容的虚拟显示接口",
+                8 => "WindowServer 拒绝创建显示器", 9 => "WindowServer 拒绝设置该显示模式",
+                10 => "WindowServer 未切换到可用的扩展显示模式", 12 => "所选应用进程已结束或无法验证",
+                _ => "显示服务不可用",
+            };
+            anyhow::bail!("无法创建专用虚拟屏：{why}");
+        }
         if self.saved.is_none() {
             let mut original = Placement { id: self.id, pid: self.pid, started: self.started,
                 original: [0.;4], display: 0, minimized: false };
@@ -525,7 +552,7 @@ impl AppLayout {
             let initial_screen = self.screen.as_ref().filter(|_| initial)
                 .map_or(std::ptr::null_mut(), |screen| screen.handle);
             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                activate, false, w, h, display, initial_screen);
+                activate, false, w, h, display, initial_screen, self.mode.2);
         });
         let [sw, sh] = self.screen_size();
         if initial && sw > before[0] {
@@ -554,7 +581,7 @@ impl AppLayout {
                         if width > sw { self.minimum_width = width; }
                         self.mode = (width, height, self.mode.2);
                         uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                            false, false, width, height, display, std::ptr::null_mut());
+                            false, false, width, height, display, std::ptr::null_mut(), self.mode.2);
                     }
                 });
             }
@@ -578,7 +605,7 @@ impl AppLayout {
                             .map_or(std::ptr::null_mut(), |screen| screen.handle);
                         tokio::task::block_in_place(|| unsafe {
                             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                                false, false, w.max(self.mode.0), h.max(self.mode.1), display, initial_screen);
+                                false, false, w.max(self.mode.0), h.max(self.mode.1), display, initial_screen, self.mode.2);
                         });
                         continue;
                     }
@@ -587,13 +614,29 @@ impl AppLayout {
                     if self.state.changed && !self.state.detached {
                         tokio::task::block_in_place(|| unsafe {
                             uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                                false, true, 0, 0, 0, std::ptr::null_mut());
+                                false, true, 0, 0, 0, std::ptr::null_mut(), self.mode.2);
                         });
                     }
                     anyhow::bail!("所选窗口无法移入专用虚拟屏；可改用远程桌面");
                 }
                 let [sw, sh] = self.screen_size();
                 if window.width <= sw && window.height <= sh {
+                    // Moving onto another display can undo the initial AXRaise.
+                    // Re-activate only on an explicit selection/recovery, never
+                    // in the steady-state focus loop or after a local user click.
+                    if activate && display != 0 {
+                        for attempt in 0..6 {
+                            if tokio::task::block_in_place(|| unsafe { gd_virtual_focus_owner(display) }) == self.pid { break; }
+                            if attempt == 0 || attempt == 3 {
+                                tokio::task::block_in_place(|| unsafe {
+                                    gd_activate_scoped_window(self.id,self.pid,self.started);
+                                });
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        anyhow::ensure!(tokio::task::block_in_place(|| unsafe { gd_virtual_focus_owner(display) }) == self.pid,
+                            "macOS 未将输入焦点切到所选窗口，请从桌面检查其是否有独立对话框");
+                    }
                     return Ok(window);
                 }
             }
@@ -899,8 +942,9 @@ mod tests {
     fn virtual_screen_lifetime() {
         let main = CGDisplay::main().id;
         let mut id = 0;
-        let handle = unsafe { gd_virtual_create(390, 800, 440, &mut id) };
-        assert!(!handle.is_null(), "macOS did not provide an extended display");
+        let mut reason = 0;
+        let handle = unsafe { gd_virtual_create(390, 800, 440, &mut id, &mut reason) };
+        assert!(!handle.is_null(), "macOS did not provide an extended display (reason={reason})");
         let screen = VirtualDisplay { handle, id };
         assert_ne!(id, main);
         let size = CGDisplay::new(id).bounds().size;

@@ -274,8 +274,12 @@ pub(super) async fn view(
         write(&mut tx, &hello).await?;
         match read::<AppReply<Ready>>(&mut input).await? {
             AppReply::Value(ready) => ready,
-            AppReply::Error(_) => {
-                p.lock().unwrap().resume_desktop();
+            AppReply::Error(error) => {
+                let reason: String = error.error.chars().filter(|c| !c.is_control()).take(180).collect();
+                let mut panel = p.lock().unwrap();
+                panel.resume_desktop();
+                panel.switch_notice = Some((Instant::now(), format!("已返回远程桌面：{reason}")));
+                drop(panel);
                 notify(p);
                 return Ok(());
             }
@@ -405,6 +409,7 @@ pub(super) async fn view(
                     panel.video.blocked = true;
                 }
                 Reply::SwitchRejected => {
+                    panel.switch_notice = Some((Instant::now(), "目标窗口无法切换，请重新选择。".into()));
                     panel.awaiting_switch = false;
                     panel.switching = false;
                 }
@@ -806,6 +811,24 @@ pub(crate) async fn host_inner(
                 return reply_error(tx, error).await;
             }
         }
+    } else if let Some(choice) = hello.selection {
+        if !hello.hot_switch || !focus_recovery {
+            return reply_error(tx, CatalogError { error: "此会话不支持指定窗口切换".into(), desktop_state: None }).await;
+        }
+        let selected = match resolve_window(choice).await {
+            Ok(window) => window,
+            Err(_) => return reply_error(tx, desktop_unavailable().unwrap_or_else(|| CatalogError {
+                error: "所选窗口已关闭或不可用，请重新选择。".into(), desktop_state: None,
+            })).await,
+        };
+        #[cfg(target_os = "macos")]
+        let pair = (selected, ());
+        #[cfg(windows)]
+        let pair = (AppWindow {
+            id: selected.id, pid: selected.pid,
+            title: crate::app_window_windows::picker_label(&selected), width: selected.width, height: selected.height,
+        }, selected);
+        pair
     } else {
         #[cfg(windows)]
         let listed = match tokio::task::spawn_blocking(crate::app_window_windows::list).await? {
@@ -862,14 +885,7 @@ pub(crate) async fn host_inner(
             windows,
             art,
         };
-        let selection = if let Some(choice) = hello.selection {
-            if !hello.hot_switch || !focus_recovery || !offer.accepts(choice) {
-                return reply_error(tx, CatalogError {
-                    error: "窗口已关闭或不可用".into(), desktop_state: None,
-                }).await;
-            }
-            choice
-        } else { offer_selection(&mut tx, &mut input, &offer).await? };
+        let selection = offer_selection(&mut tx, &mut input, &offer).await?;
         let target = offer
             .windows
             .into_iter()
@@ -1101,7 +1117,11 @@ async fn resolve_window(choice: Selection) -> Result<Root> {
     #[cfg(windows)]
     let windows = tokio::task::spawn_blocking(crate::app_window_windows::list).await??;
     #[cfg(target_os = "macos")]
-    let windows = mac::matching_windows(choice.id.try_into()?).await?;
+    let windows = {
+        let mut list = mac::matching_windows(choice.id.try_into()?).await?;
+        sanitize_window_choices(&mut list);
+        list
+    };
     windows.into_iter().find(|w| (w.id, w.pid) == (choice.id, choice.pid))
         .ok_or_else(|| anyhow::anyhow!("窗口已关闭或不可用"))
 }
@@ -1166,6 +1186,7 @@ async fn host_scoped(
                         return Err(error);
                     }
                     eprintln!("GDesk: returning from unavailable application: {error:#}");
+                    write(&mut tx, &Reply::SwitchRejected).await?;
                 }
                 return app_window_ended(&mut tx).await;
             }

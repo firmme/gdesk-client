@@ -131,6 +131,7 @@ pub struct Panel {
     pub hot_switch: bool,
     pub switching: bool,
     pub awaiting_switch: bool,
+    pub switch_notice: Option<(std::time::Instant, String)>,
     pub app_viewport: Option<protocol::app_window::Viewport>,
     pub direct_window: Option<protocol::app_window::Selection>,
     pub picker_id: u64,

@@ -535,13 +535,19 @@ pub struct AppLayout {
     work_area: Option<[i32; 4]>,
     visible: Option<(i32, i32, u32, u32)>,
     virtual_initialized: bool,
+    grew_output: bool,
     own_output: Option<monitor::SessionOutput>,
 }
 
 impl AppLayout {
     pub fn app_screen(&self) -> Option<AppScreen> {
         let full = self.own_output.as_ref()?.screen()?;
-        Some(self.visible.map_or(full, |(x, y, w, h)| full.with_window(x, y, w, h)))
+        // A later WM_DPICHANGED or minimum-size adjustment can move the actual
+        // DWM frame after fitting. Never silently turn a clipped window into
+        // a successful full-display capture with unrelated coordinates.
+        let win = self.saved.as_ref().and_then(|saved| refresh_root(&saved.root));
+        let (x, y, w, h) = win.map(|w| (w.x, w.y, w.width, w.height)).or(self.visible)?;
+        full.window_region(x, y, w, h)
     }
 
     pub fn has_virtual_output(&self) -> bool {
@@ -674,6 +680,18 @@ impl AppLayout {
                 (root.height * 96 / dpi).clamp(120, 2048) as _,
             ));
         }
+        if self.has_virtual_output() && self.app_screen().is_none() && self.saved.is_some() && !self.detached {
+            // If the driver's advertised modes cannot contain this window,
+            // fall back to its original display and native window capture.
+            // Do this before the first stream/Ready message, while the saved
+            // layout and virtual output are exclusively owned by this session.
+            self.restore();
+            self.virtual_screen = None;
+            drop(self.own_output.take());
+            self.virtual_initialized = false;
+            let _ = self.activate(root);
+            if let Some(size) = viewport { self.fit(root, size); }
+        }
     }
 
     pub fn fit(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
@@ -699,13 +717,72 @@ impl AppLayout {
         // borders, including when the first fit followed an owned dialog.
         if self.virtual_screen.is_some() {
             self.fit_once(root, viewport);
-            // DWM's visible rectangle excludes invisible resize borders. Use
-            // the same immutable region for capture and input until the next fit.
+            self.keep_visible_on_output(root);
+            // Some native windows refuse our requested geometry because their
+            // minimum client size is larger. Accommodate the observed frame
+            // using a larger virtual mode before publishing the capture region.
+            if let Some(minimum) = self.overflow_minimum(root)
+                && self.own_output.as_mut().is_some_and(|out| out.fit_at_least(viewport, minimum))
+            {
+                self.grew_output = true;
+                self.virtual_screen = self.own_output.as_ref().and_then(|out| out.monitor()).map(|m| m as isize);
+                if self.virtual_screen.is_some() {
+                    self.fit_once(root, viewport);
+                    self.fit_once(root, viewport);
+                    self.keep_visible_on_output(root);
+                }
+            }
             self.visible = refresh_root(root).map(|w| (w.x, w.y, w.width, w.height));
         }
         if let Some(saved) = &mut self.saved {
             saved.expected = read_placement(root);
         }
+    }
+
+    fn keep_visible_on_output(&mut self, root: &Window) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowRect, SetWindowPos, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER};
+        let Some(full) = self.own_output.as_ref().and_then(|out| out.screen()) else { return };
+        let Some(win) = refresh_root(root) else { return };
+        let [left, top, right, bottom] = self.work_area.filter(|[l,t,r,b]|
+            r.saturating_sub(*l).max(0) as u32 >= win.width && b.saturating_sub(*t).max(0) as u32 >= win.height
+        ).unwrap_or([full.x, full.y, full.x + full.width as i32, full.y + full.height as i32]);
+        if win.width > full.width || win.height > full.height { return; }
+        let x = win.x.clamp(left, right - win.width as i32);
+        let y = win.y.clamp(top, bottom - win.height as i32);
+        if x == win.x && y == win.y { return; }
+        let Ok(_dpi) = PhysicalDpi::enter() else { return };
+        let Some(before) = self.before_mutation(root) else { return };
+        let hwnd = root.id as usize as HWND;
+        let mut outer = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut outer) } == 0 { return; }
+        if !self.track_mutation(root, before) { return; }
+        if unsafe { SetWindowPos(hwnd, std::ptr::null_mut(), outer.left + x - win.x, outer.top + y - win.y,
+            0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_NOSIZE | SWP_ASYNCWINDOWPOS) } != 0 {
+            self.settle(root, &before);
+        }
+    }
+
+    fn overflow_minimum(&self, root: &Window) -> Option<[u32; 2]> {
+        let full = self.own_output.as_ref()?.screen()?;
+        let win = refresh_root(root)?;
+        let [l,t,r,b] = self.work_area?;
+        if full.window_region(win.x, win.y, win.width, win.height).is_some()
+            && win.x >= l && win.y >= t && win.x.saturating_add(win.width as i32) <= r
+            && win.y.saturating_add(win.height as i32) <= b { return None; }
+        let _dpi = PhysicalDpi::enter().ok()?;
+        let mut outer = RECT::default();
+        if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(root.id as usize as HWND, &mut outer) } == 0 {
+            return None;
+        }
+        let work_w = r.saturating_sub(l).max(0) as u32;
+        let work_h = b.saturating_sub(t).max(0) as u32;
+        let outer_w = outer.right.saturating_sub(outer.left).max(0) as u32;
+        let outer_h = outer.bottom.saturating_sub(outer.top).max(0) as u32;
+        let minimum = [
+            full.width.max(outer_w.saturating_add(full.width.saturating_sub(work_w))),
+            full.height.max(outer_h.saturating_add(full.height.saturating_sub(work_h))),
+        ];
+        (minimum != [full.width, full.height]).then_some(minimum)
     }
 
     fn fit_once(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
@@ -829,6 +906,10 @@ impl AppLayout {
         self.detached = false;
         self.visible = None;
         self.work_area = None;
+        if std::mem::take(&mut self.grew_output) && let Some(output) = &mut self.own_output {
+            // The next window may fit the original phone-sized mode again.
+            output.invalidate_fit();
+        }
         let Some(saved) = self.saved.take() else { return };
         if saved.original.restore() { saved.lease.clear(); }
         // own_output drops after restoring the window, including early exits.
@@ -1494,6 +1575,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    #[ignore = "requires an unlocked Windows desktop and inactive MttVDD output"]
+    fn native_minimum_window_is_wholly_visible_and_restored() -> Result<()> {
+        use protocol::app_window::Viewport;
+        ensure!(test_mobile_mode().is_none() && spare_virtual_output(), "no spare virtual output");
+        let (_owner, root) = spawn_test_window("minimum")?;
+        let before = read_placement(&root).unwrap();
+        let mut layout = AppLayout::default();
+        layout.start(&root, Some(Viewport::logical(720, 320)));
+        ensure!(layout.has_virtual_output() && layout.placed_on_app_screen(&root), "window not on session output");
+        let current = refresh_root(&root).unwrap();
+        let screen = layout.app_screen().ok_or_else(|| anyhow!("window exceeds virtual output"))?;
+        assert_eq!(screen.view[2..], [current.width, current.height]);
+        eprintln!("whole minimum window {}x{}, virtual screen {}x{}, view {:?}", current.width, current.height, screen.width, screen.height, screen.view);
+        drop(layout);
+        assert!(test_mobile_mode().is_none());
+        assert!(placement_matches(&before, &read_placement(&root).unwrap()));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "opens synthetic no-activation windows on an interactive Windows desktop"]
     fn native_window_scope_accepts_owned_modals_and_rejects_other_windows() -> Result<()> {
         use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
@@ -1600,6 +1701,21 @@ pub(crate) mod tests {
         };
         let _dpi = PhysicalDpi::enter()?;
         unsafe extern "system" fn procedure(window: HWND, msg: u32, w: usize, l: isize) -> isize {
+            if l != 0 && matches!(msg, WM_GETMINMAXINFO | WM_WINDOWPOSCHANGING)
+                && std::env::var("GDESK_WGC_TEST_ROLE").as_deref() == Ok("minimum")
+            {
+                if msg == WM_GETMINMAXINFO {
+                    let info = unsafe { &mut *(l as *mut MINMAXINFO) };
+                    info.ptMinTrackSize.x = 850;
+                    info.ptMinTrackSize.y = 780;
+                    return 0;
+                }
+                let pos = unsafe { &mut *(l as *mut WINDOWPOS) };
+                if pos.flags & SWP_NOSIZE == 0 {
+                    pos.cx = pos.cx.max(850);
+                    pos.cy = pos.cy.max(780);
+                }
+            }
             unsafe { DefWindowProcW(window, msg, w, l) }
         }
         unsafe {
@@ -1619,14 +1735,14 @@ pub(crate) mod tests {
                 "register synthetic window class"
             );
             let window = CreateWindowExW(
-                if role.starts_with("switch") { 0 } else { WS_EX_NOACTIVATE | WS_EX_TOPMOST },
+                if role.starts_with("switch") || role == "minimum" { 0 } else { WS_EX_NOACTIVATE | WS_EX_TOPMOST },
                 class.as_ptr(),
                 title.as_ptr(),
-                if role == "layout" || role.starts_with("switch") { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_POPUP | WS_VISIBLE },
+                if role == "layout" || role == "minimum" || role.starts_with("switch") { WS_OVERLAPPEDWINDOW | WS_VISIBLE } else { WS_POPUP | WS_VISIBLE },
                 90,
                 130,
-                320,
-                220,
+                if role == "minimum" { 850 } else { 320 },
+                if role == "minimum" { 780 } else { 220 },
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 instance,

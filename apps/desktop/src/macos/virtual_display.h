@@ -66,44 +66,97 @@ static bool gd_virtual_fit(id<GDVirtualScreen> screen, CGDirectDisplayID display
     return original && [screen applySettings:original] && gd_virtual_wait(display, width, height, true);
 }
 
-void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t *display) {
+// On a headless Mac the first virtual monitor replaces WindowServer's
+// placeholder and becomes primary. Never stream that desktop as an app.
+// The session can hold it as an anchor and stream a second, extended output.
+@interface GDOwnedScreens : NSObject
+@property(nonatomic, strong) id<GDVirtualScreen> output;
+@property(nonatomic, strong) id<GDVirtualScreen> anchor;
+@property(nonatomic) bool hidpi;
+@end
+@implementation GDOwnedScreens
+- (void)dealloc { _output = nil; _anchor = nil; }
+@end
+
+static id<GDVirtualScreen> gd_make_screen(NSString *name, uint32_t width, uint32_t height,
+                                          uint32_t dpi, int *reason) {
+    bool hidpi = !dpi || dpi >= 144;
+    id descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
+    id settings = gd_virtual_settings(width, height, hidpi);
+    *reason = 7; if (!descriptor || !settings) return nil;
+    [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    [descriptor setValue:name forKey:@"name"];
+    [descriptor setValue:@(0x4744) forKey:@"vendorID"];
+    [descriptor setValue:@1 forKey:@"productID"];
+    [descriptor setValue:@(arc4random() | 1) forKey:@"serialNum"];
+    [descriptor setValue:@4608 forKey:@"maxPixelsWide"];
+    [descriptor setValue:@4608 forKey:@"maxPixelsHigh"];
+    double dpiValue = dpi >= 72 && dpi <= 1000 ? dpi : (hidpi ? 220 : 110);
+    double mm = 25.4 * (hidpi ? 2 : 1) / dpiValue;
+    [descriptor setValue:[NSValue valueWithSize:NSMakeSize(width * mm, height * mm)] forKey:@"sizeInMillimeters"];
+    id<GDVirtualScreen> screen = [(id<GDVirtualScreen>)[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:descriptor];
+    *reason = 8; if (!screen) return nil;
+    *reason = 9; if (![screen applySettings:settings]) return nil;
+    return screen;
+}
+
+void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t *display, int *reason) {
     @autoreleasepool {
-        if (!display || !gd_virtual_mode_valid(width, height) || !AXIsProcessTrusted() || !CGPreflightScreenCaptureAccess() ||
-            !CGPreflightPostEventAccess() || uh_app_desktop_state() != 1) return NULL;
-        // Adding an uncovered display would invalidate a parked privacy session.
+        if (!display || !reason) return NULL;
+        *reason = 1; if (!gd_virtual_mode_valid(width, height)) return NULL;
+        *reason = 2; if (!AXIsProcessTrusted()) return NULL;
+        *reason = 3; if (!CGPreflightScreenCaptureAccess()) return NULL;
+        *reason = 4; if (!CGPreflightPostEventAccess()) return NULL;
+        *reason = 5; if (uh_app_desktop_state() != 1) return NULL;
         @synchronized(uh_privacy_lock()) {
-            if (uh_privacy_window_ids().count) return NULL;
+            *reason = 6; if (uh_privacy_window_ids().count) return NULL;
         }
         @try {
-            id descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
+            CGDirectDisplayID previous = CGMainDisplayID();
+            CGSize prior = CGDisplayBounds(previous).size;
             bool hidpi = !dpi || dpi >= 144;
-            double dpiValue = dpi >= 72 && dpi <= 1000 ? dpi : (hidpi ? 220 : 110);
-            double pixelsPerPoint = hidpi ? 2 : 1;
-            id settings = gd_virtual_settings(width, height, hidpi);
-            if (!descriptor || !settings) return NULL;
-            [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
-            [descriptor setValue:@"GDesk" forKey:@"name"];
-            [descriptor setValue:@(0x4744) forKey:@"vendorID"];
-            [descriptor setValue:@1 forKey:@"productID"];
-            [descriptor setValue:@(arc4random() | 1) forKey:@"serialNum"];
-            // Descriptor maxima are fixed for the lifetime of this display.
-            [descriptor setValue:@4608 forKey:@"maxPixelsWide"];
-            [descriptor setValue:@4608 forKey:@"maxPixelsHigh"];
-            double mmPerPoint = 25.4 * pixelsPerPoint / dpiValue;
-            [descriptor setValue:[NSValue valueWithSize:NSMakeSize(width * mmPerPoint, height * mmPerPoint)]
-                          forKey:@"sizeInMillimeters"];
-            id<GDVirtualScreen> screen = [(id<GDVirtualScreen>)[NSClassFromString(@"CGVirtualDisplay") alloc]
-                                              initWithDescriptor:descriptor];
-            if (!screen || ![screen applySettings:settings]) return NULL;
-            CGDirectDisplayID number = screen.displayID;
-            if (gd_virtual_fit(screen, number, width, height, hidpi)) {
-                *display = number;
-                return (__bridge_retained void *)screen;
+            CGDisplayModeRef mode = CGDisplayCopyDisplayMode(previous);
+            bool priorHIDPI = mode && CGDisplayModeGetPixelWidth(mode) > prior.width;
+            if (mode) CGDisplayModeRelease(mode);
+            // If the new display replaces a headless placeholder, all local
+            // windows move onto it. Preserve their logical desktop dimensions.
+            bool preserve = gd_virtual_mode_valid((uint32_t)prior.width, (uint32_t)prior.height);
+            uint32_t startW = preserve ? (uint32_t)prior.width : width;
+            uint32_t startH = preserve ? (uint32_t)prior.height : height;
+            uint32_t startDPI = preserve ? (priorHIDPI ? 220 : 110) : dpi;
+            id<GDVirtualScreen> first = gd_make_screen(@"GDesk", startW, startH, startDPI, reason);
+            if (!first) return NULL;
+            CGDirectDisplayID number = first.displayID;
+            *reason = 10;
+            if (!number) return NULL;
+            for (int n = 0; n < 20 && !CGDisplayIsActive(number); n++) usleep(25000);
+            GDOwnedScreens *lease = [GDOwnedScreens new];
+            if (gd_extended(number)) {
+                if ((startW != width || startH != height || (!startDPI || startDPI >= 144) != hidpi) &&
+                    ![first applySettings:gd_virtual_settings(width,height,hidpi)]) return NULL;
+                if (!gd_virtual_fit(first,number,width,height,hidpi)) return NULL;
+                lease.output=first;
+            } else {
+                // Only anchor a verified new singleton display with the old
+                // primary's geometry. Never commandeer a physical monitor.
+                uint32_t count = 0;
+                if (!preserve || number == previous || !CGDisplayIsActive(number) ||
+                    CGMainDisplayID()!=number || CGDisplayIsInMirrorSet(number) ||
+                    CGGetActiveDisplayList(0,NULL,&count) != kCGErrorSuccess || count!=1 ||
+                    uh_app_desktop_state()!=1) return NULL;
+                id<GDVirtualScreen> second=gd_make_screen(@"GDesk App",width,height,dpi,reason);
+                if (!second) return NULL;
+                *reason=10;
+                if (!second.displayID || second.displayID==number ||
+                    !gd_virtual_fit(second,second.displayID,width,height,hidpi)) return NULL;
+                lease.anchor=first; lease.output=second;
             }
-        } @catch (NSException *exception) {
-            NSLog(@"GDesk virtual display unavailable: %@", exception.name);
+            *display=lease.output.displayID; lease.hidpi=hidpi; *reason=0;
+            return (__bridge_retained void *)lease;
+        } @catch(NSException *e) {
+            *reason=11; NSLog(@"GDesk virtual display unavailable: %@", e.name);
+            return NULL;
         }
-        return NULL;
     }
 }
 
@@ -116,15 +169,18 @@ bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
             if (uh_privacy_window_ids().count) return false;
         }
         @try {
-            id<GDVirtualScreen> screen = (__bridge id<GDVirtualScreen>)handle;
+            id<GDVirtualScreen> screen = [(__bridge GDOwnedScreens *)handle output];
             if (screen.displayID != display) return false;
             CGRect previous = CGDisplayBounds(display);
             CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
-            if (!current) return false;
-            bool previousHidpi = CGDisplayModeGetPixelWidth(current) > previous.size.width;
-            CGDisplayModeRelease(current);
+            GDOwnedScreens *lease = (__bridge GDOwnedScreens *)handle;
+            bool previousHidpi = current ? CGDisplayModeGetPixelWidth(current) > previous.size.width : lease.hidpi;
+            if (current) CGDisplayModeRelease(current);
             id settings = gd_virtual_settings(width, height, !dpi || dpi >= 144);
-            if (settings && [screen applySettings:settings] && gd_virtual_fit(screen, display, width, height, !dpi || dpi >= 144)) return true;
+            if (settings && [screen applySettings:settings] && gd_virtual_fit(screen, display, width, height, !dpi || dpi >= 144)) {
+                lease.hidpi = !dpi || dpi >= 144;
+                return true;
+            }
             if (gd_extended(display)) {
                 id rollback = gd_virtual_settings((uint32_t)previous.size.width,
                                                   (uint32_t)previous.size.height, previousHidpi);

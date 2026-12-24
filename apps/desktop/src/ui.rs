@@ -362,6 +362,87 @@ fn window_picker_uses_compact_columns_without_overflow() {
     }
 }
 
+#[test]
+fn window_picker_reserves_space_while_loading_and_accepts_real_click() {
+    use protocol::app_window::{AppWindow, DesktopState, Offer, Selection, VERSION};
+    for (w,h) in [(850.,347.), (1100.,720.), (420.,330.)] {
+        let ctx = egui::Context::default();
+        let mut p = Panel { owner_desktop: true, hot_switch: true, remote_desktop_state: Some(DesktopState::Ready), ..Default::default() };
+        let mut view = View { picker_open: true, ..Default::default() };
+        let mut frame = |p: &mut Panel, events| {
+            let mut id = egui::Id::NULL;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w,h))), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| { egui::CentralPanel::default().show(ctx, |ui| {
+                id = ui.id().with("switch-window");
+                view.switch_picker(ui, p);
+            }); });
+            ctx.memory(|m| m.area_rect(id).unwrap())
+        };
+        for _ in 0..3 { frame(&mut p, vec![]); }
+        let loading = frame(&mut p, vec![]);
+        p.picker = Some(Offer { single_app: VERSION, async_art: true, art: vec![], windows: (1..=20).map(|id| AppWindow {
+            id, pid: 42, title: format!("Window {id}"), width: 1024, height: 768,
+        }).collect() });
+        for _ in 0..3 { frame(&mut p, vec![]); }
+        let ready = frame(&mut p, vec![]);
+        assert!(ready.height() >= h.min(520.) - 56., "{w}×{h}: ready {ready:?}, loading {loading:?}");
+        assert!((ready.height() - loading.height()).abs() <= 2., "{loading:?} -> {ready:?}");
+        assert!(ready.min.y >= -1. && ready.max.y <= h + 1., "{ready:?}");
+        let point = ready.min + egui::vec2(50., 110.);
+        for pressed in [true, false] {
+            frame(&mut p, vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert_eq!(p.direct_window, Some(Selection { id: 1, pid: 42 }), "real click did not select first card at {w}×{h}");
+    }
+}
+
+// Run the same picker, window-card interaction, and desktop park used by the
+// floating toolbar against a real loopback viewer. Never target user documents.
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) async fn click_fixture_window(p: &crate::tools::PanelRef, fixture: &str) -> anyhow::Result<(u32, std::time::Instant)> {
+    anyhow::ensure!(fixture.starts_with("GDesk-QA-"));
+    let ctx = egui::Context::default();
+    let mut view = View::default();
+    let input = |events| egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 347.))),
+        events, ..Default::default()
+    };
+    let _ = ctx.run(input(vec![]), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| view.open_switch_picker(ui, &mut p.lock().unwrap()));
+    });
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while p.lock().unwrap().picker.is_none() { tokio::time::sleep(Duration::from_millis(8)).await; }
+    }).await?;
+    let owners: Vec<_> = p.lock().unwrap().picker.as_ref().unwrap().windows.iter()
+        .filter(|w| w.title.contains(fixture)).map(|w| w.pid).collect();
+    anyhow::ensure!(owners.len() == 1, "expected exactly one test-owned window");
+    view.picker_query = fixture.to_owned();
+    let area = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(850., 347.));
+    let mut point = area.center();
+    let mut selected = std::time::Instant::now();
+    for phase in 0..6 {
+        if phase == 5 { selected = std::time::Instant::now(); }
+        let events = if phase < 4 { vec![] } else {
+            vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                pos: point, button: egui::PointerButton::Primary, pressed: phase == 4, modifiers: egui::Modifiers::NONE }]
+        };
+        let _ = ctx.run(input(events), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let id = ui.id().with("switch-window");
+                view.switch_picker(ui, &mut p.lock().unwrap());
+                if let Some(r) = ui.ctx().memory(|m| m.area_rect(id)) { point = r.min + egui::vec2(50.,110.); }
+            });
+        });
+    }
+    anyhow::ensure!(!view.picker_open, "click did not choose fixture");
+    if !p.lock().unwrap().app_window {
+        let _ = ctx.run(input(vec![]), |ctx| view.app_switch_bar(ctx, &mut p.lock().unwrap()));
+    }
+    Ok((owners[0], selected))
+}
+
 fn picker_texture(ctx: &egui::Context, value: &str, preview: bool) -> Option<egui::TextureHandle> {
     let bytes = hex::decode(value).ok()?;
     let reader = image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png);
@@ -1844,14 +1925,7 @@ impl View {
         if switch && ui.add_enabled_ui(!p.switching && (p.app_window || Self::desktop_allows_privacy(p)), |ui| {
             toolbar_icon(ui, ToolbarIcon::Windows, "切换应用", self.picker_open)
         }).inner.clicked() {
-            self.release_input(ui, p);
-            self.picker_open = true;
-            self.picker_query.clear();
-            self.picker_textures.clear();
-            p.picker = None;
-            p.picker_error = false;
-            p.picker_id = p.picker_id.wrapping_add(1).max(1);
-            send(p, Action::ListWindows(p.picker_id));
+            self.open_switch_picker(ui, p);
         }
         let tip = if full { "退出全屏" } else { "全屏" };
         if toolbar_icon(ui, ToolbarIcon::Fullscreen(full), tip, full).clicked() {
@@ -2046,7 +2120,8 @@ impl View {
         windows.sort_by_key(|w| self.recent_windows.iter().position(|s| (s.id,s.pid) == (w.id,w.pid)).unwrap_or(usize::MAX));
         if windows.is_empty() { ui.label("没有匹配的窗口"); }
         let mut choice = None;
-        egui::ScrollArea::vertical().max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().min_scrolled_height(list_height).max_height(list_height)
+            .auto_shrink([false, false]).show(ui, |ui| {
             let (columns, width, gap) = window_picker_grid(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.;
             let preview_h = (width * 0.54).clamp(94., 162.);
@@ -2119,12 +2194,29 @@ impl View {
         choice
     }
 
+    fn open_switch_picker(&mut self, ui: &egui::Ui, p: &mut Panel) {
+        self.release_input(ui, p);
+        self.picker_open = true;
+        p.switch_notice = None;
+        self.picker_query.clear();
+        self.picker_textures.clear();
+        p.picker = None;
+        p.picker_error = false;
+        p.picker_id = p.picker_id.wrapping_add(1).max(1);
+        send(p, Action::ListWindows(p.picker_id));
+    }
+
     fn switch_picker(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         let mut target = None;
         let mut close = false;
-        let size = ui.max_rect().size();
+        // A Modal caches its first measured size. A spinner used to leave only the
+        // default 64 pt scroll viewport after the asynchronous window list arrived.
+        // Reserve the same rectangle for loading, errors, live previews and results.
+        let space = ui.ctx().content_rect().size();
+        let size = egui::vec2((space.x - 32.).clamp(1., 800.), (space.y - 40.).clamp(1., 560.));
         let modal = egui::Modal::new(ui.id().with("switch-window")).show(ui.ctx(), |ui| {
-            ui.set_width((size.x - 54.).clamp(220., 800.));
+            ui.set_width(size.x);
+            ui.set_height(size.y);
             ui.horizontal(|ui| {
                 ui.heading("切换应用");
                 if p.app_window && ui.button("完整桌面").clicked() { target = Some(None); }
@@ -2133,7 +2225,7 @@ impl View {
             if p.picker_error || (!p.app_window && !Self::desktop_allows_privacy(p)) {
                 ui.label("无法读取窗口，请确认远端桌面已解锁。");
             } else if let Some(offer) = p.picker.as_ref() {
-                if let Some(choice) = self.window_grid(ui, offer, (size.y - 142.).clamp(80., 540.)) {
+                if let Some(choice) = self.window_grid(ui, offer, (ui.available_height() - ui.spacing().interact_size.y - 2. * ui.spacing().item_spacing.y).max(1.)) {
                     target = Some(Some(choice));
                 }
             } else {
@@ -2527,6 +2619,16 @@ impl View {
                 galley,
                 Color32::WHITE,
             );
+        }
+        if let Some((at, message)) = p.switch_notice.as_ref() {
+            if at.elapsed() < Duration::from_secs(8) {
+                let galley = ui.painter().layout(message.clone(), egui::FontId::proportional(14.),
+                    Color32::WHITE, (rect.width() - 48.).max(1.));
+                let banner = egui::Rect::from_center_size(rect.center_top() + egui::vec2(0., 92.),
+                    galley.size() + egui::vec2(20., 12.));
+                ui.painter().rect_filled(banner, 6., Color32::from_rgba_unmultiplied(56, 47, 33, 235));
+                ui.painter().galley(banner.min + egui::vec2(10., 6.), galley, Color32::WHITE);
+            } else { p.switch_notice = None; }
         }
         let copy_notice = if p.clip_copy.deferred {
             Some("远端文件已复制，切回本机后取回".to_owned())

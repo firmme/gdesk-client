@@ -13,7 +13,7 @@ import java.util.Arrays;
 // Separate instrumentation APK. No special launch intents or test endpoints in Main.
 public final class DeviceTest extends Instrumentation {
     private Activity app;
-    private boolean keyboardOnly;
+    private boolean keyboardOnly, viewportIme;
 
     private void tap(View v) {
         runOnMainSync(v::performClick);
@@ -237,6 +237,7 @@ public final class DeviceTest extends Instrumentation {
 
     @Override public void onCreate(Bundle args) {
         keyboardOnly="true".equals(args.getString("keyboardOnly"));
+        viewportIme="true".equals(args.getString("viewportIme"));
         super.onCreate(args);
         start();
     }
@@ -297,6 +298,105 @@ public final class DeviceTest extends Instrumentation {
         }
     }
 
+    private void setField(String key,Object value) throws Exception {
+        Field field=app.getClass().getDeclaredField(key);
+        field.setAccessible(true);
+        field.set(app,value);
+    }
+
+    private Object call(String name,Class<?>[] types,Object... args) throws Exception {
+        Method method=app.getClass().getDeclaredMethod(name,types);
+        method.setAccessible(true);
+        return method.invoke(app,args);
+    }
+
+    private String checkViewportIme() throws Exception {
+        if(Build.VERSION.SDK_INT<30) throw new Exception("viewportIme requires platform IME visibility");
+        final View remote=(View)get(app,"remote"), stage=(View)get(app,"stage");
+        final View keyboard=(View)get(app,"keyboard"), video=(View)get(app,"video"), curtain=(View)get(app,"videoCurtain");
+        final Class<?>[] none=new Class<?>[0];
+        runOnMainSync(()->{try {
+            ((View)get(app,"home")).setVisibility(View.GONE);
+            remote.setVisibility(View.VISIBLE);
+            call("setRemoteInsets",new Class<?>[]{boolean.class},true);
+            call("immersive",none);
+            for(String f:new String[]{"foreground","resumed","singleApp","ready","appOpened","appTextInput","appInteractive","appViewportLayoutReady"}) setField(f,true);
+            for(String f:new String[]{"paused","blocked","viewOnly","parkingApp"})setField(f,false);
+            app.getSharedPreferences("identity",0).edit().putInt("sessionKeyboardType",3).apply();
+        } catch(Exception e) { throw new RuntimeException(e); }});
+        byte[] stream;
+        try(InputStream in=getContext().getAssets().open("frame.avc")){
+            stream=new byte[in.available()];new java.io.DataInputStream(in).readFully(stream);
+        }
+        int cut=0;
+        for(int i=4;i<stream.length-4;i++){
+            if(stream[i]==0 && stream[i+1]==0 && stream[i+2]==1 && (stream[i+3]&31)==6){
+                cut=stream[i-1]==0?i-1:i;break;
+            }
+        }
+        if(cut==0)throw new Exception("no test frame");
+        Method event=app.getClass().getDeclaredMethod("event",long.class,String.class,byte[].class);
+        event.setAccessible(true);
+        StringBuilder result=new StringBuilder("PASS");
+        for(int orient:new int[]{android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT}) {
+            boolean landscape=orient==android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE;
+            runOnMainSync(()->app.setRequestedOrientation(orient));
+            for(int i=0;i<60 && (stage.getWidth()==0 || (stage.getWidth()>stage.getHeight())!=landscape);i++) SystemClock.sleep(50);
+            waitForIdleSync();SystemClock.sleep(500);
+            int w=remote.getWidth(),h=remote.getHeight(),dpi=app.getResources().getDisplayMetrics().densityDpi;
+            if(w<=0||h<=0||(w>h)!=landscape)throw new Exception("could not orient test window: "+w+"x"+h);
+            long id=(long)get(app,"session");
+            long epoch=10+orient;
+            event.invoke(app,id,"video "+epoch+" 1280 720 1280 720 "+epoch+" 96 "+w+" "+h+" "+dpi,Arrays.copyOf(stream,cut));
+            event.invoke(app,id,"frame",Arrays.copyOfRange(stream,cut,stream.length));
+            for(int i=0;i<60 && ((long)get(app,"appFrameEpoch")!=epoch || !(boolean)get(app,"framePresented"));i++)SystemClock.sleep(50);
+            waitForIdleSync();
+            if(!(boolean)get(app,"ready") || curtain.isShown()) throw new Exception("test frame not displayed");
+            final String target=(String)call("appViewport",none);
+            final int before=stage.getHeight(); final StringBuilder clipExample=new StringBuilder(); final int[] preDraws={0},changes={0},blackouts={0},clipped={0};
+            ViewTreeObserver.OnPreDrawListener watch=()->{try{
+                preDraws[0]++;
+                if(!target.equals(call("appViewport",none)))changes[0]++;
+                if(curtain.isShown() || !(boolean)get(app,"ready"))blackouts[0]++;
+                if(!video.isLayoutRequested() && (video.getX() < -1 || video.getY() < -1
+                        || video.getX()+video.getWidth()>stage.getWidth()+1 || video.getY()+video.getHeight()>stage.getHeight()+1)){
+                    clipped[0]++;
+                    if(clipExample.length()==0)clipExample.append(" at ").append(video.getX()).append(",").append(video.getY())
+                            .append(" surface=").append(video.getWidth()).append("x").append(video.getHeight())
+                            .append(" stage=").append(stage.getWidth()).append("x").append(stage.getHeight());
+                }
+                return true;
+            } catch(Exception e){throw new RuntimeException(e);} };
+            runOnMainSync(()->stage.getViewTreeObserver().addOnPreDrawListener(watch));
+            int occupied=0;
+            try {
+                for(int cycle=0;cycle<2;cycle++){
+                    View rail=(View)get(app,"rail");
+                    if(!rail.isShown())tap((View)get(app,"handle"));
+                    tap((View)get(app,"sessionKeyboard"));
+                    for(int i=0;i<60 && !remote.getRootWindowInsets().isVisible(WindowInsets.Type.ime());i++)SystemClock.sleep(50);
+                    if(!remote.getRootWindowInsets().isVisible(WindowInsets.Type.ime()) || !keyboard.isShown())
+                        throw new Exception("toolbar did not open actual system IME: "+orient+"/"+cycle);
+                    SystemClock.sleep(300);
+                    occupied=Math.max(occupied,before-stage.getHeight());
+                    if(keyboard.getHeight()>1)throw new Exception("visible local editor");
+                    // This is handled by the real input method or the OS, not app.onBackPressed().
+                    try(ParcelFileDescriptor p=getUiAutomation().executeShellCommand("input keyevent KEYCODE_BACK");
+                            java.io.InputStream in=new ParcelFileDescriptor.AutoCloseInputStream(p)) {while(in.read()!=-1){}}
+                    for(int i=0;i<60 && (keyboard.isShown() || remote.getRootWindowInsets().isVisible(WindowInsets.Type.ime()));i++)SystemClock.sleep(50);
+                    if(keyboard.isShown() || remote.getRootWindowInsets().isVisible(WindowInsets.Type.ime()))
+                        throw new Exception("system dismissed but GDesk keyboard stayed open");
+                    waitForIdleSync();SystemClock.sleep(300);
+                    if(before!=stage.getHeight()||!remote.isShown())throw new Exception("stage did not recover");
+                }
+            } finally {runOnMainSync(()->stage.getViewTreeObserver().removeOnPreDrawListener(watch));}
+            if(changes[0]!=0||blackouts[0]!=0||clipped[0]!=0)throw new Exception("viewport changed="+changes[0]+", black="+blackouts[0]+", clipped="+clipped[0]+clipExample);
+            result.append(" ").append(w).append("x").append(h).append(": IME cycles=2, occupied=").append(occupied)
+                    .append(", traversals=").append(preDraws[0]).append(", viewport changes/curtains/clips=0;");
+        }
+        return result.toString();
+    }
+
     private Object get(Object target, String key) throws Exception {
         Field f = target.getClass().getDeclaredField(key);
         f.setAccessible(true);
@@ -317,7 +417,7 @@ public final class DeviceTest extends Instrumentation {
         int code = Activity.RESULT_CANCELED;
         try {
             ActivityMonitor monitor = addMonitor("fun.gblg.udphole.Main", null, false);
-            try (ParcelFileDescriptor fd=getUiAutomation().executeShellCommand("am start -n fun.gblg.udphole/.Main")) {
+            try (ParcelFileDescriptor fd=getUiAutomation().executeShellCommand("am start -n "+getTargetContext().getPackageName()+"/fun.gblg.udphole.Main")) {
                 app = waitForMonitorWithTimeout(monitor, 8000);
             }
             if (app == null) throw new Exception("launch timeout");
@@ -330,6 +430,11 @@ public final class DeviceTest extends Instrumentation {
                 try { reset.invoke(app); } catch(Exception e) {throw new RuntimeException(e);}
             });
             ((java.util.concurrent.ExecutorService)get(app,"NETWORK")).submit(()->{}).get();
+            if(viewportIme) {
+                result.putString("result", checkViewportIme());
+                code=Activity.RESULT_OK;
+                return;
+            }
             if(keyboardOnly) {
                 checkKeyboardRoutes();
                 result.putString("result","PASS hardware/IME toolbar switching, focus and composition");

@@ -154,13 +154,14 @@ impl AppScreen {
         Self::snapshot(self.monitor as HMONITOR, self.device) == Some(self)
     }
 
-    pub fn with_window(mut self, x: i32, y: i32, w: u32, h: u32) -> Self {
-        // Never sample outside the validated monitor, even on a DPI transition.
-        if let (Ok(dx), Ok(dy)) = (u32::try_from(x.saturating_sub(self.x)), u32::try_from(y.saturating_sub(self.y)))
-            && w >= 64 && h >= 64 && dx.saturating_add(w) <= self.width && dy.saturating_add(h) <= self.height {
-            self.view = [dx, dy, w, h];
+    pub fn window_region(mut self, x: i32, y: i32, w: u32, h: u32) -> Option<Self> {
+        let dx = u32::try_from(x.saturating_sub(self.x)).ok()?;
+        let dy = u32::try_from(y.saturating_sub(self.y)).ok()?;
+        if w < 64 || h < 64 || dx.saturating_add(w) > self.width || dy.saturating_add(h) > self.height {
+            return None;
         }
-        self
+        self.view = [dx, dy, w, h];
+        Some(self)
     }
 
     pub fn contains(self, x: i32, y: i32) -> bool {
@@ -173,8 +174,9 @@ impl AppScreen {
 #[test]
 fn screen_coordinates_include_negative_origin_but_exclude_edges() {
     let screen = AppScreen { monitor: 1, x: -1080, y: -25, width: 1080, height: 2400, device: [0; 32], view: [0, 0, 1080, 2400] };
-    assert_eq!(screen.with_window(-1070, -25, 1024, 2200).view, [10, 0, 1024, 2200]);
-    assert_eq!(screen.with_window(-1070, -25, 1080, 2400).view, screen.view);
+    assert_eq!(screen.window_region(-1070, -25, 1024, 2200).unwrap().view, [10, 0, 1024, 2200]);
+    assert!(screen.window_region(-1070, -25, 1080, 2400).is_none());
+    assert!(screen.window_region(-1080, -20, 1080, 2400).is_none());
     assert!(screen.contains(-1080, -25));
     assert!(screen.contains(-1, 2374));
     assert!(!screen.contains(0, 0));
@@ -503,18 +505,29 @@ impl SessionOutput {
     }
 
     pub fn fit(&mut self, viewport: protocol::app_window::Viewport) {
-        if !viewport.valid() || self.last_viewport == Some(viewport) {
-            return;
-        }
+        if self.last_viewport != Some(viewport) { self.fit_mode(viewport, None); }
+    }
+
+    pub fn invalidate_fit(&mut self) { self.last_viewport = None; }
+
+    // A real application can enforce a larger minimum size than the phone's
+    // nearest display mode. Enlarge only our output, without increasing DPI.
+    pub fn fit_at_least(&mut self, viewport: protocol::app_window::Viewport, minimum: [u32; 2]) -> bool {
+        self.fit_mode(viewport, Some(minimum))
+    }
+
+    fn fit_mode(&mut self, viewport: protocol::app_window::Viewport, minimum: Option<[u32; 2]>) -> bool {
+        if !viewport.valid() { return false; }
         let Some(device) = self.device().filter(|d| independent_monitor(d).is_some()) else {
-            return;
+            return false;
         };
         let Some(current) = current_mode(&device, ENUM_CURRENT_SETTINGS) else {
-            return;
+            return false;
         };
-        let [width, height] = viewport
-            .physical()
-            .unwrap_or([viewport.width.into(), viewport.height.into()]);
+        let wanted = viewport.physical().unwrap_or([viewport.width.into(), viewport.height.into()]);
+        let Some([width, height]) = minimum.map_or(Some(wanted), |minimum| covering_mode(wanted, minimum)) else {
+            return false;
+        };
         let orientation = unsafe { current.Anonymous1.Anonymous2.dmDisplayOrientation };
         let mut modes = Vec::new();
         for index in 0..1024 {
@@ -534,16 +547,18 @@ impl SessionOutput {
         }
         modes.push((current.dmPelsWidth, current.dmPelsHeight, orientation));
         let enumerated = modes.iter().any(|&(w, h, _)| (w, h) == (width, height));
-        if viewport.physical().is_some() && !enumerated {
+        let exact_probe = (viewport.physical().is_some() || minimum.is_some()) && !enumerated;
+        if exact_probe {
             modes.push((width, height, DMDO_DEFAULT));
             modes.push((width, height, DMDO_90));
         }
         modes.sort_unstable();
         modes.dedup();
         modes.sort_by_key(|&(w, h, o)| (mode_score([w, h], [width, height]), o != orientation, o));
-        let mut probe_source = viewport.physical().is_some() && !enumerated;
+        let mut probe_source = exact_probe;
         for (w, h, o) in modes {
-            if self.device() != Some(device) || independent_monitor(&device).is_none() { return; }
+            if minimum.is_some_and(|[mw, mh]| w < mw || h < mh) { continue; }
+            if self.device() != Some(device) || independent_monitor(&device).is_none() { return false; }
             if (w, h, o) != (current.dmPelsWidth, current.dmPelsHeight, orientation) {
                 let mut mode = current;
                 mode.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYORIENTATION;
@@ -565,19 +580,20 @@ impl SessionOutput {
             // A successful API status alone doesn't prove the monitor applied
             // it. A stale read must not cache this viewport as already fitted.
             for _ in 0..6 {
-                if self.device() != Some(device) { return; }
+                if self.device() != Some(device) { return false; }
                 if current_mode(&device, ENUM_CURRENT_SETTINGS).is_some_and(|mode| {
                     (mode.dmPelsWidth, mode.dmPelsHeight) == (w, h)
                 }) {
                     if (w > h) == (width > height) {
                         self.last_viewport = Some(viewport);
                     }
-                    self.fit_scale(device, viewport);
-                    return;
+                    if minimum.is_none() { self.fit_scale(device, viewport); }
+                    return true;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
+        false
     }
 
     fn fit_scale(&mut self, device: GdiName, viewport: protocol::app_window::Viewport) {
@@ -670,6 +686,26 @@ fn landscape_is_available_after_rotating_a_portrait_display() {
     assert_eq!(landscape, oriented_modes(1080, 1920, DMDO_270));
     assert_eq!(landscape, oriented_modes(1920, 1080, DMDO_180));
     assert_eq!(landscape[0], (1920, 1080, DMDO_DEFAULT));
+}
+
+// Smallest viewport-shaped mode covering a real minimum. Neither axis may
+// fall below the required bounds, including taskbar and non-client margins.
+fn covering_mode([w, h]: [u32; 2], [mw, mh]: [u32; 2]) -> Option<[u32; 2]> {
+    if w == 0 || h == 0 || mw > 8192 || mh > 8192 { return None; }
+    let (w, h, mw, mh) = (u64::from(w), u64::from(h), u64::from(mw), u64::from(mh));
+    let width = w.max(mw).max((mh * w).div_ceil(h));
+    let height = h.max(mh).max((width * h).div_ceil(w));
+    // If the preferred aspect doesn't fit the driver limit, a less exact
+    // shape can still present the whole application without clipping.
+    Some([width.min(8192) as u32, height.min(8192) as u32])
+}
+
+#[test]
+fn real_minimum_never_crops_window() {
+    assert_eq!(covering_mode([2200, 1000], [2000, 1200]), Some([2640, 1200]));
+    assert_eq!(covering_mode([1000, 2200], [1200, 2000]), Some([1200, 2640]));
+    assert_eq!(covering_mode([2200, 1000], [800, 600]), Some([2200, 1000]));
+    assert_eq!(covering_mode([2200, 1000], [8200, 600]), None);
 }
 
 fn mode_score([w, h]: [u32; 2], [wanted_w, wanted_h]: [u32; 2]) -> (bool, u64, u64) {
