@@ -50,7 +50,7 @@ impl CopyFlow {
 // user transfer wins over auto replication, and a newer copy replaces an old auto job.
 pub(super) fn queue_change(p: &mut Panel, local: u32, remote: Option<u32>) -> bool {
     if !p.clip_copy.offers
-        || !p.owner_desktop
+        || !p.can_share_clipboard()
         || !p.clip_bulk
         || !p.clip_lazy
         || p.clipboard & super::TEXT == 0
@@ -90,7 +90,7 @@ pub(crate) fn begin_remote_copy(p: &mut Panel, local: u32) -> Option<u64> {
         || p.clip_closed
         || p.view_only
         || p.app_window
-        || !p.owner_desktop
+        || !p.can_share_clipboard()
         || (p.clip_bulk_busy && p.clip_copy.active.is_none())
     {
         return None;

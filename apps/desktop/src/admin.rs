@@ -178,6 +178,9 @@ pub async fn authorize_port_target(
         prompt.target_label = target_label;
         rx
     };
+    // Hidden windows do not reliably repaint. Make the existing local approval prompt
+    // reachable; the same allow/deny, timeout and disconnect checks remain in force.
+    crate::instance::wake_for_consent();
     tokio::select! {
         _=conn.closed()=>anyhow::bail!("发起端已断开"),
         decision=timeout(WAIT,rx)=>{
@@ -236,7 +239,7 @@ pub fn show(ui: &mut egui::Ui, state: &Shared, peers: &[Device]) {
                     "允许本次管理员桌面连接？",
                     "查看屏幕、控制键鼠、操作管理员程序并访问剪贴板",
                 ),
-                Kind::Assist => ("允许本次远程协助？", "查看屏幕、控制键鼠并访问剪贴板"),
+                Kind::Assist => ("允许本次远程协助？", "查看屏幕、控制键鼠并访问剪贴板（文字、图片、已复制的文件）"),
                 Kind::Desktop => ("允许本次远程桌面连接？", "查看屏幕、控制键鼠并访问剪贴板"),
                 Kind::Terminal => ("允许本次终端连接？", "以当前用户身份执行命令"),
                 Kind::Files => (

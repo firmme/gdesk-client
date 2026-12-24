@@ -546,6 +546,13 @@ fn android_stream_geometry_prefers_source_then_verified_legacy_display() {
     );
 }
 
+fn owner_only_desktop_action(input: &str) -> bool {
+    let tag = input.trim_start().trim_start_matches('{').trim_start()
+        .strip_prefix('"').and_then(|s| s.split('"').next()).unwrap_or("");
+    matches!(tag, "PrivacyScreen" | "LockOnDisconnect" | "ParkForApp" | "SwitchWindow"
+        | "AppScoped" | "AppRecoverFocus" | "AppViewport" | "ListWindows" | "UnlockAppDesktop")
+}
+
 async fn control(
     c: &quinn::Connection,
     mut actions: mpsc::Receiver<String>,
@@ -665,7 +672,8 @@ async fn control_phase(
         hello["app_handoff"] = json!(owner_desktop);
         hello["privacy_screen"] = json!(owner_desktop);
         hello["lock_on_disconnect_ack"] = json!(owner_desktop);
-        hello["clipboard_bulk"] = json!(owner_desktop && !unlock);
+        // Both authorized desktop and assistance share the clipboard; unlock is an isolated handoff.
+        hello["clipboard_bulk"] = json!(!unlock);
         hello["enhanced"] = json!(true);
         hello["capture_issues"] = json!(true);
         write(&mut tx, &hello.to_string()).await?;
@@ -678,7 +686,7 @@ async fn control_phase(
     let (acks, mut decoded) = mpsc::channel::<String>(16);
     let media_enabled = screens["clip_files"] == true;
     let (jobs, media) = mpsc::channel(1);
-    let bulk_enabled = owner_desktop && screens["clipboard_bulk"] == true;
+    let bulk_enabled = !single_app && !unlock && screens["clipboard_bulk"] == true;
     let (bulk_jobs, bulk_rx) = mpsc::channel(1);
     let (cancel_bulk, cancelled_bulk) = tokio::sync::watch::channel(0u64);
     let bulk = async {
@@ -794,6 +802,10 @@ async fn control_phase(
             } else if s.starts_with("ack ") {
                 let _ = acks.try_send(s);
             } else {
+                // The app emits compact enum JSON; apply the session policy to
+                // queued UI actions too (e.g. an old dialog after reconnect).
+                // The authenticated host checks independently of this UI filter.
+                if !owner_desktop && owner_only_desktop_action(&s) { continue; }
                 if s.starts_with("{\"Screen\":")
                     && let Ok(value) = serde_json::from_str::<Value>(&s)
                     && let Some(id) = value

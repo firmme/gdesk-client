@@ -2736,7 +2736,8 @@ public final class Main extends Activity {
         boolean canKeep = android.os.Build.VERSION.SDK_INT>=34
                 && !isFinishing() && !isChangingConfigurations()
                 && power!=null && power.isInteractive() && keyguard!=null && !keyguard.isKeyguardLocked()
-                && !mediaBusy && ownerDesktop && desktopApp==null && hasFrame && peer!=null && !protectedDesktop()
+                // Keep only the already accepted connection. Expiry or network loss still requires fresh assistance consent.
+                && !mediaBusy && !singleApp && desktopApp==null && hasFrame && peer!=null && !protectedDesktop()
                 && surface!=null && surface.isValid();
         if (canKeep) {
             keyboard.close();
@@ -3450,7 +3451,7 @@ public final class Main extends Activity {
                 screens=obj.getJSONArray("screens");
                 mac=obj.optBoolean("mac");
                 desktopTextInput=obj.optBoolean("desktop_text_input");
-                mediaBulk=ownerDesktop && obj.optBoolean("clipboard_bulk");
+                mediaBulk=desktopApp==null && obj.optBoolean("clipboard_bulk");
                 mediaEnabled=mediaBulk || obj.optBoolean("clip_files");
                 privacyAllowed=ownerDesktop && obj.optBoolean("privacy_screen_supported") && obj.optBoolean("privacy_screen_allowed");
                 lockSupported=ownerDesktop && obj.optBoolean("lock_on_disconnect_supported");

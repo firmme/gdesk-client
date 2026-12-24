@@ -149,18 +149,18 @@ fn app_icon(ui: &egui::Ui, center: egui::Pos2, texture: Option<egui::TextureId>,
         );
     } else {
         let p = ui.painter();
-        p.rect_filled(bounds, 5., Color32::from_rgb(223, 236, 252));
+        p.rect_filled(bounds, 5., if cfg!(target_os = "macos") { Surface::Emblem.get(ui.ctx()) } else { Color32::from_rgb(223, 236, 252) });
         if plus {
             for (a, b) in [
                 (center - vec2(5.5, 0.), center + vec2(5.5, 0.)),
                 (center - vec2(0., 5.5), center + vec2(0., 5.5)),
             ] {
-                p.line_segment([a, b], Stroke::new(1.7_f32, BLUE));
+                p.line_segment([a, b], Stroke::new(1.7_f32, accent(ui)));
             }
         } else {
             for (x, y) in [(-4., -4.), (4., -4.), (-4., 4.), (4., 4.)] {
                 let r = egui::Rect::from_center_size(center + vec2(x, y), vec2(5.5, 5.5));
-                p.rect_filled(r, 1., BLUE);
+                p.rect_filled(r, 1., accent(ui));
             }
         }
     }
@@ -178,19 +178,19 @@ fn app_tile(
     let (r, response) = ui.allocate_exact_size(vec2(width, TILE_HEIGHT), sense);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, text));
     let fill = if enabled && (response.hovered() || response.has_focus()) {
-        Color32::from_rgb(229, 239, 253)
+        if cfg!(target_os = "macos") { Surface::Hover.get(ui.ctx()) } else { Color32::from_rgb(229, 239, 253) }
     } else if plus {
-        Color32::from_rgb(244, 248, 254)
+        if cfg!(target_os = "macos") { Surface::Card.get(ui.ctx()) } else { Color32::from_rgb(244, 248, 254) }
     } else {
-        Color32::from_rgb(243, 245, 248)
+        if cfg!(target_os = "macos") { Surface::Card.get(ui.ctx()) } else { Color32::from_rgb(243, 245, 248) }
     };
-    ui.painter().rect(r, 8., fill, Stroke::new(1_f32, Color32::from_rgb(218, 224, 234)), egui::StrokeKind::Inside);
+    ui.painter().rect(r, 8., fill, Stroke::new(1_f32, if cfg!(target_os = "macos") { Surface::Hairline.get(ui.ctx()) } else { Color32::from_rgb(218, 224, 234) }), egui::StrokeKind::Inside);
     if ui.is_rect_visible(r) {
         app_icon(ui, r.center_top() + vec2(0., 19.), asset, plus);
         let mut job = egui::text::LayoutJob::simple(
             text.to_owned(),
             egui::FontId::proportional(13.),
-            if enabled { INK } else { Color32::GRAY },
+            if enabled { ink(ui) } else { muted(ui) },
             (r.width() - 12.).max(1.),
         );
         job.wrap.max_rows = 1;
@@ -199,7 +199,7 @@ fn app_tile(
         ui.painter().with_clip_rect(r.shrink2(vec2(4., 0.))).galley(
             egui::pos2(r.center().x - galley.size().x / 2., r.bottom() - 19.),
             galley,
-            Color32::GRAY,
+            muted(ui),
         );
     }
     response.on_hover_text(text)
@@ -494,7 +494,7 @@ impl App {
                                             }).inner;
                                             if !badge.is_empty() {
                                                 ui.painter().text(response.rect.right_top() + vec2(-5., 4.), egui::Align2::RIGHT_TOP,
-                                                    badge, egui::FontId::proportional(10.), BLUE);
+                                                    badge, egui::FontId::proportional(10.), accent(ui));
                                             }
                                             if response.clicked() && can_select && !chooser.selected.remove(&app.id) {
                                                 chooser.selected.insert(app.id.clone());

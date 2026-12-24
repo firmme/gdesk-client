@@ -1,4 +1,11 @@
 use std::path::PathBuf;
+use std::sync::{Mutex, Once, atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering}};
+use std::time::{Duration, Instant};
+
+#[path = "screen_check.rs"]
+mod screen_check;
+pub(crate) use screen_check::{ResultKind, ScreenStatus, Ticket};
+use screen_check::{Environment, Monitor};
 
 pub fn is_host() -> bool {
     false
@@ -50,42 +57,103 @@ pub fn screen_access() -> bool {
     }
     let ok = core_graphics::access::ScreenCaptureAccess.preflight();
     *last = Some((Instant::now(), ok));
-    if !ok { record_screen_unverified(); }
     ok
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ScreenStatus { Denied, Unverified, Verified }
+static SCREEN: Mutex<Monitor> = Mutex::new(Monitor::new());
+static POLLED: Mutex<Option<Instant>> = Mutex::new(None);
+static WAKE: AtomicBool = AtomicBool::new(false);
+static SETTINGS: AtomicU8 = AtomicU8::new(0);
+static FRAME_EPOCH: AtomicU64 = AtomicU64::new(1);
 
-static ACTUAL_CAPTURE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub(crate) fn frame_epoch() -> u64 { FRAME_EPOCH.load(Ordering::Acquire) }
 
-pub fn record_screen_capture(success: bool) {
-    ACTUAL_CAPTURE.store(if success { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn record_screen_capture(success: bool) {
+    SCREEN.lock().unwrap_or_else(|e| e.into_inner()).real_capture(success);
+    if !success { FRAME_EPOCH.fetch_add(1, Ordering::AcqRel); }
 }
 
-pub fn record_screen_unverified() {
-    let _ = ACTUAL_CAPTURE.compare_exchange(1, 0, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn screen_status() -> ScreenStatus {
+    SCREEN.lock().unwrap_or_else(|e| e.into_inner()).status
 }
 
-pub fn screen_status() -> ScreenStatus {
-    if !screen_access() { return ScreenStatus::Denied; }
-    match ACTUAL_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => ScreenStatus::Verified,
-        2 => ScreenStatus::Denied,
-        _ => ScreenStatus::Unverified,
+pub(crate) fn probe_current(ticket: Ticket) -> bool {
+    SCREEN.lock().unwrap_or_else(|e| e.into_inner()).current(ticket)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn gd_screen_check_did_wake() { WAKE.store(true, Ordering::Release); }
+
+fn environment() -> Environment {
+    use core_graphics::display::CGDisplay;
+    if !screen_access() { return Environment::NotGranted; }
+    if crate::video::app::app_desktop_state() != protocol::app_window::DesktopState::Ready {
+        return Environment::NoDesktop;
+    }
+    // A secondary display can stay awake while the main one is sleeping.
+    let usable = |d: &CGDisplay| d.id != 0 && d.is_active() && d.is_online() && !d.is_asleep();
+    let main = CGDisplay::main();
+    if usable(&main) { return Environment::Ready(main.id); }
+    CGDisplay::active_displays().unwrap_or_default().into_iter().map(CGDisplay::new)
+        .find(usable).map_or(Environment::NoDesktop, |d| Environment::Ready(d.id))
+}
+
+fn observe(monitor: &mut Monitor, condition: Environment, now: Instant, refresh: bool) {
+    if monitor.observe(condition, now, refresh) { FRAME_EPOCH.fetch_add(1, Ordering::AcqRel); }
+}
+
+// Driven by the root GUI, including the sign-in screen. Poll only cheap OS
+// status. The bounded single-frame test runs off the UI thread; only a status
+// notification returns to egui and no pixels are saved or transmitted.
+pub(crate) fn update_screen_check(ctx: &eframe::egui::Context, explicit: bool) {
+    static OBSERVERS: Once = Once::new();
+    OBSERVERS.call_once(|| unsafe { gd_install_screen_check_observers() });
+    let now = Instant::now();
+    let focus = ctx.input(|i| i.viewport().focused);
+    if focus == Some(false) {
+        let _ = SETTINGS.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed);
+    }
+    let returned = focus == Some(true) && SETTINGS.compare_exchange(2, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok();
+    let refresh = explicit || returned || WAKE.swap(false, Ordering::AcqRel);
+    {
+        let mut polled = POLLED.lock().unwrap_or_else(|e| e.into_inner());
+        if !refresh && polled.is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1)) { return; }
+        *polled = Some(now);
+    }
+    let condition = environment();
+    let ticket = {
+        let mut m = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+        observe(&mut m, condition, now, refresh);
+        m.begin(now, crate::video::capture_busy())
+    };
+    let Some(ticket) = ticket else { return; };
+    let ui = ctx.clone();
+    if std::thread::Builder::new().name("gdesk-screen-check".into()).spawn(move || {
+        let result = crate::video::test_screen(ticket);
+        // Sleep/lock, revocation or a display unplug can race the SCK reply.
+        let latest = environment();
+        let now = Instant::now();
+        let mut m = SCREEN.lock().unwrap_or_else(|e| e.into_inner());
+        if m.current(ticket) { observe(&mut m, latest, now, false); }
+        m.finish(ticket, result, now);
+        drop(m);
+        ui.request_repaint();
+    }).is_err() {
+        SCREEN.lock().unwrap_or_else(|e| e.into_inner()).finish(ticket, ResultKind::Unavailable, now);
     }
 }
 
 pub fn screen_settings(ui: &mut eframe::egui::Ui) {
     if ui.button("打开屏幕录制设置").clicked() {
         if !screen_access() { let _ = core_graphics::access::ScreenCaptureAccess.request(); }
-        let _ = std::process::Command::new("/usr/bin/open")
+        if std::process::Command::new("/usr/bin/open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
-            .spawn();
+            .spawn().is_ok() { SETTINGS.store(1, Ordering::Release); }
     }
 }
 
 unsafe extern "C" {
+    fn gd_install_screen_check_observers();
     fn uh_accessibility(prompt: bool) -> bool;
     fn uh_install_reopen_handler();
 }
@@ -98,8 +166,6 @@ pub struct Checks {
     open: bool,
     lan: String,
     sound: Option<std::thread::JoinHandle<&'static str>>,
-    screen_test: Option<std::thread::JoinHandle<&'static str>>,
-    screen_result: String,
     result: String,
     finder_error: String,
 }
@@ -172,24 +238,20 @@ impl Checks {
         }
         ui.separator();
         let screen = screen_status();
-        ui.label(match screen {
-            ScreenStatus::Verified => "✓ 屏幕录制已验证",
-            ScreenStatus::Unverified => "系统已授权 · 尚未验证实际采集",
-            ScreenStatus::Denied => "屏幕录制未授权或系统拒绝采集",
-        });
-        if screen != ScreenStatus::Verified {
-            screen_settings(ui);
-            ui.label("请允许 GDesk 录制屏幕，按系统提示退出并重新打开应用。");
+        ui.label(screen.label());
+        match screen {
+            ScreenStatus::Denied => {
+                screen_settings(ui);
+                ui.weak("在系统设置中开启屏幕录制；若系统要求重新打开 GDesk，请按提示操作。");
+            }
+            ScreenStatus::Unverified => { ui.weak("系统已授权，但本次未取得有效首帧；可以重新检测。"); }
+            ScreenStatus::NoDesktop => { ui.weak("桌面恢复后会自动检测，无需重新授权。"); }
+            _ => {}
         }
-        if self.screen_test.as_ref().is_some_and(|t| t.is_finished()) {
-            self.screen_result = self.screen_test.take().unwrap().join().unwrap_or("测试失败").into();
+        if ui.add_enabled(!matches!(screen, ScreenStatus::Checking | ScreenStatus::NoDesktop)
+            && !crate::video::capture_busy() && screen_access(), egui::Button::new("测试屏幕采集")).clicked() {
+            update_screen_check(ui.ctx(), true);
         }
-        if ui.add_enabled(self.screen_test.is_none(), egui::Button::new("测试屏幕采集")).clicked() {
-            self.screen_result = "正在检测…".into();
-            self.screen_test = Some(std::thread::spawn(crate::video::test_screen));
-        }
-        if !self.screen_result.is_empty() { ui.label(&self.screen_result); }
-        if self.screen_test.is_some() { ui.ctx().request_repaint_after(std::time::Duration::from_millis(100)); }
         ui.weak("播放声音后可测试系统音频采集（约 5 秒）。");
         if self.sound.as_ref().is_some_and(|t| t.is_finished()) {
             self.result = self
@@ -263,4 +325,37 @@ fn show_app() -> std::io::Result<()> {
         .arg(app)
         .spawn()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod native_screen_check {
+    use super::*;
+    #[test]
+    #[ignore = "requires a granted, locked or display-sleeping Mac"]
+    fn locked_startup_is_not_denied_and_never_starts_a_stream() {
+        assert_eq!(environment(), Environment::NoDesktop);
+        let ctx = eframe::egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| update_screen_check(ctx, false));
+        assert_eq!(screen_status(), ScreenStatus::NoDesktop);
+        assert!(SCREEN.lock().unwrap().begin(Instant::now() + Duration::from_secs(999), false).is_none());
+        eprintln!("macOS grant present: reported waiting for desktop; no SCStream requested");
+    }
+    // Run on a Mac with an existing screen recording grant for this process's
+    // responsible application. Never prompt, edit TCC, or connect to a remote host.
+    #[test]
+    #[ignore = "requires an awake Mac with an existing screen recording grant"]
+    fn automatic_egui_startup_verifies_without_manual_action_or_remote_session() {
+        assert!(matches!(environment(), Environment::Ready(_)), "requires a granted, unlocked desktop: {:?}", environment());
+        let ctx = eframe::egui::Context::default();
+        let start = Instant::now();
+        loop {
+            let _ = ctx.run(Default::default(), |ctx| update_screen_check(ctx, false));
+            if screen_status() == ScreenStatus::Verified { break; }
+            assert!(start.elapsed() < Duration::from_secs(7), "startup status: {:?}", screen_status());
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(!crate::video::capture_busy());
+        assert!(SCREEN.lock().unwrap().begin(Instant::now() + Duration::from_secs(999), false).is_none());
+        eprintln!("startup first-frame verified in {:?}; no remote session and no repeat capture", start.elapsed());
+    }
 }

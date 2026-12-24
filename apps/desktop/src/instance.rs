@@ -46,7 +46,7 @@ unsafe extern "system" fn find_main(hwnd: HWND, param: LPARAM) -> i32 {
     1
 }
 
-fn activate(pid: u32) -> bool {
+fn activate(pid: u32, only_if_hidden: bool) -> bool {
     let mut search = Search {
         pid,
         window: std::ptr::null_mut(),
@@ -56,6 +56,9 @@ fn activate(pid: u32) -> bool {
         let hwnd = search.window;
         if hwnd.is_null() {
             return false;
+        }
+        if only_if_hidden && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
+            return true;
         }
         if IsIconic(hwnd) != 0 {
             ShowWindowAsync(hwnd, SW_RESTORE);
@@ -67,6 +70,11 @@ fn activate(pid: u32) -> bool {
         }
     }
     true
+}
+
+// Restore only our own hidden/minimized UI. Never decides the permission prompt.
+pub(crate) fn wake_for_consent() {
+    let _ = activate(std::process::id(), true);
 }
 
 pub fn acquire(diag: bool) -> Result<Option<File>> {
@@ -85,7 +93,7 @@ pub fn acquire(diag: bool) -> Result<Option<File>> {
         if let Some(pid) = fs::read_to_string(&path)
             .ok()
             .and_then(|s| s.trim().parse().ok())
-            && activate(pid)
+            && activate(pid, false)
         {
             return Ok(None);
         }

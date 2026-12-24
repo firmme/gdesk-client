@@ -3,6 +3,9 @@ use egui::{Frame, RichText, Stroke, vec2};
 use std::collections::HashSet;
 #[path = "app_shelf.rs"]
 mod app_shelf;
+#[path = "home_surface.rs"]
+mod surface;
+use surface::{Surface, accent, ink, muted, negative, positive};
 
 const BLUE: Color32 = Color32::from_rgb(14, 100, 201);
 const GREEN: Color32 = Color32::from_rgb(13, 126, 87);
@@ -124,7 +127,7 @@ pub(super) struct Home {
     diagnostics: bool,
     feishu: crate::audit::FeishuSettings,
     #[cfg(target_os = "macos")]
-    permissions: Option<(Instant, bool, bool)>,
+    permissions: Option<(Instant, bool)>,
     partner: Option<String>,
     reveal: bool,
     page: Page,
@@ -132,7 +135,7 @@ pub(super) struct Home {
     code: String,
     fixed: String,
     feedback: String,
-    notice: Option<(String, Instant)>,
+    notice: Option<(String, Instant, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     ffmpeg_cache: Option<Result<std::path::PathBuf, String>>,
     #[cfg(windows)]
     service_poll: Option<std::sync::mpsc::Receiver<String>>,
@@ -194,7 +197,7 @@ fn primary(text: &str) -> egui::Button<'_> {
 fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
     let p = ui.painter();
     let at = |x, y| center + vec2(x, y) * size;
-    let line = Stroke::new((size / 16.).clamp(1.5, 2.5), BLUE);
+    let line = Stroke::new((size / 16.).clamp(1.5, 2.5), accent(ui));
     let rect = |x, y, w, h| egui::Rect::from_min_size(at(x, y), vec2(w, h) * size);
     if group[0].controller_only() && group[0].machine.is_none() {
         p.rect_stroke(
@@ -210,7 +213,7 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
     {
         for x in [-0.42, 0.04] {
             for y in [-0.42, 0.04] {
-                p.rect_filled(rect(x, y, 0.38, 0.38), 1., BLUE);
+                p.rect_filled(rect(x, y, 0.38, 0.38), 1., accent(ui));
             }
         }
     } else {
@@ -224,7 +227,7 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
         if mac {
             p.line_segment([at(-0.55, 0.34), at(0.55, 0.34)], line);
             for x in [-0.14, 0.14] {
-                p.circle_filled(at(x, -0.12), size * 0.04, BLUE);
+                p.circle_filled(at(x, -0.12), size * 0.04, accent(ui));
             }
             p.line_segment([at(-0.12, 0.04), at(0.12, 0.04)], line);
         } else {
@@ -234,18 +237,6 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
     }
 }
 fn cover(ui: &mut egui::Ui, d: &Device) {
-    static WAVE: std::sync::OnceLock<[[(f32, f32); 81]; 3]> = std::sync::OnceLock::new();
-    let wave = WAVE.get_or_init(|| {
-        std::array::from_fn(|layer| {
-            std::array::from_fn(|i| {
-                let x = i as f32 / 80.;
-                let y = 0.72 - 0.24 * x
-                    + 0.115 * (x * 6. + layer as f32 * 1.45).sin()
-                    + layer as f32 * 0.09;
-                (x, y)
-            })
-        })
-    });
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 172.), egui::Sense::hover());
     let p = ui.painter_at(r);
     let mut hash = 0xcbf29ce484222325u64;
@@ -254,26 +245,43 @@ fn cover(ui: &mut egui::Ui, d: &Device) {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     let tint = (hash % 38) as u8;
-    p.rect_filled(r, 16., Color32::from_rgb(20, 43 + tint, 96 + tint));
-    let mut mesh = egui::Mesh::default();
-    let colors = [
-        Color32::from_rgb(46, 100 + tint, 190),
-        Color32::from_rgb(51, 147 + tint, 199),
-        Color32::from_rgb(31, 86 + tint, 154),
-    ];
-    for (layer, points) in wave.iter().enumerate() {
-        let color = colors[layer];
-        for (i, &(x, y)) in points.iter().enumerate() {
-            let idx = mesh.vertices.len() as u32;
-            mesh.colored_vertex(r.lerp_inside(vec2(x, y)), color);
-            mesh.colored_vertex(r.lerp_inside(vec2(x, 1.)), Color32::from_rgb(19, 51, 106));
-            if i > 0 {
-                mesh.add_triangle(idx - 2, idx - 1, idx);
-                mesh.add_triangle(idx, idx - 1, idx + 1);
+    #[cfg(target_os = "macos")]
+    super::mac_glass::device_cover(&p, r, tint);
+    #[cfg(not(target_os = "macos"))]
+    {
+        static WAVE: std::sync::OnceLock<[[(f32, f32); 81]; 3]> = std::sync::OnceLock::new();
+        let wave = WAVE.get_or_init(|| {
+            std::array::from_fn(|layer| {
+                std::array::from_fn(|i| {
+                    let x = i as f32 / 80.;
+                    let y = 0.72 - 0.24 * x
+                        + 0.115 * (x * 6. + layer as f32 * 1.45).sin()
+                        + layer as f32 * 0.09;
+                    (x, y)
+                })
+            })
+        });
+        p.rect_filled(r, 16., Color32::from_rgb(20, 43 + tint, 96 + tint));
+        let mut mesh = egui::Mesh::default();
+        let colors = [
+            Color32::from_rgb(46, 100 + tint, 190),
+            Color32::from_rgb(51, 147 + tint, 199),
+            Color32::from_rgb(31, 86 + tint, 154),
+        ];
+        for (layer, points) in wave.iter().enumerate() {
+            let color = colors[layer];
+            for (i, &(x, y)) in points.iter().enumerate() {
+                let idx = mesh.vertices.len() as u32;
+                mesh.colored_vertex(r.lerp_inside(vec2(x, y)), color);
+                mesh.colored_vertex(r.lerp_inside(vec2(x, 1.)), Color32::from_rgb(19, 51, 106));
+                if i > 0 {
+                    mesh.add_triangle(idx - 2, idx - 1, idx);
+                    mesh.add_triangle(idx, idx - 1, idx + 1);
+                }
             }
         }
+        p.add(mesh);
     }
-    p.add(mesh);
     let center = r.left_top() + vec2(31., 36.);
     p.circle_stroke(
         center - vec2(0., 4.),
@@ -496,7 +504,7 @@ fn action(
     let width = labels.iter().fold(0.0_f32, |width, label| {
         let text_width = ui
             .painter()
-            .layout_no_wrap(format!("      {label}"), font.clone(), INK)
+            .layout_no_wrap(format!("      {label}"), font.clone(), ink(ui))
             .size()
             .x;
         width
@@ -511,13 +519,13 @@ fn action(
             .color(if primary && !open {
                 Color32::WHITE
             } else {
-                INK
+                ink(ui)
             }),
     )
     .wrap_mode(egui::TextWrapMode::Extend)
     .min_size(vec2(width, 38.));
     if open {
-        button = button.fill(Color32::from_rgb(228, 245, 236));
+        button = button.fill(Surface::PositiveTint.get(ui.ctx()));
     } else if primary {
         button = button.fill(BLUE);
     }
@@ -525,7 +533,7 @@ fn action(
     let response = ui.add_enabled(enabled && !loading, button);
     let icon_center = response.rect.left_center() + vec2(17., 0.);
     if loading {
-        let spinner_color = if primary { Color32::WHITE } else { BLUE };
+        let spinner_color = if primary { Color32::WHITE } else { accent(ui) };
         // Painting the spinner must not advance the wrapping row's layout cursor.
         let mut overlay = ui.new_child(
             egui::UiBuilder::new()
@@ -543,13 +551,13 @@ fn action(
             icon_center,
             if open { Icon::Check } else { symbol },
             if open {
-                GREEN
+                positive(ui)
             } else if !enabled {
-                Color32::GRAY
+                muted(ui)
             } else if primary {
                 Color32::WHITE
             } else {
-                BLUE
+                accent(ui)
             },
         );
     }
@@ -789,7 +797,7 @@ fn segmented_choice<T: PartialEq>(
             Color32::from_rgb(241, 245, 250),
             Color32::from_rgb(217, 234, 255),
             Color32::from_rgb(230, 237, 246),
-            INK,
+            ink(ui),
         )
     };
     ui.label(RichText::new(title).strong());
@@ -919,8 +927,8 @@ fn segmented_choice_wraps_and_selects_without_reclicking_active_option() {
 
 fn card(ui: &mut egui::Ui, symbol: Icon, title: &str, draw: impl FnOnce(&mut egui::Ui)) {
     Frame::new()
-        .fill(Color32::WHITE)
-        .stroke(Stroke::new(1_f32, Color32::from_rgb(222, 231, 242)))
+        .fill(Surface::Card.get(ui.ctx()))
+        .stroke(Stroke::new(1_f32, Surface::Hairline.get(ui.ctx())))
         .corner_radius(14.)
         .inner_margin(16.)
         .show(ui, |ui| {
@@ -930,9 +938,9 @@ fn card(ui: &mut egui::Ui, symbol: Icon, title: &str, draw: impl FnOnce(&mut egu
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(34., 34.), egui::Sense::hover());
                 ui.painter()
-                    .rect_filled(r, 10., Color32::from_rgb(231, 242, 255));
-                icon(ui, r.center(), symbol, BLUE);
-                ui.label(RichText::new(title).size(18.).strong().color(INK));
+                    .rect_filled(r, 10., Surface::Emblem.get(ui.ctx()));
+                icon(ui, r.center(), symbol, accent(ui));
+                ui.label(RichText::new(title).size(18.).strong().color(ink(ui)));
             });
             draw(ui);
         });
@@ -983,15 +991,15 @@ fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection) -> egui::Res
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
     let p = ui.painter();
     if response.hovered() || response.has_focus() {
-        p.rect_filled(r, 7., Color32::from_rgb(230, 241, 255));
+        p.rect_filled(r, 7., if cfg!(target_os = "macos") { Surface::Hover.get(ui.ctx()) } else { Color32::from_rgb(230, 241, 255) });
     }
-    icon(ui, r.center_top() + vec2(0., 13.), symbol, BLUE);
+    icon(ui, r.center_top() + vec2(0., 13.), symbol, accent(ui));
     p.text(
         r.center_bottom() - vec2(0., 4.),
         egui::Align2::CENTER_BOTTOM,
         short,
         egui::FontId::proportional(13.),
-        INK,
+        ink(ui),
     );
     response.on_hover_text(title)
 }
@@ -1001,7 +1009,7 @@ fn settings_page(
     elevated: bool,
     mut draw: impl FnMut(&mut egui::Ui, SettingsSection),
 ) {
-    ui.label(RichText::new("设置").size(25.).strong().color(INK));
+    ui.label(RichText::new("设置").size(25.).strong().color(ink(ui)));
     ui.add_space(5.);
     let mut target = None;
     let sections = SettingsSection::ALL
@@ -1131,14 +1139,14 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
     });
     let p = ui.painter();
     if response.hovered() || response.has_focus() {
-        p.rect_filled(r, 6., Color32::from_rgb(243, 248, 254));
+        p.rect_filled(r, 6., if cfg!(target_os = "macos") { Surface::Hover.get(ui.ctx()) } else { Color32::from_rgb(243, 248, 254) });
     }
     p.text(
         r.left_center(),
         egui::Align2::LEFT_CENTER,
         title,
         egui::FontId::proportional(15.),
-        INK,
+        ink(ui),
     );
     let center = r.right_center() - vec2(21., 0.);
     let track = egui::Rect::from_center_size(center, vec2(40., 22.));
@@ -1146,7 +1154,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
         track,
         11.,
         if *value {
-            BLUE
+            accent(ui)
         } else {
             Color32::from_rgb(167, 181, 198)
         },
@@ -1225,7 +1233,7 @@ impl App {
         if guard.is_none() {
             ui.weak("请先结束当前接入请求或控制会话，再修改授权。");
         }
-        ui.weak("仅限同账号前台客户端。关闭后不影响桌面、无人值守和后台服务。");
+        ui.weak("协助可查看屏幕、控制键鼠和共享剪贴板（文字、图片、已复制的文件）。关闭接收不影响普通远程桌面。");
         if m.assist.enabled() {
             ui.collapsing("验证码设置", |ui| {
                 ui.add_enabled_ui(guard.is_some(), |ui| {
@@ -1348,7 +1356,7 @@ impl App {
             });
         }
         if !m.auth_error.is_empty() {
-            ui.colored_label(Color32::DARK_RED, &m.auth_error);
+            ui.colored_label(negative(ui), &m.auth_error);
         }
         if let Some(p) = m.providers.first() {
             ui.collapsing("管理已登录设备", |ui| {
@@ -1396,7 +1404,7 @@ impl App {
             ui.set_width(380.);
             ui.heading("确认操作");
             ui.add_space(4.);
-            ui.colored_label(super::theme::DANGER_TEXT, text);
+            ui.colored_label(if cfg!(target_os = "macos") { negative(ui) } else { super::theme::DANGER_TEXT }, text);
             ui.add_space(8.);
             ui.horizontal(|ui| {
                 if ui.add(super::theme::danger_button("确认继续")).clicked() {
@@ -1507,7 +1515,6 @@ impl App {
         }
     }
     fn connection_settings(&mut self, ui: &mut egui::Ui) {
-        #[cfg(windows)]
         if let Err(error) = self.background.settings(ui) {
             self.state.lock().unwrap().failure = Some(format!("保存后台运行设置失败：{error}"));
         }
@@ -1564,7 +1571,7 @@ impl App {
                         .monospace()
                         .size(22.)
                         .strong()
-                        .color(INK),
+                        .color(ink(ui)),
                 );
                 if ui.button("复制 ID").clicked() {
                     ui.ctx().copy_text(machine.clone());
@@ -1589,7 +1596,7 @@ impl App {
                         })
                         .monospace()
                         .size(20.)
-                        .color(INK),
+                        .color(ink(ui)),
                     );
                     if ui
                         .button(if self.home.reveal { "隐藏" } else { "显示" })
@@ -2118,15 +2125,19 @@ impl App {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        let [leading, trailing] = super::mac_glass::titlebar_clearance(ctx);
         egui::TopBottomPanel::top("local")
-            .frame(Frame::new().fill(Color32::WHITE).inner_margin(10.))
+            .frame(Frame::new().fill(Surface::Toolbar.get(ctx)).inner_margin(10.))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    #[cfg(target_os = "macos")]
+                    if leading > 0. { ui.add_space(leading); }
                     ui.image((self.app_icon.id(), vec2(30., 30.)));
-                    ui.label(RichText::new(APP_NAME).size(18.).strong().color(BLUE));
+                    ui.label(RichText::new(APP_NAME).size(18.).strong().color(accent(ui)));
                     if let Some((sid, name)) = &controller {
                         ui.colored_label(
-                            Color32::from_rgb(177, 49, 31),
+                            if cfg!(target_os = "macos") { negative(ui) } else { Color32::from_rgb(177, 49, 31) },
                             RichText::new(format!("●  {name:.8} 正在控制本机")).strong(),
                         );
                         if ui.button("断开").clicked() {
@@ -2134,7 +2145,7 @@ impl App {
                         }
                     } else {
                         ui.colored_label(
-                            if online_local { GREEN } else { Color32::GRAY },
+                            if online_local { positive(ui) } else { muted(ui) },
                             if online_local {
                                 "●  本机在线"
                             } else {
@@ -2160,6 +2171,8 @@ impl App {
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        #[cfg(target_os = "macos")]
+                        if trailing > 0. { ui.add_space(trailing); }
                         use egui::ViewportCommand as Cmd;
                         let maximize = || {
                             ctx.send_viewport_cmd(Cmd::Maximized(
@@ -2185,7 +2198,7 @@ impl App {
                                 }
                                 let stroke = Stroke::new(
                                     1.6_f32,
-                                    if hot && i == 0 { Color32::WHITE } else { INK },
+                                    if hot && i == 0 { Color32::WHITE } else { ink(ui) },
                                 );
                                 let b = egui::Rect::from_center_size(r.center(), vec2(13., 13.));
                                 let p = ui.painter();
@@ -2203,6 +2216,9 @@ impl App {
                                 }
                                 if response.on_hover_text(*title).clicked() {
                                     match i {
+                                        0 if self.background.keep_on_close() => {
+                                            ctx.send_viewport_cmd(Cmd::Visible(false));
+                                        }
                                         0 => ctx.send_viewport_cmd(Cmd::Close),
                                         1 => maximize(),
                                         _ => ctx.send_viewport_cmd(Cmd::Minimized(true)),
@@ -2227,24 +2243,19 @@ impl App {
                             {
                                 self.home.permissions = Some((
                                     Instant::now(),
-                                    service::screen_access(),
                                     service::accessibility(),
                                 ));
                             }
-                            let (_, _, input) = self.home.permissions.unwrap();
+                            let (_, input) = self.home.permissions.unwrap();
                             let screen = service::screen_status();
                             (
                                 screen == service::ScreenStatus::Denied,
                                 !input || screen == service::ScreenStatus::Unverified,
-                                (if screen == service::ScreenStatus::Denied {
-                                    "屏幕录制未授权或系统拒绝采集"
-                                } else if !input {
+                                (if !input && screen != service::ScreenStatus::Denied {
                                     "辅助功能未授权"
-                                } else if screen == service::ScreenStatus::Unverified {
-                                    "屏幕录制待验证"
-                                } else {
+                                } else if screen == service::ScreenStatus::Verified {
                                     "屏幕录制与辅助功能已验证"
-                                })
+                                } else { screen.label() })
                                 .to_string(),
                             )
                         };
@@ -2285,7 +2296,7 @@ impl App {
                 }
                 if let Some(reason) = failure {
                     ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(Color32::from_rgb(162, 61, 31), reason);
+                        ui.colored_label(if cfg!(target_os = "macos") { negative(ui) } else { Color32::from_rgb(162, 61, 31) }, reason);
                         if ui.small_button("关闭").clicked() {
                             self.state.lock().unwrap().failure = None;
                         }
@@ -2296,15 +2307,17 @@ impl App {
             self.home.notice = None;
         }
         if let Some((sid, name)) = controller {
-            let started = match &self.home.notice {
-                Some((id, when)) if id == &sid => *when,
+            let (started, interacting) = match &self.home.notice {
+                Some((id, when, hold)) if id == &sid => (*when, hold.clone()),
                 _ => {
                     let now = Instant::now();
-                    self.home.notice = Some((sid.clone(), now));
-                    now
+                    let hold = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+                    self.home.notice = Some((sid.clone(), now, hold.clone()));
+                    (now, hold)
                 }
             };
-            if started.elapsed() < Duration::from_secs(10) {
+            // Do not destroy the child under the pointer just before button-up.
+            if started.elapsed() < Duration::from_secs(10) || interacting.load(std::sync::atomic::Ordering::Relaxed) {
                 let state = self.state.clone();
                 ctx.show_viewport_deferred(
                     egui::ViewportId::from_hash_of("controlled"),
@@ -2318,6 +2331,8 @@ impl App {
                         .with_position([24., 60.])
                         .with_resizable(false),
                     move |ctx, _| {
+                        let bounds=ctx.viewport_rect();
+                        interacting.store(ctx.input(|i| i.pointer.any_down() || i.pointer.hover_pos().is_some_and(|pos|bounds.contains(pos))), std::sync::atomic::Ordering::Relaxed);
                         paint_window_edge(ctx);
                         egui::CentralPanel::default()
                             .frame(
@@ -2354,6 +2369,8 @@ impl App {
                                         || ctx.input(|i| i.viewport().close_requested())
                                     {
                                         remove_session(&state, &sid);
+                                        interacting.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                                         ctx.request_repaint_of(egui::ViewportId::ROOT);
                                     }
                                 });
@@ -2406,16 +2423,12 @@ impl App {
                 .exact_width(280.)
                 .frame(
                     Frame::new()
-                        .fill(if cfg!(windows) {
-                            Color32::from_rgb(243, 244, 246)
-                        } else {
-                            Color32::from_rgb(246, 248, 251)
-                        })
+                        .fill(Surface::Rail.get(ctx))
                         .inner_margin(16.),
                 )
                 .show(ctx, |ui| {
                     ui.add_space(6.);
-                    ui.label(RichText::new("设备").size(23.).strong().color(INK));
+                    ui.label(RichText::new("设备").size(23.).strong().color(ink(ui)));
                     edit_menu(
                         ui,
                         egui::TextEdit::singleline(&mut self.home.query)
@@ -2466,11 +2479,11 @@ impl App {
                                         r,
                                         RADIUS,
                                         if selected {
-                                            Color32::from_rgb(219, 235, 255)
+                                            Surface::Selected.get(ui.ctx())
                                         } else if row.hovered() {
-                                            Color32::from_rgb(233, 239, 247)
+                                            Surface::Hover.get(ui.ctx())
                                         } else {
-                                            Color32::WHITE
+                                            Surface::Tile.get(ui.ctx())
                                         },
                                     );
                                     if selected {
@@ -2480,7 +2493,7 @@ impl App {
                                                 vec2(3., 30.),
                                             ),
                                             2.,
-                                            BLUE,
+                                            accent(ui),
                                         );
                                     }
                                     computer(ui, r.left_center() + vec2(29., 0.), 24., group);
@@ -2490,9 +2503,9 @@ impl App {
                                         egui::Align2::LEFT_CENTER,
                                         &d.name,
                                         egui::FontId::proportional(16.),
-                                        INK,
+                                        ink(ui),
                                     );
-                                    let color = if available { GREEN } else { Color32::GRAY };
+                                    let color = if available { positive(ui) } else { muted(ui) };
                                     text.circle_filled(
                                         body.left_center() + vec2(57., 12.),
                                         3.5,
@@ -2575,7 +2588,7 @@ impl App {
                             ui,
                             response.rect.left_center() + vec2(22., 0.),
                             symbol,
-                            BLUE,
+                            accent(ui),
                         );
                         if response.clicked() {
                             self.home.reveal = false;
@@ -2600,9 +2613,9 @@ impl App {
             .frame(
                 Frame::new()
                     .fill(if self.home.page == Page::Settings || login {
-                        Color32::from_rgb(246, 248, 252)
+                        Surface::SettingsCanvas.get(ctx)
                     } else {
-                        Color32::WHITE
+                        Surface::Canvas.get(ctx)
                     })
                     .inner_margin(22.),
             )
@@ -2640,11 +2653,11 @@ impl App {
                         let (rect, _) =
                             ui.allocate_exact_size(vec2(78., 78.), egui::Sense::hover());
                         let p = ui.painter();
-                        p.circle_filled(rect.center(), 39., Color32::from_rgb(232, 242, 255));
+                        p.circle_filled(rect.center(), 39., if cfg!(target_os = "macos") { Surface::Emblem.get(ui.ctx()) } else { Color32::from_rgb(232, 242, 255) });
                         p.rect_stroke(
                             egui::Rect::from_center_size(rect.center(), vec2(40., 28.)),
                             4.,
-                            Stroke::new(2_f32, BLUE),
+                            Stroke::new(2_f32, accent(ui)),
                             egui::StrokeKind::Inside,
                         );
                         p.line_segment(
@@ -2652,7 +2665,7 @@ impl App {
                                 rect.center() + vec2(-10., 19.),
                                 rect.center() + vec2(10., 19.),
                             ],
-                            Stroke::new(2_f32, BLUE),
+                            Stroke::new(2_f32, accent(ui)),
                         );
                         ui.heading("选择一台设备");
                         ui.weak("双击在线设备，直接打开远程桌面");
@@ -2711,7 +2724,7 @@ impl App {
                         }
                         let pinned = self.home.pins.contains(id);
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("设备详情").color(Color32::GRAY));
+                            ui.label(RichText::new("设备详情").color(muted(ui)));
                             if ui
                                 .button(if pinned { "取消置顶" } else { "置顶" })
                                 .clicked()
@@ -2734,7 +2747,7 @@ impl App {
                         });
                         cover(ui, d);
                         let peer = d;
-                        ui.colored_label(if peer.online { GREEN } else { Color32::GRAY }, online(peer));
+                        ui.colored_label(if peer.online { positive(ui) } else { muted(ui) }, online(peer));
                         if let Some(presence) = crate::audit::presence(peer) {
                             ui.weak(presence);
                         }
@@ -2760,7 +2773,7 @@ impl App {
                                 let response = device_action(ui, spec, state, can_connect);
                                 if port_running {
                                     ui.painter().circle_filled(
-                                        response.rect.right_top() + vec2(-9., 9.), 3.5, GREEN,
+                                        response.rect.right_top() + vec2(-9., 9.), 3.5, positive(ui),
                                     );
                                 }
                                 if response.clicked() {
@@ -2776,11 +2789,11 @@ impl App {
                         let mut model = self.state.lock().unwrap();
                         if let Some(result) = model.benchmarks.get(&peer.id) {
                             Frame::new()
-                                .fill(Color32::from_rgb(232, 248, 242))
+                                .fill(if cfg!(target_os = "macos") { Surface::PositiveTint.get(ui.ctx()) } else { Color32::from_rgb(232, 248, 242) })
                                 .corner_radius(9.)
                                 .inner_margin(12.)
                                 .show(ui, |ui| {
-                                    ui.colored_label(GREEN, format!("上次测速    {result}"));
+                                    ui.colored_label(positive(ui), format!("上次测速    {result}"));
                                 });
                         }
                         device_connection_settings(ui, &mut model, &peer.id);
@@ -2850,9 +2863,9 @@ impl App {
         ui.heading("权限与服务");
         ui.colored_label(
             if online_local {
-                GREEN
+                positive(ui)
             } else {
-                Color32::DARK_RED
+                negative(ui)
             },
             if online_local {
                 "●  协调服务已连接"
@@ -2864,7 +2877,7 @@ impl App {
         {
             ui.colored_label(
                 if self.service_state.1 == "运行中" {
-                    GREEN
+                    positive(ui)
                 } else {
                     Color32::from_rgb(153, 94, 0)
                 },
@@ -2878,17 +2891,17 @@ impl App {
                 (self.local_host(&m.peers).is_some(), m.user.is_some(), m.auth_error.clone())
             };
             if paired && service_running {
-                ui.colored_label(GREEN, "后台服务已绑定当前账号，可被控");
+                ui.colored_label(positive(ui), "后台服务已绑定当前账号，可被控");
             } else if !paired && service_running && signed_in && online_local {
                 ui.colored_label(Color32::from_rgb(153, 94, 0),
                     "服务已启动，但未确认绑定到当前账号");
             }
             let wrong_account = auth_error.starts_with("Windows 服务已绑定其他账号");
             if wrong_account && !paired {
-                ui.colored_label(Color32::DARK_RED, "服务已绑定其他账号。普通重装不会解绑。");
+                ui.colored_label(negative(ui), "服务已绑定其他账号。普通重装不会解绑。");
             } else if let Some(started) = self.service_pairing_started.filter(|_| !paired) {
                 if !auth_error.is_empty() {
-                    ui.colored_label(Color32::DARK_RED, format!("服务配对未完成：{auth_error}"));
+                    ui.colored_label(negative(ui), format!("服务配对未完成：{auth_error}"));
                 } else if started.elapsed() < Duration::from_secs(90) {
                     ui.weak("等待管理员确认及服务配对……");
                 } else {
@@ -2914,13 +2927,16 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         {
-            if let Some((_, screen, input)) = self.home.permissions {
-                for (name, ok) in [("屏幕录制", screen), ("辅助功能", input)] {
-                    ui.colored_label(
-                        if ok { GREEN } else { Color32::DARK_RED },
-                        format!("{} · {}", name, if ok { "已授权" } else { "未授权" }),
-                    );
-                }
+            let screen = service::screen_status();
+            let color = match screen {
+                service::ScreenStatus::Verified => positive(ui),
+                service::ScreenStatus::Denied => negative(ui),
+                _ => ui.visuals().text_color(),
+            };
+            ui.colored_label(color, screen.label());
+            if let Some((_, input)) = self.home.permissions {
+                ui.colored_label(if input { positive(ui) } else { negative(ui) },
+                    if input { "辅助功能 · 已授权" } else { "辅助功能 · 未授权" });
             }
             self.checks.button(ui);
         }

@@ -190,15 +190,25 @@ async fn clipboard_paste_waits_for_positive_host_ack() -> Result<()> {
 }
 
 #[tokio::test]
-async fn assistance_never_advertises_privacy_or_clipboard_bulk() -> Result<()> {
+async fn assistance_negotiates_clipboard_without_owner_features() -> Result<()> {
     let (_server, _client, host, viewer) = pair().await?;
-    let (_tx, rx) = mpsc::channel(1);
+    let (action, rx) = mpsc::channel(8);
     let serve = async {
-        let (_reply, mut input)=host.accept_bi().await?;
+        let (mut reply, mut input)=host.accept_bi().await?;
         let hello=read(&mut input).await?;
-        for key in ["privacy_screen", "lock_on_disconnect_ack", "clipboard_bulk"] {
+        ensure!(hello["clipboard_bulk"] == true && hello["single_app"].is_null());
+        for key in ["privacy_screen", "lock_on_disconnect_ack", "app_handoff"] {
             ensure!(hello[key]==false);
         }
+        write(&mut reply,r#"{"screens":[[0,"screen"]],"mac":true,"clipboard_bulk":true,"hot_switch":true}"#).await?;
+        for s in [r#"{"PrivacyScreen":true}"#, r#"{"LockOnDisconnect":true}"#,
+            r#"{"ParkForApp":{"privacy":true,"lock_after":true}}"#, "list-windows 1", "switch-window {}",
+            r#"{"AppText":"中文"}"#, r#"{"Scroll":[10,0,{}]}"#] {
+            action.send(s.into()).await?;
+        }
+        ensure!(read(&mut input).await?["AppText"]=="中文");
+        ensure!(read(&mut input).await?["Scroll"][0]==10);
+
         Ok::<_,anyhow::Error>(())
     };
     tokio::select! {

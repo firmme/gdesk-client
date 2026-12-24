@@ -235,6 +235,42 @@ pub(crate) fn unlocked_owner() -> bool {
     configuration().is_ok_and(|(sid, _)| active_user(&sid).is_ok())
 }
 
+/// Scope a synchronous clipboard file operation to the same unlocked, ordinary
+/// Windows account that approved assistance. Do not await or spawn inside it.
+pub(crate) fn with_assist_user<T>(operation: impl FnOnce(HANDLE) -> Result<T>) -> Result<T> {
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            // A pooled thread must never continue running under a stale identity.
+            if unsafe { RevertToSelf() } == 0 { std::process::abort(); }
+        }
+    }
+    let (sid, _) = configuration()?;
+    let token = active_user(&sid)?;
+    win(unsafe { ImpersonateLoggedOnUser(token.0) })?;
+    let _revert = Revert;
+    operation(token.0)
+}
+
+pub(crate) fn assist_clipboard_staging(prefix: &str) -> Result<tempfile::TempDir> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::Win32::{
+        Foundation::HANDLE as UserHandle,
+        System::Com::CoTaskMemFree,
+        UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
+    };
+    with_assist_user(|token| {
+        let path = unsafe {
+            let raw = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, UserHandle(token as isize))?;
+            let dir = PathBuf::from(OsString::from_wide(raw.as_wide()));
+            CoTaskMemFree(Some(raw.0.cast()));
+            dir.join("Temp")
+        };
+        fs::create_dir_all(&path)?;
+        Ok(tempfile::Builder::new().prefix(prefix).tempdir_in(path)?)
+    })
+}
+
 fn pipe_name(value: &str) -> bool {
     value
         .strip_prefix(PREFIX)
@@ -759,7 +795,7 @@ pub(crate) fn run(name: &str) -> Result<()> {
                     video::app::host_inner(&connection, &panel, tx, rx, request, true).await
                 }
                 Task::Assist(machine) => {
-                    let allow = confirm(format!("设备 {machine} 请求远程协助。允许对方在本次会话中查看屏幕、控制键鼠和访问剪贴板？仅在确认对方身份后同意。")).await;
+                    let allow = confirm(format!("设备 {machine} 请求远程协助。允许对方在本次会话中查看屏幕、控制键鼠和访问剪贴板（文字、图片、已复制的文件）？仅在确认对方身份后同意。")).await;
                     let mut tx = tx;
                     write(&mut tx, &allow).await?;
                     tx.finish()?;

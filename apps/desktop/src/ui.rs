@@ -1,9 +1,18 @@
 use super::*;
+mod background_common;
 #[cfg(windows)]
+mod background_tray;
+#[cfg(target_os = "macos")]
+#[path = "ui/background_tray_macos.rs"]
 mod background_tray;
 #[cfg(windows)]
 mod ffmpeg_setup;
 mod home;
+mod session_chrome;
+#[cfg(all(test, windows))]
+mod session_native_smoke;
+#[cfg(target_os = "macos")]
+mod mac_glass;
 pub mod theme;
 use eframe::egui::{self, Color32, Key};
 use tools::{Action, Panel};
@@ -101,6 +110,13 @@ pub fn show(
         height,
     });
     let options = eframe::NativeOptions {
+        // The interactive Windows regression drives the *real* root + session UI
+        // from libtest's isolated worker, without contacting the coordination service.
+        #[cfg(all(test, windows))]
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_any_thread(true);
+        })),
         vsync: false,
         wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
             present_mode: wgpu::PresentMode::AutoNoVsync,
@@ -109,6 +125,10 @@ pub fn show(
         },
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon.clone())
+            .with_transparent(cfg!(target_os = "macos"))
+            .with_fullsize_content_view(cfg!(target_os = "macos"))
+            .with_titlebar_shown(!cfg!(target_os = "macos"))
+            .with_title_shown(!cfg!(target_os = "macos"))
             .with_decorations(cfg!(target_os = "macos"))
             .with_has_shadow(true)
             .with_inner_size([1020., 700.])
@@ -123,6 +143,8 @@ pub fn show(
             enable_borderless_shadow(cc);
             #[cfg(target_os = "macos")]
             service::install_reopen_handler();
+            #[cfg(target_os = "macos")]
+            mac_glass::install(cc);
             let mut fonts = egui::FontDefinitions::default();
             #[cfg(windows)]
             let font = r"C:\Windows\Fonts\msyh.ttc";
@@ -171,8 +193,7 @@ pub fn show(
             );
             Ok(Box::new(App {
                 app_icon,
-                #[cfg(windows)]
-                background: background_tray::Background::new(cc),
+                background: background_tray::Background::new(cc, state.clone()),
                 #[cfg(target_os = "macos")]
                 checks: Default::default(),
                 unattended_error: None,
@@ -251,7 +272,6 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
 }
 struct App {
     app_icon: egui::TextureHandle,
-    #[cfg(windows)]
     background: background_tray::Background,
     #[cfg(target_os = "macos")]
     checks: service::Checks,
@@ -613,6 +633,11 @@ struct View {
     advanced_open: bool,
     hidden: bool,
     toolbar_until: f64,
+    toolbar_initialized: bool,
+    toolbar_pointer_down: bool,
+    visible_toolbar_rect: Option<egui::Rect>,
+    stop_press: bool,
+    frame_owns_pointer: bool,
     disconnect: bool,
     remote_zoom: bool,
     pinch: f32,
@@ -638,6 +663,16 @@ struct View {
     seq: u64,
 }
 const TOOLBAR_LINGER: f64 = 1.6;
+
+fn stop_rect(row: egui::Rect) -> egui::Rect {
+    egui::Rect::from_min_size(egui::pos2(row.right() - 65., row.top()), egui::vec2(65., 30.))
+}
+
+#[derive(Clone,Copy,Default)]
+struct ToolbarFrame {
+    full: bool, was_open: bool, released: bool, exited: bool,
+    hotkey: bool, toggle: bool, over_button: bool,
+}
 
 fn toolbar_deadline(until: f64, now: f64, keep_open: bool) -> f64 {
     if keep_open { now + TOOLBAR_LINGER } else { until }
@@ -774,6 +809,115 @@ fn desktop_toolbar_floats_without_moving_picture_or_wrapping_disconnect() {
     }
 }
 
+#[test]
+fn real_egui_disconnect_survives_relayout_and_reveal_without_clicking_through() {
+    for (width, full, app, pending) in [
+        (360., false, true, false),
+        (640., false, false, true),
+        (910., true, false, false),
+    ] {
+        let ctx = egui::Context::default();
+        let mut panel = Panel {
+            owner_desktop: true,
+            app_window: app,
+            switching: pending,
+            ..Default::default()
+        };
+        let mut view = View::default();
+        let mut t = 0.;
+        let mut frame = |view: &mut View, p: &mut Panel, ev: Vec<egui::Event>| {
+            t += 0.02;
+            let mut raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 420.),
+                )),
+                time: Some(t),
+                events: ev,
+                ..Default::default()
+            };
+            raw.viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .fullscreen = Some(full);
+            let _ = ctx.run(raw, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        view.session_toolbar(ui, p, "QA 窗口");
+                    });
+            });
+        };
+        for _ in 0..3 {
+            frame(&mut view, &mut panel, vec![]);
+        }
+        let id = egui::Id::new(("qa-stop", egui::ViewportId::ROOT));
+        let pos = ctx
+            .data(|d| d.get_temp::<egui::Rect>(id))
+            .expect("visible stop")
+            .center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let outside = egui::pos2(pos.x, 200.);
+        frame(
+            &mut view,
+            &mut panel,
+            vec![egui::Event::PointerMoved(outside), button(outside, true)],
+        );
+        frame(
+            &mut view,
+            &mut panel,
+            vec![egui::Event::PointerMoved(pos), button(pos, false)],
+        );
+        assert!(!view.disconnect, "drag from video ended over stop");
+        for i in 0..32 {
+            // Simulate a lost OS button-up and an expired toolbar, then reveal.
+            view.buttons[0] = true;
+            view.toolbar_until = 0.;
+            frame(
+                &mut view,
+                &mut panel,
+                vec![egui::Event::PointerMoved(egui::pos2(pos.x, 4.))],
+            );
+            assert!(!view.remote_dragging());
+            frame(
+                &mut view,
+                &mut panel,
+                vec![egui::Event::PointerMoved(pos), button(pos, true)],
+            );
+            panel.privacy_screen_active = i % 2 == 0;
+            panel.hot_switch = i % 3 != 0;
+            frame(&mut view, &mut panel, vec![button(pos, false)]);
+            assert!(
+                view.disconnect,
+                "missed local stop at {width}, iteration {i}"
+            );
+            view.disconnect = false;
+        }
+        frame(&mut view,&mut panel,vec![egui::Event::PointerMoved(pos),button(pos,true)]);
+        frame(&mut view,&mut panel,vec![egui::Event::WindowFocused(false),egui::Event::PointerGone]);
+        frame(&mut view,&mut panel,vec![egui::Event::WindowFocused(true),egui::Event::PointerMoved(pos),button(pos,false)]);
+        assert!(!view.disconnect,"refocus did not own this press");
+        view.hidden = true;
+        frame(
+            &mut view,
+            &mut panel,
+            vec![egui::Event::Key {
+                key: Key::F12,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::ALT | egui::Modifiers::CTRL,
+            }],
+        );
+        assert!(view.disconnect, "local emergency exit while toolbar hidden");
+    }
+}
+
 fn send(p: &Panel, a: Action) {
     let _ = try_send_action(p, a);
 }
@@ -848,18 +992,25 @@ impl eframe::App for App {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.; 4] }
+
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         recover_window(ctx, HOME_WINDOW_MIN, [1020., 700.]);
         if ctx.input(|i| i.viewport().close_requested()) {
-            #[cfg(windows)]
-            if !self.state.lock().unwrap().updates.restart && self.background.keep_on_close() {
+            let restarting = self.state.lock().unwrap().updates.restart;
+            if !restarting && self.background.keep_on_close() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                // Continue this frame: deferred session windows must remain registered
+                // while just the device-list window is hidden.
+            } else {
+                self.connection.abort();
                 return;
             }
-            self.connection.abort();
-            return;
         }
+        #[cfg(target_os = "macos")]
+        service::update_screen_check(ctx, false);
         let _just_updated = updates::started();
         #[cfg(target_os = "macos")]
         if _just_updated {
@@ -963,6 +1114,8 @@ impl eframe::App for App {
             },
         ));
         #[cfg(target_os = "macos")]
+        let home_style = mac_glass::enter(ctx);
+        #[cfg(target_os = "macos")]
         self.checks.show(ctx);
         let running_ports: std::collections::HashSet<_> = panels
             .iter()
@@ -970,6 +1123,9 @@ impl eframe::App for App {
             .map(|(sid, _)| sid.clone())
             .collect();
         self.home(ctx, &peers, &sessions, &session_peers, online, revoked, &running_ports);
+        #[cfg(target_os = "macos")]
+        drop(home_style);
+        #[cfg(not(target_os = "macos"))]
         paint_window_edge(ctx);
         self.views.retain(|k, view| {
             if panels.contains_key(k) {
@@ -1029,9 +1185,10 @@ impl eframe::App for App {
             } else {
                 [650., 360.]
             };
+            let window_title = title.clone();
             ctx.show_viewport_deferred(
                 viewport,
-                egui::ViewportBuilder::default()
+                session_chrome::builder(egui::ViewportBuilder::default())
                     .with_title(title)
                     .with_has_shadow(true)
                     .with_min_inner_size(window_min)
@@ -1064,6 +1221,9 @@ impl eframe::App for App {
                             }
                         }
                     }
+                    let caption = view.app_window_title_set.as_deref().unwrap_or(&window_title);
+                    let owned = session_chrome::header(ctx, caption, view.remote_dragging());
+                    view.frame_owns_pointer = owned;
                     // A skipped viewport pass presents an empty frame during decode contention.
                     let mut p = panel.lock().unwrap();
                     let kind = p.kind.unwrap();
@@ -1118,43 +1278,10 @@ impl eframe::App for App {
                         central = central.frame(egui::Frame::NONE.fill(Color32::BLACK));
                     }
                     central.show(ctx, |ui| match kind {
-                        Kind::Desktop => {
-                            view.track_app_viewport(ui, &mut p);
-                            if p.switching && p.app_window_title.is_none() && p.video.started.is_some() {
-                                view.release_input(ui, &mut p);
-                                view.surface.paint(ui, &gpu, None);
-                                return;
-                            }
-                            if p.app_window {
-                                view.app_window(ui, &gpu, &mut p);
-                                return;
-                            }
-                            if p.app_park_requested || p.app_parked {
-                                view.release_input(ui, &mut p);
-                                ui.centered_and_justified(|ui| {
-                                    ui.colored_label(Color32::WHITE, "正在切换到远程应用…");
-                                });
-                                return;
-                            }
-                            if view.app_window_title_set.take().is_some() {
-                                view.initialized = false;
-                                view.surface.crop = Default::default();
-                                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} · GDesk 远程桌面")));
-                            }
-                            view.follow_viewport(ui, &mut p);
-                            let before = view.profile(&p);
-                            let mode = p.video.mode;
-                            let initialized = view.initialized;
-                            view.video(ui, &gpu, &mut p, &name);
-                            let after = view.profile(&p);
-                            if initialized && (before != after || mode != p.video.mode) {
-                                p.profile = after;
-                                let mut m = state.lock().unwrap();
-                                if m.preferences.record(&peer, before, after, Some((mode, p.video.mode))) {
-                                    m.save_preferences();
-                                }
-                            }
-                        }
+                        Kind::Desktop => view.desktop_contents(ui,&gpu,&mut p,&name,|before,after,mode,current| {
+                            let mut m=state.lock().unwrap();
+                            if m.preferences.record(&peer,before,after,Some((mode,current))) {m.save_preferences();}
+                        }),
                         Kind::Terminal => view.terminal(ui, &p),
                         Kind::Files => view.files(ui, &p),
                         Kind::Tcp => view.ports(ui, &p),
@@ -1162,9 +1289,10 @@ impl eframe::App for App {
                     });
                     paint_window_edge(ctx);
                     if view.disconnect {
+                        // Publish the end locally without waiting for a peer/decoder ack.
                         drop(p);
-                        remove_session(&state, &sid);
-                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        drop(view);
+                        finish_viewer(ctx,&state,&sid);
                     }
                 },
             );
@@ -1176,6 +1304,12 @@ impl eframe::App for App {
         }
     }
 }
+fn finish_viewer(ctx:&egui::Context, state:&Shared, sid:&str) {
+    remove_session(state,sid);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    ctx.request_repaint_of(egui::ViewportId::ROOT);
+}
+
 // A parent paint may see Close before the native child does. Only the
 // child hides itself, so the native close event is consumed before restore.
 fn close_inactive_session(state: &Shared, sid: &str) -> bool {
@@ -1582,6 +1716,7 @@ impl View {
                         ui.weak("系统快捷键留在本机，按 ⌘ Esc 释放输入");
                         ui.add_space(6.);
                     }
+                    ui.weak("Ctrl+Alt+F12 直接断开当前会话（仅本机处理）");
                     ui.strong("功能按键绑定");
                     egui::Grid::new("shortcut-bindings")
                         .num_columns(2)
@@ -1671,9 +1806,16 @@ impl View {
                 p.clip_status.clear();
             }
         }
-        if !self.view_only && ui.button("发送 Ctrl+Alt+Del").clicked() {
-            send(p, Action::CtrlAltDel);
-            ui.close();
+        if !self.view_only {
+            // Windows service assistance belongs to the consenting, unlocked
+            // interactive desktop. Never offer a no-op secure-desktop command.
+            let secure_attention = p.requested_kind != Some(Kind::Assist) || p.mac_host;
+            if ui.add_enabled(secure_attention, egui::Button::new("发送 Ctrl+Alt+Del"))
+                .on_disabled_hover_text("远程协助仅控制对方已解锁的用户桌面")
+                .clicked() {
+                send(p, Action::CtrlAltDel);
+                ui.close();
+            }
         }
 
         if p.owner_desktop {
@@ -1809,7 +1951,9 @@ impl View {
             p.clip_baseline = Some(clipboard::sequence());
             p.clip_request = None;
             clipboard::cancel_bulk(p);
-            if p.requested_kind == Some(Kind::Desktop) {
+            if p.requested_kind == Some(Kind::Assist) {
+                p.assist_clipboard_opt_in = enabled;
+            } else if p.requested_kind == Some(Kind::Desktop) {
                 p.profile.clipboard_flags = p.clipboard;
                 p.profile.clipboard_files_on_paste = enabled;
             }
@@ -1843,7 +1987,7 @@ impl View {
             ui.label(&p.clip_status);
         }
         ui.separator();
-        if p.owner_desktop && !p.app_window && !p.view_only
+        if p.can_share_clipboard() && !p.app_window && !p.view_only
             && ui.button(if p.mac_host { "远端粘贴（⌘V）" } else { "远端粘贴（Ctrl+V）" }).clicked()
         {
             self.explicit_paste = true;
@@ -1884,7 +2028,107 @@ impl View {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &mut Panel, name: &str, full: bool) -> egui::Rect {
         let width = ui.available_width();
-        let compact = compact_toolbar(width);
+        let row = ui.available_rect_before_wrap();
+        let stop = stop_rect(row);
+        let id = ui.make_persistent_id("disconnect-session");
+        #[cfg(test)]
+        {
+            let key = egui::Id::new(("qa-stop", ui.ctx().viewport_id()));
+            ui.ctx().data_mut(|d| d.insert_temp(key, stop));
+        }
+        let button = ui.interact(stop, id, egui::Sense::click());
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "断开"));
+        let hot = button.hovered() || button.is_pointer_button_down_on();
+        ui.painter().rect_filled(
+            stop,
+            6.,
+            if hot {
+                Color32::from_rgb(170, 45, 56)
+            } else {
+                theme::DANGER
+            },
+        );
+        ui.painter().rect_filled(
+            egui::Rect::from_center_size(
+                stop.left_center() + egui::vec2(13., 0.),
+                egui::vec2(8., 8.),
+            ),
+            1.,
+            Color32::WHITE,
+        );
+        ui.painter().text(
+            stop.center() + egui::vec2(6., 0.),
+            egui::Align2::CENTER_CENTER,
+            "断开",
+            egui::FontId::proportional(14.),
+            Color32::WHITE,
+        );
+        // Egui hit-tests against the previous pass. A fast press+release on
+        // the reveal/resize frame must still work, but a press that started on
+        // the video must never become Disconnect. Do not click through modal UI.
+        let local = !self.remote_dragging()
+            && !self.picker_open
+            && !self.advanced_open
+            && !egui::Popup::is_any_open(ui.ctx());
+        // Use egui activation for keyboard/accessibility only. A physical
+        // release after focus loss must not re-arm egui's old click tracker.
+        let pointer_edge = ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::PointerButton{button:egui::PointerButton::Primary,..})));
+        let mut activate = button.clicked() && !pointer_edge;
+        if local {
+            ui.input(|i| {
+                for event in &i.events {
+                    match event {
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            ..
+                        } => {
+                            if *pressed {
+                                self.stop_press = stop.contains(*pos);
+                            } else {
+                                activate |= self.stop_press && stop.contains(*pos);
+                                self.stop_press = false;
+                            }
+                        }
+                        egui::Event::WindowFocused(false) => {
+                            self.stop_press = false
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        } else {
+            self.stop_press = false;
+        }
+        if activate {
+            self.disconnect = true;
+        }
+        button.on_hover_text("断开此会话 (Ctrl+Alt+F12)");
+        ui.set_min_height(30.);
+        let actions =
+            egui::Rect::from_min_max(row.min, egui::pos2(stop.left() - 6., row.top() + 30.));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(actions)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.set_clip_rect(actions.intersect(ui.clip_rect()));
+                self.toolbar_actions(ui, p, name, full, width);
+            },
+        );
+        stop
+    }
+
+    fn toolbar_actions(&mut self, ui: &mut egui::Ui, p: &mut Panel, name: &str, full: bool, width:f32) {
+        let compact=compact_toolbar(width);
+        let switching = p.switching || p.app_window && p.app_window_title.is_none()
+            || !p.app_window && (p.app_park_requested || p.app_parked);
+        if switching {
+            ui.add_sized([ui.available_width().min(200.),28.],egui::Label::new(name).truncate());
+            ui.weak("正在切换…");
+            return;
+        }
         ui.spacing_mut().item_spacing.x = if compact { 4. } else { 7. };
         ui.spacing_mut().button_padding = egui::vec2(7., 5.);
         let privacy_badge = p.owner_desktop && p.privacy_screen_active;
@@ -1897,7 +2141,7 @@ impl View {
             egui::Label::new(egui::RichText::new(name).strong()).truncate(),
         )
         .on_hover_text(name);
-        if privacy_badge {
+        if privacy_badge && !compact {
             ui.label(egui::RichText::new("隐私屏已开").small().strong());
         }
         if p.app_window {
@@ -1940,23 +2184,6 @@ impl View {
                 self.desktop_menu(ui, p, compact);
             }
         });
-        ui.separator();
-        let stop = ui.add(
-            egui::Button::new(egui::RichText::new("    断开").color(Color32::WHITE))
-                .fill(theme::DANGER),
-        );
-        ui.painter().rect_filled(
-            egui::Rect::from_center_size(
-                stop.rect.left_center() + egui::vec2(12., 0.),
-                egui::vec2(8., 8.),
-            ),
-            1.,
-            Color32::WHITE,
-        );
-        if stop.clicked() {
-            self.disconnect = true;
-        }
-        stop.rect
     }
     fn remote_dragging(&self) -> bool {
         self.buttons.contains(&true) || self.finger.is_some()
@@ -1971,9 +2198,11 @@ impl View {
         interactable: bool,
     ) -> egui::InnerResponse<egui::Rect> {
         let width = (ui.max_rect().width() - 32.).clamp(0., 560.);
-        egui::Area::new(ui.id().with("toolbar"))
+        let bounds = ui.max_rect();
+        egui::Area::new(egui::Id::new(("session-toolbar", ui.ctx().viewport_id())))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0., 8.))
+            .fixed_pos(egui::pos2(bounds.center().x - (width + 18.) / 2., bounds.top() + 8.))
+            .default_width(width + 18.)
             .movable(false)
             .interactable(interactable)
             .show(ui.ctx(), |ui| {
@@ -1988,7 +2217,9 @@ impl View {
                     .inner_margin(8.)
                     .show(ui, |ui| {
                         ui.set_width(width);
-                        ui.horizontal(|ui| self.toolbar(ui, p, name, full)).inner
+                        let (row,_)=ui.allocate_exact_size(egui::vec2(width,30.),egui::Sense::hover());
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)),
+                            |ui| self.toolbar(ui,p,name,full)).inner
                     })
                     .inner
             })
@@ -2258,6 +2489,7 @@ impl View {
         ui: &mut egui::Ui,
         gpu: &eframe::egui_wgpu::RenderState,
         p: &mut Panel,
+        shell: ToolbarFrame,
     ) {
         if let Some(title) = p.app_window_title.clone() {
             if self.app_window_title_set.as_ref() != Some(&title) {
@@ -2267,7 +2499,7 @@ impl View {
                 if self.app_window_title_set.is_none() { self.initialized = false; }
                 self.app_window_title_set = Some(title.clone());
             }
-            self.video(ui, gpu, p, &title);
+            self.video(ui, gpu, p, shell);
             return;
         }
         self.release_input(ui, p);
@@ -2327,35 +2559,94 @@ impl View {
             });
     }
 
-    fn video(
+    fn desktop_contents(
         &mut self,
         ui: &mut egui::Ui,
         gpu: &eframe::egui_wgpu::RenderState,
         p: &mut Panel,
         name: &str,
+        record: impl FnOnce(
+            preferences::Profile,
+            preferences::Profile,
+            video::Settings,
+            video::Settings,
+        ),
     ) {
-        if !self.initialized {
-            self.initialized = true;
-            let profile = p.profile;
-            self.view_only = profile.watch || (p.app_window && !p.app_window_interactive);
-            self.remote_zoom = !p.app_window && profile.zoom;
-            self.local_arrow = p.app_window || profile.arrow;
-            self.show_stats = profile.stats;
-            self.game.policy = if p.app_window { MousePolicy::Desktop } else { profile.mouse };
-            self.game.gain = profile.gain;
-            if !p.app_window && profile.color != tools::ColorMode::True {
-                p.video.color = profile.color;
-                send(p, Action::Color(profile.color));
-            }
+        // Local controls exist before any capture/hand-off/authorization branch.
+        // In particular, a stuck first frame or app switch must still be cancellable.
+        let label = p
+            .app_window_title
+            .clone()
+            .unwrap_or_else(|| name.to_owned());
+        let shell = self.session_toolbar(ui, p, &label);
+        if self.disconnect {
+            self.release_input(ui, p);
+            return;
+        }
+        self.track_app_viewport(ui, p);
+        if p.switching && p.app_window_title.is_none() && p.video.started.is_some() {
+            self.release_input(ui, p);
+            self.surface.paint(ui, gpu, None);
+            return;
+        }
+        if p.app_window {
+            self.app_window(ui, gpu, p, shell);
+            return;
+        }
+        if p.app_park_requested || p.app_parked {
+            self.release_input(ui, p);
+            ui.centered_and_justified(|ui| {
+                ui.colored_label(Color32::WHITE, "正在切换到远程应用…");
+            });
+            return;
+        }
+        if self.app_window_title_set.take().is_some() {
+            self.initialized = false;
+            self.surface.crop = Default::default();
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                    "{name} · GDesk 远程桌面"
+                )));
+        }
+        self.follow_viewport(ui, p);
+        let before = self.profile(p);
+        let mode = p.video.mode;
+        let initialized = self.initialized;
+        self.video(ui, gpu, p, shell);
+        let after = self.profile(p);
+        if initialized && (before != after || mode != p.video.mode) {
+            p.profile = after;
+            record(before, after, mode, p.video.mode);
+        }
+    }
+
+    fn session_toolbar(&mut self, ui: &egui::Ui, p: &mut Panel, name: &str) -> ToolbarFrame {
+        if !self.toolbar_initialized {
+            self.toolbar_initialized = true;
             self.toolbar_until = ui.input(|i| i.time) + 2.5;
             self.prefs = shortcuts::Preferences::load();
-            p.view_only = self.view_only;
-            if !p.app_window && p.app_switch_intent.is_none() && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
-                self.audio = true;
-                send(p, Action::Sound(true));
-            }
         }
-        self.initialize_protections(p);
+        // Some window managers omit button-up after a capture/focus change. A
+        // stale remote-down must not suppress local controls for the rest of the session.
+        let lost_mouse = self.buttons.contains(&true)
+            && ui.input(|i| {
+                !i.pointer.any_down()
+                    && !i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. }))
+            });
+        let lost_touch = self.finger.is_some()
+            && ui.input(|i| {
+                !i.any_touches()
+                    && !i
+                        .events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Touch { .. }))
+            });
+        if lost_mouse || lost_touch {
+            self.release_input(ui, p);
+        }
         let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
         let was_open = egui::Popup::is_any_open(ui.ctx());
         #[cfg(windows)]
@@ -2366,7 +2657,9 @@ impl View {
         self.was_full = full;
         let binding = |idx: usize| {
             let n = self.prefs.bindings[idx];
-            n != 0 && !self.picker_open && !self.app_switch_bar_active
+            n != 0
+                && !self.picker_open
+                && !self.app_switch_bar_active
                 && ui.input(|i| {
                     i.events.iter().any(|event| {
                         let egui::Event::Key {
@@ -2404,27 +2697,57 @@ impl View {
         let (now, pointer) = ui.input(|i| (i.time, i.pointer.hover_pos()));
         // Never pop up or hand focus to the floating toolbar while a remote
         // mouse/touch drag is in progress (e.g. dragging a remote window near the top edge).
-        let at_top = !remote_drag && pointer.is_some_and(|p| p.y < bounds.top() + 12.);
+        let reveal = |pos: egui::Pos2| bounds.x_range().contains(pos.x) && pos.y >= bounds.top() && pos.y <= bounds.top()+12.;
+        let at_top = !remote_drag && (pointer.is_some_and(reveal) || ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::PointerMoved(pos) if reveal(*pos)))));
+        // Use the last actually painted toolbar for a delayed frame. Expiry is
+        // not permission to hide a button being clicked on the currently visible frame.
+        let on_visible_bar = !remote_drag && self.visible_toolbar_rect.is_some_and(|r| {
+            pointer.is_some_and(|p|r.contains(p)) || ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::PointerButton{pos,pressed:true,..} if r.contains(*pos))))
+        });
         self.toolbar_until = toolbar_deadline(
-            self.toolbar_until, now,
-            released || exited || hide || was_open || at_top || self.advanced_open,
+            self.toolbar_until,
+            now,
+            released || exited || hide || was_open || on_visible_bar || at_top || self.advanced_open,
         );
         let mut over_button = false;
-        let suppress_toolbar = self.game.grabbed || (remote_drag && !was_open && !self.advanced_open);
+        let suppress_toolbar =
+            self.game.grabbed || (remote_drag && !was_open && !self.advanced_open);
+        {
+            // An explicitly local emergency exit, independent of the current
+            // video source, hover and full-screen capture. Never forward its down event.
+            if ui.input_mut(|i| {
+                i.consume_key(egui::Modifiers::CTRL | egui::Modifiers::ALT, Key::F12)
+            }) {
+                self.disconnect = true;
+            }
+        }
         if toolbar_visible(now, self.toolbar_until, self.hidden, suppress_toolbar) {
             let bar = self.floating_toolbar(ui, p, name, full, !remote_drag);
-            let started_outside_bar = ui.input(|i| {
-                i.events.iter().any(|e| {
-                    matches!(
-                        e,
-                        egui::Event::PointerButton { pos, pressed: true, .. }
-                        if !bar.response.rect.contains(*pos)
-                    )
-                })
+            let rect = bar.response.rect;
+            self.visible_toolbar_rect=Some(rect);
+            // Resolve ownership from where a press starts, not from the final
+            // cursor position in this repaint. Preserve ownership through button-up.
+            let mut owned = self.toolbar_pointer_down;
+            ui.input(|i| {
+                for event in &i.events {
+                    match event {
+                        egui::Event::PointerButton {
+                            pos, pressed: true, ..
+                        } if !remote_drag && rect.contains(*pos) => {
+                            owned = true;
+                            self.toolbar_pointer_down = true;
+                        }
+                        egui::Event::WindowFocused(false) => {
+                            self.toolbar_pointer_down = false
+                        }
+                        _ => {}
+                    }
+                }
+                if !i.pointer.any_down() {
+                    self.toolbar_pointer_down = false;
+                }
             });
-            over_button = !remote_drag
-                && !started_outside_bar
-                && pointer.is_some_and(|p| bar.response.rect.contains(p));
+            over_button = !remote_drag && (owned || pointer.is_some_and(|p| rect.contains(p)));
             self.toolbar_until = toolbar_deadline(self.toolbar_until, now, over_button);
             if !over_button && !was_open && !self.advanced_open {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64(
@@ -2432,6 +2755,51 @@ impl View {
                 ));
             }
         }
+        if !toolbar_visible(now, self.toolbar_until, self.hidden, suppress_toolbar) {
+            self.visible_toolbar_rect=None;
+            self.stop_press = false;
+            self.toolbar_pointer_down = false;
+        }
+        ToolbarFrame {
+            full,
+            was_open,
+            released,
+            exited,
+            hotkey,
+            toggle,
+            over_button: over_button || self.frame_owns_pointer,
+        }
+    }
+
+    fn video(
+        &mut self,
+        ui: &mut egui::Ui,
+        gpu: &eframe::egui_wgpu::RenderState,
+        p: &mut Panel,
+        shell: ToolbarFrame,
+    ) {
+        if !self.initialized {
+            self.initialized = true;
+            let profile = p.profile;
+            self.view_only = profile.watch || (p.app_window && !p.app_window_interactive);
+            self.remote_zoom = !p.app_window && profile.zoom;
+            self.local_arrow = p.app_window || profile.arrow;
+            self.show_stats = profile.stats;
+            self.game.policy = if p.app_window { MousePolicy::Desktop } else { profile.mouse };
+            self.game.gain = profile.gain;
+            if !p.app_window && profile.color != tools::ColorMode::True {
+                p.video.color = profile.color;
+                send(p, Action::Color(profile.color));
+            }
+
+            p.view_only = self.view_only;
+            if !p.app_window && p.app_switch_intent.is_none() && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
+                self.audio = true;
+                send(p, Action::Sound(true));
+            }
+        }
+        self.initialize_protections(p);
+        let ToolbarFrame { full, was_open, released, exited, hotkey, toggle, over_button } = shell;
         let advanced_was_open = self.advanced_open;
         if self.advanced_open {
             self.advanced_panel(ui, p);
@@ -2463,7 +2831,7 @@ impl View {
             && !toggle;
         #[cfg(windows)]
         let (native_paste_state, native_clipboard_keys) = touchpad_win::paste(focus && active && self.focused && !p.app_window
-            && p.owner_desktop && p.clip_lazy && !p.clip_closed && p.clipboard & clipboard::TEXT != 0);
+            && p.can_share_clipboard() && p.clip_lazy && !p.clip_closed && p.clipboard & clipboard::TEXT != 0);
         #[cfg(not(windows))]
         let (native_paste_state, native_clipboard_keys) = (0_u32,[0_u8;16]);
 
@@ -2473,7 +2841,7 @@ impl View {
         let win_clipboard_keys: Vec<u16> = Vec::new();
         if !focus { self.explicit_paste = false; }
         let route_state = [focus, active, self.focused, over_button, menu_open, p.app_window,
-            p.owner_desktop, p.clip_lazy, p.clip_closed, p.clipboard & clipboard::TEXT != 0,
+            p.can_share_clipboard(), p.clip_lazy, p.clip_closed, p.clipboard & clipboard::TEXT != 0,
             p.controls.is_some(), p.app_focus_recovery, p.video.paused, p.video.blocked, self.view_only]
             .into_iter().enumerate().fold(0_u64, |n,(i,b)| n | (u64::from(b) << i))
             | (u64::from(native_paste_state & 0x0b) << 16);
@@ -2596,7 +2964,9 @@ impl View {
             && let Some(monitor) = monitor
         {
             if let Some(size) = window_size((w, h), ctx.pixels_per_point(), monitor) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                    egui::vec2(size.x, (size.y + session_chrome::HEIGHT).min(monitor.y))
+                ));
                 self.fitted_window = true;
             }
         }
@@ -2783,7 +3153,7 @@ impl View {
         };
         let app_ime = p.app_window && p.app_text_input;
         if app_ime {
-            let anchor = pointer.filter(|pt| rect.contains(*pt)).unwrap_or(rect.center());
+            let anchor = ui.input(|i| i.pointer.hover_pos()).filter(|pt| rect.contains(*pt)).unwrap_or(rect.center());
             ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput {
                 rect, cursor_rect: egui::Rect::from_min_size(anchor, egui::vec2(2., 18.)),
             }));
@@ -2851,7 +3221,7 @@ impl View {
                     deferred = Some((local_seq, chord));
                 } else {
                     crate::trace("clipboard-paste-decision", 2);
-                    if chord.native_paste(p.mac_host) && !p.clip_closed && !p.clip_lazy && p.owner_desktop && p.clip_files
+                    if chord.native_paste(p.mac_host) && !p.clip_closed && !p.clip_lazy && p.can_share_clipboard() && p.clip_files
                         && !p.app_window && clipboard::has_media() {
                         sync_off = true;
                     }

@@ -2,6 +2,11 @@ use std::{
     fs::{DirBuilder, File, TryLockError},
     os::unix::fs::DirBuilderExt,
 };
+pub(crate) fn wake_for_consent() {
+    unsafe extern "C" { fn gdesk_menu_wake_for_consent(); }
+    unsafe { gdesk_menu_wake_for_consent() };
+}
+
 pub fn acquire(_: bool) -> anyhow::Result<Option<File>> {
     let home = crate::identity::home();
     DirBuilder::new()

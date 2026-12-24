@@ -17,7 +17,7 @@ use app::app_desktop_state;
 pub(crate) use app::{AppDesktopUnavailable, scan_app_catalog};
 use protocol::app_window::DesktopState;
 #[cfg(target_os = "macos")]
-pub use mac::{test_screen, test_sound};
+pub(crate) use mac::{capture_busy, test_screen, test_sound};
 #[cfg(target_os = "macos")]
 pub(crate) use mac::recover_layouts;
 #[cfg(target_os = "macos")]
@@ -2402,6 +2402,7 @@ async fn viewer_phases(
     state: &Shared, sid: &str, owner_desktop: bool,
 ) -> Result<()> {
     let mut sound = None;
+    let can_share_clipboard = p.lock().unwrap().can_share_clipboard();
     loop {
         let app_window = p.lock().unwrap().app_window;
         if app_window {
@@ -2434,9 +2435,9 @@ async fn viewer_phases(
                 mode,
                 capture_issues: true,
                 enhanced: true,
-                clipboard_bulk: owner_desktop,
-                clipboard_copy_gesture: owner_desktop,
-                clipboard_changes: owner_desktop,
+                clipboard_bulk: can_share_clipboard,
+                clipboard_copy_gesture: can_share_clipboard,
+                clipboard_changes: can_share_clipboard,
                 privacy_screen: owner_desktop,
                 lock_on_disconnect_ack: owner_desktop,
                 desktop_state: owner_desktop,
@@ -2469,7 +2470,7 @@ async fn viewer_phases(
                     panel.app_handoff = owner_desktop && app_handoff;
                     panel.hot_switch = panel.app_handoff && hot_switch;
                     panel.clip_files = clip_files;
-                    panel.clip_bulk = owner_desktop && clipboard_bulk;
+                    panel.clip_bulk = can_share_clipboard && clipboard_bulk;
                     panel.clip_copy.negotiated = panel.clip_bulk && clipboard_copy_gesture;
                     panel.clip_copy.offers = panel.clip_bulk && clipboard_changes;
                     panel.enhanced = true;
@@ -2730,6 +2731,7 @@ async fn host_phases(
             }
         }
     }
+    let can_share_clipboard = p.lock().unwrap().can_share_clipboard();
     let lock_requested = Arc::new(std::sync::atomic::AtomicBool::new(false));
     // Declared before `privacy_guard` so overlays are torn down before locking.
     let _disconnect_lock_guard = DisconnectLockGuard {
@@ -2822,9 +2824,9 @@ async fn host_phases(
                     screens: names,
                     mac: cfg!(target_os = "macos"),
                     clip_files: true,
-                    clipboard_bulk: owner_desktop && hello.clipboard_bulk,
-                    clipboard_copy_gesture: owner_desktop && hello.clipboard_bulk && hello.clipboard_copy_gesture,
-                    clipboard_changes: owner_desktop && hello.clipboard_bulk && hello.clipboard_changes,
+                    clipboard_bulk: can_share_clipboard && hello.clipboard_bulk,
+                    clipboard_copy_gesture: can_share_clipboard && hello.clipboard_bulk && hello.clipboard_copy_gesture,
+                    clipboard_changes: can_share_clipboard && hello.clipboard_bulk && hello.clipboard_changes,
                     privacy_screen_supported: owner_desktop,
                     privacy_screen_allowed: owner_desktop,
                     lock_on_disconnect_supported: owner_desktop && hello.lock_on_disconnect_ack,
@@ -2836,7 +2838,7 @@ async fn host_phases(
             .await?;
             let mut panel = p.lock().unwrap();
             panel.enhanced = true;
-            panel.clip_bulk = owner_desktop && hello.clipboard_bulk;
+            panel.clip_bulk = can_share_clipboard && hello.clipboard_bulk;
             panel.clip_copy.negotiated = panel.clip_bulk && hello.clipboard_copy_gesture;
             panel.clip_copy.offers = panel.clip_bulk && hello.clipboard_changes;
         } else {
@@ -3247,7 +3249,7 @@ async fn host_phases(
                         Action::WatchClipboardCopy(ticket) => {
                             // On the ordered input stream immediately before the normal Ctrl/Cmd+C.
                             let mut panel = p.lock().unwrap();
-                            if owner_desktop && panel.clip_copy.negotiated && ticket != 0 {
+                            if can_share_clipboard && panel.clip_copy.negotiated && ticket != 0 {
                                 panel.clip_copy.watch(ticket, crate::clipboard::sequence());
                             }
                         }
@@ -3426,6 +3428,76 @@ async fn host_phases(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn assistance_receiver_grants_clipboard_not_single_app() -> Result<()> {
+        use protocol::app_window::Hello;
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let state = Shared::default();
+        let panel = PanelRef::default();
+        panel.lock().unwrap().requested_kind = Some(protocol::Kind::Assist);
+        assert!(panel.lock().unwrap().can_share_clipboard());
+        let request = async {
+            let (mut tx, _rx) = viewer.open_bi().await?;
+            write(&mut tx, &Hello::scan(Settings::default())).await?;
+            tx.finish()?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (_, result) = timeout(Duration::from_secs(3), async {
+            tokio::join!(request, host_phases(&host, &panel, &state, false))
+        }).await?;
+        anyhow::ensure!(result.unwrap_err().to_string().contains("仅支持同账号"));
+        Ok(())
+    }
+
+    // Real assistance dispatch and QUIC stream. Even a host advertising every
+    // feature must not expose owner operations; ordinary controls still pass.
+    #[tokio::test]
+    async fn assistance_entry_negotiates_clipboard_and_routes_only_session_controls() -> Result<()> {
+        use crate::tools::{self, Action};
+        let (_a, _b, viewer, host) = crate::tests::pair().await?;
+        let (out, _hub) = mpsc::channel(4);
+        let request = crate::net::Request {
+            sid: "assist-test".into(), peer: "partner".into(), caller: true,
+            kind: protocol::Kind::Assist, route: String::new(), ticket: String::new(),
+            key: Arc::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])), out,
+        };
+        let state = Shared::default();
+        let receive = async {
+            let (mut tx, mut rx) = host.accept_bi().await?;
+            let hello: VideoHello = read(&mut rx).await?;
+            anyhow::ensure!(hello.enhanced && hello.clipboard_bulk && hello.clipboard_copy_gesture && hello.clipboard_changes);
+            anyhow::ensure!(!hello.privacy_screen && !hello.lock_on_disconnect_ack && !hello.app_handoff);
+            write(&mut tx, &Screens::Enhanced {
+                screens: vec![(0, "test".into())], mac: true, clip_files: true,
+                clipboard_bulk: true, clipboard_copy_gesture: true, clipboard_changes: true,
+                privacy_screen_allowed: true, privacy_screen_supported: true,
+                lock_on_disconnect_supported: true, app_handoff: true, hot_switch: true, desktop_text_input: true,
+            }).await?;
+            let p = {state.lock().unwrap().panels["assist-test"].clone()};
+            while p.lock().unwrap().video.started.is_none() { tokio::time::sleep(Duration::from_millis(4)).await; }
+            let controls = {
+                let p = p.lock().unwrap();
+                anyhow::ensure!(p.clip_bulk && p.clip_copy.offers && p.can_share_clipboard());
+                anyhow::ensure!(!p.owner_desktop && !p.privacy_screen_supported && !p.hot_switch && !p.app_handoff);
+                anyhow::ensure!(p.clipboard == 0 && !p.clip_lazy); // opt-in, no pre-session copy
+                p.controls.clone().unwrap()
+            };
+            for a in [Action::PrivacyScreen(true), Action::LockOnDisconnect(true), Action::ListWindows(1),
+                Action::ParkForApp { privacy:false, lock_after:false }, Action::Screen(1), Action::Refresh] {
+                controls.send(a)?;
+            }
+            anyhow::ensure!(matches!(read::<Action>(&mut rx).await?, Action::Screen(1)));
+            anyhow::ensure!(matches!(read::<Action>(&mut rx).await?, Action::Refresh));
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            result = timeout(Duration::from_secs(8), receive) => result??,
+            result = tools::run(&request, &viewer, &state, false) =>
+                anyhow::bail!("assistance entry closed unexpectedly: {result:?}"),
+        };
+        Ok(())
+    }
 
     #[cfg(windows)]
     #[tokio::test]

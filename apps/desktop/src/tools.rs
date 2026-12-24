@@ -155,6 +155,8 @@ pub struct Panel {
     pub profile: preferences::Profile,
     pub monitor_target: Option<[u32; 3]>,
     pub clipboard: u8,
+    // Never inherit another partner's clipboard setting; keep only this accepted session's choice.
+    pub assist_clipboard_opt_in: bool,
     pub(crate) clipboard_writes: crate::clipboard::WriteGate,
     pub clip_baseline: Option<u32>,
     pub clip_closed: bool,
@@ -204,10 +206,20 @@ pub struct Panel {
     pub remote_desktop_state: Option<protocol::app_window::DesktopState>,
 }
 impl Panel {
+    /// The hub local session kind (not a peer capability bit) is set only after
+    /// the consent/code flow. Clipboard sharing never grants the owner-only controls.
+    pub(crate) fn can_share_clipboard(&self) -> bool {
+        self.owner_desktop || self.requested_kind == Some(Kind::Assist)
+    }
+
     fn remembered_clipboard(&self) -> (u8, bool) {
-        if self.view_only || self.clip_closed || !self.enhanced
-            || self.requested_kind != Some(Kind::Desktop)
-        {
+        if self.view_only || self.clip_closed || !self.enhanced {
+            return (0, false);
+        }
+        if self.requested_kind == Some(Kind::Assist) && self.assist_clipboard_opt_in {
+            return (crate::clipboard::TEXT, self.clip_files);
+        }
+        if self.requested_kind != Some(Kind::Desktop) {
             return (0, false);
         }
         (
@@ -225,7 +237,7 @@ impl Panel {
 }
 
 #[test]
-fn remembered_clipboard_excludes_assistance_and_view_only() {
+fn assistance_clipboard_is_session_opt_in_and_view_only_stops_sync() {
     let mut p = Panel {
         enhanced: true,
         clip_files: true,
@@ -245,6 +257,17 @@ fn remembered_clipboard_excludes_assistance_and_view_only() {
     p.view_only = false;
     p.requested_kind = Some(Kind::Assist);
     assert_eq!(p.remembered_clipboard(), (0, false));
+    assert!(p.can_share_clipboard());
+    assert!(!p.owner_desktop);
+    p.assist_clipboard_opt_in = true;
+    p.clip_files = true;
+    assert_eq!(p.remembered_clipboard(), (crate::clipboard::TEXT, true));
+    p.view_only = true;
+    assert_eq!(p.remembered_clipboard(), (0, false));
+    p.view_only = false;
+    assert_eq!(p.remembered_clipboard(), (crate::clipboard::TEXT, true));
+    p.requested_kind = Some(Kind::Files);
+    assert!(!p.can_share_clipboard());
 }
 pub type PanelRef = Arc<Mutex<Panel>>;
 

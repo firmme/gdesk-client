@@ -42,9 +42,13 @@ pub(super) fn pack(paths: Vec<PathBuf>) -> Result<Vec<u8>> {
     }
     Ok(out)
 }
-pub(super) fn unpack(mut data: &[u8]) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
+#[cfg(test)]
+pub(super) fn unpack(data: &[u8]) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
+    unpack_with_access(data, FileAccess::default())
+}
+pub(super) fn unpack_with_access(mut data: &[u8], access: FileAccess) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
     anyhow::ensure!(!data.is_empty() && data.len() <= MAX);
-    let dir = tempfile::Builder::new().prefix("gdesk-clip-").tempdir()?;
+    let dir = access.staging("gdesk-clip-")?;
     let mut paths = Vec::new();
     while !data.is_empty() {
         anyhow::ensure!(paths.len() < 128 && data.len() >= 5);
@@ -55,10 +59,7 @@ pub(super) fn unpack(mut data: &[u8]) -> Result<(tempfile::TempDir, Vec<PathBuf>
         let name = std::str::from_utf8(&data[..n])?;
         anyhow::ensure!(valid(name), "无效文件名");
         let path = dir.path().join(name);
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?
+        access.local(|| Ok(OpenOptions::new().write(true).create_new(true).open(&path)?))?
             .write_all(&data[n..n + len])?;
         paths.push(path);
         data = &data[n + len..];

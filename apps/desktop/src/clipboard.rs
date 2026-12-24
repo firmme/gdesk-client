@@ -12,6 +12,36 @@ mod bulk;
 mod copy_gesture;
 pub(crate) use copy_gesture::{CopyFlow, begin_remote_copy};
 mod files;
+
+/// Local file handles for accepted Windows assistance must have the rights of
+/// the consenting interactive user, not those of the SYSTEM capture service.
+#[derive(Default, Clone, Copy)]
+struct FileAccess {
+    #[cfg(windows)]
+    assisted_service: bool,
+}
+impl FileAccess {
+    fn for_session(caller: bool, kind: Option<protocol::Kind>) -> Self {
+        #[cfg(windows)]
+        { Self { assisted_service: !caller && kind == Some(protocol::Kind::Assist) && crate::service::is_host() } }
+        #[cfg(not(windows))]
+        { let _ = (caller, kind); Self::default() }
+    }
+    fn local<T>(self, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+        #[cfg(windows)]
+        if self.assisted_service {
+            return crate::service::app_worker::with_assist_user(|_| operation());
+        }
+        operation()
+    }
+    fn staging(self, prefix: &str) -> Result<tempfile::TempDir> {
+        #[cfg(windows)]
+        if self.assisted_service {
+            return crate::service::app_worker::assist_clipboard_staging(prefix);
+        }
+        Ok(tempfile::Builder::new().prefix(prefix).tempdir()?)
+    }
+}
 mod stream_files;
 #[cfg(windows)]
 mod windows_files;
@@ -179,6 +209,7 @@ async fn packet(tx: &mut quinn::SendStream, kind: u8, data: &[u8]) -> Result<()>
 }
 
 trait Board: Clone + Send + Sync + 'static {
+    fn file_access(&self) -> FileAccess { FileAccess::default() }
     fn count(&self) -> u32;
     fn read(&self, flags: u8) -> Result<(u8, Vec<u8>)>;
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32>;
@@ -247,6 +278,7 @@ pub(crate) struct PublishedFiles(std::sync::Arc<std::sync::Mutex<Option<tempfile
 
 #[derive(Clone, Default)]
 struct SystemBoard {
+    access: FileAccess,
     staged: PublishedFiles,
     writes: WriteGate,
     last_write: std::sync::Arc<std::sync::atomic::AtomicU32>,
@@ -259,6 +291,7 @@ impl SystemBoard {
     }
 }
 impl Board for SystemBoard {
+    fn file_access(&self) -> FileAccess { self.access }
     fn media(&self) -> bool {
         has_media()
     }
@@ -298,13 +331,13 @@ impl Board for SystemBoard {
             && let Ok(paths) = arboard::Clipboard::new()?.get().file_list()
             && !paths.is_empty()
         {
-            return Ok((FILES, files::pack(paths)?));
+            return Ok((FILES, self.access.local(|| files::pack(paths))?));
         }
         snapshot(flags)
     }
     fn write(&self, kind: u8, data: Vec<u8>) -> Result<u32> {
         if kind == FILES {
-            let (dir, paths) = files::unpack(&data)?;
+            let (dir, paths) = files::unpack_with_access(&data, self.access)?;
             return self.publish_files(dir, &paths);
         }
         self.writes
@@ -673,7 +706,7 @@ async fn control(
                         false
                     } else {
                         let enabled =
-                            panel.clip_copy.offers && panel.owner_desktop && panel.clip_bulk_remote;
+                            panel.clip_copy.offers && panel.can_share_clipboard() && panel.clip_bulk_remote;
                         if enabled {
                             panel.clip_copy.offered = Some(current);
                         }
@@ -729,9 +762,14 @@ async fn control(
     }
 }
 pub async fn run(c: &quinn::Connection, p: &PanelRef, caller: bool, staged: PublishedFiles) {
+    let (access, writes) = {
+        let panel = p.lock().unwrap();
+        (FileAccess::for_session(caller, panel.requested_kind), panel.clipboard_writes.clone())
+    };
     let board = SystemBoard {
+        access,
         staged,
-        writes: p.lock().unwrap().clipboard_writes.clone(),
+        writes,
         ..Default::default()
     };
     if let Err(e) = sync(board, c, p, caller, true).await {

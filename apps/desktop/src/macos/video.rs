@@ -34,14 +34,29 @@ pub(super) fn input_name() -> Result<u32> {
     Ok(CGDisplay::main().id)
 }
 
+// Passive probes take the exclusive lane. Real video/audio capture announces
+// intent first; an in-flight probe sees it and stops promptly. The real stream
+// only starts after the diagnostic SCStream has been torn down.
+static STREAM_LANE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) fn capture_busy() -> bool { LIVE.load(std::sync::atomic::Ordering::Acquire) != 0 }
+struct LiveIntent;
+impl LiveIntent {
+    fn new() -> Self { LIVE.fetch_add(1, std::sync::atomic::Ordering::AcqRel); Self }
+}
+impl Drop for LiveIntent {
+    fn drop(&mut self) { LIVE.fetch_sub(1, std::sync::atomic::Ordering::AcqRel); }
+}
+
 // SCStream retains this context while its serial output queue is active.
+enum Probe { Sound(watch::Sender<bool>), Permission(watch::Sender<bool>) }
 struct Output {
-    probe: Option<watch::Sender<bool>>,
+    probe: Option<Probe>,
     size: (usize, usize),
     color: ColorMode,
     frames: watch::Sender<Captured>,
     failed: watch::Sender<Option<CaptureFailure>>,
-    verified: std::sync::atomic::AtomicBool,
+    verified: std::sync::atomic::AtomicU64,
     audio: Option<Arc<Mutex<crate::audio::Sender>>>,
     scratch: Mutex<Vec<u8>>,
 }
@@ -54,6 +69,7 @@ unsafe extern "C" {
         fps: i32,
         cursor: bool,
         audio: bool,
+        permission_probe: bool,
     ) -> *mut std::ffi::c_void;
     fn uh_app_process_start(pid: i32) -> u64;
     fn uh_app_window_presence(id: u32, pid: i32) -> i32;
@@ -137,14 +153,17 @@ fn capture_error(failure: Option<CaptureFailure>, fallback: &'static str) -> any
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn uh_permission_failure(ctx: *const Output) {
-    crate::service::record_screen_capture(false);
-    unsafe { &*ctx }.failed.send_replace(Some(CaptureFailure::Permission));
+    let output = unsafe { &*ctx };
+    if output.probe.is_none() {
+        crate::service::record_screen_capture(false);
+    }
+    output.failed.send_replace(Some(CaptureFailure::Permission));
 }
 
 #[unsafe(no_mangle)]
 unsafe extern "C" fn uh_audio(ctx: *const Output, l: *const f32, r: *const f32, n: usize) {
     let output = unsafe { &*ctx };
-    if let Some(probe) = &output.probe {
+    if let Some(Probe::Sound(probe)) = &output.probe {
         let audible = |ptr, count| {
             unsafe { std::slice::from_raw_parts(ptr, count) }
                 .iter()
@@ -185,10 +204,16 @@ unsafe extern "C" fn uh_frame(
 ) {
     let out = unsafe { &*ctx };
     let (w, h) = out.size;
-    if out.probe.is_some() || y.is_null() || uv.is_null() || ys < w || uvs < w {
+    if matches!(&out.probe, Some(Probe::Sound(_))) || y.is_null() || uv.is_null() || ys < w || uvs < w {
         return;
     }
-    if !out.verified.swap(true, std::sync::atomic::Ordering::Relaxed) {
+    if let Some(Probe::Permission(first_frame)) = &out.probe {
+        first_frame.send_if_modified(|seen| if *seen { false } else { *seen = true; true });
+        return; // No pixel copy, image storage, encoder, transport or sound.
+    }
+    let epoch = crate::service::frame_epoch();
+    if out.verified.load(std::sync::atomic::Ordering::Relaxed) != epoch {
+        out.verified.store(epoch, std::sync::atomic::Ordering::Relaxed);
         crate::service::record_screen_capture(true);
     }
     let total = w * h * 3 / 2;
@@ -263,6 +288,8 @@ pub(super) async fn capture(
     delay: &watch::Sender<u64>,
     audio: Option<Arc<Mutex<crate::audio::Sender>>>,
 ) -> Result<()> {
+    let _live = LiveIntent::new();
+    let _lane = STREAM_LANE.read().await;
     let (w, h, fps, max) = profile(mode);
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
     let (failed, mut errors) = watch::channel(None);
@@ -285,7 +312,7 @@ pub(super) async fn capture(
             h,
             fps as _,
             mode.target_cursor,
-            sound,
+            sound, false,
         )
     });
     let encoders = mac_interactive_encoders(mode.hevc);
@@ -685,6 +712,8 @@ pub(super) async fn capture_window(
         "Screen recording permission is required"
     );
 
+    let _live = LiveIntent::new();
+    let _lane = STREAM_LANE.read().await;
     let (w, h, fps, _) = profile(mode);
     let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
     let (failed, mut errors) = watch::channel(None);
@@ -866,44 +895,44 @@ pub(super) async fn open_app(id: &str) -> Result<protocol::app_window::AppWindow
     .map_err(|_| anyhow::anyhow!("应用已打开，但没有出现可共享窗口"))?
 }
 
-pub fn test_screen() -> &'static str {
-    if !crate::service::screen_access() {
-        crate::service::record_screen_unverified();
-        return "屏幕录制未授权";
-    }
-    let (frames, rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+pub(crate) fn test_screen(ticket: crate::service::Ticket) -> crate::service::ResultKind {
+    use crate::service::ResultKind::*;
+    if capture_busy() { return YieldToSession; }
+    let Ok(_permit) = STREAM_LANE.try_write() else { return YieldToSession };
+    let cancelled = || capture_busy() || !crate::service::probe_current(ticket);
+    if cancelled() { return YieldToSession; }
+    // Re-check right before invoking ScreenCaptureKit; never request access here.
+    if !core_graphics::access::ScreenCaptureAccess.preflight() { return Denied; }
+    let (first_frame, seen) = watch::channel(false);
     let (failed, errors) = watch::channel(None);
     let ctx = Box::new(Output {
-        probe: None, size: (64, 64), color: ColorMode::True, frames, failed,
+        probe: Some(Probe::Permission(first_frame)), size: (64, 64), color: ColorMode::True,
+        frames: watch::channel((Instant::now(), Arc::new(Vec::new()))).0, failed,
         verified: Default::default(), audio: None, scratch: Mutex::new(Vec::new()),
     });
     let _stream = Stream(unsafe {
-        uh_start(Box::into_raw(ctx).cast(), CGDisplay::main().id, 64, 64, 5, false, false)
+        uh_start(Box::into_raw(ctx).cast(), ticket.display, 64, 64, 1, false, false, true)
     });
     let deadline = Instant::now() + Duration::from_secs(4);
     loop {
+        if cancelled() { return YieldToSession; }
         if let Some(error) = *errors.borrow() {
-            if error != CaptureFailure::Permission { crate::service::record_screen_unverified(); }
-            return if error == CaptureFailure::Permission {
-                "系统拒绝实际屏幕采集，请重新授权并重启 GDesk"
-            } else {
-                "实际屏幕采集失败，请检查显示器或解锁后重试"
-            };
+            return if error == CaptureFailure::Permission { Denied } else { Unavailable };
         }
-        if !rx.borrow().1.is_empty() { return "实际屏幕采集成功"; }
-        if Instant::now() >= deadline {
-            crate::service::record_screen_unverified();
-            return "未收到画面，请解锁或唤醒显示器后重试";
-        }
-        std::thread::sleep(Duration::from_millis(50));
+        if *seen.borrow() { return Frame; }
+        if Instant::now() >= deadline { return Unavailable; }
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
 pub fn test_sound() -> &'static str {
+    if !crate::service::screen_access() { return "需先授权屏幕录制"; }
+    let _live = LiveIntent::new();
+    let _lane = STREAM_LANE.blocking_read(); // Only invoked from a local diagnostic worker.
     let (probe, heard) = watch::channel(false);
     let (failed, errors) = watch::channel(None);
     let ctx = Box::new(Output {
-        probe: Some(probe),
+        probe: Some(Probe::Sound(probe)),
         failed,
         verified: Default::default(),
         audio: None,
@@ -920,7 +949,7 @@ pub fn test_sound() -> &'static str {
             64,
             1,
             false,
-            true,
+            true, false,
         )
     });
     std::thread::sleep(Duration::from_secs(5));

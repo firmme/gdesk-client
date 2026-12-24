@@ -58,7 +58,7 @@ fn rate(c: &quinn::Connection) -> u64 {
 }
 
 enum Payload {
-    Files(Vec<std::path::PathBuf>),
+    Files(Vec<std::path::PathBuf>, FileAccess),
     Inline(u8, Vec<u8>),
 }
 
@@ -71,7 +71,7 @@ async fn read_source(board: impl Board, expected: u32, media_only: bool) -> Resu
             ensure!(bytes.len() <= MAX, "图片超过 32 MiB");
             Payload::Inline(kind, bytes)
         } else {
-            Payload::Files(paths)
+            Payload::Files(paths, board.file_access())
         };
         ensure!(board.count() == expected, "剪贴板已改变，请重新粘贴");
         Ok(payload)
@@ -81,9 +81,10 @@ async fn read_source(board: impl Board, expected: u32, media_only: bool) -> Resu
 
 async fn large_batch(value: &Payload) -> Result<bool> {
     match value {
-        Payload::Files(paths) => {
+        Payload::Files(paths, access) => {
             let paths = paths.clone();
-            tokio::task::spawn_blocking(move || stream_files::larger_than(&paths, COPY_LOOKAHEAD))
+            let access = *access;
+            tokio::task::spawn_blocking(move || access.local(|| stream_files::larger_than(&paths, COPY_LOOKAHEAD)))
                 .await?
         }
         Payload::Inline(..) => Ok(false),
@@ -97,9 +98,9 @@ async fn send_source(
     mut update: impl FnMut(usize),
 ) -> Result<()> {
     match content {
-        Payload::Files(paths) => {
+        Payload::Files(paths, access) => {
             tx.write_u8(FILES).await?;
-            stream_files::send(tx, paths, rate, &mut update).await?;
+            stream_files::send(access, tx, paths, rate, &mut update).await?;
         }
         Payload::Inline(kind, data) => {
             tx.write_u8(kind).await?;
@@ -121,12 +122,13 @@ enum Received {
 }
 
 async fn receive_source(
+    access: FileAccess,
     rx: &mut quinn::RecvStream,
     mut update: impl FnMut(usize),
 ) -> Result<Received> {
     let kind = timeout(IDLE, rx.read_u8()).await??;
     if kind == FILES {
-        let (dir, paths) = stream_files::receive(rx, &mut update).await?;
+        let (dir, paths) = stream_files::receive(access, rx, &mut update).await?;
         return Ok(Received::Files(dir, paths));
     }
     ensure!(matches!(kind, IMAGE | TEXT), "对端未提供可粘贴的内容");
@@ -294,7 +296,7 @@ async fn viewer_one(
         Ok(Completion::Sent)
     } else {
         tx.finish()?;
-        let value = receive_source(&mut rx, progress).await?;
+        let value = receive_source(board.file_access(), &mut rx, progress).await?;
         ensure!(
             !copy || !matches!(value, Received::Inline(TEXT, _)),
             "远端复制格式已改变"
@@ -375,7 +377,7 @@ async fn host_one(
             let seq = timeout(IDLE, rx.read_u32()).await??;
             {
                 let q = p.lock().unwrap();
-                ensure!(q.owner_desktop && q.clip_copy.offers && q.clip_copy.offered == Some(seq));
+                ensure!(q.can_share_clipboard() && q.clip_copy.offers && q.clip_copy.offered == Some(seq));
             }
             ensure!(seq != 0 && seq == board.count() && seq != board.last_write() && board.media());
             let source = read_source(board.clone(), seq, true).await?;
@@ -405,7 +407,7 @@ async fn host_one(
     let baseline = board.count();
     tx.write_u8(READY).await?;
     if command == PUSH {
-        let value = receive_source(rx, |_| {}).await?;
+        let value = receive_source(board.file_access(), rx, |_| {}).await?;
         publish(board, baseline, value, p.clone(), None).await?;
         tx.write_u8(DONE).await?;
         tx.finish()?;
@@ -839,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_automatic_changes_require_owner_opt_in_and_full_desktop() {
+    fn clipboard_automatic_changes_require_authorized_session_opt_in_and_full_desktop() {
         let (p, _) = change_panels();
         let mut p = p.lock().unwrap();
         p.owner_desktop = false;
@@ -866,8 +868,27 @@ mod tests {
 
     #[tokio::test]
     async fn clipboard_changes_without_keyboard_or_manual_requests() -> Result<()> {
+        clipboard_change_roundtrip(false).await
+    }
+
+    #[tokio::test]
+    async fn accepted_assistance_reuses_clipboard_file_image_transport_both_directions() -> Result<()> {
+        clipboard_change_roundtrip(true).await
+    }
+
+    fn use_assistance(viewer: &PanelRef, host: &PanelRef) {
+        for panel in [viewer, host] {
+            let mut panel = panel.lock().unwrap();
+            panel.owner_desktop = false;
+            panel.requested_kind = Some(protocol::Kind::Assist);
+            assert!(panel.can_share_clipboard() && !panel.hot_switch);
+        }
+    }
+
+    async fn clipboard_change_roundtrip(assistance: bool) -> Result<()> {
         let (_a, _b, c, d) = crate::tests::pair().await?;
         let (p, h) = change_panels();
+        if assistance { use_assistance(&p, &h); }
         let view = Mock::default();
         let host = Mock::default();
         let tmp = tempfile::tempdir()?;
@@ -969,9 +990,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn clipboard_large_automatic_jobs_defer_and_ack_one_paste() -> Result<()> {
+    async fn assistance_clipboard_large_automatic_jobs_defer_and_ack_one_paste() -> Result<()> {
         let (_a, _b, c, d) = crate::tests::pair().await?;
         let (p, h) = change_panels();
+        use_assistance(&p, &h);
         let view = Mock::default();
         let host = Mock::default();
         let tmp = tempfile::tempdir()?;

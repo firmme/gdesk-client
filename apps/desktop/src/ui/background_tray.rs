@@ -18,11 +18,13 @@ const SUBCLASS: usize = 0x474454;
 const TRAY_ICON: u32 = 1;
 const OPEN: usize = 1;
 const EXIT: usize = 2;
-const SETTINGS: &str = "keep-background.json";
+use super::background_common;
 
 struct TrayState {
+    model: crate::Shared,
     icon: Cell<bool>,
     quitting: Cell<bool>,
+    ending_session: Cell<bool>,
     taskbar_created: u32,
 }
 
@@ -38,7 +40,7 @@ fn keep_running(enabled: bool, quitting: bool, is_regular_client: bool) -> bool 
 }
 
 impl Background {
-    pub(super) fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub(super) fn new(cc: &eframe::CreationContext<'_>, model: crate::Shared) -> Self {
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
         let hwnd = cc
             .window_handle()
@@ -48,22 +50,23 @@ impl Background {
                 _ => None,
             })
             .unwrap_or(std::ptr::null_mut());
-        let enabled = std::fs::read(crate::identity::home().join(SETTINGS))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<bool>(&bytes).ok())
-            .unwrap_or(false);
+        let enabled = background_common::enabled();
         let taskbar_created =
             unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) };
-        Self {
+        let mut this = Self {
             hwnd,
             tray: Rc::new(TrayState {
+                model,
                 icon: Cell::new(false),
                 quitting: Cell::new(false),
+                ending_session: Cell::new(false),
                 taskbar_created,
             }),
             enabled,
             subclassed: false,
-        }
+        };
+        this.keep_on_close(); // make the menu discoverable while the main window is open
+        this
     }
 
     pub(super) fn settings(&mut self, ui: &mut egui::Ui) -> anyhow::Result<()> {
@@ -76,9 +79,11 @@ impl Background {
             .changed();
         ui.weak("保持客户端在后台运行，右键托盘图标可退出。");
         if changed {
-            crate::preferences::save(SETTINGS, &enabled)?;
+            background_common::save(enabled)?;
             self.enabled = enabled;
-            if !enabled {
+            if enabled {
+                self.keep_on_close();
+            } else {
                 remove_icon(self.hwnd, &self.tray);
             }
         }
@@ -88,6 +93,7 @@ impl Background {
     /// A close is only intercepted when a usable native tray icon exists.
     pub(super) fn keep_on_close(&mut self) -> bool {
         if self.hwnd.is_null()
+            || self.tray.ending_session.get()
             || !keep_running(self.enabled, self.tray.quitting.get(), regular_client())
         {
             return false;
@@ -128,8 +134,16 @@ fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
         *to = from;
     }
     unsafe {
-        // These icons are borrowed from the eframe window class or the system.
-        data.hIcon = GetClassLongPtrW(hwnd, GCLP_HICON) as _;
+        // Borrow the branded small window/PE icon, not a generic shell icon.
+        data.hIcon = SendMessageW(hwnd, WM_GETICON, ICON_SMALL2 as usize, 0) as _;
+        if data.hIcon.is_null() {
+            data.hIcon = GetClassLongPtrW(hwnd, GCLP_HICON) as _;
+        }
+        if data.hIcon.is_null() {
+            let module =
+                windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null());
+            data.hIcon = LoadIconW(module, 1usize as *const u16);
+        }
         if data.hIcon.is_null() {
             data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
         }
@@ -175,6 +189,9 @@ fn menu(hwnd: HWND, state: &TrayState) {
         }
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
+        let status = crate::desktop::wide(&background_common::status(&state.model));
+        AppendMenuW(menu, MF_GRAYED, 0, status.as_ptr());
+        AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, OPEN, windows_sys::core::w!("打开 GDesk"));
         AppendMenuW(menu, MF_STRING, EXIT, windows_sys::core::w!("退出"));
         let _ = SetForegroundWindow(hwnd);
@@ -216,6 +233,24 @@ unsafe extern "system" fn tray_callback(
         Rc::increment_strong_count(pointer);
         Rc::from_raw(pointer)
     };
+    match message {
+        WM_QUERYENDSESSION => state.ending_session.set(true),
+        WM_ENDSESSION if wparam == 0 => state.ending_session.set(false),
+        WM_CLOSE
+            if state.icon.get()
+                && !state.quitting.get()
+                && !state.ending_session.get()
+                && state.model.try_lock().is_ok_and(|m| !m.updates.restart) =>
+        {
+            // Alt+F4 and the taskbar must work even if an active child occludes
+            // the root. Only the specific root HWND has this subclass.
+            unsafe {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            return 0;
+        }
+        _ => {}
+    }
     if message == CALLBACK && wparam == TRAY_ICON as usize {
         match lparam as u32 {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd),
@@ -272,7 +307,9 @@ mod tests {
             tray: Rc::new(TrayState {
                 icon: Cell::new(false),
                 quitting: Cell::new(false),
+                ending_session: Cell::new(false),
                 taskbar_created: 0,
+                model: Default::default(),
             }),
             enabled: true,
             subclassed: false,
@@ -302,7 +339,159 @@ mod tests {
     }
 
     #[test]
-    fn background_is_opt_in_and_never_swallow_an_explicit_exit() {
+    #[ignore = "requires interactive Windows desktop; isolated GDesk root and fixture child"]
+    fn root_tray_and_child_close_are_independent() -> anyhow::Result<()> {
+        use crate::{Shared, tools::Panel};
+        use std::{
+            sync::{Arc, Mutex},
+            time::{Duration, Instant},
+        };
+        fn wait(mut ready: impl FnMut() -> bool, label: &str) -> anyhow::Result<()> {
+            eprintln!("tray QA waiting: {label}");
+            let start = Instant::now();
+            while !ready() {
+                if start.elapsed() > Duration::from_secs(10) {
+                    eprintln!("tray QA timeout: {label}");
+                    anyhow::bail!("{label}");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            eprintln!("tray QA passed: {label}");
+            Ok(())
+        }
+        fn find(title: &str) -> HWND {
+            // Find only this test process; other production windows are never operated.
+            unsafe extern "system" fn search(w: HWND, data: LPARAM) -> i32 {
+                let (title, slot) = unsafe { &mut *(data as *mut (String, HWND)) };
+                let mut pid = 0;
+                unsafe {
+                    GetWindowThreadProcessId(w, &mut pid);
+                }
+                if pid != std::process::id() {
+                    return 1;
+                }
+                let mut txt = [0u16; 128];
+                let mut len: usize = 0;
+                unsafe {
+                    SendMessageTimeoutW(
+                        w,
+                        WM_GETTEXT,
+                        txt.len(),
+                        txt.as_mut_ptr() as isize,
+                        SMTO_ABORTIFHUNG,
+                        200,
+                        &mut len,
+                    );
+                }
+                if len < txt.len()
+                    && len > 0
+                    && String::from_utf16_lossy(&txt[..len as usize]) == *title
+                {
+                    *slot = w;
+                    return 0;
+                }
+                1
+            }
+            let mut args = (title.to_owned(), std::ptr::null_mut());
+            unsafe {
+                EnumWindows(Some(search), (&raw mut args) as LPARAM);
+            }
+            args.1
+        }
+        // No real identity, account, network, remote input, or filesystem session.
+        let state = Shared::default();
+        let sid = "tray-fixture";
+        let title = "GDesk tray test - local fixture";
+        {
+            let mut m = state.lock().unwrap();
+            m.revoked = true; // no update/service/FFmpeg offers
+            m.sessions.insert(sid.into(), title.into());
+            m.panels.insert(
+                sid.into(),
+                Arc::new(Mutex::new(Panel {
+                    kind: Some(protocol::Kind::Files),
+                    ..Default::default()
+                })),
+            );
+        }
+        let rt = tokio::runtime::Runtime::new()?;
+        let _rt = rt.enter();
+        let pending = rt.spawn(std::future::pending::<()>());
+        let abort = pending.abort_handle();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let model = state.clone();
+        let pilot = std::thread::spawn(move || -> anyhow::Result<()> {
+            wait(
+                || !find("GDesk").is_null() && !find(title).is_null(),
+                "windows did not open",
+            )?;
+            let root = find("GDesk");
+            let child = find(title);
+            // If this test fails, the controller requests process shutdown after reporting.
+            let result = (|| -> anyhow::Result<()> {
+                // Native close event, the same event as Alt+F4 or the titlebar close button.
+                unsafe {
+                    PostMessageW(root, WM_CLOSE, 0, 0);
+                }
+                wait(
+                    || unsafe { IsWindowVisible(root) == 0 },
+                    "root did not hide",
+                )?;
+                std::thread::sleep(Duration::from_millis(450));
+                anyhow::ensure!(
+                    unsafe { IsWindowVisible(child) != 0 }
+                        && find(title) == child
+                        && model.lock().unwrap().sessions.contains_key(sid),
+                    "child lost on root close"
+                );
+                unsafe {
+                    PostMessageW(root, CALLBACK, TRAY_ICON as usize, WM_LBUTTONUP as LPARAM);
+                }
+                wait(
+                    || unsafe { IsWindowVisible(root) != 0 },
+                    "tray did not restore root",
+                )?;
+                anyhow::ensure!(find("GDesk") == root, "creator window was replaced");
+                unsafe {
+                    PostMessageW(child, WM_CLOSE, 0, 0);
+                }
+                wait(
+                    || !model.lock().unwrap().sessions.contains_key(sid),
+                    "child close did not clear session",
+                )?;
+                anyhow::ensure!(unsafe { IsWindowVisible(root) != 0 }, "child closed root");
+                unsafe {
+                    PostMessageW(root, WM_CLOSE, 0, 0);
+                }
+                wait(
+                    || unsafe { IsWindowVisible(root) == 0 },
+                    "second close did not hide",
+                )?;
+                crate::instance::wake_for_consent();
+                wait(
+                    || unsafe { IsWindowVisible(root) != 0 },
+                    "consent couldn't wake root",
+                )?;
+                Ok(())
+            })();
+            if let Err(ref e) = result {
+                eprintln!("tray QA failed before shutdown: {e}");
+            }
+            // Exercise the real updater's bypass of close-to-tray, even after multiple hides.
+            model.lock().unwrap().updates.restart = true;
+            unsafe {
+                ShowWindowAsync(root, SW_SHOW);
+                PostMessageW(root, WM_CLOSE, 0, 0);
+            }
+            result
+        });
+        crate::ui::show(state, tx, "tray-fixture".into(), abort)?;
+        pilot.join().expect("lifecycle driver panicked")?;
+        Ok(())
+    }
+
+    #[test]
+    fn opted_out_elevated_or_explicit_quit_never_hides_the_window() {
         assert!(keep_running(true, false, true));
         assert!(!keep_running(false, false, true));
         assert!(!keep_running(true, true, true));

@@ -43,6 +43,18 @@ uint8_t uh_app_desktop_state(void) {
     }
 }
 
+// Coalesce workspace and display wake events. The observer never captures
+// pixels or changes TCC: the next GUI tick checks login, grant and display.
+extern void gd_screen_check_did_wake(void);
+void gd_install_screen_check_observers(void) {
+    NSNotificationCenter *nc = [NSWorkspace sharedWorkspace].notificationCenter;
+    for (NSNotificationName name in @[NSWorkspaceDidWakeNotification, NSWorkspaceScreensDidWakeNotification]) {
+        [nc addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *note) {
+            (void)note; gd_screen_check_did_wake();
+        }];
+    }
+}
+
 void uh_release_power(uint32_t id) {
     IOPMAssertionRelease(id);
 }
@@ -76,6 +88,7 @@ extern void uh_release(void *);
 @property(nonatomic, strong) SCStream *stream;
 @property(nonatomic) BOOL stopped;
 @property(nonatomic) BOOL windowOnly;
+@property(nonatomic) BOOL permissionProbe;
 @property(atomic) BOOL windowInvalid;
 @property(nonatomic, strong) dispatch_source_t windowWatch;
 - (void)invalidateWindow;
@@ -134,13 +147,13 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    uh_capture_error(_context, error);
+    @synchronized(self) { if (!self.stopped) uh_capture_error(_context, error); }
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
     if (!CMSampleBufferDataIsReady(sample)) return;
-    if (_windowOnly) {
+    if (_windowOnly || _permissionProbe) {
         if (self.windowInvalid || type != SCStreamOutputTypeScreen) return;
         CFArrayRef array = CMSampleBufferGetSampleAttachmentsArray(sample, false);
         if (!array || CFArrayGetCount(array) == 0) return;
@@ -148,7 +161,7 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
         NSNumber *status = attachment[SCStreamFrameInfoStatus];
         if (!status) return;
         if (status.integerValue == SCFrameStatusStopped || status.integerValue == SCFrameStatusSuspended) {
-            [self invalidateWindow];
+            if (_windowOnly) [self invalidateWindow];
             return;
         }
         if (status.integerValue != SCFrameStatusComplete) return;
@@ -248,16 +261,17 @@ static void uh_start_with_content(UHOutput *output, uint32_t display, size_t wid
         }
         output.stream = stream;
         [stream startCaptureWithCompletionHandler:^(NSError *err) {
-            if (err) uh_capture_error(output.context, err);
+            if (err) { @synchronized(output) { if (!output.stopped) uh_capture_error(output.context, err); } }
         }];
     }
 }
 
 void *uh_start(void *context, uint32_t display, size_t width, size_t height,
-               int fps, bool cursor, bool audio) {
+               int fps, bool cursor, bool audio, bool permissionProbe) {
     @autoreleasepool {
         UHOutput *output = [UHOutput new];
         output.context = context;
+        output.permissionProbe = permissionProbe;
         output.displayID = display;
         output.width = width;
         output.height = height;

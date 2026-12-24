@@ -178,6 +178,7 @@ pub(super) fn larger_than(paths: &[PathBuf], threshold: u64) -> Result<bool> {
 
 /// The caller must finish or shut down the transport's write side after success.
 pub(super) async fn send<T: AsyncWrite + Unpin>(
+    access: super::FileAccess,
     writer: &mut T,
     paths: Vec<PathBuf>,
     rate_bytes_sec: u64,
@@ -187,7 +188,7 @@ pub(super) async fn send<T: AsyncWrite + Unpin>(
         (1..=MAX_FILES).contains(&paths.len()),
         "Select between 1 and 128 regular files"
     );
-    let entries = tokio::task::spawn_blocking(move || -> Result<Vec<_>> {
+    let entries = tokio::task::spawn_blocking(move || access.local(|| -> Result<Vec<_>> {
         let mut entries = Vec::with_capacity(paths.len());
         let mut total = 0;
         for path in paths {
@@ -204,7 +205,7 @@ pub(super) async fn send<T: AsyncWrite + Unpin>(
             entries.push((name, len, metadata.modified().ok(), file));
         }
         Ok(entries)
-    })
+    }))
     .await??;
     writer.write_all(MAGIC).await?;
     writer.write_u16(entries.len() as u16).await?;
@@ -246,6 +247,7 @@ pub(super) async fn send<T: AsyncWrite + Unpin>(
 }
 
 pub(super) async fn receive<T: AsyncRead + Unpin>(
+    access: super::FileAccess,
     reader: &mut T,
     mut update: impl FnMut(usize),
 ) -> Result<(tempfile::TempDir, Vec<PathBuf>)> {
@@ -258,9 +260,7 @@ pub(super) async fn receive<T: AsyncRead + Unpin>(
         "Invalid clipboard file count"
     );
     // Synchronous tempdir creation is small and ensures no detached receiver can keep the directory.
-    let dir = tempfile::Builder::new()
-        .prefix("gdesk-clip-stream-")
-        .tempdir()?;
+    let dir = access.staging("gdesk-clip-stream-")?;
     let mut paths = Vec::with_capacity(count);
     let mut buf = vec![0; CHUNK];
     let mut total = 0;
@@ -275,10 +275,7 @@ pub(super) async fn receive<T: AsyncRead + Unpin>(
         let path = dir.path().join(name);
         // Exclusive create in private staging: never overwrite a duplicate or follow a planted leaf.
         let mut file = tokio::fs::File::from_std(
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)?,
+            access.local(|| Ok(OpenOptions::new().write(true).create_new(true).open(&path)?))?,
         );
         let mut left = len;
         while left != 0 {
@@ -318,11 +315,11 @@ mod tests {
         std::fs::write(&empty, [])?;
         let (mut tx, mut rx) = duplex(4096);
         let sent = async {
-            send(&mut tx, vec![path, empty], 0, |_| {}).await?;
+            send(Default::default(), &mut tx, vec![path, empty], 0, |_| {}).await?;
             tx.shutdown().await?;
             Ok::<_, anyhow::Error>(())
         };
-        let (_, (_guard, files)) = tokio::try_join!(sent, receive(&mut rx, |_| {}))?;
+        let (_, (_guard, files)) = tokio::try_join!(sent, receive(Default::default(), &mut rx, |_| {}))?;
         assert_eq!(std::fs::read(&files[0])?, bytes);
         assert_eq!(std::fs::metadata(&files[1])?.len(), 0);
         Ok(())
@@ -347,7 +344,7 @@ mod tests {
             let _ = tx.write_all(&bytes).await;
             let _ = tx.shutdown().await;
         };
-        let read = async move { receive(&mut rx, |_| {}).await.is_ok() };
+        let read = async move { receive(Default::default(), &mut rx, |_| {}).await.is_ok() };
         tokio::join!(write, read).1
     }
 
@@ -382,7 +379,7 @@ mod tests {
         let (mut tx, mut rx) = duplex(128);
         tx.write_all(&frame(1, b"partial", 16, b"x", false)).await?;
         assert!(
-            tokio::time::timeout(Duration::from_millis(25), receive(&mut rx, |_| {}))
+            tokio::time::timeout(Duration::from_millis(25), receive(Default::default(), &mut rx, |_| {}))
                 .await
                 .is_err()
         );
@@ -390,7 +387,7 @@ mod tests {
         let (mut tx, mut rx) = duplex(128);
         tx.write_all(&frame(1, b"done", 1, b"x", true)).await?;
         assert!(
-            tokio::time::timeout(Duration::from_millis(25), receive(&mut rx, |_| {}))
+            tokio::time::timeout(Duration::from_millis(25), receive(Default::default(), &mut rx, |_| {}))
                 .await
                 .is_err()
         );
@@ -410,12 +407,12 @@ mod tests {
         symlink(data, root.join("alias"))?;
         let (mut tx, _) = duplex(128);
         assert!(
-            send(&mut tx, vec![root.join("leaf")], 0, |_| {})
+            send(Default::default(), &mut tx, vec![root.join("leaf")], 0, |_| {})
                 .await
                 .is_err()
         );
         assert!(
-            send(&mut tx, vec![root.join("alias/file")], 0, |_| {})
+            send(Default::default(), &mut tx, vec![root.join("alias/file")], 0, |_| {})
                 .await
                 .is_err()
         );
