@@ -522,16 +522,64 @@ fn find_unique_local_path(dst: &Path) -> PathBuf {
     parent.join(format!("{name}.{}", protocol::token()))
 }
 
-/// Reads an entire directory using `symlink_metadata` ONLY (no symlink following,
-/// no file content reads, no recursive directory sizing), sorts the ENTIRE directory
-/// according to `sort`, and returns the requested page `[offset..offset+limit]`.
-pub fn list_directory_page(
-    dir: &str,
+// Each pane or host session owns one sorted snapshot. A first page always refreshes it.
+#[derive(Default, Clone)]
+pub(crate) struct DirectoryCache(Arc<Mutex<Option<DirectorySnapshot>>>);
+
+struct DirectorySnapshot {
+    dir: String,
     sort: SortSpec,
-    offset: usize,
-    limit: usize,
-) -> Result<PageResponse> {
-    let limit = limit.clamp(1, 2000);
+    modified: Option<SystemTime>,
+    entries: Arc<Vec<FileEntry>>,
+}
+
+impl DirectoryCache {
+    pub fn list(&self, dir: &str, sort: SortSpec, offset: usize, limit: usize) -> Result<PageResponse> {
+        let modified = std::fs::metadata(dir)?.modified().ok();
+        let cached = self.0.lock().unwrap().as_ref()
+            .filter(|s| offset > 0 && s.dir == dir && s.sort == sort && s.modified == modified)
+            .map(|s| s.entries.clone());
+        let all = if let Some(entries) = cached {
+            entries
+        } else {
+            let entries = Arc::new(read_sorted_directory(dir, sort)?);
+            *self.0.lock().unwrap() = Some(DirectorySnapshot {
+                dir: dir.into(), sort, modified, entries: entries.clone(),
+            });
+            entries
+        };
+        let total = all.len();
+        let start = offset.min(total);
+        let end = (start + limit.clamp(1, 2000)).min(total);
+        Ok(PageResponse {
+            dir: dir.into(), total, offset: start, has_more: end < total,
+            entries: all[start..end].to_vec(),
+        })
+    }
+}
+
+#[test]
+fn paging_reuses_snapshot_until_refresh() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dir = root.path().to_str().unwrap();
+    let cache = DirectoryCache::default();
+    for name in ["one", "two"] { std::fs::write(root.path().join(name), b"")?; }
+    let first = cache.list(dir, SortSpec::default(), 0, 1)?;
+    let snapshot = cache.0.lock().unwrap().as_ref().unwrap().entries.clone();
+    let second = cache.list(dir, SortSpec::default(), 1, 1)?;
+    assert_ne!(first.entries[0].name, second.entries[0].name);
+    assert!(Arc::ptr_eq(&snapshot, &cache.0.lock().unwrap().as_ref().unwrap().entries));
+    std::fs::write(root.path().join("three"), b"")?;
+    assert_eq!(cache.list(dir, SortSpec::default(), 0, 1)?.total, 3);
+    Ok(())
+}
+
+#[cfg(test)]
+fn list_directory_page(dir: &str, sort: SortSpec, offset: usize, limit: usize) -> Result<PageResponse> {
+    DirectoryCache::default().list(dir, sort, offset, limit)
+}
+
+fn read_sorted_directory(dir: &str, sort: SortSpec) -> Result<Vec<FileEntry>> {
     let mut all = Vec::new();
     let rd = std::fs::read_dir(dir).with_context(|| format!("无法打开目录：{dir}"))?;
     for item in rd.flatten() {
@@ -562,17 +610,7 @@ pub fn list_directory_page(
         });
     }
     sort_entries(&mut all, sort);
-    let total = all.len();
-    let start = offset.min(total);
-    let end = (start + limit).min(total);
-    let entries = all[start..end].to_vec();
-    Ok(PageResponse {
-        dir: dir.to_owned(),
-        total,
-        offset: start,
-        has_more: end < total,
-        entries,
-    })
+    Ok(all)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -712,30 +750,14 @@ async fn hash_prefix(file: &mut tokio::fs::File, n: u64) -> Result<blake3::Hashe
 }
 
 async fn commit_part_file(part: &Path, meta: &Path, dst: &Path, overwrite: bool) -> Result<()> {
-    let _ = tokio::fs::remove_file(meta).await;
     if overwrite {
-        #[cfg(windows)]
-        {
-            if dst.try_exists().unwrap_or(false) {
-                let backup = dst.with_extension(format!("gdesk-bak.{}", protocol::token()));
-                tokio::fs::rename(dst, &backup).await?;
-                match tokio::fs::rename(part, dst).await {
-                    Ok(()) => {
-                        let _ = tokio::fs::remove_file(&backup).await;
-                    }
-                    Err(e) => {
-                        let _ = tokio::fs::rename(&backup, dst).await;
-                        return Err(e.into());
-                    }
-                }
-            } else {
-                tokio::fs::rename(part, dst).await?;
-            }
+        // Replace in-place. Never move a directory aside to make room for a file.
+        match tokio::fs::symlink_metadata(dst).await {
+            Ok(info) => ensure!(info.is_file() && !is_link(&info), "不能覆盖目录或链接"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
-        #[cfg(not(windows))]
-        {
-            tokio::fs::rename(part, dst).await?;
-        }
+        tokio::fs::rename(part, dst).await?;
     } else {
         // Atomic create without overwriting existing file.
         match tokio::fs::hard_link(part, dst).await {
@@ -748,6 +770,23 @@ async fn commit_part_file(part: &Path, meta: &Path, dst: &Path, overwrite: bool)
             }
         }
     }
+    let _ = tokio::fs::remove_file(meta).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn overwrite_keeps_directories_and_replaces_regular_files() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let dst = root.path().join("target");
+    let (part, meta) = part_paths(&dst);
+    std::fs::create_dir(&dst)?;
+    std::fs::write(dst.join("keep"), b"safe")?;
+    std::fs::write(&part, b"new")?;
+    assert!(commit_part_file(&part, &meta, &dst, true).await.is_err());
+    assert_eq!(std::fs::read(dst.join("keep"))?, b"safe");
+    let file = dst.join("keep");
+    commit_part_file(&part, &meta, &file, true).await?;
+    assert_eq!(std::fs::read(file)?, b"new");
     Ok(())
 }
 
@@ -860,7 +899,12 @@ fn walk_local_tree(root: &Path) -> Result<Vec<TreeItem>> {
 }
 
 /// Host handler for Files v2 requests (`Action::FileV2(Request)`).
-pub async fn serve_v2(req: Request, mut s: SendStream, mut b: RecvStream) -> Result<()> {
+pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStream, mut b: RecvStream) -> Result<()> {
+    if matches!(req, Request::Mkdir { .. } | Request::Rename { .. }
+        | Request::Delete { .. } | Request::PutFile { .. })
+    {
+        cache.0.lock().unwrap().take();
+    }
     match req {
         Request::Handshake { version } => {
             if version != FILES_PROTOCOL_VERSION {
@@ -890,7 +934,7 @@ pub async fn serve_v2(req: Request, mut s: SendStream, mut b: RecvStream) -> Res
             offset,
             limit,
         } => {
-            let res = tokio::task::spawn_blocking(move || list_directory_page(&dir, sort, offset, limit))
+            let res = tokio::task::spawn_blocking(move || cache.list(&dir, sort, offset, limit))
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("{e}")));
             match res {
@@ -1286,6 +1330,13 @@ impl FileUiPrefs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PageMode {
+    Navigate,
+    Refresh,
+    Append,
+}
+
 #[derive(Debug)]
 pub enum FileCmd {
     ListPage {
@@ -1293,7 +1344,7 @@ pub enum FileCmd {
         sort: SortSpec,
         offset: usize,
         limit: usize,
-        append: bool,
+        mode: PageMode,
     },
     Mkdir {
         path: String,
@@ -1344,13 +1395,13 @@ pub struct FileSessionState {
     pub remote_home: String,
     pub remote_roots: Vec<String>,
     pub remote_dir: String,
-    pub remote_entries: Vec<FileEntry>,
+    pub remote_entries: Arc<Vec<FileEntry>>,
     pub remote_total: usize,
     pub remote_has_more: bool,
     pub remote_loading: bool,
     pub remote_error: Option<String>,
     pub remote_sort: SortSpec,
-    pub transfers: Vec<TransferItem>,
+    pub transfers: Arc<Vec<TransferItem>>,
     pub status: String,
     pub cmd_tx: Option<mpsc::UnboundedSender<FileCmd>>,
     pub local_refresh_nonce: u64,
@@ -1376,14 +1427,16 @@ async fn rpc_v2<T: serde::de::DeserializeOwned>(
 
 pub async fn run_host(c: &Connection, p: &PanelRef) -> Result<()> {
     crate::audit::opened(p).await;
+    let cache = DirectoryCache::default();
     let sem = Arc::new(Semaphore::new(8));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         let (s, b) = c.accept_bi().await?;
         let permit = sem.clone().acquire_owned().await?;
+        let cache = cache.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            let _ = tools::serve_file_stream(s, b).await;
+            let _ = tools::serve_file_stream(cache, s, b).await;
         });
         while tasks.try_join_next().is_some() {}
     }
@@ -1434,7 +1487,7 @@ pub async fn run_controller(
                 sort: initial_sort,
                 offset: 0,
                 limit: DEFAULT_PAGE_SIZE,
-                append: false,
+                mode: PageMode::Refresh,
             });
             info.platform
         }
@@ -1474,7 +1527,9 @@ pub async fn run_controller(
     let worker_conflicts = pending_conflicts.clone();
     let worker_batch = batch_conflict.clone();
     let worker_cmd_tx = cmd_tx.clone();
-    let transfer_task = tokio::spawn(async move {
+    // Dropping the controller (including a losing select branch) cancels the worker.
+    let mut transfer_tasks = tokio::task::JoinSet::new();
+    transfer_tasks.spawn(async move {
         let mut queue = VecDeque::new();
         while let Some(job_id) = xfer_rx.recv().await {
             queue.push_back(job_id);
@@ -1508,7 +1563,7 @@ pub async fn run_controller(
                     sort,
                     offset: 0,
                     limit: DEFAULT_PAGE_SIZE,
-                    append: false,
+                    mode: PageMode::Refresh,
                 });
             }
         }
@@ -1524,12 +1579,20 @@ pub async fn run_controller(
                 cmd = cmd_rx.recv() => {
                     let Some(cmd) = cmd else { break };
                     match cmd {
-                        FileCmd::ListPage { dir, sort, offset, limit, append } => {
+                        FileCmd::ListPage { dir, sort, offset, limit, mode } => {
                             {
                                 let mut st = state.lock().unwrap();
+                                // A queued refresh or next page can outlive the directory it belongs to.
+                                if mode != PageMode::Navigate && dir != st.remote_dir {
+                                    continue;
+                                }
+                                if mode == PageMode::Append
+                                    && (sort != st.remote_sort || offset != st.remote_entries.len())
+                                {
+                                    continue;
+                                }
                                 st.remote_loading = true;
                                 st.remote_error = None;
-                                st.remote_sort = sort;
                             }
                             match rpc_v2::<PageResponse>(
                                 c,
@@ -1540,12 +1603,13 @@ pub async fn run_controller(
                                     let mut st = state.lock().unwrap();
                                     st.remote_loading = false;
                                     st.remote_dir = page.dir;
+                                    st.remote_sort = sort;
                                     st.remote_total = page.total;
                                     st.remote_has_more = page.has_more;
-                                    if append {
-                                        st.remote_entries.extend(page.entries);
+                                    if mode == PageMode::Append {
+                                        Arc::make_mut(&mut st.remote_entries).extend(page.entries);
                                     } else {
-                                        st.remote_entries = page.entries;
+                                        st.remote_entries = Arc::new(page.entries);
                                     }
                                     st.status = format!("远端目录共 {} 项（已加载 {} 项）", st.remote_total, st.remote_entries.len());
                                 }
@@ -1566,7 +1630,7 @@ pub async fn run_controller(
                                         sort,
                                         offset: 0,
                                         limit: DEFAULT_PAGE_SIZE,
-                                        append: false,
+                                        mode: PageMode::Refresh,
                                     });
                                 }
                                 Err(e) => {
@@ -1583,7 +1647,7 @@ pub async fn run_controller(
                                         sort,
                                         offset: 0,
                                         limit: DEFAULT_PAGE_SIZE,
-                                        append: false,
+                                        mode: PageMode::Refresh,
                                     });
                                 }
                                 Err(e) => {
@@ -1612,7 +1676,7 @@ pub async fn run_controller(
                                 sort,
                                 offset: 0,
                                 limit: DEFAULT_PAGE_SIZE,
-                                append: false,
+                                mode: PageMode::Refresh,
                             });
                         }
                         FileCmd::EnqueueUpload { local_paths, remote_dir, conflict } => {
@@ -1625,7 +1689,7 @@ pub async fn run_controller(
                                         let mut st = state.lock().unwrap();
                                         for item in items {
                                             ids.push(item.id);
-                                            st.transfers.push(item);
+                                            Arc::make_mut(&mut st.transfers).push(item);
                                         }
                                         st.status = format!("已加入 {count} 个上传任务");
                                     }
@@ -1648,7 +1712,7 @@ pub async fn run_controller(
                                         let mut st = state.lock().unwrap();
                                         for item in items {
                                             ids.push(item.id);
-                                            st.transfers.push(item);
+                                            Arc::make_mut(&mut st.transfers).push(item);
                                         }
                                         st.status = format!("已加入 {count} 个下载任务");
                                     }
@@ -1671,7 +1735,7 @@ pub async fn run_controller(
                                 let _ = tx.send((ConflictDecision::Cancel, false));
                             }
                             let mut st = state.lock().unwrap();
-                            if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+                            if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
                                 job.cancelled.store(true, AtomicOrdering::SeqCst);
                                 if matches!(job.status, TransferStatus::Queued | TransferStatus::AwaitingConflict { .. }) {
                                     job.status = TransferStatus::Cancelled;
@@ -1681,7 +1745,7 @@ pub async fn run_controller(
                         FileCmd::RetryTransfer { job_id } => {
                             let requeue = {
                                 let mut st = state.lock().unwrap();
-                                if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+                                if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
                                     if matches!(job.status, TransferStatus::Failed(_) | TransferStatus::Cancelled) {
                                         job.cancelled.store(false, AtomicOrdering::SeqCst);
                                         job.status = TransferStatus::Queued;
@@ -1701,13 +1765,8 @@ pub async fn run_controller(
                         }
                         FileCmd::ClearFinished => {
                             let mut st = state.lock().unwrap();
-                            st.transfers.retain(|j| {
-                                matches!(
-                                    j.status,
-                                    TransferStatus::Queued
-                                        | TransferStatus::Running
-                                        | TransferStatus::AwaitingConflict { .. }
-                                )
+                            Arc::make_mut(&mut st.transfers).retain(|j| {
+                                !matches!(j.status, TransferStatus::Completed { .. } | TransferStatus::Skipped)
                             });
                         }
                     }
@@ -1718,11 +1777,11 @@ pub async fn run_controller(
     }
     .await;
 
-    transfer_task.abort();
+    transfer_tasks.shutdown().await;
     {
         let mut st = state.lock().unwrap();
         st.disconnected = Some("文件会话已断开".into());
-        for job in &mut st.transfers {
+        for job in Arc::make_mut(&mut st.transfers) {
             if matches!(
                 job.status,
                 TransferStatus::Queued
@@ -1899,7 +1958,7 @@ async fn run_transfer_job(
 ) {
     let snapshot = {
         let mut st = state.lock().unwrap();
-        let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) else {
+        let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) else {
             return;
         };
         if job.cancelled.load(AtomicOrdering::SeqCst) {
@@ -1943,7 +2002,7 @@ async fn run_transfer_job(
     };
 
     let mut st = state.lock().unwrap();
-    if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+    if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
         job.speed_bps = 0.0;
         match result {
             Ok(TransferOutcome::Completed { final_path, note }) => {
@@ -1994,7 +2053,7 @@ async fn wait_conflict_decision(
     pending_conflicts.lock().unwrap().insert(job_id, tx);
     {
         let mut st = state.lock().unwrap();
-        if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+        if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
             job.status = TransferStatus::AwaitingConflict {
                 existing_size,
                 existing_modified,
@@ -2016,7 +2075,7 @@ async fn wait_conflict_decision(
     }
     {
         let mut st = state.lock().unwrap();
-        if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+        if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
             job.status = TransferStatus::Running;
         }
     }
@@ -2047,7 +2106,7 @@ async fn execute_upload(
         let modified_ns = meta.modified().ok().and_then(system_time_to_unix_ns);
         {
             let mut st = state.lock().unwrap();
-            if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+            if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
                 job.total_bytes = size;
             }
         }
@@ -2141,7 +2200,7 @@ async fn execute_upload(
 
                 {
                     let mut st = state.lock().unwrap();
-                    if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+                    if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
                         job.done_bytes = done;
                         job.note = note.clone();
                     }
@@ -2163,7 +2222,7 @@ async fn execute_upload(
                         let elapsed = start_instant.elapsed().as_secs_f64().max(0.001);
                         let speed = bytes_since_start as f64 / elapsed;
                         let mut st = state.lock().unwrap();
-                        if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+                        if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
                             job.done_bytes = done;
                             job.speed_bps = speed;
                         }
@@ -2288,7 +2347,7 @@ async fn execute_download(
     };
     {
         let mut st = state.lock().unwrap();
-        if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+        if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
             job.total_bytes = meta.size;
         }
     }
@@ -2332,7 +2391,7 @@ async fn execute_download(
 
     {
         let mut st = state.lock().unwrap();
-        if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+        if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
             job.done_bytes = start_offset;
             job.note = note.clone();
         }
@@ -2364,7 +2423,7 @@ async fn execute_download(
             let elapsed = start_instant.elapsed().as_secs_f64().max(0.001);
             let speed = bytes_since_start as f64 / elapsed;
             let mut st = state.lock().unwrap();
-            if let Some(job) = st.transfers.iter_mut().find(|j| j.id == job_id) {
+            if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
                 job.done_bytes = done;
                 job.speed_bps = speed;
             }

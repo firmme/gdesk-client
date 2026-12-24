@@ -538,11 +538,11 @@ fn mac_file_request(a: Action) -> Action {
         other => other,
     }
 }
-pub(crate) async fn serve_file_stream(mut s: SendStream, mut b: RecvStream) -> Result<()> {
+pub(crate) async fn serve_file_stream(cache: crate::files::DirectoryCache, mut s: SendStream, mut b: RecvStream) -> Result<()> {
     use Action::*;
     let a: Action = read(&mut b).await?;
     if let FileV2(req) = a {
-        return crate::files::serve_v2(req, s, b).await;
+        return crate::files::serve_v2(cache, req, s, b).await;
     }
     #[cfg(target_os = "macos")]
     let a = mac_file_request(a);

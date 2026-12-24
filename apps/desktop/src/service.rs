@@ -534,6 +534,7 @@ fn install() -> Result<()> {
 
 #[derive(Clone, Copy)]
 enum Maintenance {
+    AllowSas,
     Start,
     Stop,
     Uninstall,
@@ -542,6 +543,7 @@ enum Maintenance {
 impl Maintenance {
     fn flag(self) -> &'static str {
         match self {
+            Self::AllowSas => "--allow-service-sas",
             Self::Start => "--start-service",
             Self::Stop => "--stop-service",
             Self::Uninstall => "--uninstall-service",
@@ -550,6 +552,7 @@ impl Maintenance {
 
     fn label(self) -> &'static str {
         match self {
+            Self::AllowSas => "允许服务发送 Ctrl+Alt+Del",
             Self::Start => "启动服务",
             Self::Stop => "停止服务",
             Self::Uninstall => "卸载服务",
@@ -558,6 +561,7 @@ impl Maintenance {
 
     fn warning(self) -> &'static str {
         match self {
+            Self::AllowSas => "这会修改本机 Windows 登录策略，允许所有系统服务模拟 Ctrl+Alt+Del。卸载后策略仍保留。是否继续？",
             Self::Start => "启动本机 GDesk 服务？Windows 可能要求管理员确认。",
             Self::Stop => "停止本机 GDesk 服务会断开后台服务上的连接（这些连接可能不在当前会话列表里），暂时关闭无人值守。服务仍保留，重启 Windows 时会按原设置启动。请确认当前可以在本机操作。继续停止？",
             Self::Uninstall => "卸载本机 GDesk 服务会断开后台服务上的连接（这些连接可能不在当前会话列表里）并关闭无人值守。客户端和设备身份数据会保留。请确认当前可以在本机操作。继续卸载？",
@@ -597,6 +601,7 @@ fn manage_service(action: Maintenance) -> Result<()> {
     anyhow::ensure!(crate::admin::elevated(), "需要管理员权限");
     let root = program_files_service_root()?;
     let rights = SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | match action {
+        Maintenance::AllowSas => 0,
         Maintenance::Start => SERVICE_START,
         Maintenance::Stop => SERVICE_STOP,
         Maintenance::Uninstall => SERVICE_STOP | DELETE,
@@ -617,6 +622,7 @@ fn manage_service(action: Maintenance) -> Result<()> {
             let (command, _) = service_config(svc)?;
             anyhow::ensure!(owns_command(&command, &root), "服务路径与 GDesk 安装不匹配，未做更改");
             match action {
+                Maintenance::AllowSas => crate::desktop::allow_service_sas()?,
                 Maintenance::Start if service_state(svc)? != SERVICE_RUNNING => start_and_wait(svc)?,
                 Maintenance::Start => {}
                 Maintenance::Stop => stop_for_update(svc)?,
@@ -636,7 +642,7 @@ fn manage_service(action: Maintenance) -> Result<()> {
 
 pub fn maintenance_helper() {
     let Some(flag) = std::env::args().nth(1) else { return };
-    let Some(action) = [Maintenance::Start, Maintenance::Stop, Maintenance::Uninstall]
+    let Some(action) = [Maintenance::Start, Maintenance::Stop, Maintenance::Uninstall, Maintenance::AllowSas]
         .into_iter().find(|action| action.flag() == flag) else { return };
     let result = manage_service(action);
     if let Err(error) = result {
@@ -660,6 +666,7 @@ pub fn maintenance_controls(ui: &mut eframe::egui::Ui, status: &str, has_session
     let mut confirmed_action = None;
     ui.horizontal_wrapped(|ui| {
         for (candidate, shown) in [
+            (Maintenance::AllowSas, (running || stopped) && matches!(crate::desktop::sas_policy(), Ok(None))),
             (Maintenance::Start, stopped),
             (Maintenance::Stop, running),
             (Maintenance::Uninstall, running || stopped),

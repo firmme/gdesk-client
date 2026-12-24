@@ -57,6 +57,7 @@ enum Reply {
     Paused(bool),
     CaptureIssue(CaptureIssue),
     Cursor(CursorShape),
+    SasDispatched(bool),
     PrivacyScreen(PrivacyScreenReply),
     LockOnDisconnect(bool),
     DesktopState(DesktopState),
@@ -99,6 +100,8 @@ struct VideoHello {
     desktop_state: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     app_handoff: bool,
+    #[serde(default)]
+    sas_feedback: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -657,7 +660,7 @@ enum InputCmd {
         screen: Display,
     },
     Action(Action),
-    CtrlAltDel,
+    CtrlAltDel(tokio::sync::oneshot::Sender<bool>),
     PollCursor,
 }
 
@@ -833,8 +836,8 @@ impl InputWorker {
                         }
                         report_blocked(accepted);
                     }
-                    InputCmd::CtrlAltDel => {
-                        let _ = crate::desktop::send_sas();
+                    InputCmd::CtrlAltDel(result) => {
+                        let _ = result.send(crate::desktop::send_sas());
                     }
                     InputCmd::PollCursor => {
                         sync_if_due(&mut desk_name, &mut last_sync);
@@ -2459,6 +2462,7 @@ async fn viewer_phases(
                 lock_on_disconnect_ack: owner_desktop,
                 desktop_state: owner_desktop,
                 app_handoff: owner_desktop,
+                sas_feedback: true,
             },
         )
         .await?;
@@ -2594,6 +2598,11 @@ async fn viewer_phases(
                             p.view_only = !p.android_grant.controls();
                             if let Some((ctx, id)) = &p.repaint { ctx.request_repaint_of(*id); }
                         }
+                    }
+                    Reply::SasDispatched(dispatched) => {
+                        let message = if dispatched { "已调用 Windows 安全屏幕" }
+                            else { "未能发送。请在被控电脑的「诊断」中允许服务发送 Ctrl+Alt+Del，或联系管理员检查登录策略。" };
+                        p.lock().unwrap().switch_notice = Some((Instant::now(), message.into()));
                     }
                     Reply::Cursor(shape) => {
                         let mut panel = p.lock().unwrap();
@@ -3183,7 +3192,14 @@ async fn host_phases(
                         }
                         Action::CtrlAltDel => {
                             if owner_desktop || !crate::service::is_host() {
-                                worker.send(InputCmd::CtrlAltDel);
+                                let (result, received) = tokio::sync::oneshot::channel();
+                                worker.send(InputCmd::CtrlAltDel(result));
+                                if hello.sas_feedback {
+                                    let dispatched = matches!(tokio::time::timeout(
+                                        Duration::from_secs(2), received
+                                    ).await, Ok(Ok(true)));
+                                    write(&mut tx, &Reply::SasDispatched(dispatched)).await?;
+                                }
                             }
                         }
                         Action::Sound(enable) => {
@@ -3946,6 +3962,7 @@ mod tests {
                 lock_on_disconnect_ack: false,
                 desktop_state: true,
                 app_handoff: true,
+                sas_feedback: true,
             }).await?;
             assert!(matches!(read::<Screens>(&mut receive).await?, Screens::Enhanced { app_handoff: true, .. }));
             loop {

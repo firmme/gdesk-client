@@ -143,9 +143,42 @@ unsafe fn desktop_name(desk: HDESK) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
+const SAS_POLICY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System";
+
+pub fn sas_policy() -> std::io::Result<Option<u32>> {
+    use windows_sys::Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*};
+    let mut value = 0u32;
+    let mut size = 4;
+    let status = unsafe {
+        RegGetValueW(HKEY_LOCAL_MACHINE, wide(SAS_POLICY).as_ptr(), wide("SoftwareSASGeneration").as_ptr(),
+            RRF_RT_REG_DWORD, null_mut(), (&raw mut value).cast(), &mut size)
+    };
+    match status {
+        0 => Ok(Some(value)),
+        ERROR_FILE_NOT_FOUND => Ok(None),
+        _ => Err(std::io::Error::from_raw_os_error(status as i32)),
+    }
+}
+
+// Called only from the explicit, locally confirmed service maintenance action.
+pub fn allow_service_sas() -> anyhow::Result<()> {
+    use windows_sys::Win32::System::Registry::*;
+    anyhow::ensure!(sas_policy()?.is_none(), "已有 Windows 安全策略，请联系管理员");
+    let value = 1u32;
+    let status = unsafe {
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, wide(SAS_POLICY).as_ptr(), wide("SoftwareSASGeneration").as_ptr(),
+            REG_DWORD, (&raw const value).cast(), 4)
+    };
+    if status != 0 { return Err(std::io::Error::from_raw_os_error(status as i32).into()); }
+    Ok(())
+}
+
 /// Trigger Secure Attention Sequence (Ctrl+Alt+Del). Requires SYSTEM/service
 /// privilege or SoftwareSASGeneration policy on Windows.
 pub fn send_sas() -> bool {
+    if !is_system() || !matches!(sas_policy(), Ok(Some(1 | 3))) {
+        return false;
+    }
     type SendSasFn = unsafe extern "system" fn(i32);
     let dll = wide("sas.dll");
     unsafe {

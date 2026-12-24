@@ -150,6 +150,26 @@ public final class DeviceTest extends Instrumentation {
         throw new Exception("keyboard toolbar option not found: "+title);
     }
 
+    private void checkRail(ViewGroup rail,View handle,View stage,boolean left) throws Exception {
+        String[] names={"应用","键盘",((boolean)get(get(get(app,"pad"),"pointer"),"direct"))?"触控":"鼠标","更多","旋转","断开","收起"};
+        if(!rail.isShown() || rail.getChildCount()!=names.length || rail.getWidth()<=0
+                || rail.getX()<0 || rail.getX()+rail.getWidth()>stage.getWidth()+1
+                || rail.getY()<0 || rail.getY()+rail.getHeight()>stage.getHeight()+1)
+            throw new Exception("toolbar bounds");
+        float edge=left?rail.getX():stage.getWidth()-rail.getX()-rail.getWidth();
+        if(edge>7*app.getResources().getDisplayMetrics().density
+                || Math.abs(rail.getY()+rail.getHeight()/2f-handle.getY()-handle.getHeight()/2f)>2)
+            throw new Exception("toolbar not anchored to handle");
+        int end=0;
+        for(int i=0;i<names.length;i++) {
+            View key=rail.getChildAt(i);
+            if(!key.isShown() || key!=findView(rail,names[i],false) || key.getLeft()<end
+                    || key.getWidth()<=0 || key.getRight()>rail.getWidth())
+                throw new Exception("toolbar slot "+names[i]);
+            end=key.getRight();
+        }
+    }
+
     private void checkKeyboard(View remote) throws Exception {
         ViewGroup rail=(ViewGroup)get(app,"rail");
         ViewGroup keyboard=(ViewGroup)get(app,"keyboard");
@@ -176,6 +196,10 @@ public final class DeviceTest extends Instrumentation {
             waitForIdleSync();
             if(!keyboard.isShown() || body.getChildCount()!=5)
                 throw new Exception("single tap did not restore last keyboard type");
+            ViewGroup letters=(ViewGroup)body.getChildAt(2);
+            if(findView(letters,"Caps",false)!=letters.getChildAt(0)
+                    || findView(letters,"A",false)!=letters.getChildAt(1))
+                throw new Exception("Caps must precede A");
             ViewGroup bottom=(ViewGroup)body.getChildAt(4);
             for(int i=0;i<3;i++) tap(bottom.getChildAt(i));
             tap(((ViewGroup)body.getChildAt(3)).getChildAt(0)); // Shift
@@ -214,12 +238,27 @@ public final class DeviceTest extends Instrumentation {
             if(keyboard.isShown() || !remote.isShown()) throw new Exception("back from keyboard");
 
             tap((View)get(app,"handle"));
-            tap(rail.getChildAt(2));
-            ViewGroup scroll=(ViewGroup)get(app,"sessionScroll");
-            ViewGroup content=(ViewGroup)scroll.getChildAt(0);
-            tap(((ViewGroup)content.getChildAt(0)).getChildAt(2)); // Rotate
+            View handle=(View)get(app,"handle");
+            checkRail(rail,handle,stage,false);
+            for(int i=0;i<55 && !handle.isShown();i++) SystemClock.sleep(100);
+            if(!handle.isShown() || rail.isShown())throw new Exception("toolbar did not fold on idle");
+            runOnMainSync(()->swipe(handle,handle.getWidth()/2f,handle.getHeight()/2f,-stage.getWidth(),stage.getHeight()/4f));
+            waitForIdleSync();
+            if(handle.getX()>1 || rail.isShown())throw new Exception("toolbar drag did not dock left");
+            tap(handle);
+            checkRail(rail,handle,stage,true);
+            tap(findView(rail,"更多",false));
+            if(rail.isShown() || !((View)get(app,"panel")).isShown())throw new Exception("more panel");
+            runOnMainSync(app::onBackPressed);
+            waitForIdleSync();
+            checkRail(rail,handle,stage,true);
+            tap(findView(rail,"旋转",false));
             for(int i=0;i<50 && remote.getWidth()>remote.getHeight();i++) SystemClock.sleep(100);
             waitForIdleSync();
+            tap(handle);
+            checkRail(rail,handle,stage,true);
+            tap(findView(rail,"收起",false));
+            if(!handle.isShown())throw new Exception("manual toolbar collapse");
             prefs.edit().putBoolean("floatingKeyboard",false).commit();
             keyboardOption("电脑键盘");
             if(body.getChildCount()!=5 || stage.getHeight()<remote.getHeight()*.47f)

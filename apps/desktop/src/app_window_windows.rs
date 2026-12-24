@@ -1131,7 +1131,8 @@ fn capture_source(
         size,
     )?;
     let session = pool.CreateCaptureSession(&item)?;
-    let _ = session.SetIsCursorCaptureEnabled(screen.is_some());
+    // All application viewers draw their own pointer, including virtual displays.
+    let _ = session.SetIsCursorCaptureEnabled(false);
     // Geometry can settle before DWM has composed the newly moved window.
     // Synchronize the compositor before opening the first monitor generation
     // so the decoder does not acknowledge a stale desktop frame.

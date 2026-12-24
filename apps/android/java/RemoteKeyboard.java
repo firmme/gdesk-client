@@ -19,7 +19,7 @@ final class RemoteKeyboard extends LinearLayout {
     boolean phoneIme() { return page==0 || page==3; }
     private EditText editor() { return page==3?direct:field; }
     private final LinkedHashSet<Integer> modifiers=new LinkedHashSet<>();
-    private final HashMap<Integer,TextView> modifierKeys=new HashMap<>();
+    private final HashMap<Integer,java.util.List<TextView>> modifierKeys=new HashMap<>();
     private final android.os.Handler repeatTimer=new android.os.Handler(android.os.Looper.getMainLooper());
     private TextView heldKey;
     private int heldPointer=-1, heldCode;
@@ -27,12 +27,15 @@ final class RemoteKeyboard extends LinearLayout {
     private final Runnable repeat=new Runnable(){
         @Override public void run(){
             if(heldKey==null || !isShown() || page!=2 || !modifiers.isEmpty()
-                    || !host.repeatKey(heldCode)) return;
+                    || !repeatHeldKey()) return;
             repeated=true;
             repeatTimer.postDelayed(this,85);
         }
     };
     private boolean mac, wide, floating, functions;
+    // macOS has no Caps Lock mapping in the legacy wire protocol. Latch Shift
+    // for letters only, preserving punctuation and ordinary shortcut chords.
+    private boolean macCaps;
     private float startRawX, startRawY, startX, startY;
     private int dragPointer=-1;
     private int page=1;
@@ -230,6 +233,7 @@ final class RemoteKeyboard extends LinearLayout {
         if(getVisibility()!=VISIBLE) return;
         if(phoneIme()) hideIme(requestHide);
         field.setText("");
+        macCaps=false;
         resetModifiers();
         setVisibility(GONE);
         host.keyboardClosed();
@@ -353,10 +357,8 @@ final class RemoteKeyboard extends LinearLayout {
         } else {
             keys("Esc 1 2 3 4 5 6 7 8 9 0 - = ⌫",27,49,50,51,52,53,54,55,56,57,48,189,187,8);
             keys("Tab Q W E R T Y U I O P [ ] \\",9,81,87,69,82,84,89,85,73,79,80,219,221,220);
-            // The macOS receiver does not map the Windows Caps Lock code.
-            if(mac) keys("A S D F G H J K L ; ' Enter",65,83,68,70,71,72,74,75,76,186,222,13);
-            else keys("Caps A S D F G H J K L ; ' Enter",20,65,83,68,70,71,72,74,75,76,186,222,13);
-            keys("Shift Z X C V B N M , . /",16,90,88,67,86,66,78,77,188,190,191);
+            keys("Caps A S D F G H J K L ; ' Enter",20,65,83,68,70,71,72,74,75,76,186,222,13);
+            keys("Shift Z X C V B N M , . / ⇧",16,90,88,67,86,66,78,77,188,190,191,16);
         }
         String modifiers=mac?"Ctrl Opt ⌘":"Ctrl Win Alt";
         keys(modifiers+" ` 空格 ← ↑ ↓ → "+(functions?"字母":"功能"),
@@ -370,6 +372,11 @@ final class RemoteKeyboard extends LinearLayout {
             int code=codes[i];
             String name=names[i];
             float weight=code==32?4:name.length()>1?1.65f:1;
+            if(!functions) {
+                if(code==9 || code==8) weight=1.5f;
+                if(code==20 || code==13) weight=1.8f;
+                if(code==16) weight=2.25f;
+            }
             boolean mod=code==16 || code==17 || code==18 || code==91;
             TextView t=key(line,name,weight,wide?36:45,mod?0xff3c4b63:KEY,()->press(code));
             if(code==CHANGE_PAGE) {
@@ -380,8 +387,12 @@ final class RemoteKeyboard extends LinearLayout {
             t.setAutoSizeTextTypeUniformWithConfiguration(9,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             t.setSingleLine();
             t.setHorizontallyScrolling(false);
-            if(mod) {
-                modifierKeys.put(code,t);
+            if(code==20 && mac) {
+                modifierKeys.computeIfAbsent(code,k->new java.util.ArrayList<>()).add(t);
+                setModifierStyle(code,macCaps);
+                t.setOnClickListener(v->{macCaps=!macCaps;setModifierStyle(code,macCaps);});
+            } else if(mod) {
+                modifierKeys.computeIfAbsent(code,k->new java.util.ArrayList<>()).add(t);
                 t.setOnClickListener(v->toggleModifier(code));
                 setModifierStyle(code,modifiers.contains(code));
             } else if(code!=CHANGE_PAGE && (code<112 || code>123) && code!=20 && code!=27 && code!=13) {
@@ -444,10 +455,12 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     private void setModifierStyle(int code,boolean active) {
-        TextView key=modifierKeys.get(code);
-        if(key==null) return;
-        key.setSelected(active);
-        host.style(key,active?ACCENT:0xff3c4b63,7);
+        java.util.List<TextView> keys=modifierKeys.get(code);
+        if(keys==null) return;
+        for(TextView key:keys){
+            key.setSelected(active);
+            host.style(key,active?ACCENT:0xff3c4b63,7);
+        }
     }
 
     private void toggleModifier(int code) {
@@ -463,8 +476,20 @@ final class RemoteKeyboard extends LinearLayout {
         modifiers.clear();
     }
 
+    private boolean repeatHeldKey() {
+        if(mac && macCaps && heldCode>=65 && heldCode<=90) {
+            host.chord(16,heldCode);
+            return true;
+        }
+        return host.repeatKey(heldCode);
+    }
+
     private void press(int... codes) {
         LinkedHashSet<Integer> chord=new LinkedHashSet<>(modifiers);
+        if(mac && macCaps && codes.length==1 && codes[0]>=65 && codes[0]<=90
+                && !chord.contains(17) && !chord.contains(91) && !chord.contains(18)) {
+            if(!chord.remove(16))chord.add(16);
+        }
         for(int code:codes) chord.add(code);
         int[] combo=new int[chord.size()];
         int i=0;

@@ -298,17 +298,27 @@ final class AppLibrary {
     }
 
     Dialog windowPicker(JSONArray windows,long lastWindow,long lastPid,IntConsumer select,Runnable cancel,Runnable desktop){
-        Sheet sheet=new Sheet(host,"选择远程窗口","最近使用",true);
+        Sheet sheet=new Sheet(host,"选择远程窗口","",true);
+        sheet.windowGrid=true;
+        sheet.header.removeAllViews();
+        sheet.shell.setPadding(host.dp(10),host.dp(10),host.dp(10),host.dp(10));
+        LinearLayout top=host.row(sheet.header);
         thumbnails.clear();
-        if(desktop!=null)sheet.entry("完整桌面","显示所有窗口",()->{sheet.dialog.dismiss();desktop.run();});
+
         EditText search=new EditText(host);
         search.setSingleLine();
-        search.setHint("搜索应用或窗口");
+        search.setHint("搜索窗口 · "+windows.length());
+        search.setContentDescription("选择远程窗口");
+        search.setTextSize(14);
+        search.setPadding(host.dp(12),0,host.dp(8),0);
+        search.setBackground(host.shape(0xff121c2c,12));
         search.setHintTextColor(0xffa0b5d0);
         search.setTextColor(Color.WHITE);
-        sheet.header.addView(search,-1,-2);
+        top.addView(search,new LinearLayout.LayoutParams(0,host.dp(42),1));
+        if(desktop!=null)pickerAction(top,"完整桌面",()->{sheet.dialog.dismiss();desktop.run();});
+        pickerAction(top,"取消",()->{sheet.dialog.dismiss();cancel.run();});
         ArrayList<View> cards=new ArrayList<>();
-        Grid grid=new Grid(156,152,2);
+        Grid grid=new Grid(104,108,7);
         sheet.body.addView(grid,-1,-2);
         for(int i=0;i<windows.length();i++){
             JSONObject window=windows.optJSONObject(i);
@@ -321,8 +331,9 @@ final class AppLibrary {
                     && window.optLong("id")==lastWindow && window.optLong("pid")==lastPid;
             if(previous)size="上次所选 · "+size;
             LinearLayout card=host.column();
-            card.setPadding(host.dp(8),host.dp(8),host.dp(8),host.dp(6));
-            host.style(card,previous?0xff354e69:0xff303d50,12);
+            card.setPadding(host.dp(5),host.dp(5),host.dp(5),host.dp(3));
+            host.style(card,previous?0xff235698:0xff2a384b,12);
+            card.setTooltipText(title+" · "+size);
             card.setFocusable(true);
             card.setContentDescription(title+"，"+size);
             card.setOnClickListener(v->{sheet.dialog.dismiss();select.accept(index);});
@@ -358,10 +369,15 @@ final class AppLibrary {
             heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
             heading.setPadding(host.dp(6),0,0,0);
             heading.setLayoutParams(new LinearLayout.LayoutParams(0,host.dp(24),1));
-            TextView caption=host.label(card,size,11,0xffb8c7dd);
-            caption.setPadding(0,0,0,0);
+            if(previous) {
+                TextView tag=new TextView(host);
+                tag.setText("上次");tag.setTextSize(10);tag.setTextColor(Color.WHITE);
+                tag.setPadding(host.dp(5),host.dp(2),host.dp(5),host.dp(2));
+                tag.setBackground(host.shape(0xe32f71cf,6));
+                previewFrame.addView(tag,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START));
+            }
             details.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-            caption.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+
             card.setTag(title.toLowerCase(Locale.ROOT));
             cards.add(card);
             grid.addView(card);
@@ -380,9 +396,6 @@ final class AppLibrary {
             public void afterTextChanged(Editable value){}
         });
         sheet.dialog.setOnDismissListener(d->thumbnails.clear());
-        Button back=host.lightButton(sheet.shell,"取消",()->{sheet.dialog.dismiss();cancel.run();});
-        host.style(back,0xff303d50,12);
-        back.setTextColor(Color.WHITE);
         sheet.show(cancel);
         return sheet.dialog;
     }
@@ -426,6 +439,17 @@ final class AppLibrary {
         return sheet.dialog;
     }
 
+    private void pickerAction(LinearLayout row,String title,Runnable click){
+        Button action=host.button(row,title,click);
+        action.setTextSize(14);
+        action.setTextColor(0xffd5e7ff);
+        action.setMinWidth(0);
+        action.setMinimumWidth(0);
+        action.setPadding(host.dp(9),0,host.dp(9),0);
+        host.style(action,Color.TRANSPARENT,10);
+        action.setLayoutParams(new LinearLayout.LayoutParams(-2,host.dp(44)));
+    }
+
     private final class Grid extends ViewGroup {
         int cols,cell,gap;
         final int minCell,cellHeight,maxCols;
@@ -459,6 +483,7 @@ final class AppLibrary {
         final Dialog dialog;
         final LinearLayout shell,header,body;
         final ScrollView scroll;
+        boolean windowGrid;
         final boolean dark;
         final int ink,sub;
         Sheet(Main host,String title,String hint,boolean dark){
@@ -479,7 +504,7 @@ final class AppLibrary {
             scroll=new ScrollView(host){
                 @Override protected void onMeasure(int w,int h){
                     int height=host.getResources().getConfiguration().screenHeightDp;
-                    int cap=Math.min(480,(int)(height*.54));
+                    int cap=windowGrid?Math.max(108,height-108):Math.min(480,(int)(height*.54));
                     super.onMeasure(w,MeasureSpec.makeMeasureSpec(Math.min(
                         host.dp(cap),MeasureSpec.getMode(h)==MeasureSpec.UNSPECIFIED?Integer.MAX_VALUE:MeasureSpec.getSize(h)),
                         MeasureSpec.AT_MOST));
@@ -526,7 +551,7 @@ final class AppLibrary {
                         WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN);
             }
             dialog.show();
-            if(window!=null)window.setLayout(Math.min(host.getResources().getDisplayMetrics().widthPixels,host.dp(520)),-2);
+            if(window!=null)window.setLayout(Math.min(host.getResources().getDisplayMetrics().widthPixels,host.dp(windowGrid?900:520)),-2);
         }
     }
 }

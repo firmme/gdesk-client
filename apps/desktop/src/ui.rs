@@ -1923,14 +1923,20 @@ impl View {
                 p.clip_status.clear();
             }
         }
-        if !self.view_only {
+        if !self.view_only && !p.app_window {
             // Windows service assistance belongs to the consenting, unlocked
             // interactive desktop. Never offer a no-op secure-desktop command.
             let secure_attention = p.requested_kind != Some(Kind::Assist) || p.mac_host;
-            if ui.add_enabled(secure_attention, egui::Button::new("发送 Ctrl+Alt+Del"))
+            if ui.add_enabled(secure_attention, egui::Button::new(if p.mac_host { "强制退出应用…  ⌥⌘Esc" } else { "发送 Ctrl+Alt+Del" }))
                 .on_disabled_hover_text("远程协助仅控制对方已解锁的用户桌面")
                 .clicked() {
-                send(p, Action::CtrlAltDel);
+                if p.mac_host {
+                    send_clipboard_chord(p, ClipboardChord { key: 27, mods: [false, false, true, true] }, self.modifiers);
+                } else if try_send_action(p, Action::CtrlAltDel) {
+                    p.switch_notice = Some((Instant::now(), "已请求 Windows 安全屏幕".into()));
+                } else {
+                    p.switch_notice = Some((Instant::now(), "发送失败，请检查远程连接".into()));
+                }
                 ui.close();
             }
         }
@@ -3317,7 +3323,7 @@ impl View {
             }
         } else if allow_pointer && (resp.hovered() || self.buttons.contains(&true)) {
             let icon =
-                if p.video.actual.target_cursor && p.video.cursor != video::CursorShape::Hidden {
+                if p.video.actual.target_cursor && !p.app_window {
                     egui::CursorIcon::None
                 } else if self.local_arrow || p.video.cursor == video::CursorShape::Hidden {
                     egui::CursorIcon::Default

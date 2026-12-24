@@ -154,6 +154,26 @@ impl ControllerRx {
         }).map_err(|e|friendly_error(&e))
     }
 }
+// Keep the full roster ID for preferences and Prepare verification. Only the
+// coordinator request uses the public assistance number for a known Android host.
+fn assist_target(kind: Kind, peer: &str, android: bool) -> Option<String> {
+    if kind != Kind::Assist { return None; }
+    if android && peer.len() == 64 {
+        return Some(blake3::hash(peer.as_bytes()).to_hex()[..12].to_ascii_uppercase());
+    }
+    (peer.len() == 12 && peer.bytes().all(|c| c.is_ascii_hexdigit())).then(|| peer.to_owned())
+}
+
+#[test]
+fn android_assist_uses_confirmation_even_for_known_devices() {
+    let peer = "01".repeat(32);
+    let number = assist_target(Kind::Assist, &peer, true).unwrap();
+    assert_eq!(number.len(), 12);
+    assert_eq!(assist_target(Kind::Assist, &number, false), Some(number));
+    assert_eq!(assist_target(Kind::Desktop, &peer, true), None);
+    assert_eq!(assist_target(Kind::Assist, &peer, false), None);
+}
+
 async fn coordinate(
     key: Arc<SigningKey>,
     name: &str,
@@ -183,6 +203,7 @@ async fn coordinate(
     let mut requested_kind = Kind::Desktop;
     let mut app_account = None;
     let mut own_hosts = std::collections::HashSet::new();
+    let mut android_hosts = std::collections::HashSet::new();
     let mut cross_supported = false;
     let mut requested_confirm_only = false;
     let mut pending = None;
@@ -216,15 +237,15 @@ async fn coordinate(
                     Msg::GetConnectionAudit
                 } else if cmd=="logout" {
                     if let Some(h)=host.as_ref(){h.revoke();}
-                    session=None; incoming=None; route=None; sid.clear(); online.clear(); app_account=None;
+                    session=None; incoming=None; route=None; sid.clear(); online.clear(); android_hosts.clear(); app_account=None;
                     Msg::Logout
                 }
                 else if let Some(peer)=cmd.strip_prefix("remove ") {Msg::RemoveDevice(peer.into())}
                 else if let Some(options)=cmd.strip_prefix("open ") {
                     let (peer,path,kind,settings): (String,String,Kind,Value)=serde_json::from_str(options)?;
                     if incoming.is_some(){continue;} ensure!(requested.is_none());
-                    requested_confirm_only = kind == Kind::Assist && peer.len() == 12
-                        && peer.bytes().all(|x| x.is_ascii_hexdigit());
+                    let machine = assist_target(kind, &peer, android_hosts.contains(&peer));
+                    requested_confirm_only = machine.is_some();
                     ensure!(peer.len() == 64 || requested_confirm_only);
                     if settings["single_app"] == true || settings.get("unlock_app").is_some() {
                         ensure!(kind == Kind::Desktop && app_account.is_some()
@@ -235,7 +256,7 @@ async fn coordinate(
                     requested=Some(peer.clone());
                     mode=settings;
                     route_mode=path;
-                    if requested_confirm_only {Msg::OpenAssist{machine:peer}}
+                    if let Some(machine) = machine {Msg::OpenAssist{machine}}
                     else if kind==Kind::Desktop {Msg::Connect{peer,replace:vec![]}} else {Msg::Open{peer,kind}}
                 } else if cmd=="confirm" {
                     let Some(replace)=pending.take() else {continue};
@@ -321,7 +342,7 @@ async fn coordinate(
                     }
                     Msg::Account{user,providers}=>{
                         if app_account != user && (app_account.is_some() || user.is_none()) {
-                            own_hosts.clear(); online.clear();
+                            own_hosts.clear(); android_hosts.clear(); online.clear();
                             if let Some(h)=host.as_ref(){h.revoke();}
                             if incoming.take().is_some(){
                                 session=None;route=None;
@@ -346,6 +367,8 @@ async fn coordinate(
                             session=None;incoming=None;route=None;
                             let _=out.try_send(Msg::Closed(std::mem::take(&mut sid)));
                         }
+                        android_hosts = p.iter().filter(|d| d.is_android_host())
+                            .map(|d| d.id.clone()).collect();
                         own_hosts = p.iter().filter(|d| d.online && !d.controller_only())
                             .map(|d| d.id.clone()).collect();
                         let mut devices = serde_json::to_value(&p)?;
@@ -369,7 +392,7 @@ async fn coordinate(
                     Msg::Prepare{sid:id,peer,ticket,kind,caller:true,confirm_only} if kind==requested_kind
                         && session.is_none() && confirm_only==requested_confirm_only
                         && requested.as_ref().is_some_and(|expected| {
-                            if confirm_only { expected.eq_ignore_ascii_case(&blake3::hash(peer.as_bytes()).to_hex()[..12]) }
+                            if confirm_only && expected.len()==12 { expected.eq_ignore_ascii_case(&blake3::hash(peer.as_bytes()).to_hex()[..12]) }
                             else { expected == &peer }
                         }) => {
                         sid=id.clone();
@@ -613,7 +636,7 @@ fn android_stream_geometry_prefers_source_then_verified_legacy_display() {
 fn owner_only_desktop_action(input: &str) -> bool {
     let tag = input.trim_start().trim_start_matches('{').trim_start()
         .strip_prefix('"').and_then(|s| s.split('"').next()).unwrap_or("");
-    matches!(tag, "PrivacyScreen" | "LockOnDisconnect" | "ParkForApp" | "SwitchWindow"
+    matches!(tag, "CtrlAltDel" | "PrivacyScreen" | "LockOnDisconnect" | "ParkForApp" | "SwitchWindow"
         | "AppScoped" | "AppRecoverFocus" | "AppViewport" | "ListWindows" | "UnlockAppDesktop")
 }
 
@@ -779,6 +802,7 @@ async fn control_phase(
         hello["app_handoff"] = json!(owner_desktop);
         hello["privacy_screen"] = json!(owner_desktop);
         hello["lock_on_disconnect_ack"] = json!(owner_desktop);
+        hello["sas_feedback"] = json!(owner_desktop);
         // Both authorized desktop and assistance share the clipboard; unlock is an isolated handoff.
         hello["clipboard_bulk"] = json!(!unlock);
         hello["enhanced"] = json!(true);

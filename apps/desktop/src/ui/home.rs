@@ -690,7 +690,7 @@ fn connection_profile_controls(ui: &mut egui::Ui, p: &mut preferences::Profile) 
     toggle(ui, &mut p.arrow, "默认显示本机鼠标箭头");
 }
 
-fn connection_video_controls(ui: &mut egui::Ui, mode: &mut video::Settings) {
+fn connection_video_controls(ui: &mut egui::Ui, mode: &mut video::Settings, android: bool) {
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("res")
             .selected_text(format!("传输分辨率：{}", resolution_choice(*mode)))
@@ -712,11 +712,11 @@ fn connection_video_controls(ui: &mut egui::Ui, mode: &mut video::Settings) {
                 .range(1..=150)
                 .suffix(" Mbps"),
         );
-        ui.checkbox(&mut mode.hevc, "H.265");
+        if !android { ui.checkbox(&mut mode.hevc, "H.265"); }
     });
 }
 
-fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str) {
+fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, android: bool) {
     egui::CollapsingHeader::new("连接设置")
         .id_salt(("device-connection-settings", peer))
         .show(ui, |ui| {
@@ -758,9 +758,11 @@ fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str) 
             if preferences.defaults.mode.is_none() {
                 ui.weak("默认自动选择画质。只记住你改动的参数。");
             }
-            connection_video_controls(ui, &mut video);
-            ui.separator();
-            connection_profile_controls(ui, &mut profile);
+            connection_video_controls(ui, &mut video, android);
+            if !android {
+                ui.separator();
+                connection_profile_controls(ui, &mut profile);
+            }
 
             let changed =
                 model
@@ -1541,7 +1543,7 @@ impl App {
             p.mode = (!auto).then(video::Settings::default);
         }
         if let Some(mode) = &mut p.mode {
-            connection_video_controls(ui, mode);
+            connection_video_controls(ui, mode, false);
         }
         if p != m.preferences.defaults || route != m.preferences.default_route {
             m.preferences.defaults = p;
@@ -2240,6 +2242,8 @@ impl App {
                                 }
                                 if response.on_hover_text(*title).clicked() {
                                     match i {
+                                        #[cfg(windows)]
+                                        0 | 2 if self.background.window_action(i == 0) => {}
                                         0 if self.background.keep_on_close() => {
                                             ctx.send_viewport_cmd(Cmd::Visible(false));
                                         }
@@ -2833,7 +2837,7 @@ impl App {
                                     ui.colored_label(positive(ui), format!("上次测速    {result}"));
                                 });
                         }
-                        device_connection_settings(ui, &mut model, &peer.id);
+                        device_connection_settings(ui, &mut model, &peer.id, peer.is_android_host());
                         drop(model);
                         ui.add_space(14.);
                         for (sid, label) in sessions {

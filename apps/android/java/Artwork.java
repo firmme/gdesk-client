@@ -7,7 +7,7 @@ import android.view.View;
 
 // Vector artwork only. Never cache remote pixels on the phone.
 final class Artwork extends View {
-    enum Icon { DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID }
+    enum Icon { WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID }
     enum Platform {
         WINDOWS, MAC, ANDROID, GENERIC;
 
@@ -102,6 +102,27 @@ final class Artwork extends View {
         c.translate(getWidth()/2f-12*unit,getHeight()/2f-12*unit);
         c.scale(unit,unit);
         switch(icon) {
+            case WORKSPACE:
+                c.drawRoundRect(2,3,10,14,2,2,p);
+                c.drawRoundRect(14,3,22,9,2,2,p);
+                c.drawRoundRect(2,18,10,21,1.5f,1.5f,p);
+                c.drawRoundRect(14,13,22,21,2,2,p);
+                break;
+            case CODE:
+                for(int dx:new int[]{-1,1})for(int dy:new int[]{-1,1}){
+                    c.drawLine(12+dx*9,12+dy*9,12+dx*4,12+dy*9,p);
+                    c.drawLine(12+dx*9,12+dy*9,12+dx*9,12+dy*4,p);
+                }
+                for(int x=7;x<=17;x+=5)c.drawCircle(x,12,1,p);
+                break;
+            case PREFERENCES:
+                for(int i=0;i<3;i++){
+                    int y=5+i*7, x=i==1?8:16;
+                    c.drawLine(2,y,x-2.5f,y,p);
+                    c.drawCircle(x,y,2.5f,p);
+                    c.drawLine(x+2.5f,y,22,y,p);
+                }
+                break;
             case DEVICES:
                 c.drawRoundRect(2,4,17,16,2,2,p);
                 c.drawLine(9,16,9,20,p);

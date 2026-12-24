@@ -80,9 +80,9 @@ impl Background {
         }
         let mut enabled = self.enabled;
         let changed = ui
-            .checkbox(&mut enabled, "关闭主窗口后最小化到系统托盘")
+            .checkbox(&mut enabled, "关闭主窗口时收入托盘")
             .changed();
-        ui.weak("保持客户端在后台运行，右键托盘图标可退出。");
+
         if changed {
             background_common::save(enabled)?;
             self.enabled = enabled;
@@ -108,6 +108,13 @@ impl Background {
                     != 0;
         }
         self.subclassed && add_icon(self.hwnd, &self.tray)
+    }
+
+    // Route custom titlebar buttons through the same HWND paths as taskbar actions.
+    pub(super) fn window_action(&self, close: bool) -> bool {
+        if self.hwnd.is_null() { return false; }
+        let (message, param) = if close { (WM_CLOSE, 0) } else { (WM_SYSCOMMAND, SC_MINIMIZE as usize) };
+        unsafe { PostMessageW(self.hwnd, message, param, 0) != 0 }
     }
 
     pub(super) fn start_hidden(&mut self) -> bool {
@@ -456,6 +463,11 @@ mod tests {
             let child = find(title);
             // If this test fails, the controller requests process shutdown after reporting.
             let result = (|| -> anyhow::Result<()> {
+                unsafe { PostMessageW(root, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0); }
+                wait(|| unsafe { IsIconic(root) != 0 && IsWindowVisible(root) != 0 },
+                    "minimize must keep a taskbar window")?;
+                unsafe { PostMessageW(root, CALLBACK, TRAY_ICON as usize, WM_LBUTTONUP as LPARAM); }
+                wait(|| unsafe { IsIconic(root) == 0 }, "restore from minimized")?;
                 // Native close event, the same event as Alt+F4 or the titlebar close button.
                 unsafe {
                     PostMessageW(root, WM_CLOSE, 0, 0);

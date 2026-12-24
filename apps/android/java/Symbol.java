@@ -5,7 +5,7 @@ import android.graphics.drawable.Drawable;
 
 // 24-unit monochrome icons for the session controls.
 final class Symbol extends Drawable {
-    enum Kind { USER, FOLDER, TERMINAL, ROUTE, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP, BACK, HOME, RECENTS }
+    enum Kind { USER, FOLDER, TERMINAL, ROUTE, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP, BACK, HOME, RECENTS, MOUSE, TOUCH, MORE, COLLAPSE_LEFT, COLLAPSE_RIGHT }
     private static final Path EYE_PATH = new Path();
     static {
         EYE_PATH.moveTo(1, 12);
@@ -32,6 +32,21 @@ final class Symbol extends Drawable {
         c.translate(getBounds().left,getBounds().top);
         c.scale(getBounds().width()/24f,getBounds().height()/24f);
         switch(kind) {
+            case MOUSE:
+                c.drawRoundRect(5,2,19,22,7,7,p);
+                line(c,12,6,12,10);
+                break;
+            case TOUCH:
+                c.drawCircle(10,8,6,p);
+                line(c,10,12,10,7,10,7,20,16,20,16,16,21,16,21,8,21,8,21,4,16,4,16,6,15,6,15,10,17,10,17,10,12);
+                break;
+            case MORE:
+                for(int x=4;x<=20;x+=8)c.drawCircle(x,12,1.25f,p);
+                break;
+            case COLLAPSE_LEFT: case COLLAPSE_RIGHT:
+                if(kind==Kind.COLLAPSE_LEFT)c.scale(-1,1,12,12);
+                line(c,7,5,14,12,14,12,7,19,19,5,19,19);
+                break;
             case BACK:
                 line(c,16,4,7,12,7,12,16,20);
                 break;

@@ -25,7 +25,7 @@ public final class Main extends Activity {
     private volatile boolean mediaBusy, mediaDiscard, mediaPreparing;
     private long clipFetchStamp, clipBytes;
     private final PasteIntent pasteIntent=new PasteIntent();
-    private Button clipAction;
+    private Button clipAction,systemShortcut;
     private final java.util.concurrent.atomic.AtomicReference<java.util.List<java.io.File>> stagedClipboard
             = new java.util.concurrent.atomic.AtomicReference<>();
     private native void command(long session, String message);
@@ -316,13 +316,17 @@ public final class Main extends Activity {
     private LinearLayout info,header,nav;
     private TextView heading,filter,detailTitle;
     private ScrollView scroll;
+    private static final String[] NAV_LABELS={"工作台","连接码","账户"};
+    private static final Artwork.Icon[] NAV_ICONS={
+        Artwork.Icon.WORKSPACE,Artwork.Icon.CODE,Artwork.Icon.PREFERENCES
+    };
     private int tab,scope;
     private static final String[] FILTERS={"全部设备","仅在线","仅置顶"};
 
     private void buildHome(LinearLayout list) {
         home.setBackgroundColor(PAPER);
         header=row(list);
-        heading=label(header,"我的设备",22,TEXT);
+        heading=label(header,NAV_LABELS[0],22,TEXT);
         heading.setTypeface(Typeface.DEFAULT_BOLD);
         grow(heading);
         Artwork find=new Artwork(this,Artwork.Icon.SEARCH,TEXT);
@@ -862,15 +866,19 @@ public final class Main extends Activity {
         for(int i=1;i<header.getChildCount();i++) header.getChildAt(i).setVisibility(tab!=0?View.GONE:View.VISIBLE);
         if(tab==0 && search.length()>0) search.setVisibility(View.VISIBLE);
         if(tab!=0) {search.setVisibility(View.GONE); search.setText("");}
-        heading.setText(new String[]{"我的设备","远程协助","我的"}[tab]);
+        heading.setText(NAV_LABELS[tab]);
         nav.removeAllViews();
         for(int i=0;i<3;i++) {
             final int n=i;
             int tint=i==tab?BLUE:SUB;
             LinearLayout item=column();
             item.setGravity(Gravity.CENTER);
-            item.addView(new Artwork(this,Artwork.Icon.values()[i],tint),dp(23),dp(23));
-            TextView caption=label(item,new String[]{"我的设备","远程协助","我的"}[i],11,tint);
+            Artwork icon=new Artwork(this,NAV_ICONS[i],tint);
+            icon.setPadding(0,dp(4),0,dp(4));
+            if(i==tab)icon.setBackground(shape(0xffe3edff,16));
+            item.addView(icon,dp(54),dp(30));
+            TextView caption=label(item,NAV_LABELS[i],12,tint);
+            if(i==tab)caption.setTypeface(Typeface.DEFAULT_BOLD);
             caption.setGravity(Gravity.CENTER);
             caption.setPadding(0,dp(3),0,0);
             item.setOnClickListener(v->showTab(n));
@@ -956,7 +964,7 @@ public final class Main extends Activity {
         cover.setContentDescription(name+(online?"，连接远程桌面":"，设备离线"));
         cover.setOnClickListener(v->{
             if(!online) toast("设备离线，无法连接");
-            else if(AndroidHostController.hostRole(role)) chooseAccess(key,false,false);
+            else if(AndroidHostController.hostRole(role)) chooseAccess(key,false);
             else connect(key,false);
         });
     }
@@ -1207,8 +1215,7 @@ public final class Main extends Activity {
         assistance=column();
         list.addView(assistance);
         assistance.setPadding(0,dp(18),0,0);
-        label(assistance,"远控伙伴设备",20,TEXT);
-        number=inputField("伙伴的设备 ID","输入对方的 12 位设备 ID");
+        number=inputField("对方的连接码","12 位数字或 A–F 字母");
         number.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS|
                 android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         match=label(assistance,"",13,SUB);
@@ -1223,15 +1230,21 @@ public final class Main extends Activity {
             JSONObject target=findTarget();
             if(target==null) {
                 String machine=assistNumber();
-                if(!machine.matches("[A-F0-9]{12}") || !crossAssistSupported || user==0 || connState!=1) {
+                if(!machine.matches("[A-F0-9]{12}")) {
+                    number.setError("请输入完整的 12 位连接码");
                     number.requestFocus();
                     return;
                 }
-                chooseAccess(machine,true,false);
+                if(!unknownAssistTarget || !crossAssistSupported || user==0 || connState!=1) {
+                    if(connState!=1)match.setText("服务未连接，请稍后重试");
+                    number.requestFocus();
+                    return;
+                }
+                chooseAccess(machine,true);
                 return;
             }
             String key=target.optString("id");
-            if(AndroidHostController.hostRole(target.optString("role"))) { chooseAccess(key,false,true); return; }
+            if(AndroidHostController.hostRole(target.optString("role"))) { chooseAccess(key,true); return; }
             EditText code=new EditText(this);
             code.setSingleLine();
             code.setHint("伙伴的验证码");
@@ -1259,12 +1272,12 @@ public final class Main extends Activity {
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(52));
         lp.topMargin=dp(24);
         submit.setLayoutParams(lp);
-        label(assistance,"请输入对方的 GDesk 设备 ID。不同账号也能协助；安卓屏幕共享每次均由对方确认。",13,SUB);
+
     }
 
-    private void chooseAccess(String key,boolean byAssistId,boolean sameAccountAssist) {
+    private void chooseAccess(String key,boolean byAssistId) {
         choose("选择连接方式",new String[]{"仅查看画面","请求控制"},n->{
-            assistCode=sameAccountAssist?"":null;
+            assistCode=null;
             connect(key,n==0,byAssistId);
         });
     }
@@ -1273,21 +1286,24 @@ public final class Main extends Activity {
         return number.getText().toString().trim().replace(" ","").toUpperCase(java.util.Locale.ROOT);
     }
 
+    private boolean unknownAssistTarget;
     private JSONObject findTarget() {
+        unknownAssistTarget=false;
         String value=assistNumber();
         match.setTextColor(SUB);
         if(!value.matches("[A-F0-9]{12}")) {
-            match.setText(value.isEmpty()?"请输入对方的设备 ID":"设备 ID 应为 12 位数字或 A–F 字母");
+            match.setText(value.matches("[A-F0-9]{0,11}")?"":"请输入 12 位数字或 A–F 字母");
             return null;
         }
         JSONObject result=null;
         for(int i=0;i<peers.length();i++) {
             JSONObject d=peers.optJSONObject(i);
             if(d==null || d.optBoolean("controllerOnly") || !value.equals(d.optString("number")) || "svc".equals(d.optString("role"))) continue;
-            if(result!=null) {match.setText("设备 ID 不唯一，请核对");return null;}
+            if(result!=null) {match.setText("连接码不唯一，请核对");return null;}
             result=d;
         }
         if(result==null) {
+            unknownAssistTarget=true;
             match.setText(!crossAssistSupported?"协调服务尚未支持跨账号协助":
                     user==0?"请先登录再发起远程协助":"可发起跨账号协助，对方需要确认");
             return null;
@@ -1592,7 +1608,7 @@ public final class Main extends Activity {
         releaseHardwareKeys();
         pad.release();
         keyboard.close();
-        panel.setVisibility(View.GONE);
+        foldRail();
         parkingApp=true;
         unlockCover.setVisibility(View.VISIBLE);
         command(session,"app-continue");
@@ -1656,7 +1672,7 @@ public final class Main extends Activity {
     private void connect(String key, boolean only, boolean byAssistId, boolean oneApp,String application,AppReturn temporaryDesktop) {
         if(temporaryDesktop!=null && (!accountReady || temporaryDesktop.account!=user || !key.equals(temporaryDesktop.peer)
                 || byAssistId || oneApp || assistCode!=null))return;
-        if(!byAssistId && !available(key)) {assistCode=null;return;}
+        if((!byAssistId || key.length()!=12) && !available(key)) {assistCode=null;return;}
         if(oneApp && (!accountReady || user==0 || byAssistId)) return;
         if(oneApp) assistCode=null;
         releaseHardwareKeys();
@@ -1707,9 +1723,7 @@ public final class Main extends Activity {
         pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",androidTarget);
         listening = androidPeer.desktop() && !singleApp && desktopApp==null && connectionToggle(null,"sound",false);
         pad.pointer.x = pad.pointer.y = .5f;
-        panel.setVisibility(View.GONE);
-        handle.setVisibility(View.GONE);
-        rail.setVisibility(View.VISIBLE);
+        expandRail();
         setRequestedOrientation(!androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         setWatch(only);
@@ -1835,7 +1849,7 @@ public final class Main extends Activity {
 
     private void androidNav(String action) {
         if(androidPeer.android() && androidPeer.inputsAllowed() && canInput()) {
-            panel.setVisibility(View.GONE);
+            foldRail();
             sendInput("{\"AndroidNavigation\":"+JSONObject.quote(action)+"}");
         }
     }
@@ -1885,7 +1899,7 @@ public final class Main extends Activity {
     private ScrollView sessionScroll;
     private LinearLayout rail;
     private TextView handle;
-    private Button sessionInputMode, sessionKeyboard, sessionWatch, sessionSound;
+    private Button sessionInputMode, sessionKeyboard, sessionWatch, sessionSound, sessionFold;
     private Button sessionDisplays, sessionQuality, sessionResolution, sessionRemoteDisplay, sessionColor;
     private View appReading, refreshScreen, blackScreenHelp;
     private LinearLayout appActions;
@@ -1896,15 +1910,22 @@ public final class Main extends Activity {
 
     private Button tile(LinearLayout row,String title,Symbol.Kind icon,Runnable action) {
         Button b=button(row,title,action);
-        b.setTextSize(11);
+        boolean floating=row==rail;
+        b.setTextSize(floating?12:11);
         b.setTextColor(Color.WHITE);
         b.setGravity(Gravity.CENTER);
-        b.setPadding(0,dp(10),0,dp(6));
+        if(floating) {
+            b.setSingleLine();
+            b.setHorizontallyScrolling(false);
+            b.setIncludeFontPadding(false);
+            b.setAutoSizeTextTypeUniformWithConfiguration(9,12,1,android.util.TypedValue.COMPLEX_UNIT_SP);
+            b.setPadding(0,0,0,0);
+        } else b.setPadding(0,dp(10),0,dp(6));
         b.setCompoundDrawablePadding(dp(4));
         b.setCompoundDrawables(null,new Symbol(icon,dp(21)),null,null);
-        style(b,row==rail?Color.TRANSPARENT:TILE,10);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(row==rail?-1:0,row==rail?0:dp(66),1);
-        lp.setMargins(dp(2),dp(2),dp(2),dp(2));
+        style(b,floating?Color.TRANSPARENT:TILE,10);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,floating?-1:dp(66),1);
+        if(!floating)lp.setMargins(dp(2),dp(2),dp(2),dp(2));
         row.updateViewLayout(b,lp);
         return b;
     }
@@ -1929,9 +1950,13 @@ public final class Main extends Activity {
     }
 
     private void updateControls() {
-        String input=pad.pointer.direct?"屏幕触控":"鼠标指针";
-        sessionInputMode.setText(input);
-        sessionInputMode.setContentDescription("当前："+input+"；点按切换输入方式");
+        boolean direct=pad.pointer.direct;
+        if(direct!=sessionInputMode.isSelected()) {
+            sessionInputMode.setSelected(direct);
+            sessionInputMode.setText(direct?"触控":"鼠标");
+            sessionInputMode.setCompoundDrawables(null,new Symbol(direct?Symbol.Kind.TOUCH:Symbol.Kind.MOUSE,dp(21)),null,null);
+        }
+        sessionInputMode.setContentDescription(direct?"触控模式，切换到鼠标":"鼠标模式，切换到触控");
         sessionInputMode.setEnabled(!viewOnly);
         sessionKeyboard.setEnabled(!viewOnly);
         sessionInputMode.setAlpha(viewOnly?.45f:1f);
@@ -1942,6 +1967,8 @@ public final class Main extends Activity {
         sessionWatch.setEnabled(mayChange);
         sessionWatch.setAlpha(mayChange?1f:.5f);
         androidNavigation.setVisibility(android && !viewOnly?View.VISIBLE:View.GONE);
+        systemShortcut.setVisibility(mac || ownerDesktop?View.VISIBLE:View.GONE);
+        systemShortcut.setText(mac?"强制退出应用…  ⌥⌘Esc":"发送 Ctrl+Alt+Del");
         sessionSound.setText(listening?"声音开":"声音关");
         style(sessionWatch,viewOnly?ACTIVE:TILE,10);
         style(sessionSound,listening?ACTIVE:TILE,10);
@@ -1968,7 +1995,10 @@ public final class Main extends Activity {
     }
 
     private void updateAppActions() {
-        sessionWindows.setVisibility(hotSwitch && !viewOnly && (singleApp || desktopApp==null)?View.VISIBLE:View.GONE);
+        // Keep all seven touch targets stable as the peer advertises its capabilities.
+        boolean canSwitch=hotSwitch && !viewOnly && (singleApp || desktopApp==null);
+        sessionWindows.setEnabled(canSwitch);
+        sessionWindows.setAlpha(canSwitch?1f:.45f);
         boolean available=appHandoffAllowed(), recover=available && singleApp && appInteractive
                 && !viewOnly && blocked;
         appActions.setVisibility(available?View.VISIBLE:View.GONE);
@@ -1993,81 +2023,168 @@ public final class Main extends Activity {
         pad.invalidate();
     }
 
-    private Boolean portraitControls;
-    private void layoutSessionControls(boolean portrait,int width) {
-        int barWidth=portrait?Math.min(dp(280),Math.max(1,width-dp(12))):dp(72);
-        if(portraitControls!=null && portraitControls==portrait && rail.getLayoutParams().width==barWidth) return;
-        portraitControls=portrait;
-        rail.setOrientation(portrait?LinearLayout.HORIZONTAL:LinearLayout.VERTICAL);
-        FrameLayout.LayoutParams bar=portrait
-                ?new FrameLayout.LayoutParams(barWidth,-2,Gravity.TOP|Gravity.CENTER_HORIZONTAL)
-                :new FrameLayout.LayoutParams(barWidth,-1,Gravity.END);
-        if(portrait)bar.topMargin=dp(6);
-        rail.setLayoutParams(bar);
-        rail.setBackground(portrait?shape(0xed101722,16):shape(0xed101722,0));
-        for(int i=0;i<rail.getChildCount();i++){
-            View action=rail.getChildAt(i);
-            LinearLayout.LayoutParams slot=portrait
-                    ?new LinearLayout.LayoutParams(0,dp(52),1)
-                    :new LinearLayout.LayoutParams(-1,0,1);
-            slot.setMargins(dp(2),dp(2),dp(2),dp(2));
-            action.setPadding(0,dp(portrait?4:10),0,dp(portrait?4:6));
-            action.setLayoutParams(slot);
-        }
-        FrameLayout.LayoutParams grip=portrait
-                ?new FrameLayout.LayoutParams(dp(64),dp(34),Gravity.TOP|Gravity.CENTER_HORIZONTAL)
-                :new FrameLayout.LayoutParams(dp(32),dp(74),Gravity.END|Gravity.CENTER_VERTICAL);
-        handle.setLayoutParams(grip);
-        handle.setText(portrait?"⌄":"‹");
+    private android.animation.Animator reveal;
+    private boolean railLeft;
+    private float railFraction=.42f;
+    private int controlsWidth, controlsHeight;
+    private final Runnable hideRailWhenIdle=()->{
+        if(rail.getVisibility()==View.VISIBLE && !panel.isShown()) foldRail();
+    };
+
+    private void armRailTimer() {
+        sessionTimer.removeCallbacks(hideRailWhenIdle);
+        if(rail.getVisibility()==View.VISIBLE) sessionTimer.postDelayed(hideRailWhenIdle,4000);
     }
 
+    private void expandRail() {
+        sessionTimer.removeCallbacks(refreshStats);
+        panel.setVisibility(View.GONE);
+        handle.setVisibility(View.GONE);
+        rail.setVisibility(View.VISIBLE);
+        dockRail();
+        if(rail.isShown() && rail.isAttachedToWindow() && stage.getWidth()>0) {
+            // Reveal in place so the disconnect target never slides under a second tap.
+            int w=rail.getLayoutParams().width, h=rail.getLayoutParams().height;
+            reveal=ViewAnimationUtils.createCircularReveal(rail,railLeft?0:w,h/2,0,(float)Math.hypot(w,h/2f));
+            reveal.setDuration(180);
+            reveal.start();
+        }
+        armRailTimer();
+    }
+
+    private void layoutSessionControls(int width,int height) {
+        if(width==controlsWidth && height==controlsHeight) return;
+        controlsWidth=width;
+        controlsHeight=height;
+        int length=Math.min(dp(398),Math.max(1,width-dp(12)));
+        int thickness=Math.min(dp(58),height);
+        rail.setLayoutParams(new FrameLayout.LayoutParams(length,thickness,Gravity.LEFT|Gravity.TOP));
+        dockRail();
+    }
+
+    private void dockRail() {
+        int w=stage.getWidth(), h=stage.getHeight();
+        if(w<=0 || h<=0)return;
+        int radius=dp(32), hit=dp(48);
+        handle.setX(railLeft?0:Math.max(0,w-hit));
+        handle.setY(railFraction*Math.max(0,h-2*radius));
+        handle.setText(railLeft?"›":"‹");
+        int inset=hit-radius;
+        android.graphics.drawable.GradientDrawable arc=shape(0x99202e42,0);
+        arc.setCornerRadii(railLeft
+                ?new float[]{0,0,radius,radius,radius,radius,0,0}
+                :new float[]{radius,radius,0,0,0,0,radius,radius});
+        handle.setBackground(new android.graphics.drawable.InsetDrawable(arc,railLeft?0:inset,0,railLeft?inset:0,0));
+        handle.setPadding(railLeft?0:inset,0,railLeft?inset:0,0);
+        int rw=rail.getLayoutParams().width, rh=rail.getLayoutParams().height;
+        if(reveal!=null){reveal.cancel();reveal=null;}
+        int margin=Math.min(dp(6),Math.max(0,(w-rw)/2));
+        rail.setX(railLeft?margin:Math.max(0,w-rw-margin));
+        rail.setY(Math.max(0,Math.min(h-rh,handle.getY()+radius-rh/2f)));
+        sessionFold.setCompoundDrawables(null,new Symbol(railLeft?Symbol.Kind.COLLAPSE_LEFT:Symbol.Kind.COLLAPSE_RIGHT,dp(21)),null,null);
+    }
+
+    private final View.OnTouchListener dragRail=new View.OnTouchListener(){
+        float x,y,left,top;
+        boolean moved;
+        @Override public boolean onTouch(View v,MotionEvent event){
+            float dx=event.getRawX()-x,dy=event.getRawY()-y;
+            switch(event.getActionMasked()){
+                case MotionEvent.ACTION_DOWN:
+                    x=event.getRawX();y=event.getRawY();
+                    left=v.getX();top=v.getY();moved=false;
+                    return true;
+                case MotionEvent.ACTION_MOVE:
+                    if(!moved && Math.hypot(dx,dy)<ViewConfiguration.get(Main.this).getScaledTouchSlop())return true;
+                    moved=true;
+                    v.setX(Math.max(0,Math.min(stage.getWidth()-v.getWidth(),left+dx)));
+                    v.setY(Math.max(0,Math.min(stage.getHeight()-v.getHeight(),top+dy)));
+                    return true;
+                case MotionEvent.ACTION_UP:
+                    if(!moved){v.performClick();return true;}
+                    railLeft=v.getX()+v.getWidth()/2f<stage.getWidth()/2f;
+                    railFraction=v.getY()/Math.max(1,stage.getHeight()-v.getHeight());
+                    dockRail();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    dockRail();
+                    return true;
+                default:return true;
+            }
+        }
+    };
+
     private void sessionMenu() {
-        rail=column();
-        rail.setBackgroundColor(0xed101722);
-        stage.addView(rail,new FrameLayout.LayoutParams(dp(72),-1,Gravity.END));
+        rail=new LinearLayout(this){
+            @Override public boolean dispatchTouchEvent(MotionEvent event){
+                if(event.getActionMasked()==MotionEvent.ACTION_DOWN)sessionTimer.removeCallbacks(hideRailWhenIdle);
+                boolean handled=super.dispatchTouchEvent(event);
+                if(event.getActionMasked()==MotionEvent.ACTION_UP || event.getActionMasked()==MotionEvent.ACTION_CANCEL)
+                    armRailTimer();
+                return handled;
+            }
+        };
+        rail.setOrientation(LinearLayout.HORIZONTAL);
+        rail.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        rail.setClickable(true);
+        android.graphics.drawable.GradientDrawable glass=shape(0xb5131f33,22);
+        glass.setStroke(dp(1),0x42ffffff);
+        rail.setBackground(glass);
+        rail.setElevation(dp(5));
+        rail.setPadding(dp(3),dp(3),dp(3),dp(3));
+        stage.addView(rail,new FrameLayout.LayoutParams(dp(398),dp(58),Gravity.LEFT|Gravity.TOP));
+        sessionWindows=tile(rail,"应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
+        sessionWindows.setContentDescription("选择远程应用窗口");
         sessionKeyboard=tile(rail,"键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
         sessionKeyboard.setTooltipText("点击打开键盘，开启后再点切换类型");
         sessionKeyboard.setOnLongClickListener(v->{
             keyboard();
             return true;
         });
-        sessionWindows=tile(rail,"切换应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
-        sessionWindows.setVisibility(View.GONE);
-        sessionInputMode=tile(rail,"鼠标指针",Symbol.Kind.DESKTOP,this::toggleInput);
-        tile(rail,"更多",Symbol.Kind.SETTINGS,()->{
-            boolean open=!panel.isShown();
-            if(open) { releaseHardwareKeys(); pad.release(); sessionScroll.scrollTo(0,0); }
-            panel.setVisibility(open?View.VISIBLE:View.GONE);
+        sessionInputMode=tile(rail,"鼠标",Symbol.Kind.MOUSE,this::toggleInput);
+        tile(rail,"更多",Symbol.Kind.MORE,()->{
+            releaseHardwareKeys();
+            pad.release();
+            rail.setVisibility(View.GONE);
+            sessionScroll.scrollTo(0,0);
+            panel.setVisibility(View.VISIBLE);
             sessionTimer.removeCallbacks(refreshStats);
-            if (open) refreshStats.run();
+            refreshStats.run();
         });
-        tile(rail,"收起",Symbol.Kind.FIT,this::foldRail);
+        tile(rail,"旋转",Symbol.Kind.ROTATE,()->{
+            boolean landscape=remote.getWidth()>remote.getHeight();
+            foldRail();
+            setRequestedOrientation(landscape?ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        });
+        Button disconnect=tile(rail,"断开",Symbol.Kind.EXIT,this::disconnectByUser);
+        disconnect.setTextColor(0xffffb7b7);
+        disconnect.getCompoundDrawables()[1].setColorFilter(new PorterDuffColorFilter(0xffffb7b7,PorterDuff.Mode.SRC_IN));
+        sessionFold=tile(rail,"收起",Symbol.Kind.COLLAPSE_RIGHT,this::foldRail);
         handle=new TextView(this);
         handle.setText("‹");
         handle.setTextSize(30);
         handle.setContentDescription("展开远控工具");
         handle.setTextColor(Color.WHITE);
         handle.setGravity(Gravity.CENTER);
-        style(handle,0xbb202733,12);
-        handle.setOnClickListener(v->{
-            handle.setVisibility(View.GONE);
-            rail.setVisibility(View.VISIBLE);
-        });
-        stage.addView(handle,new FrameLayout.LayoutParams(dp(32),dp(74),Gravity.END|Gravity.CENTER_VERTICAL));
+        handle.setOnClickListener(v->expandRail());
+        handle.setOnTouchListener(dragRail);
+        handle.setIncludeFontPadding(false);
+        stage.addView(handle,new FrameLayout.LayoutParams(dp(48),dp(64),Gravity.LEFT|Gravity.TOP));
         handle.setVisibility(View.GONE);
 
         panel=column();
+        panel.setElevation(dp(7));
         panel.setBackground(shape(0xfb202b3c,16));
         panel.setClickable(true);
         panel.setPadding(dp(10),dp(6),dp(10),dp(8));
         FrameLayout.LayoutParams layout=new FrameLayout.LayoutParams(dp(304),-1,Gravity.END);
-        layout.setMarginEnd(dp(72));
+        layout.setMarginEnd(dp(8));
         stage.addView(panel,layout);
         panel.setVisibility(View.GONE);
         LinearLayout head=row(panel);
         TextView heading=label(head,"远程操作",16,Color.WHITE);
         head.updateViewLayout(heading,new LinearLayout.LayoutParams(0,-2,1));
-        Button close=button(head,"关闭",()->panel.setVisibility(View.GONE));
+        Button close=button(head,"关闭",this::expandRail);
         close.setTextColor(Color.WHITE);
         style(close,TILE,10);
 
@@ -2083,11 +2200,6 @@ public final class Main extends Activity {
             command(session,"{\"Sound\":"+listening+"}");
         });
         sessionWatch=tile(quick,"仅观看",Symbol.Kind.EYE,this::toggleWatch);
-        tile(quick,"旋转手机",Symbol.Kind.ROTATE,()->{
-            boolean landscape=remote.getWidth()>remote.getHeight();
-            foldRail();
-            setRequestedOrientation(landscape?ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-        });
         path=label(content,"",13,0xffcdd9ee);
         path.setGravity(Gravity.CENTER);
         tools=column();
@@ -2101,10 +2213,6 @@ public final class Main extends Activity {
         returnToApp=sessionRow(appActions,"返回远程应用",Symbol.Kind.WINDOWS,()->confirmAppHandoff(true));
         appActions.setVisibility(View.GONE);
         toolbar(tools);
-
-        Button disconnect=sessionRow(panel,"断开",Symbol.Kind.EXIT,this::disconnectByUser);
-        disconnect.setTextColor(0xffffe1e1);
-        style(disconnect,0xff813844,10);
     }
 
     private void toolbar(LinearLayout bar) {
@@ -2164,6 +2272,12 @@ public final class Main extends Activity {
         sessionInputActions=column();
         bar.addView(sessionInputActions,new LinearLayout.LayoutParams(-1,-2));
         sessionHeading(sessionInputActions,"操作");
+        systemShortcut=sessionRow(sessionInputActions,"发送 Ctrl+Alt+Del",Symbol.Kind.KEYBOARD,()->{
+            if(singleApp || viewOnly || !androidPeer.desktop())return;
+            if(mac)chord(18,91,27);
+            else if(ownerDesktop && canInput())sendInput("\"CtrlAltDel\"");
+            foldRail();
+        });
         clipAction=sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,this::clipboard);
         sessionRow(sessionInputActions,"显示桌面",Symbol.Kind.DESKTOP,()->{
             if(mac) chord(122); else chord(91,68);
@@ -2477,9 +2591,12 @@ public final class Main extends Activity {
     }
 
     private void foldRail() {
+        sessionTimer.removeCallbacks(hideRailWhenIdle);
+        sessionTimer.removeCallbacks(refreshStats);
         panel.setVisibility(View.GONE);
         rail.setVisibility(View.GONE);
         handle.setVisibility(View.VISIBLE);
+        dockRail();
     }
 
     void switchKeyboardMode(int page) {
@@ -2716,11 +2833,11 @@ public final class Main extends Activity {
         int sw=stage.getWidth(), sh=stage.getHeight();
         if(sw<=0 || sh<=0) return;
         boolean portrait=sw<sh;
-        layoutSessionControls(portrait,sw);
-        int panelWidth=portrait ? Math.min(dp(460),Math.max(1,sw-dp(16))) : Math.min(dp(316),Math.max(dp(200),sw-dp(72)));
+        layoutSessionControls(sw,sh);
+        int panelWidth=portrait ? Math.min(dp(460),Math.max(1,sw-dp(16))) : Math.min(dp(316),Math.max(1,sw-dp(16)));
         int panelHeight=portrait ? Math.min(sh,Math.max(dp(220),(int)(sh*.64f))) : -1;
         int gravity=portrait?(Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL):Gravity.END;
-        int side=portrait?0:dp(72);
+        int side=portrait?0:dp(8);
         FrameLayout.LayoutParams menu=(FrameLayout.LayoutParams)panel.getLayoutParams();
         if(menu.width!=panelWidth || menu.height!=panelHeight || menu.gravity!=gravity || menu.getMarginEnd()!=side) {
             menu.width=panelWidth;
@@ -2872,8 +2989,8 @@ public final class Main extends Activity {
     }
     @Override public void onBackPressed() {
         if (switchingApp!=null) {clearAppHandoff(); return;}
+        if (panel.isShown()) {expandRail(); return;}
         if (keyboard.isShown()) {keyboard.close(); return;}
-        if (panel.isShown()) {panel.setVisibility(View.GONE); return;}
         if (work.active() && work.up()) return;
         if (peer != null && remote.isShown()) disconnectByUser();
         else if (peer != null) restart();
@@ -2898,6 +3015,7 @@ public final class Main extends Activity {
     private void reset() {
         HostSession.reset(this);
         sessionTimer.removeCallbacks(backgroundExpiry);
+        sessionTimer.removeCallbacks(hideRailWhenIdle);
         sessionTimer.removeCallbacks(refreshStats);
         backgroundSound=false;
         clearAppHandoff();
@@ -3380,8 +3498,7 @@ public final class Main extends Activity {
                 ownerDesktop=true;
                 setWatch(false);
                 resetZoom();
-                rail.setVisibility(View.VISIBLE);
-                handle.setVisibility(View.GONE);
+                expandRail();
                 waiting.setText("正在进入解锁界面…");
             }else waiting.setText("已解锁，正在打开应用…");
             return;
@@ -3575,6 +3692,8 @@ public final class Main extends Activity {
                 unlockReady="ready".equals(v.optString("DesktopState"));
                 resumeUnlockedApp();
             }
+            if(v.has("SasDispatched") && ownerDesktop && !mac)
+                toast(v.optBoolean("SasDispatched")?"已请求 Windows 安全屏幕":"请在被控电脑「诊断」中允许服务发送 Ctrl+Alt+Del");
             JSONObject privacy=v.optJSONObject("PrivacyScreen");
             if (ownerDesktop && privacy!=null) {
                 privacyAllowed=privacy.optBoolean("allowed");
@@ -3715,7 +3834,7 @@ public final class Main extends Activity {
             if(oldW>0 && !twoFingers) release();
         }
         @Override protected void onDraw(Canvas c) {
-            if (!ready || viewOnly) return;
+            if (!ready || viewOnly || pointer.direct) return;
             float x = pointer.x*video.getWidth(), y = pointer.y*video.getHeight();
             // Keep the tip at the actual click coordinate, including at the edges.
             float unit=getResources().getDisplayMetrics().density;

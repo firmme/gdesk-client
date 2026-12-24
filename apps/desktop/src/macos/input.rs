@@ -164,6 +164,14 @@ impl Input {
     fn apply(&mut self, cmd: InputCmd) -> Result<(), ()> {
         match cmd {
             InputCmd::PointerMode { seq, relative } => self.pointer.reset(seq, relative),
+            InputCmd::CtrlAltDel(result) => {
+                // Compatibility with older controllers.
+                self.release();
+                let sent = [18, 91, 27].into_iter().try_for_each(|vk| self.key(vk, true));
+                self.release();
+                let _ = result.send(sent.is_ok());
+                sent?;
+            }
             InputCmd::Action(Action::Release) => self.release(),
             InputCmd::Action(Action::Key(vk, down)) => self.key(vk, down)?,
             InputCmd::Action(Action::AppText(text)) if protocol::app_window::valid_app_text(&text) => {

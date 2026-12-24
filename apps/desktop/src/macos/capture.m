@@ -1231,7 +1231,7 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                 cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
                 cfg.minimumFrameInterval = CMTimeMake(1, fps);
                 cfg.queueDepth = 3;
-                cfg.showsCursor = display != 0;
+                cfg.showsCursor = NO; // Application viewers already draw the pointer.
                 cfg.capturesAudio = NO;
                 SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
                 dispatch_queue_t queue = dispatch_queue_create("fun.gblg.gdesk.capture.window", DISPATCH_QUEUE_SERIAL);
