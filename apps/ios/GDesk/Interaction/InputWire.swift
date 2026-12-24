@@ -1,0 +1,236 @@
+import Foundation
+import CoreGraphics
+
+// Android and the desktop hosts use Windows virtual-key numbers, *including* on macOS.
+// Command is Meta (91), not Control (17). Do not rewrite the user's actual shortcuts.
+enum GDeskPointerMode: String, CaseIterable { case direct, trackpad }
+enum GDeskInputTextPart: Equatable { case text(String), key(Int) }
+
+struct GDeskInputWire {
+    var sequence: UInt64 = 0
+    var epoch: UInt64 = 0
+    var singleApp = false
+    static func position(_ p: CGPoint) -> (Int, Int) {
+        func n(_ x: CGFloat) -> Int { x.isFinite ? Int((min(1, max(0, x)) * 65535).rounded()) : 0 }
+        return (n(p.x), n(p.y))
+    }
+    mutating func point(_ p: CGPoint) -> String {
+        sequence &+= 1
+        let (x,y) = Self.position(p)
+        return #"{"seq":\#(sequence),"x":\#(x),"y":\#(y)}"#
+    }
+    func scope(_ value: String) -> String? {
+        guard singleApp else { return value }
+        guard epoch != 0 else { return nil }
+        return #"{"AppScoped":{"epoch":\#(epoch),"action":\#(value)}}"#
+    }
+    static func textParts(_ value: String) -> [GDeskInputTextPart] {
+        var parts = [GDeskInputTextPart](), buf = "", units = 0, cr = false
+        func flush() { if !buf.isEmpty { parts.append(.text(buf)); buf = ""; units = 0 } }
+        for s in value.unicodeScalars {
+            if cr && s.value == 10 { cr = false; continue }
+            cr = s.value == 13
+            if CharacterSet.controlCharacters.contains(s) {
+                switch s.value {
+                case 9,10,13: flush(); parts.append(.key(s.value == 9 ? 9 : 13))
+                default: break
+                }
+            } else {
+                let count = s.value > 0xffff ? 2 : 1
+                if units + count > 256 { flush() }
+                buf.unicodeScalars.append(s); units += count
+            }
+        }
+        flush(); return parts
+    }
+    static func string(_ value: String) -> String? {
+        (try? JSONEncoder().encode(value)).flatMap { String(data:$0,encoding:.utf8) }
+    }
+    static func virtualKey(hid: Int, mac: Bool) -> Int? {
+        switch hid {
+        case 4...29: return 65 + hid - 4
+        case 30...38: return 49 + hid - 30
+        case 39: return 48
+        case 40,88: return 13
+        case 41: return 27
+        case 42: return 8
+        case 43: return 9
+        case 44: return 32
+        case 45: return 189
+        case 46: return 187
+        case 47: return 219
+        case 48: return 221
+        case 49,50,100: return 220
+        case 51: return 186
+        case 52: return 222
+        case 53: return 192
+        case 54: return 188
+        case 55: return 190
+        case 56: return 191
+        case 57: return mac ? nil : 20
+        case 58...69: return 112 + hid - 58
+        case 70: return mac ? nil : 44
+        case 71: return mac ? nil : 145
+        case 72: return mac ? nil : 19
+        case 73: return mac ? nil : 45
+        case 74: return 36
+        case 75: return 33
+        case 76: return 46
+        case 77: return 35
+        case 78: return 34
+        case 79: return 39
+        case 80: return 37
+        case 81: return 40
+        case 82: return 38
+        case 83: return mac ? nil : 144
+        case 84: return 111
+        case 85: return 106
+        case 86: return 109
+        case 87: return 107
+        case 89...97: return 97 + hid - 89
+        case 98: return 96
+        case 99: return 110
+        case 224,228: return 17
+        case 225,229: return 16
+        case 226,230: return 18
+        case 227,231: return 91
+        default: return nil
+        }
+    }
+    static func repeats(_ key: Int) -> Bool {
+        switch key { case 8,9,32...40,46,48...57,65...90,186...192,219...222: return true; default: return false }
+    }
+}
+
+/// Local presentation only. The remote desktop/application viewport always uses
+/// the stable session stage size independently of zoom, pan and keyboard overlays.
+enum GDeskCanvasLayout:String,CaseIterable,Identifiable {
+    case fillHeight,fit
+    var id:Self{self}
+    var title:String{self == .fillHeight ? "铺满区域（跟随指针）":"完整显示"}
+}
+
+/// Publish all three coordinates together. Metal can draw directly into its
+/// native-sized stage drawable with this exact rect, instead of magnifying a
+/// previously letterboxed/rasterized view. Origin is UIKit top-left.
+struct GDeskCameraPresentation:Equatable {
+    let stage:CGSize
+    let source:CGSize
+    let rect:CGRect
+}
+struct GDeskCamera {
+    var stage = CGSize.zero, source = CGSize.zero
+    private(set) var layout=GDeskCanvasLayout.fit
+    private(set) var bottomOcclusion:CGFloat=0
+    private(set) var userAdjustedZoom=false
+    var zoom: CGFloat = 1
+    var pan = CGSize.zero
+    var fitScale:CGFloat {
+        guard stage.width.isFinite,stage.height.isFinite,source.width.isFinite,source.height.isFinite,
+              stage.width>0,stage.height>0,source.width>0,source.height>0 else{return 0}
+        return min(stage.width/source.width,visibleBottom/source.height)
+    }
+    private var preferredZoom:CGFloat{
+        guard layout == .fillHeight,fitScale>0 else{return 1}
+        // Aspect cover: fill height for a wide desktop on a portrait phone,
+        // and fill width too when a narrow source meets a wide landscape stage.
+        // Uniform scaling only; crop/scroll whichever axis overflows.
+        // Bound pathological aspect ratios while covering ordinary ultrawide desktops.
+        let cover=max(visibleBottom/source.height,stage.width/source.width)
+        return min(24,max(1,cover/fitScale))
+    }
+    var rect: CGRect {
+        guard fitScale>0 else{return .zero}
+        let scale=fitScale*zoom,w=source.width*scale,h=source.height*scale
+        return CGRect(x:(stage.width-w)/2+pan.width,y:(visibleBottom-h)/2+pan.height,width:w,height:h)
+    }
+    var presentation:GDeskCameraPresentation{GDeskCameraPresentation(stage:stage,source:source,rect:rect)}
+    var visibleBottom:CGFloat{max(0,stage.height-bottomOcclusion)}
+    func sameProjection(stage:CGSize,source:CGSize)->Bool{
+        guard stage==self.stage,source.width>0,source.height>0,self.source.width>0,self.source.height>0 else{return false}
+        let a=source.width/source.height,b=self.source.width/self.source.height
+        return a.isFinite && b.isFinite && abs(a-b)<=max(a,b)*0.001
+    }
+    mutating func configure(stage: CGSize, source: CGSize) {
+        guard stage != self.stage || source != self.source else { return }
+        let retained=sameProjection(stage:stage,source:source)
+        self.stage=stage;self.source=source
+        bottomOcclusion=min(max(0,bottomOcclusion),max(0,stage.height-1))
+        if retained{constrain()}
+        else{reset()}
+    }
+    mutating func setLayout(_ value:GDeskCanvasLayout){
+        if layout != value{layout=value;reset()}
+    }
+    private mutating func reset(){
+        zoom=preferredZoom;pan = .zero;userAdjustedZoom=false;constrain()
+    }
+    func normalized(_ p: CGPoint, clamp: Bool) -> CGPoint? {
+        let r = rect
+        guard r.width > 0, r.height > 0, p.x.isFinite, p.y.isFinite else { return nil }
+        let x = (p.x-r.minX)/r.width, y = (p.y-r.minY)/r.height
+        if !clamp && (!(0...1).contains(x) || !(0...1).contains(y) || p.y>visibleBottom) { return nil }
+        return CGPoint(x:min(1,max(0,x)), y:min(1,max(0,y)))
+    }
+    func projected(_ point:CGPoint)->CGPoint{
+        let r=rect
+        return CGPoint(x:r.minX+r.width*point.x,y:r.minY+r.height*point.y)
+    }
+    private var panLimits:(CGFloat,CGFloat,CGFloat){
+        let r=rect
+        let lx=max(0,(r.width-stage.width)/2),ly=max(0,(r.height-visibleBottom)/2)
+        return(lx,-ly,ly)
+    }
+    mutating func constrain() {
+        guard rect.width>0,rect.height>0 else{pan = .zero;return}
+        let (lx,loY,hiY)=panLimits
+        pan.width=max(-lx,min(lx,pan.width));pan.height=max(loY,min(hiY,pan.height))
+    }
+    mutating func setBottomOcclusion(_ points:CGFloat){
+        guard points.isFinite else{return}
+        let next=min(max(0,points),max(0,stage.height-1))
+        if next==bottomOcclusion{return}
+        let prior=rect
+        bottomOcclusion=next
+        // Docked keyboard reserves the actual visible lower area. Resize/center
+        // the local projection ABOVE it, without touching the stable remote stage.
+        // Preserve explicitly chosen zoom and normalized pan rather than reset.
+        if !userAdjustedZoom { zoom=preferredZoom }
+        if prior.width>0,prior.height>0{
+            let scaled=rect
+            pan.width *= scaled.width/prior.width
+            pan.height *= scaled.height/prior.height
+        }
+        constrain()
+    }
+    /// True only when a user drags a relative virtual cursor. Absolute taps and
+    /// physical pointers use normalized() without modifying the camera.
+    @discardableResult mutating func reveal(_ point:CGPoint)->Bool {
+        guard rect.width>0,rect.height>0,point.x.isFinite,point.y.isFinite else{return false}
+        let prior=pan,p=projected(point)
+        // Keep a small edge margin only where there is real content overflow.
+        let mx=min(24,stage.width/4),my=min(24,visibleBottom/4)
+        if p.x<mx{pan.width+=mx-p.x}
+        else if p.x>stage.width-mx{pan.width+=stage.width-mx-p.x}
+        if p.y<my{pan.height+=my-p.y}
+        else if p.y>visibleBottom-my{pan.height+=visibleBottom-my-p.y}
+        constrain()
+        return pan != prior
+    }
+    func canPan(horizontal:Bool,mode:GDeskPointerMode)->Bool{
+        let (lx,loY,hiY)=panLimits
+        let overflow=horizontal ? lx>0.5 : hiY-loY>1
+        // Default height fill is not an intentional pinch. Keep ordinary
+        // two-finger remote scrolling in trackpad mode; a direct-touch user
+        // needs two-finger pan to reach the cropped portion without clicking it.
+        return overflow && (userAdjustedZoom || (mode == .direct && layout == .fillHeight))
+    }
+    mutating func pinch(first: CGPoint, now: CGPoint, ratio: CGFloat) {
+        guard ratio.isFinite,ratio>0,first.x.isFinite,first.y.isFinite,now.x.isFinite,now.y.isFinite else{return}
+        let z=min(max(6,preferredZoom*2),max(1,zoom*ratio)),r=z/zoom
+        pan.width=now.x-stage.width/2-(first.x-stage.width/2-pan.width)*r
+        pan.height=now.y-visibleBottom/2-(first.y-visibleBottom/2-pan.height)*r
+        if abs(z-zoom)>0.0001{userAdjustedZoom=true}
+        zoom=z;constrain()
+    }
+}

@@ -9,13 +9,13 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{mpsc, oneshot},
+    sync::{mpsc, oneshot, watch},
     time::timeout,
 };
 
@@ -45,7 +45,7 @@ struct TransferJob {
     conflict_info: Option<Value>,
     conflict_mode: String,
     save_as_name: Option<String>,
-    cancelled: Arc<AtomicBool>,
+    cancelled: watch::Sender<bool>,
 }
 
 impl TransferJob {
@@ -395,7 +395,7 @@ pub async fn run(
                                         conflict_info: None,
                                         conflict_mode: conflict_mode.clone(),
                                         save_as_name: None,
-                                        cancelled: Arc::new(AtomicBool::new(false)),
+                                        cancelled: watch::channel(false).0,
                                     });
                                 }
                             }
@@ -408,6 +408,8 @@ pub async fn run(
                     "download" => {
                         let items: Vec<Value> = cmd["items"].as_array().cloned().unwrap_or_default();
                         let local_dir = PathBuf::from(cmd["local_dir"].as_str().unwrap_or(""));
+                        // Optional controller-local correlation; this field is never sent over QUIC.
+                        let request = cmd["request"].as_str().filter(|s| s.len() <= 64).map(str::to_owned);
                         let is_batch = cmd["is_batch"].as_bool().unwrap_or(items.len() > 1);
                         let conflict_mode = cmd["conflict"].as_str().unwrap_or("Ask").to_owned();
                         let conn = c.clone();
@@ -425,10 +427,17 @@ pub async fn run(
                                     let _ = ev.send(format!("fileError 拒绝不安全的文件名「{leaf}」：{e}"));
                                     continue;
                                 }
+                                let first_id = ids.len();
+                                let mut empty_dirs: Vec<Vec<String>> = Vec::new();
+                                let mut failed = false;
                                 if is_dir {
                                     match rpc_v2(&conn, json!({"WalkTree": {"path": remote}}), -10).await {
                                         Ok(tree) => {
                                             if let Some(arr) = tree.as_array() {
+                                                if let Err(e) = std::fs::create_dir_all(local_dir.join(&leaf)) {
+                                                    let _ = ev.send(format!("fileError 无法创建接收目录：{e}"));
+                                                    failed = true;
+                                                }
                                                 let mut list = jobs_ref.lock().unwrap();
                                                 for node in arr {
                                                     let segs: Vec<String> = node["rel_path"]
@@ -439,13 +448,19 @@ pub async fn run(
                                                         .iter()
                                                         .any(|s| protocol::validate_leaf_name(s, true).is_err())
                                                     {
+                                                        failed = true;
                                                         let _ = ev.send("fileError 远端返回了非法相对路径，已跳过".into());
                                                         continue;
                                                     }
                                                     if node["is_dir"].as_bool().unwrap_or(false) {
                                                         let mut d = local_dir.join(&leaf);
                                                         for s in &segs { d.push(s); }
-                                                        let _ = std::fs::create_dir_all(&d);
+                                                        if let Err(e) = std::fs::create_dir_all(&d) {
+                                                            let _ = ev.send(format!("fileError 无法创建接收子目录：{e}"));
+                                                            failed = true;
+                                                        } else if request.is_some() {
+                                                            empty_dirs.push(segs);
+                                                        }
                                                         continue;
                                                     }
                                                     if segs.is_empty() {
@@ -478,12 +493,16 @@ pub async fn run(
                                                         conflict_info: None,
                                                         conflict_mode: conflict_mode.clone(),
                                                         save_as_name: None,
-                                                        cancelled: Arc::new(AtomicBool::new(false)),
+                                                        cancelled: watch::channel(false).0,
                                                     });
                                                 }
+                                            } else {
+                                                failed = true;
+                                                let _ = ev.send("fileError 对端返回的目录内容无效".into());
                                             }
                                         }
                                         Err(e) => {
+                                            failed = true;
                                             let _ = ev.send(format!("fileError 展开远端目录失败：{e}"));
                                         }
                                     }
@@ -497,7 +516,7 @@ pub async fn run(
                                         src_path: remote,
                                         dst_path: l_dst.to_string_lossy().into_owned(),
                                         display_name: leaf.clone(),
-                                        rel_path: leaf,
+                                        rel_path: leaf.clone(),
                                         is_batch,
                                         total_bytes: item["size"].as_u64().unwrap_or(0),
                                         done_bytes: 0,
@@ -509,8 +528,13 @@ pub async fn run(
                                         conflict_info: None,
                                         conflict_mode: conflict_mode.clone(),
                                         save_as_name: None,
-                                        cancelled: Arc::new(AtomicBool::new(false)),
+                                        cancelled: watch::channel(false).0,
                                     });
+                                }
+                                if is_dir && let Some(req) = request.as_ref() {
+                                    let payload = json!({"request": req, "name": leaf, "ids": &ids[first_id..],
+                                                         "directories": empty_dirs, "failed": failed});
+                                    let _ = ev.send(format!("fileDownloadQueued {payload}"));
                                 }
                             }
                             emit_queue(&jobs_ref, &ev);
@@ -536,7 +560,7 @@ pub async fn run(
                         {
                             let mut list = jobs.lock().unwrap();
                             if let Some(j) = list.iter_mut().find(|j| j.id == id) {
-                                j.cancelled.store(true, Ordering::SeqCst);
+                                j.cancelled.send_replace(true);
                                 if j.status == "queued" || j.status == "conflict" {
                                     j.status = "cancelled".into();
                                 }
@@ -551,7 +575,7 @@ pub async fn run(
                             if let Some(j) = list.iter_mut().find(|j| j.id == id)
                                 && (j.status == "failed" || j.status == "cancelled")
                             {
-                                j.cancelled.store(false, Ordering::SeqCst);
+                                j.cancelled.send_replace(false);
                                 j.status = "queued".into();
                                 j.error = None;
                                 j.note = None;
@@ -597,7 +621,7 @@ async fn run_transfer_job(
         let Some(j) = list.iter_mut().find(|j| j.id == job_id) else {
             return;
         };
-        if j.cancelled.load(Ordering::SeqCst) {
+        if *j.cancelled.borrow() {
             j.status = "cancelled".into();
             return;
         }
@@ -672,7 +696,7 @@ async fn run_transfer_job(
                     j.status = "cancelled".into();
                 }
                 Err(e) => {
-                    if j.cancelled.load(Ordering::SeqCst) {
+                    if *j.cancelled.borrow() {
                         j.status = "cancelled".into();
                     } else {
                         j.status = "failed".into();
@@ -744,7 +768,7 @@ async fn execute_upload(
     let mut save_as_name = snapshot.save_as_name.clone();
 
     loop {
-        if snapshot.cancelled.load(Ordering::SeqCst) {
+        if *snapshot.cancelled.borrow() {
             return Ok(Outcome::Cancelled);
         }
         let mut file = tokio::fs::File::open(&snapshot.src_path).await?;
@@ -758,26 +782,41 @@ async fn execute_upload(
             }
         }
 
-        let (mut s, mut b) = c.open_bi().await?;
+        let (mut s, mut b) = tokio::select! {
+            biased;
+            _ = wait_transfer_cancel(&snapshot.cancelled) => return Ok(Outcome::Cancelled),
+            result = c.open_bi() => result?,
+        };
         let _ = s.set_priority(-10);
-        write(
-            &mut s,
-            &json!({
-                "FileV2": {
-                    "PutFile": {
-                        "dst": snapshot.dst_path,
-                        "size": size,
-                        "modified_ns": modified_ns,
-                        "conflict": conflict,
-                        "save_as_name": save_as_name,
+        // Cancel before committing the verified hash. If the hash has already
+        // been sent, wait for the peer's definitive result instead of falsely
+        // claiming that a committed remote file was undone.
+        macro_rules! upload_io {
+            ($io:expr) => {
+                tokio::select! {
+                    biased;
+                    _ = wait_transfer_cancel(&snapshot.cancelled) => {
+                        let _ = s.reset(1u32.into());
+                        let _ = b.stop(1u32.into());
+                        return Ok(Outcome::Cancelled);
                     }
+                    result = $io => result?,
                 }
-            })
-            .to_string(),
-        )
-        .await?;
-
-        let reply = read(&mut b).await?;
+            };
+        }
+        let request = json!({
+            "FileV2": {
+                "PutFile": {
+                    "dst": snapshot.dst_path,
+                    "size": size,
+                    "modified_ns": modified_ns,
+                    "conflict": conflict,
+                    "save_as_name": save_as_name,
+                }
+            }
+        }).to_string();
+        upload_io!(write(&mut s, &request));
+        let reply = upload_io!(read(&mut b));
         if reply == Value::String("Skipped".into()) {
             let _ = s.finish();
             return Ok(Outcome::Skipped);
@@ -818,20 +857,23 @@ async fn execute_upload(
 
         let (start_offset, mut hasher) =
             if resume_offset > 0 && resume_offset <= size && resume_hash.is_some() {
-                let h = hash_prefix(&mut file, resume_offset).await?;
+                let h = upload_io!(hash_prefix(&mut file, resume_offset));
                 if Some(h.finalize().to_hex().to_string()) == resume_hash {
-                    write(&mut s, &json!({"Resume": {"offset": resume_offset}}).to_string()).await?;
+                    let resume = json!({"Resume": {"offset": resume_offset}}).to_string();
+                    upload_io!(write(&mut s, &resume));
                     note = Some(format!("已校验断点，从 {resume_offset} B 续传"));
                     (resume_offset, h)
                 } else {
                     let reason = "源文件已变化，校验不匹配，已从头重试".to_owned();
-                    write(&mut s, &json!({"Restart": {"reason": reason}}).to_string()).await?;
+                    let restart = json!({"Restart": {"reason": reason}}).to_string();
+                    upload_io!(write(&mut s, &restart));
                     file.seek(std::io::SeekFrom::Start(0)).await?;
                     note = Some(reason);
                     (0, blake3::Hasher::new())
                 }
             } else {
-                write(&mut s, &json!({"Resume": {"offset": 0}}).to_string()).await?;
+                let resume = json!({"Resume": {"offset": 0}}).to_string();
+                upload_io!(write(&mut s, &resume));
                 (0, blake3::Hasher::new())
             };
 
@@ -853,14 +895,10 @@ async fn execute_upload(
         emit_queue(jobs, ev_tx);
 
         while left > 0 {
-            if snapshot.cancelled.load(Ordering::SeqCst) {
-                let _ = s.reset(1u32.into());
-                return Ok(Outcome::Cancelled);
-            }
             let n = (left as usize).min(buf.len());
-            file.read_exact(&mut buf[..n]).await?;
+            upload_io!(file.read_exact(&mut buf[..n]));
             hasher.update(&buf[..n]);
-            s.write_all(&buf[..n]).await?;
+            upload_io!(s.write_all(&buf[..n]));
             left -= n as u64;
             done += n as u64;
             sent_bytes += n as u64;
@@ -878,7 +916,15 @@ async fn execute_upload(
             }
         }
 
-        s.write_all(hasher.finalize().as_bytes()).await?;
+        if *snapshot.cancelled.borrow() {
+            let _ = s.reset(1u32.into());
+            let _ = b.stop(1u32.into());
+            return Ok(Outcome::Cancelled);
+        }
+        let hash = hasher.finalize();
+        // From this point the verified file may be committed remotely; wait
+        // for the definitive response instead of reporting a false rollback.
+        s.write_all(hash.as_bytes()).await?;
         s.finish()?;
         let fin = read(&mut b).await?;
         if let Some(path) = fin.get("Ok").and_then(Value::as_str) {
@@ -892,6 +938,13 @@ async fn execute_upload(
             fin.get("Err").and_then(Value::as_str).unwrap_or("上传校验失败")
         );
     }
+}
+
+// A peer can pause mid-chunk or never send its next reply. A per-job watch
+// wakes the transfer immediately; cancelling must not require another packet.
+async fn wait_transfer_cancel(cancel: &watch::Sender<bool>) {
+    let mut rx = cancel.subscribe();
+    let _ = rx.wait_for(|v| *v).await;
 }
 
 async fn execute_download(
@@ -956,19 +1009,32 @@ async fn execute_download(
         }
     }
 
-    if snapshot.cancelled.load(Ordering::SeqCst) {
+    if *snapshot.cancelled.borrow() {
         return Ok(Outcome::Cancelled);
     }
 
-    let (mut s, mut b) = c.open_bi().await?;
+    let (mut s, mut b) = tokio::select! {
+        biased;
+        _ = wait_transfer_cancel(&snapshot.cancelled) => return Ok(Outcome::Cancelled),
+        result = c.open_bi() => result?,
+    };
     let _ = s.set_priority(-10);
-    write(
-        &mut s,
-        &json!({"FileV2": {"GetFile": {"src": snapshot.src_path}}}).to_string(),
-    )
-    .await?;
-
-    let init = read(&mut b).await?;
+    macro_rules! stop_unstaged_on_cancel {
+        ($io:expr) => {
+            tokio::select! {
+                biased;
+                _ = wait_transfer_cancel(&snapshot.cancelled) => {
+                    let _ = s.reset(1u32.into());
+                    let _ = b.stop(1u32.into());
+                    return Ok(Outcome::Cancelled);
+                }
+                result = $io => result?,
+            }
+        };
+    }
+    let request = json!({"FileV2": {"GetFile": {"src": snapshot.src_path}}}).to_string();
+    stop_unstaged_on_cancel!(write(&mut s, &request));
+    let init = stop_unstaged_on_cancel!(read(&mut b));
     let meta = if let Some(ok) = init.get("Ok") {
         ok
     } else {
@@ -1050,8 +1116,30 @@ async fn execute_download(
         f
     };
 
-    write(&mut s, &json!([resume_offset, resume_hash]).to_string()).await?;
-    let decision = read(&mut b).await?;
+    // Only an explicit cancel removes the staged download. Ordinary network
+    // failure keeps the existing verified-resume metadata for a future retry.
+    macro_rules! cancel_staged {
+        () => {{
+            drop(part_file);
+            let _ = tokio::fs::remove_file(&part_path).await;
+            let _ = tokio::fs::remove_file(&meta_path).await;
+            let _ = s.reset(1u32.into());
+            let _ = b.stop(1u32.into());
+            return Ok(Outcome::Cancelled);
+        }};
+    }
+    macro_rules! staged_io {
+        ($io:expr) => {
+            tokio::select! {
+                biased;
+                _ = wait_transfer_cancel(&snapshot.cancelled) => cancel_staged!(),
+                result = $io => result?,
+            }
+        };
+    }
+    let resume_request = json!([resume_offset, resume_hash]).to_string();
+    staged_io!(write(&mut s, &resume_request));
+    let decision = staged_io!(read(&mut b));
     let (start_offset, mut hasher) = if let Some(res) = decision.get("Resume") {
         let off = res["offset"].as_u64().unwrap_or(0);
         ensure!(off <= size && off <= resume_offset, "对端续传偏移无效");
@@ -1104,16 +1192,11 @@ async fn execute_download(
     let mut recv_bytes = 0u64;
 
     while left > 0 {
-        if snapshot.cancelled.load(Ordering::SeqCst) {
-            drop(part_file);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tokio::fs::remove_file(&meta_path).await;
-            let _ = s.reset(1u32.into());
-            return Ok(Outcome::Cancelled);
-        }
         let n = (left as usize).min(buf.len());
-        b.read_exact(&mut buf[..n]).await?;
+        staged_io!(b.read_exact(&mut buf[..n]));
         hasher.update(&buf[..n]);
+        // Finish the local 256 KiB write rather than abandoning a blocking
+        // filesystem task with an open handle (notably on Windows).
         part_file.write_all(&buf[..n]).await?;
         left -= n as u64;
         done += n as u64;
@@ -1133,7 +1216,7 @@ async fn execute_download(
     }
 
     let mut expected = [0u8; 32];
-    b.read_exact(&mut expected).await?;
+    staged_io!(b.read_exact(&mut expected));
     if &expected != hasher.finalize().as_bytes() {
         drop(part_file);
         let _ = tokio::fs::remove_file(&part_path).await;
@@ -1142,6 +1225,9 @@ async fn execute_download(
         bail!("BLAKE3 校验失败");
     }
     part_file.sync_all().await?;
+    if *snapshot.cancelled.borrow() {
+        cancel_staged!();
+    }
     drop(part_file);
     let _ = tokio::fs::remove_file(&meta_path).await;
     if !overwrite {

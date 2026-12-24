@@ -1,0 +1,41 @@
+{
+  "notes": "Synthetic public-protocol records only: no server address, user credentials, private key, photos or windows from a real device.",
+  "signalling": [
+    {"Challenge":"audit1:feishu2:perms1:assist2:fixture"},
+    {"Authorize":{"provider":"github","delete":false}},
+    {"AuthUrl":"https://example.invalid/auth/start?flow=example"},
+    {"AuthError":"验证码不正确"},
+    {"ConfirmAccount":"00000000"},
+    {"Account":{"user":1001,"providers":["github"]}},
+    {"Peers":[
+      {"id":"1111111111111111111111111111111111111111111111111111111111111111","name":"QA Windows service","online":true,"role":"svc"},
+      {"id":"2222222222222222222222222222222222222222222222222222222222222222","name":"QA Mac host","online":true},
+      {"id":"3333333333333333333333333333333333333333333333333333333333333333","name":"QA iPad","online":true,"role":"ctrl"},
+      {"id":"4444444444444444444444444444444444444444444444444444444444444444","name":"QA old computer","online":false}
+    ]},
+    {"Connect":{"peer":"1111111111111111111111111111111111111111111111111111111111111111","replace":[]}},
+    {"Conflict":{"peer":"1111111111111111111111111111111111111111111111111111111111111111","affected":[["test-session","fixture client"]]}},
+    {"OpenAssist":{"machine":"0123456789AB"}},
+    {"Prepare":{"sid":"test-assist-session","peer":"2222222222222222222222222222222222222222222222222222222222222222","kind":"Assist","caller":true,"ticket":"not-a-real-ticket","confirm_only":true}},
+    {"Stop":"test-assist-session"},
+    "Revoked"
+  ],
+  "picker":{
+    "single_app":1,"async_art":true,
+    "windows":[
+      {"id":9007199254740993,"pid":101,"title":"示例 – 编辑器","width":1920,"height":1080},
+      {"id":42,"pid":102,"title":"Sample browser","width":1440,"height":900}
+    ],
+    "art":[]
+  },
+  "art":[
+    {"id":42,"pid":102,"icon_png":"0000"},
+    {"id":42,"pid":999,"preview_png":"89504e470d0a1a0a"}
+  ],
+  "viewports":[
+    {"width":390,"height":734,"width_px":1170,"height_px":2202,"density_dpi":480},
+    {"width":764,"height":344,"width_px":2292,"height_px":1032,"density_dpi":480},
+    {"width":1032,"height":706,"width_px":2064,"height_px":1412,"density_dpi":320},
+    {"width":512,"height":706,"width_px":1024,"height_px":1412,"density_dpi":320}
+  ]
+}

@@ -1519,6 +1519,13 @@ impl App {
             self.state.lock().unwrap().failure = Some(format!("保存后台运行设置失败：{error}"));
         }
         let mut m = self.state.lock().unwrap();
+        let mut borderless = !m.preferences.framed_remote_windows;
+        if toggle(ui, &mut borderless, "无边框远控窗口") {
+            m.preferences.framed_remote_windows = !borderless;
+            m.save_preferences();
+        }
+        ui.weak("关闭后使用系统标题栏；下次打开远控窗口时生效。");
+        ui.separator();
         let mut p = m.preferences.defaults;
         let mut route = m.preferences.default_route;
         connection_profile_controls(ui, &mut p);

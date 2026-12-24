@@ -15,14 +15,19 @@ use windows_sys::Win32::{
 };
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
-const COUNT: usize = 12;
+const COUNT: usize = 13;
+const FRAMED_CASE: usize = 12;
 #[derive(Default, Clone)]
 struct Mark {
     epoch: usize,
     frames: usize,
     pos: Option<[i32; 2]>,
+    min_pos: Option<[i32; 2]>,
+    max_pos: Option<[i32; 2]>,
     dpi: f32,
     full: bool,
+    maximized: bool,
+    toolbar_visible: bool,
     focus: bool,
 }
 struct Sample {
@@ -94,6 +99,7 @@ impl eframe::App for Fixture {
                 p,
                 view: View {
                     fitted_window: true,
+                    framed_window: i == FRAMED_CASE,
                     ..Default::default()
                 },
                 stop: rx,
@@ -113,7 +119,7 @@ impl eframe::App for Fixture {
         let view_id = egui::ViewportId::from_hash_of(&id);
         ctx.show_viewport_deferred(
             view_id,
-            session_chrome::builder(egui::ViewportBuilder::default())
+            session_chrome::viewer_builder(egui::ViewportBuilder::default(), i == FRAMED_CASE)
                 .with_title(label.clone())
                 .with_inner_size(size)
                 .with_fullscreen(i % 4 == 2),
@@ -133,8 +139,16 @@ impl eframe::App for Fixture {
                 if (ctx.zoom_factor() - zoom).abs() > 0.01 {
                     ctx.set_zoom_factor(zoom);
                 }
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    assert_eq!(i, FRAMED_CASE);
+                    close_session_viewport(ctx, state, &label, &Mutex::new(View::default()));
+                    assert!(stop.try_recv().is_ok(), "native titlebar close canceled only its session");
+                    assert!(!state.lock().unwrap().sessions.contains_key(&label));
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
                 view.frame_owns_pointer =
-                    session_chrome::header(ctx, &label, view.remote_dragging());
+                    session_chrome::viewer_edges(ctx, i == FRAMED_CASE, view.remote_dragging());
                 egui::CentralPanel::default()
                     .frame(egui::Frame::NONE.fill(Color32::BLACK))
                     .show(ctx, |ui| {
@@ -143,6 +157,11 @@ impl eframe::App for Fixture {
                 let key = egui::Id::new(("qa-stop", ctx.viewport_id()));
                 let r = ctx.data(|d| d.get_temp::<egui::Rect>(key));
                 let dpi = ctx.pixels_per_point();
+                let key = egui::Id::new(("qa-window-controls", ctx.viewport_id()));
+                let controls = ctx.data(|d| d.get_temp::<Vec<(WindowControl, egui::Rect)>>(key)).unwrap_or_default();
+                let control_pos = |c| controls.iter().find(|(id,_)| *id==c).map(|(_,r)| [
+                    (r.center().x*dpi).round() as i32,(r.center().y*dpi).round() as i32
+                ]);
                 let (full, focus) =
                     ctx.input(|i| (i.viewport().fullscreen == Some(true), i.focused));
                 let mut m = mark.lock().unwrap();
@@ -156,8 +175,12 @@ impl eframe::App for Fixture {
                             (r.center().y * dpi).round() as i32,
                         ]
                     }),
+                    min_pos: control_pos(WindowControl::Minimize),
+                    max_pos: control_pos(WindowControl::Maximize),
                     dpi,
                     full,
+                    maximized: ctx.input(|i|i.viewport().maximized==Some(true)),
+                    toolbar_visible: view.visible_toolbar_rect.is_some(),
                     focus,
                 };
                 drop(m);
@@ -190,6 +213,33 @@ fn message(h: HWND, id: u32, w: usize, l: isize) -> AResult<()> {
 fn pack(p: [i32; 2]) -> isize {
     (((p[1] as u16 as u32) << 16) | p[0] as u16 as u32) as isize
 }
+fn wait_for(label: &str, mut condition: impl FnMut()->bool) -> AResult<()> {
+    let since=Instant::now();
+    while !condition() {
+        ensure!(since.elapsed()<Duration::from_secs(4), "timed out waiting for {label}");
+        thread::sleep(Duration::from_millis(20));
+    }
+    Ok(())
+}
+fn click(h:HWND,pos:[i32;2])->AResult<()> {
+    message(h,WM_MOUSEMOVE,0,pack(pos))?;
+    message(h,WM_LBUTTONDOWN,1,pack(pos))?;
+    thread::sleep(Duration::from_millis(50));
+    message(h,WM_MOUSEMOVE,0,pack([pos[0]-1,pos[1]]))?;
+    message(h,WM_MOUSEMOVE,0,pack(pos))?;
+    message(h,WM_LBUTTONUP,0,pack(pos))
+}
+fn wait_new_layout(mark:&Mutex<Mark>,h:HWND,i:usize,frames:usize,maximized:bool)->AResult<Mark>{
+    // Resize and deminiaturize can shift the floating bar.
+    thread::sleep(Duration::from_millis(250));
+    message(h,WM_MOUSEMOVE,0,pack([100,8]))?;
+    wait_for("relayout after window command",|| {
+        let m=mark.lock().unwrap();
+        m.epoch==i && m.frames>frames+3 && m.pos.is_some() && m.min_pos.is_some()
+            && m.maximized==maximized && m.toolbar_visible
+    })?;
+    Ok(mark.lock().unwrap().clone())
+}
 fn drive(desk: usize, counter: Arc<AtomicUsize>, mark: Arc<Mutex<Mark>>) -> AResult<()> {
     unsafe {
         ensure!(
@@ -200,7 +250,7 @@ fn drive(desk: usize, counter: Arc<AtomicUsize>, mark: Arc<Mutex<Mark>>) -> ARes
     }
     for i in 0..COUNT {
         let started = Instant::now();
-        let (h, m) = loop {
+        let (h, mut m) = loop {
             ensure!(
                 started.elapsed() < Duration::from_secs(12),
                 "child {i} did not paint its toolbar"
@@ -231,6 +281,44 @@ fn drive(desk: usize, counter: Arc<AtomicUsize>, mark: Arc<Mutex<Mark>>) -> ARes
         if i % 4 == 2 {
             ensure!(m.full, "did not enter native fullscreen for {i}");
         }
+        // Winit retains Win32 caption style bits for Aero Snap, but removes
+        // the actual non-client area. Measure geometry instead of style bits.
+        let mut outer=RECT::default();
+        let mut origin=POINT::default();
+        ensure!(unsafe {GetWindowRect(h,&mut outer)!=0 && windows_sys::Win32::Graphics::Gdi::ClientToScreen(h,&mut origin)!=0});
+        let top_border=origin.y-outer.top;
+        if i == FRAMED_CASE {
+            ensure!(top_border>15, "framed mode lacked native caption: {top_border}px");
+            ensure!(m.min_pos.is_none() && m.max_pos.is_none(), "duplicate caption controls");
+            message(h, WM_CLOSE, 0, 0)?;
+            wait_for("native framed close", || counter.load(Ordering::SeqCst) > i)?;
+            println!("native framed titlebar close terminated just its own session");
+            continue;
+        }
+        ensure!(top_border<=5, "borderless window has native caption: {top_border}px");
+        if i==1 {
+            click(h, m.max_pos.context("no maximize button")?)?;
+            wait_for("maximize",|| unsafe{IsZoomed(h)!=0})?;
+            m=wait_new_layout(&mark,h,i,m.frames,true)?;
+            println!("maximized toolbar moved to {:?}",m.max_pos);
+            click(h, m.max_pos.context("no restore button")?)?;
+            wait_for("restore",|| unsafe{IsZoomed(h)==0})?;
+            m=wait_new_layout(&mark,h,i,m.frames,false)?;
+            click(h,m.min_pos.context("no minimize button")?)?;
+            wait_for("minimize",||unsafe{IsIconic(h)!=0})?;
+            ensure!(counter.load(Ordering::SeqCst)==i,"minimize disconnected session");
+            unsafe {ShowWindow(h,SW_RESTORE);}
+            m=wait_new_layout(&mark,h,i,m.frames,false)?;
+            println!("borderless toolbar maximize, restore, minimize and restore preserved session");
+        } else if i==2 {
+            click(h,m.min_pos.context("no fullscreen minimize button")?)?;
+            wait_for("fullscreen minimize",||unsafe{IsIconic(h)!=0})?;
+            ensure!(counter.load(Ordering::SeqCst)==i,"fullscreen minimize disconnected session");
+            unsafe {ShowWindow(h,SW_RESTORE);}
+            m=wait_new_layout(&mark,h,i,m.frames,false)?;
+            ensure!(!m.full,"minimize restore incorrectly remained in fullscreen");
+            println!("fullscreen exit+minimize and restore preserved session");
+        }
         let pos = m.pos.context("missing stop rect")?;
         if i % 3 == 0 {
             // Blur/refocus the test HWND, then reveal after the normal linger elapsed.
@@ -240,11 +328,7 @@ fn drive(desk: usize, counter: Arc<AtomicUsize>, mark: Arc<Mutex<Mark>>) -> ARes
             message(h, WM_SETFOCUS, 0, 0)?;
             message(h, WM_MOUSEMOVE, 0, pack([pos[0], pos[1] + 90]))?;
             thread::sleep(Duration::from_millis(2720));
-            let top = if m.full {
-                2
-            } else {
-                (session_chrome::HEIGHT * m.dpi) as i32 + 2
-            };
+            let top = (8. * m.dpi) as i32;
             message(h, WM_MOUSEMOVE, 0, pack([pos[0], top]))?;
             thread::sleep(Duration::from_millis(70));
         }

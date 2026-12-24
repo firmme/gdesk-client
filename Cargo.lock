@@ -1129,21 +1129,8 @@ name = "gdesk-android"
 version = "0.6.7"
 dependencies = [
  "anyhow",
- "blake3",
- "ed25519-dalek",
- "futures-util",
- "hex",
- "if-addrs",
+ "gdesk-mobile-controller",
  "jni 0.21.1",
- "protocol",
- "quinn",
- "rand 0.8.8",
- "rcgen",
- "rustls",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "vt100",
 ]
 
 [[package]]
@@ -1191,6 +1178,39 @@ dependencies = [
  "windows-sys 0.61.2",
  "winit",
  "zip",
+]
+
+[[package]]
+name = "gdesk-ios-bridge"
+version = "0.6.7"
+dependencies = [
+ "anyhow",
+ "gdesk-mobile-controller",
+ "protocol",
+ "serde_json",
+ "tokio-tungstenite",
+ "zeroize",
+]
+
+[[package]]
+name = "gdesk-mobile-controller"
+version = "0.6.7"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "ed25519-dalek",
+ "futures-util",
+ "hex",
+ "if-addrs",
+ "protocol",
+ "quinn",
+ "rand 0.8.8",
+ "rcgen",
+ "rustls",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "vt100",
 ]
 
 [[package]]

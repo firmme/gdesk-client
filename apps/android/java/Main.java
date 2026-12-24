@@ -124,7 +124,7 @@ public final class Main extends Activity {
     private static final String[] QUALITY = {"流畅 · 540p / 24 FPS / 2 Mbps", "标准 · 720p / 30 FPS / 3 Mbps",
             "高清 · 1080p / 30 FPS / 6 Mbps", "高帧率 · 1080p / 60 FPS / 12 Mbps",
             "超清 · 2K / 30 FPS / 16 Mbps"};
-    private static final String[] RESOLUTIONS = {"跟随画质", "768p", "1080p", "2K（1440p）", "4K（2160p）"};
+    private static final String[] RESOLUTIONS = {"自动清晰", "768p", "1080p", "2K（1440p）", "4K（2160p）"};
     private static final String[] DISPLAY_MATCH = {"不改变远端显示器", "让远端显示器匹配本机"};
     private static final String[] ROUTES = {"自动选择", "仅直连", "UDP 中继", "WebSocket 中继"};
     private static final String[] PATHS = {"auto", "direct", "udp", "ws"};
@@ -227,11 +227,29 @@ public final class Main extends Activity {
         int[] m = new int[][]{{1,24,2},{2,30,3},{5,30,6},{5,60,12},{8,30,16}}[quality];
         int index=m[0], w=new int[]{640,960,1280,1360,1600,1920,2048,2304,2560}[index],
             h=new int[]{360,540,720,768,900,1080,1152,1296,1440}[index];
+        int rate=m[2];
         String monitor="";
         if(resolution>0) {
             index=new int[]{0,3,5,8,11}[resolution];
             w=new int[]{0,1360,1920,2560,3840}[resolution];
             h=new int[]{0,768,1080,1440,2160}[resolution];
+        } else {
+            // Base auto negotiation on physical screen pixels. The IME and
+            // computer keyboard do not change the host resolution.
+            android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
+            getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+            int shortEdge=GestureMotion.autoVideoShortEdge(h,metrics.widthPixels,metrics.heightPixels);
+            if(shortEdge>h) {
+                h=shortEdge;
+                w=Math.min(2560,(shortEdge*16/9+3)/4*4);
+                // Compatibility for older peers that ignore the Fit envelope.
+                index=shortEdge<=768?3:shortEdge<=1080?5:8;
+                // Only the implicit standard profile adapts its default bitrate.
+                // A saved device/global quality is an explicit user choice.
+                if(quality==1 && !prefs.contains(CONNECTION_DEFAULTS+"quality")
+                        && (peer==null || !prefs.contains("quality"+peer)))
+                    rate=GestureMotion.autoVideoRate(rate,h);
+            }
         }
         if(matchRemoteDisplay) {
             android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
@@ -240,7 +258,7 @@ public final class Main extends Activity {
                 Math.round(metrics.density*100)+"]";
         }
         String fit=",\"fit\":{\"width\":"+w+",\"height\":"+h+",\"follow_source\":true}";
-        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+m[2]+",\"hevc\":false"+fit+monitor+"}";
+        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false"+fit+monitor+"}";
     }
 
     private void applyVideoMode() {
@@ -3583,6 +3601,13 @@ public final class Main extends Activity {
             panTime=0;
             removeCallbacks(edgePan);
         }
+        private void revealRelativePointer(float previousX,float previousY) {
+            if(pointer.direct || zoom<=1 || (pointer.x==previousX && pointer.y==previousY)) return;
+            float nx=GestureMotion.revealOffset(pointer.x,video.getWidth(),stage.getWidth(),offsetX,dp(12));
+            float ny=GestureMotion.revealOffset(pointer.y,video.getHeight(),stage.getHeight(),offsetY,dp(12));
+            if(nx!=offsetX || ny!=offsetY)
+                positionViewport(nx,ny,zoom,nx!=offsetX,ny!=offsetY);
+        }
         private void startPan() {
             if(zoom>1 && pointer.isDragging() && panTime==0) {
                 panTime=android.os.SystemClock.uptimeMillis();
@@ -3703,7 +3728,9 @@ public final class Main extends Activity {
                         shortcuts.observeThree(px,py,e.getX(1),e.getY(1),e.getX(2),e.getY(2));
                     } else if(e.getPointerCount()==1 && remoteInput) {
                         shortcuts.observeRemaining(px,py);
+                        float previousX=pointer.x, previousY=pointer.y;
                         pointer.move(px,py,x,y,video.getWidth(),video.getHeight());
+                        revealRelativePointer(previousX,previousY);
                         startPan();
                     }
                     break;
@@ -3722,7 +3749,9 @@ public final class Main extends Activity {
                     shortcuts.observeRemaining(px,py);
                     MultiFinger.Action gesture=shortcuts.finish(e.getEventTime());
                     if(remoteInput) {
+                        float previousX=pointer.x, previousY=pointer.y;
                         pointer.move(px,py,x,y,video.getWidth(),video.getHeight());
+                        revealRelativePointer(previousX,previousY);
                         pointer.up(e.getEventTime());
                         if(gesture==MultiFinger.Action.RIGHT_CLICK)
                             pointer.rightClick(shortcuts.midpointX()-videoLeft(),shortcuts.midpointY()-videoTop(),

@@ -1,5 +1,5 @@
 [workspace]
-members=["apps/android","apps/desktop","crates/protocol"]
+members=["apps/android","apps/desktop","crates/protocol","crates/mobile-controller","apps/ios/bridge"]
 resolver="2"
 [workspace.dependencies]
 anyhow="1"

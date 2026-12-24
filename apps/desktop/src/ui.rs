@@ -636,7 +636,9 @@ struct View {
     toolbar_initialized: bool,
     toolbar_pointer_down: bool,
     visible_toolbar_rect: Option<egui::Rect>,
-    stop_press: bool,
+    window_press: Option<WindowControl>,
+    framed_window: bool,
+    minimize_after_fullscreen: bool,
     frame_owns_pointer: bool,
     disconnect: bool,
     remote_zoom: bool,
@@ -664,10 +666,28 @@ struct View {
 }
 const TOOLBAR_LINGER: f64 = 1.6;
 
-fn stop_rect(row: egui::Rect) -> egui::Rect {
-    egui::Rect::from_min_size(egui::pos2(row.right() - 65., row.top()), egui::vec2(65., 30.))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WindowControl {
+    Minimize,
+    Maximize,
+    Close,
 }
 
+fn control_rect(row: egui::Rect, control: WindowControl, framed: bool) -> egui::Rect {
+    let (width, offset) = if framed {
+        (65., 0.)
+    } else {
+        (32., match control {
+            WindowControl::Close => 0.,
+            WindowControl::Maximize => 36.,
+            WindowControl::Minimize => 72.,
+        })
+    };
+    egui::Rect::from_min_size(
+        egui::pos2(row.right() - offset - width, row.top()),
+        egui::vec2(width, 30.),
+    )
+}
 #[derive(Clone,Copy,Default)]
 struct ToolbarFrame {
     full: bool, was_open: bool, released: bool, exited: bool,
@@ -683,7 +703,7 @@ fn toolbar_visible(now: f64, until: f64, hidden: bool, suppressed: bool) -> bool
 }
 
 fn compact_toolbar(width: f32) -> bool {
-    width < 500.
+    width < 396.
 }
 
 enum ToolbarIcon {
@@ -750,8 +770,8 @@ fn toolbar_icon(
 #[test]
 fn desktop_toolbar_compacts_before_crowding() {
     assert!(compact_toolbar(360.));
-    assert!(compact_toolbar(499.));
-    assert!(!compact_toolbar(500.));
+    assert!(compact_toolbar(395.));
+    assert!(!compact_toolbar(396.));
 }
 
 #[test]
@@ -805,6 +825,55 @@ fn desktop_toolbar_floats_without_moving_picture_or_wrapping_disconnect() {
                     assert_eq!(ui.cursor(), before, "floating toolbar reserved picture space");
                 });
             });
+        }
+    }
+}
+
+#[test]
+fn floating_window_actions_and_native_chrome_are_consistent() {
+    use egui::{ViewportCommand as Cmd, ViewportId};
+    use WindowControl::*;
+    for (framed, full, max) in [(true,false,false), (false,false,false), (false,false,true), (false,true,false)] {
+        let ctx = egui::Context::default();
+        let mut view = View { framed_window: framed, ..Default::default() };
+        let mut p = Panel { owner_desktop: true, ..Default::default() };
+        let mut frame = |view: &mut View, ev: Vec<egui::Event>, fullscreen: bool| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.,300.))),
+                events: ev,
+                ..Default::default()
+            };
+            let v = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            v.fullscreen = Some(fullscreen);
+            v.maximized = Some(max);
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                    view.session_toolbar(ui,&mut p,"Long name window");
+                });
+            }).viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+        for _ in 0..4 { frame(&mut view,vec![],full); }
+        let controls: Vec<(WindowControl, egui::Rect)> = ctx.data(|d| d.get_temp(egui::Id::new(("qa-window-controls",ViewportId::ROOT)))).unwrap();
+        assert_eq!(controls.len(), if framed { 1 } else { 3 });
+        assert!(controls.iter().all(|(_,r)| r.is_positive() && r.left()>=0. && r.right()<=360.));
+        assert!(controls.windows(2).all(|two| !two[0].1.intersects(two[1].1)));
+        for (c,r) in controls {
+            let pos=r.center();
+            let event = |pressed| egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE};
+            frame(&mut view,vec![egui::Event::PointerMoved(pos),event(true)],full);
+            let cmds=frame(&mut view,vec![egui::Event::PointerGone,egui::Event::PointerMoved(pos),event(false)],full);
+            match c {
+                Close => {assert!(view.disconnect);view.disconnect=false;}
+                Minimize if full => {
+                    assert!(cmds.contains(&Cmd::Fullscreen(false)));
+                    assert!(view.minimize_after_fullscreen);
+                    assert!(frame(&mut view,vec![],false).contains(&Cmd::Minimized(true)));
+                    assert!(!view.minimize_after_fullscreen);
+                }
+                Minimize => assert!(cmds.contains(&Cmd::Minimized(true))),
+                Maximize if full => assert!(cmds.contains(&Cmd::Fullscreen(false))),
+                Maximize => assert!(cmds.contains(&Cmd::Maximized(!max))),
+            }
         }
     }
 }
@@ -1144,12 +1213,15 @@ impl eframe::App for App {
             }
             false
         });
+        let framed_windows = self.state.lock().unwrap().preferences.framed_remote_windows;
         for (sid, panel) in panels {
+            let desktop = panel.lock().unwrap().kind == Some(Kind::Desktop);
             let view = self
                 .views
                 .entry(sid.clone())
                 .or_insert_with(|| {
                     Arc::new(Mutex::new(View {
+                        framed_window: framed_windows,
                         ..Default::default()
                     }))
                 })
@@ -1180,15 +1252,21 @@ impl eframe::App for App {
                     attempts: 0,
                 });
             }
-            let window_min = if panel.lock().unwrap().kind == Some(Kind::Desktop) {
+            let window_min = if desktop {
                 DESKTOP_WINDOW_MIN
             } else {
                 [650., 360.]
             };
             let window_title = title.clone();
+            let framed = view.lock().unwrap().framed_window;
+            let builder = if desktop {
+                session_chrome::viewer_builder(egui::ViewportBuilder::default(), framed)
+            } else {
+                session_chrome::builder(egui::ViewportBuilder::default())
+            };
             ctx.show_viewport_deferred(
                 viewport,
-                session_chrome::builder(egui::ViewportBuilder::default())
+                builder
                     .with_title(title)
                     .with_has_shadow(true)
                     .with_min_inner_size(window_min)
@@ -1222,7 +1300,11 @@ impl eframe::App for App {
                         }
                     }
                     let caption = view.app_window_title_set.as_deref().unwrap_or(&window_title);
-                    let owned = session_chrome::header(ctx, caption, view.remote_dragging());
+                    let owned = if desktop {
+                        session_chrome::viewer_edges(ctx, framed, view.remote_dragging())
+                    } else {
+                        session_chrome::header(ctx, caption, view.remote_dragging())
+                    };
                     view.frame_owns_pointer = owned;
                     // A skipped viewport pass presents an empty frame during decode contention.
                     let mut p = panel.lock().unwrap();
@@ -2027,97 +2109,143 @@ impl View {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, p: &mut Panel, name: &str, full: bool) -> egui::Rect {
-        let width = ui.available_width();
+        use WindowControl::*;
         let row = ui.available_rect_before_wrap();
-        let stop = stop_rect(row);
-        let id = ui.make_persistent_id("disconnect-session");
-        #[cfg(test)]
-        {
-            let key = egui::Id::new(("qa-stop", ui.ctx().viewport_id()));
-            ui.ctx().data_mut(|d| d.insert_temp(key, stop));
-        }
-        let button = ui.interact(stop, id, egui::Sense::click());
-        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "断开"));
-        let hot = button.hovered() || button.is_pointer_button_down_on();
-        ui.painter().rect_filled(
-            stop,
-            6.,
-            if hot {
-                Color32::from_rgb(170, 45, 56)
-            } else {
-                theme::DANGER
-            },
-        );
-        ui.painter().rect_filled(
-            egui::Rect::from_center_size(
-                stop.left_center() + egui::vec2(13., 0.),
-                egui::vec2(8., 8.),
-            ),
-            1.,
-            Color32::WHITE,
-        );
-        ui.painter().text(
-            stop.center() + egui::vec2(6., 0.),
-            egui::Align2::CENTER_CENTER,
-            "断开",
-            egui::FontId::proportional(14.),
-            Color32::WHITE,
-        );
-        // Egui hit-tests against the previous pass. A fast press+release on
-        // the reveal/resize frame must still work, but a press that started on
-        // the video must never become Disconnect. Do not click through modal UI.
+        let framed = self.framed_window;
+        let maximized = ui.input(|i| i.viewport().maximized == Some(true));
+        let controls: &[WindowControl] = if framed { &[Close] } else { &[Close, Maximize, Minimize] };
+        let stop = control_rect(row, Close, framed);
         let local = !self.remote_dragging()
             && !self.picker_open
             && !self.advanced_open
             && !egui::Popup::is_any_open(ui.ctx());
-        // Use egui activation for keyboard/accessibility only. A physical
-        // release after focus loss must not re-arm egui's old click tracker.
-        let pointer_edge = ui.input(|i|i.events.iter().any(|e|matches!(e,egui::Event::PointerButton{button:egui::PointerButton::Primary,..})));
-        let mut activate = button.clicked() && !pointer_edge;
+        // On a reveal or relayout egui's pointer hit rectangles can be a pass
+        // old. Keep a physical press tied to the control it began on and never
+        // turn a remote drag/re-focus into a local window action.
+        let pointer_edge = ui.input(|i| i.events.iter().any(|e| matches!(e,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, .. })));
+        let at = |pos| controls.iter().copied()
+            .find(|c| control_rect(row, *c, framed).contains(pos));
+        let mut action = None;
         if local {
             ui.input(|i| {
                 for event in &i.events {
                     match event {
-                        egui::Event::PointerButton {
-                            pos,
-                            button: egui::PointerButton::Primary,
-                            pressed,
-                            ..
-                        } => {
+                        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, .. } => {
                             if *pressed {
-                                self.stop_press = stop.contains(*pos);
-                            } else {
-                                activate |= self.stop_press && stop.contains(*pos);
-                                self.stop_press = false;
+                                self.window_press = at(*pos);
+                            } else if let Some(pressed) = self.window_press.take() {
+                                if at(*pos) == Some(pressed) {
+                                    action = Some(pressed);
+                                }
                             }
                         }
-                        egui::Event::WindowFocused(false) => {
-                            self.stop_press = false
-                        }
+                        egui::Event::WindowFocused(false) => self.window_press = None,
                         _ => {}
                     }
                 }
             });
         } else {
-            self.stop_press = false;
+            self.window_press = None;
         }
-        if activate {
-            self.disconnect = true;
+        #[cfg(test)]
+        {
+            let viewport = ui.ctx().viewport_id();
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::new(("qa-stop", viewport)), stop);
+                d.insert_temp(egui::Id::new(("qa-window-controls", viewport)),
+                    controls.iter().map(|c| (*c, control_rect(row, *c, framed))).collect::<Vec<_>>());
+            });
         }
-        button.on_hover_text("断开此会话 (Ctrl+Alt+F12)");
-        ui.set_min_height(30.);
-        let actions =
-            egui::Rect::from_min_max(row.min, egui::pos2(stop.left() - 6., row.top() + 30.));
+        for &control in controls {
+            let rect = control_rect(row, control, framed);
+            let tip = match control {
+                Close if framed => "断开此会话 (Ctrl+Alt+F12)",
+                Close => "关闭并断开此会话 (Ctrl+Alt+F12)",
+                Maximize if full => "退出全屏",
+                Maximize if maximized => "还原窗口",
+                Maximize => "最大化窗口",
+                Minimize => "最小化窗口",
+            };
+            let button = ui.interact(rect, ui.make_persistent_id(("window-controls", control as u8)), egui::Sense::click());
+            button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, tip));
+            let hot = button.hovered() || button.is_pointer_button_down_on() || self.window_press == Some(control);
+            if control == Close || hot {
+                ui.painter().rect_filled(rect, 5., if control == Close {
+                    if hot { Color32::from_rgb(170, 45, 56) } else { theme::DANGER }
+                } else { Color32::from_rgb(222, 228, 237) });
+            }
+            let painter = ui.painter();
+            let ink = if control == Close { Color32::WHITE } else { Color32::from_rgb(38, 43, 53) };
+            let stroke = egui::Stroke::new(1.4_f32, ink);
+            let icon = egui::Rect::from_center_size(rect.center(), egui::vec2(11., 11.));
+            match control {
+                Close if framed => {
+                    painter.text(rect.center(), egui::Align2::CENTER_CENTER, "断开",
+                        egui::FontId::proportional(14.), ink);
+                }
+                Close => {
+                    painter.line_segment([icon.left_top(), icon.right_bottom()], stroke);
+                    painter.line_segment([icon.left_bottom(), icon.right_top()], stroke);
+                }
+                Minimize => { painter.line_segment([icon.left_center(), icon.right_center()], stroke); }
+                Maximize if maximized || full => {
+                    let top = icon.translate(egui::vec2(2., -2.));
+                    painter.line_segment([top.left_top(), top.right_top()], stroke);
+                    painter.line_segment([top.right_top(), top.right_bottom()], stroke);
+                    painter.rect_stroke(icon.translate(egui::vec2(-1., 1.)), 0., stroke, egui::StrokeKind::Inside);
+                }
+                Maximize => { painter.rect_stroke(icon, 0., stroke, egui::StrokeKind::Inside); }
+            }
+            // The raw click path above handles all physical presses; preserve
+            // egui keyboard/accessibility activation as a separate path.
+            if local && button.clicked() && !pointer_edge {
+                action = Some(control);
+            }
+            button.on_hover_text(tip);
+        }
+        if let Some(action) = action {
+            match action {
+                Close => self.disconnect = true,
+                Maximize if full => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false)),
+                Maximize => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized)),
+                Minimize if full => {
+                    // AppKit exits native fullscreen asynchronously. Minimize
+                    // only when that transition has finished, on either PC.
+                    self.minimize_after_fullscreen = true;
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                }
+                Minimize => ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            }
+        }
+        let actions = egui::Rect::from_min_max(row.min,
+            egui::pos2(control_rect(row, if framed { Close } else { Minimize }, framed).left() - 6., row.top() + 30.));
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(actions)
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
             |ui| {
                 ui.set_clip_rect(actions.intersect(ui.clip_rect()));
-                self.toolbar_actions(ui, p, name, full, width);
+                self.toolbar_actions(ui, p, name, full, actions.width());
             },
         );
         stop
+    }
+
+    fn toolbar_title(&self, ui: &mut egui::Ui, name: &str, width: f32, full: bool) {
+        let draggable = !self.framed_window && !full && !self.remote_dragging();
+        let response = ui.add_sized([width,28.],
+            egui::Label::new(egui::RichText::new(name).strong()).truncate()
+                .sense(if draggable { egui::Sense::click_and_drag() } else { egui::Sense::hover() }));
+        if draggable {
+            let maximized = ui.input(|i| i.viewport().maximized == Some(true));
+            if response.double_clicked() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+            } else if response.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        }
+        response.on_hover_text(if draggable { format!("{name} · 拖动窗口，双击最大化或还原") } else {name.to_owned()});
     }
 
     fn toolbar_actions(&mut self, ui: &mut egui::Ui, p: &mut Panel, name: &str, full: bool, width:f32) {
@@ -2125,7 +2253,7 @@ impl View {
         let switching = p.switching || p.app_window && p.app_window_title.is_none()
             || !p.app_window && (p.app_park_requested || p.app_parked);
         if switching {
-            ui.add_sized([ui.available_width().min(200.),28.],egui::Label::new(name).truncate());
+            self.toolbar_title(ui, name, (ui.available_width() - 90.).clamp(20., 160.), full);
             ui.weak("正在切换…");
             return;
         }
@@ -2133,14 +2261,10 @@ impl View {
         ui.spacing_mut().button_padding = egui::vec2(7., 5.);
         let privacy_badge = p.owner_desktop && p.privacy_screen_active;
         let switch = p.hot_switch && p.owner_desktop && !self.view_only && p.app_switch_intent.is_none();
-        let fixed_width = (if switch { 39. } else { 0. }) + if p.app_window { 252. } else if compact { 200. } else { 300. };
+        let fixed_width = (if switch { 39. } else { 0. }) + if p.app_window { 164. } else if compact { 140. } else { 260. };
         let badge_width = if privacy_badge { 76. } else { 0. };
-        let title_width = (width - fixed_width - badge_width).clamp(26., 160.);
-        ui.add_sized(
-            [title_width, 28.],
-            egui::Label::new(egui::RichText::new(name).strong()).truncate(),
-        )
-        .on_hover_text(name);
+        let title_width = (width - fixed_width - badge_width).clamp(24., 160.);
+        self.toolbar_title(ui, name, title_width, full);
         if privacy_badge && !compact {
             ui.label(egui::RichText::new("隐私屏已开").small().strong());
         }
@@ -2197,7 +2321,7 @@ impl View {
         full: bool,
         interactable: bool,
     ) -> egui::InnerResponse<egui::Rect> {
-        let width = (ui.max_rect().width() - 32.).clamp(0., 560.);
+        let width = (ui.max_rect().width() - 32.).clamp(0., 620.);
         let bounds = ui.max_rect();
         egui::Area::new(egui::Id::new(("session-toolbar", ui.ctx().viewport_id())))
             .order(egui::Order::Foreground)
@@ -2551,11 +2675,7 @@ impl View {
                     }
                 }
                 ui.add_space(8.);
-                if ui.add(egui::Button::new(egui::RichText::new("取消连接").color(Color32::WHITE))
-                    .min_size(egui::vec2(88., 30.))
-                    .fill(Color32::from_rgb(42, 53, 70))).clicked() {
-                    self.disconnect = true;
-                }
+
             });
     }
 
@@ -2648,6 +2768,14 @@ impl View {
             self.release_input(ui, p);
         }
         let full = ui.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        if self.minimize_after_fullscreen {
+            if full {
+                ui.ctx().request_repaint_after(Duration::from_millis(50));
+            } else {
+                self.minimize_after_fullscreen = false;
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
+        }
         let was_open = egui::Popup::is_any_open(ui.ctx());
         #[cfg(windows)]
         let released = self.routing.take_release();
@@ -2707,7 +2835,7 @@ impl View {
         self.toolbar_until = toolbar_deadline(
             self.toolbar_until,
             now,
-            released || exited || hide || was_open || on_visible_bar || at_top || self.advanced_open,
+            released || exited || hide || was_open || on_visible_bar || at_top || self.advanced_open || self.window_press.is_some(),
         );
         let mut over_button = false;
         let suppress_toolbar =
@@ -2757,7 +2885,7 @@ impl View {
         }
         if !toolbar_visible(now, self.toolbar_until, self.hidden, suppress_toolbar) {
             self.visible_toolbar_rect=None;
-            self.stop_press = false;
+            self.window_press = None;
             self.toolbar_pointer_down = false;
         }
         ToolbarFrame {
@@ -2965,7 +3093,7 @@ impl View {
         {
             if let Some(size) = window_size((w, h), ctx.pixels_per_point(), monitor) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                    egui::vec2(size.x, (size.y + session_chrome::HEIGHT).min(monitor.y))
+                    size
                 ));
                 self.fitted_window = true;
             }

@@ -73,7 +73,7 @@ Rust 测试依赖 PATH 中支持 libx264 的 FFmpeg。回环测试使用合成�
 
 ```powershell
 . ./apps/android/env.ps1
-cargo test --locked -p gdesk-android
+cargo test --locked -p gdesk-mobile-controller -p gdesk-android
 javac -encoding UTF-8 -d target/android-tests apps/android/java/Pointer.java apps/android/tests/PointerTest.java
 java -ea -cp target/android-tests fun.gblg.udphole.PointerTest
 javac -encoding UTF-8 -cp target/android-tests -d target/android-tests apps/android/java/GestureMotion.java apps/android/java/MultiFinger.java apps/android/tests/MultiFingerTest.java

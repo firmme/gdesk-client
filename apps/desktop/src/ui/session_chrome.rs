@@ -24,6 +24,51 @@ pub(super) fn builder(builder: ViewportBuilder) -> ViewportBuilder {
     }
 }
 
+/// Borderless desktop viewers own their controls in the floating toolbar.
+pub(super) fn viewer_builder(builder: ViewportBuilder, framed: bool) -> ViewportBuilder {
+    if framed {
+        return builder.with_decorations(true).with_resizable(true);
+    }
+    if cfg!(target_os = "macos") {
+        // Retain AppKit's resizable, miniaturizable window style. Hide its
+        // native title and buttons while the floating bar supplies them.
+        builder
+            .with_decorations(true)
+            .with_fullsize_content_view(true)
+            .with_titlebar_shown(false)
+            .with_title_shown(false)
+            .with_titlebar_buttons_shown(false)
+            .with_movable_by_background(false)
+            .with_resizable(true)
+    } else {
+        builder.with_decorations(false).with_resizable(true)
+    }
+}
+
+/// The video fills the client area; only the outer 5 points serve as a
+/// Windows resize handle. Mac keeps native AppKit edge resizing.
+pub(super) fn viewer_edges(ctx: &egui::Context, framed: bool, remote_drag: bool) -> bool {
+    if !cfg!(windows) || framed || remote_drag {
+        return false;
+    }
+    let (pos, pressed) = ctx.input(|i| {
+        let v = i.viewport();
+        if v.fullscreen == Some(true) || v.maximized == Some(true) {
+            (None, false)
+        } else {
+            (i.pointer.hover_pos(), i.pointer.primary_pressed())
+        }
+    });
+    let Some(dir) = pos.and_then(|pos| edge(ctx.viewport_rect(), pos)) else {
+        return false;
+    };
+    ctx.set_cursor_icon(edge_cursor(dir));
+    if pressed {
+        ctx.send_viewport_cmd(Cmd::BeginResize(dir));
+    }
+    true
+}
+
 fn edge(rect: Rect, pos: egui::Pos2) -> Option<Dir> {
     if !rect.contains(pos) {
         return None;

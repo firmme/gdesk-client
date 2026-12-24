@@ -1,0 +1,1 @@
+module GDeskMobile { header "GDeskMobile.h" export * }

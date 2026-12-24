@@ -65,6 +65,20 @@ public final class GestureMotionTest {
         assert Math.abs(GestureMotion.offset(center,800,300)+160)<.0001;
         assert GestureMotion.offset(center,600,650)==0;
         assert Math.abs(GestureMotion.offset(center,1000,400)+200)<.0001;
+        assert GestureMotion.autoVideoRate(3,720)==3;
+        assert GestureMotion.autoVideoRate(3,900)==5;
+        assert GestureMotion.autoVideoRate(3,1440)==6;
+        assert GestureMotion.autoVideoShortEdge(720,1260,2696)==1260;
+        assert GestureMotion.autoVideoShortEdge(720,2696,1260)==1260;
+        assert GestureMotion.autoVideoShortEdge(720,1920,3200)==1440;
+        assert GestureMotion.autoVideoShortEdge(540,1260,2696)==540;
+        assert GestureMotion.autoVideoShortEdge(1080,720,1280)==1080;
+        assert GestureMotion.revealOffset(.5f,1000,400,0,12)==0;
+        assert Math.abs(GestureMotion.revealOffset(.8f,1000,400,0,12)+112)<.001f;
+        assert Math.abs(GestureMotion.revealOffset(.2f,1000,400,0,12)-112)<.001f;
+        assert GestureMotion.revealOffset(1,1000,400,0,12)==-300;
+        assert GestureMotion.revealOffset(0,1000,400,0,12)==300;
+        assert GestureMotion.revealOffset(.9f,300,400,0,12)==0;
         System.out.println("Gesture intent and viewport tests passed");
     }
 }

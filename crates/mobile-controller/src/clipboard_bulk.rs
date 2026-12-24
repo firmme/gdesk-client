@@ -38,19 +38,13 @@ pub(crate) async fn run(
 ) {
     let mut control = None;
     while let Some((epoch, job)) = jobs.recv().await {
-        if control.is_none() {
-            match opt_in(c).await {
-                Ok(streams) => control = Some(streams),
-                Err(_) => {
-                    let _ = event("media 6", "剪贴板协商失败，请重试".as_bytes());
-                    continue;
-                }
-            }
-        }
         let result = tokio::select! {
             biased;
             _ = cancel.wait_for(|current| *current != epoch) => None,
-            r = timeout(Duration::from_secs(3600), transfer(c, job, event)) => Some(r),
+            r = timeout(Duration::from_secs(3600), async {
+                if control.is_none() {control=Some(opt_in(c).await?);}
+                transfer(c, job, event).await
+            }) => Some(r),
         };
         match result {
             Some(Ok(Ok(()))) => {}
@@ -264,80 +258,28 @@ fn bulk_names_and_limits() {
     assert!(bounded(LIMIT, 1).is_err() && bounded(u64::MAX, 1).is_err());
 }
 
-static OUT: Mutex<Option<(i64, Job)>> = Mutex::new(None);
-
-pub(crate) fn clear(id: i64) {
-    OUT.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_if(|entry| entry.0 == id);
+static OUT: Mutex<std::collections::BTreeMap<i64,(u64,Job)>>=Mutex::new(std::collections::BTreeMap::new());
+pub(crate) fn clear(id:i64){ OUT.lock().unwrap_or_else(|e|e.into_inner()).remove(&id); }
+pub(crate) fn take(id:i64)->Option<(u64,Job)>{OUT.lock().unwrap_or_else(|e|e.into_inner()).remove(&id)}
+pub(crate) fn enqueue(sender: &ControllerTx, kind:i32, data:Vec<u8>)->std::result::Result<(),SubmitError>{
+    let limit=if kind==2 {8*1024*1024} else {256*1024};
+    if data.is_empty() || data.len()>limit {return Err(SubmitError::Invalid);}
+    let job=match kind {
+        0=>Job::Fetch(PathBuf::from(String::from_utf8(data).map_err(|_|SubmitError::Invalid)?)),
+        1|2=>Job::Inline(kind as u8,data),
+        32=>{
+            let files=serde_json::from_slice::<Vec<(String,PathBuf)>>(&data).map_err(|_|SubmitError::Invalid)?;
+            if !(1..=128).contains(&files.len()) || files.iter().any(|(name,path)|!valid_name(name)||!path.is_absolute()) {return Err(SubmitError::Invalid);}
+            Job::Files(files)
+        }
+        _=>return Err(SubmitError::Invalid),
+    };
+    let mut out=OUT.lock().unwrap_or_else(|e|e.into_inner());
+    if out.contains_key(&sender.id){return Err(SubmitError::Full);}
+    out.insert(sender.id,(*sender.transfer_cancel.borrow(),job));
+    if let Err(e)=sender.send(format!("clip-bulk {}",sender.id)){out.remove(&sender.id); return Err(e);}
+    Ok(())
 }
-pub(crate) fn take(id: i64) -> Option<Job> {
-    OUT.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_if(|entry| entry.0 == id)
-        .map(|v| v.1)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_fun_gblg_udphole_Main_queueClipboardBulk(
-    env: JNIEnv,
-    _: JObject,
-    id: i64,
-    kind: i32,
-    data: JByteArray,
-) -> u8 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let limit = if kind == 2 {
-            8 * 1024 * 1024
-        } else {
-            256 * 1024
-        };
-        if !matches!(env.get_array_length(&data), Ok(n) if n > 0 && n <= limit) {
-            return 0;
-        }
-        let Ok(data) = env.convert_byte_array(&data) else {
-            return 0;
-        };
-        let job = match kind {
-            0 => {
-                let Ok(path) = String::from_utf8(data) else {
-                    return 0;
-                };
-                Job::Fetch(PathBuf::from(path))
-            }
-            1 | 2 => Job::Inline(kind as u8, data),
-            32 => {
-                let Ok(items) = serde_json::from_slice::<Vec<(String, PathBuf)>>(&data) else {
-                    return 0;
-                };
-                if !(1..=128).contains(&items.len()) {
-                    return 0;
-                }
-                Job::Files(items)
-            }
-            _ => return 0,
-        };
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((generation, tx)) = &*active else {
-            return 0;
-        };
-        if *generation != id {
-            return 0;
-        }
-        let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
-        if out.is_some() {
-            return 0;
-        }
-        *out = Some((id, job));
-        if tx.try_send(format!("clip-bulk {id}")).is_err() {
-            *out = None;
-            return 0;
-        }
-        1
-    }))
-    .unwrap_or(0)
-}
-
 async fn opt_in(c: &quinn::Connection) -> Result<(quinn::SendStream, quinn::RecvStream)> {
     let (mut tx, mut rx) = timeout(IDLE, c.open_bi()).await??;
     tx.set_priority(-2)?;

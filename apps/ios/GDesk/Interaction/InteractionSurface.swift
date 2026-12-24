@@ -1,0 +1,447 @@
+#if canImport(UIKit)
+import UIKit
+import SwiftUI
+import QuartzCore
+
+@MainActor final class GDeskInteractionController: ObservableObject {
+    enum KeyboardKind: String { case system, computer, external }
+    @Published var pointerMode: GDeskPointerMode = .trackpad {
+        didSet { engine.setMode(pointerMode); surface?.setNeedsDisplay() }
+    }
+    @Published private(set) var canvasLayout=GDeskCanvasLayout.fit
+    @Published private(set) var cameraPresentation=GDeskCameraPresentation(stage:.zero,source:.zero,rect:.zero)
+    // These remain convenient for existing callers; use the atomic presentation
+    // for native-sized Metal cropping rather than transform a rasterized view.
+    var zoom:CGFloat{engine.camera.zoom}
+    var pan:CGSize{engine.camera.pan}
+    private var systemKeyboardOcclusion:CGFloat=0,computerKeyboardOcclusion:CGFloat=0
+    private var cameraPublishQueued=false
+    @Published var kind = KeyboardKind.system
+    @Published private(set) var showing = false
+    @Published var choosing = false
+    @Published var floating = false
+    @Published var page = 0
+    @Published private(set) var modifiers = Set<Int>()
+    @Published private(set) var inputHint = ""
+    private var hintRevision:UInt64=0
+    private var tapWork: DispatchWorkItem?
+    fileprivate weak var surface: GDeskInputView?
+    let engine = GDeskInputEngine()
+
+    init(layout:GDeskCanvasLayout = .fit) {
+        canvasLayout=layout
+        engine.setCanvasLayout(layout)
+        engine.changed = { [weak self] in
+            guard let self else { return }
+            // Cursor movement redraws only the transparent surface, not the session view.
+            self.surface?.setNeedsDisplay()
+            // Geometry changes can originate from UIView.layoutSubviews or
+            // SwiftUI preference updates. Publish on the next main-loop turn,
+            // coalescing any burst into the latest complete camera rectangle.
+            self.scheduleCameraPresentation()
+        }
+        engine.hint = { [weak self] message in
+            guard let self else { return }; self.hintRevision &+= 1
+            let revision=self.hintRevision
+            if self.inputHint != message { self.inputHint=message; UIAccessibility.post(notification:.announcement,argument:message) }
+            DispatchQueue.main.asyncAfter(deadline:.now()+2.4) { [weak self] in
+                if self?.hintRevision==revision { self?.inputHint="" }
+            }
+        }
+        engine.schedule = { [weak self] in self?.surface?.wakeDisplayLink() }
+    }
+    private func scheduleCameraPresentation(){
+        guard !cameraPublishQueued else{return}
+        cameraPublishQueued=true
+        DispatchQueue.main.async{[weak self] in
+            guard let self else{return}
+            self.cameraPublishQueued=false
+            let latest=self.engine.camera.presentation
+            if self.cameraPresentation != latest{self.cameraPresentation=latest}
+        }
+    }
+    var isMac: Bool { engine.mac }
+    func setCanvasLayout(_ layout:GDeskCanvasLayout){
+        if canvasLayout != layout{canvasLayout=layout;engine.setCanvasLayout(layout)}
+    }
+    func setSystemKeyboardOcclusion(_ height:CGFloat){
+        let value=height.isFinite ? max(0,height):0
+        if systemKeyboardOcclusion != value{
+            systemKeyboardOcclusion=value;updateKeyboardOcclusion()
+        }
+    }
+    func setComputerKeyboardOcclusion(_ height:CGFloat){
+        let value=height.isFinite ? max(0,height):0
+        if computerKeyboardOcclusion != value{
+            computerKeyboardOcclusion=value;updateKeyboardOcclusion()
+        }
+    }
+    fileprivate func updateKeyboardOcclusion(){
+        engine.setKeyboardOcclusion(max(systemKeyboardOcclusion,computerKeyboardOcclusion))
+    }
+    func releaseAll() {
+        tapWork?.cancel(); tapWork = nil
+        engine.release(); if !modifiers.isEmpty { modifiers.removeAll() }
+        surface?.releaseLocalInput()
+    }
+    fileprivate func clearLocalStateForRouteChange() {
+        tapWork?.cancel(); tapWork=nil
+        if !modifiers.isEmpty { modifiers.removeAll() }
+        surface?.releaseLocalInput()
+    }
+    func closeKeyboard() {
+        releaseAll(); showing = false
+        setSystemKeyboardOcclusion(0);setComputerKeyboardOcclusion(0)
+        surface?.focusAsNeeded()
+    }
+    func choose(_ keyboard:KeyboardKind) {
+        releaseAll(); kind = keyboard; showing = true; choosing = false
+        if kind != .system{setSystemKeyboardOcclusion(0)}
+        if kind != .computer{setComputerKeyboardOcclusion(0)}
+        surface?.focusAsNeeded()
+    }
+    func toolbarTap() {
+        guard !choosing else{return}
+        if tapWork != nil {
+            tapWork?.cancel(); tapWork = nil
+            openMenu(); return
+        }
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }; self.tapWork = nil
+            if self.showing { self.closeKeyboard() } else if self.kind == .system && !self.engine.allowText { self.openMenu() } else { self.choose(self.kind) }
+        }
+        tapWork = work
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.27,execute:work)
+    }
+    func openMenu() { tapWork?.cancel(); tapWork = nil; releaseAll(); choosing = true }
+    func toggleModifier(_ vk:Int) {
+        guard engine.enabled else { return }
+        guard engine.allowsKey(vk) else { engine.unsupportedKeyHint(); return }
+        let on = !modifiers.contains(vk)
+        if on { modifiers.insert(vk) } else { modifiers.remove(vk) }
+        engine.key(vk,down:on,source:"latch:\(vk)")
+    }
+    fileprivate func nativeResigned() {
+        guard showing, kind == .system, !choosing else { return }
+        showing = false; engine.release(); if !modifiers.isEmpty { modifiers.removeAll() }
+    }
+    fileprivate func setSurface(_ view:GDeskInputView?) { surface = view }
+}
+
+struct GDeskInteractionSurface: UIViewRepresentable {
+    @ObservedObject var controller: GDeskInteractionController
+    let videoPixels: CGSize
+    let hostIsMac: Bool
+    let enabled: Bool
+    let singleApp: Bool
+    let epoch: UInt64
+    let textInput: Bool
+    let send: (String)->Void
+    func makeUIView(context:Context) -> GDeskInputView {
+        let view = GDeskInputView(controller:controller)
+        controller.setSurface(view)
+        return view
+    }
+    func updateUIView(_ v:GDeskInputView, context:Context) {
+        v.route(source:videoPixels,mac:hostIsMac,enabled:enabled,singleApp:singleApp,epoch:epoch,text:textInput,send:send)
+    }
+    static func dismantleUIView(_ v:GDeskInputView, coordinator:()) { v.teardown() }
+}
+
+@MainActor final class GDeskInputView:UIView, UIGestureRecognizerDelegate {
+    private weak var controller:GDeskInteractionController?
+    private var engine:GDeskInputEngine? { controller?.engine }
+    private let ime = GDeskIMEView()
+    private var framePixels = CGSize.zero
+    private var link:CADisplayLink?
+    private var registered = [ObjectIdentifier:Int](), nextID = 1
+    private var mouseMask:UInt = 0
+    private var lastWheel = CGPoint.zero, lastTrackpadAnchor = CGPoint.zero
+    private var routeEnabled = false, attached = false, suppressBlur = false
+    private var removing = false, focusPending = false
+    private var keyboardVisible = false, keyboardRevision = 0
+    private var keyboardEndFrame:CGRect?
+
+    init(controller:GDeskInteractionController) {
+        self.controller = controller
+        super.init(frame:.zero)
+        isOpaque = false; backgroundColor = .clear; isMultipleTouchEnabled = true
+        isAccessibilityElement = true; accessibilityLabel = "远程画面"
+        accessibilityTraits = [.allowsDirectInteraction]
+        // An actual, focusable text input keeps candidate management in the system IME.
+        // Its text/caret/selection are not UI: only completed text is transmitted.
+        ime.frame = CGRect(x:0,y:0,width:1,height:1); addSubview(ime)
+        ime.onText = { [weak self] in self?.engine?.committed($0) }
+        ime.onBackspace = { [weak self] in self?.engine?.chord([8]) }
+        ime.onResign = { [weak self] in
+            guard let self else{return}
+            self.keyboardEndFrame=nil
+            self.controller?.setSystemKeyboardOcclusion(0)
+            guard !self.suppressBlur, !self.removing else { return }
+            self.controller?.nativeResigned()
+        }
+        let hover = UIHoverGestureRecognizer(target:self,action:#selector(hovered(_:)))
+        addGestureRecognizer(hover)
+        let wheel = UIPanGestureRecognizer(target:self,action:#selector(scrolled(_:)))
+        wheel.allowedTouchTypes = []; wheel.allowedScrollTypesMask = .all
+        wheel.cancelsTouchesInView = false; wheel.delegate = self; addGestureRecognizer(wheel)
+        // With native indirect events enabled, physical trackpad pinch arrives as
+        // .transform with zero UITouches. Direct touchscreen gestures stay in the
+        // state machine below; never synthesize a second gesture from those touches.
+        let pinch=UIPinchGestureRecognizer(target:self,action:#selector(trackpadPinched(_:)))
+        pinch.allowedTouchTypes=[]; pinch.cancelsTouchesInView=false; pinch.delegate=self
+        addGestureRecognizer(pinch)
+        let n = NotificationCenter.default
+        n.addObserver(self,selector:#selector(becameInactive),name:UIApplication.willResignActiveNotification,object:nil)
+        n.addObserver(self,selector:#selector(becameActive),name:UIApplication.didBecomeActiveNotification,object:nil)
+        n.addObserver(self,selector:#selector(keyboardShown(_:)),name:UIResponder.keyboardWillShowNotification,object:nil)
+        n.addObserver(self,selector:#selector(keyboardFrameChanged(_:)),name:UIResponder.keyboardWillChangeFrameNotification,object:nil)
+        n.addObserver(self,selector:#selector(keyboardHidden),name:UIResponder.keyboardDidHideNotification,object:nil)
+    }
+    required init?(coder:NSCoder) { nil }
+    override var canBecomeFirstResponder:Bool { true }
+
+    func route(source:CGSize,mac:Bool,enabled:Bool,singleApp:Bool,epoch:UInt64,text:Bool,send:@escaping (String)->Void) {
+        guard let engine else { return }
+        let active = window?.windowScene?.activationState == .foregroundActive && controller?.choosing == false
+        let changedSession = engine.wire.singleApp != singleApp || engine.wire.epoch != epoch
+        let leaving = (engine.enabled && !enabled) || changedSession
+        if leaving {
+            controller?.clearLocalStateForRouteChange(); ime.clearDraft()
+            if ime.isFirstResponder { suppressBlur=true; _=ime.resignFirstResponder(); suppressBlur=false }
+        }
+        // Release the OLD scope before replacing its command sink.
+        engine.route(enabled:enabled && active,mac:mac,singleApp:singleApp,epoch:epoch,text:text)
+        engine.send = send
+        routeEnabled = enabled
+        if framePixels != source { framePixels = source; setNeedsLayout() }
+        if !engine.enabled { ime.clearDraft() }
+        deferFocus()
+    }
+    private func deferFocus() {
+        guard !focusPending, !removing else { return }; focusPending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }; self.focusPending = false
+            if !self.removing { self.focusAsNeeded() }
+        }
+    }
+    func focusAsNeeded() {
+        guard !removing, window?.windowScene?.activationState == .foregroundActive,
+              let c = controller, !c.choosing else { return }
+        if c.showing && c.kind == .system && engine?.enabled == true && engine?.allowText == true {
+            if !ime.isFirstResponder {
+                guard !otherTextEntryIsActive() else { return }
+                ime.beginDraft(); _ = ime.becomeFirstResponder()
+            }
+        } else {
+            if ime.isFirstResponder {
+                suppressBlur = true; _ = ime.resignFirstResponder(); suppressBlur = false
+            }
+            if engine?.enabled == true && !isFirstResponder && !otherTextEntryIsActive() { _ = becomeFirstResponder() }
+        }
+    }
+    // A search field, alert or app switcher elsewhere in the session owns its own keyboard.
+    private func otherTextEntryIsActive() -> Bool {
+        guard let win = window else { return false }
+        func active(_ v:UIView)->Bool {
+            if v !== self && v !== ime && v.isFirstResponder { return true }
+            return v.subviews.contains(where:active)
+        }
+        return active(win)
+    }
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window == nil {
+            if attached { becameInactive() }; attached = false
+        } else { attached = true; becameActive() }
+    }
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        engine?.geometry(stage:bounds.size,source:framePixels)
+        controller?.updateKeyboardOcclusion()
+        updateSystemKeyboardCoverage()
+    }
+    @objc private func becameInactive() {
+        controller?.releaseAll()
+        if let e = engine { e.route(enabled:false,mac:e.mac,singleApp:e.wire.singleApp,epoch:e.wire.epoch,text:e.allowText) }
+        ime.clearDraft()
+    }
+    @objc private func becameActive() {
+        guard let e = engine, window != nil else { return }
+        e.route(enabled:routeEnabled && controller?.choosing == false,mac:e.mac,singleApp:e.wire.singleApp,epoch:e.wire.epoch,text:e.allowText)
+        deferFocus()
+    }
+    @objc private func keyboardShown(_ note:Notification) {
+        if ime.isFirstResponder{
+            keyboardVisible=true;keyboardRevision+=1
+            keyboardFrameChanged(note)
+        }
+    }
+    @objc private func keyboardFrameChanged(_ note:Notification){
+        guard ime.isFirstResponder,let frame=(note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else{return}
+        keyboardEndFrame=frame
+        updateSystemKeyboardCoverage()
+    }
+    private func updateSystemKeyboardCoverage(){
+        guard ime.isFirstResponder,let window,let scene=window.windowScene,let frame=keyboardEndFrame else{return}
+        // Keyboard's frame is in screen coordinates. Use the owning window/scene,
+        // then intersect the actual stable interaction view. Floating/split iPad
+        // keyboards do not count as a full-width bottom overlay.
+        let local=convert(window.convert(frame,from:scene.screen.coordinateSpace),from:window)
+        let overlap=bounds.intersection(local)
+        let docked = !overlap.isNull && !overlap.isEmpty &&
+            overlap.width>=bounds.width*0.8 && overlap.maxY>=bounds.maxY-2
+        controller?.setSystemKeyboardOcclusion(docked ? overlap.height:0)
+    }
+    @objc private func keyboardHidden() {
+        keyboardEndFrame=nil
+        controller?.setSystemKeyboardOcclusion(0)
+        guard keyboardVisible else { return }
+        keyboardVisible = false; keyboardRevision+=1
+        let generation = keyboardRevision
+        // A rotation can deliver hide/show in succession. Only a sustained dismissal
+        // of OUR actually displayed keyboard counts as user closing it.
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.16) { [weak self] in
+            guard let self, self.keyboardRevision==generation, !self.keyboardVisible,
+                  self.ime.isFirstResponder, self.controller?.kind == .system,
+                  !self.removing, self.controller?.choosing == false else { return }
+            self.controller?.closeKeyboard()
+        }
+    }
+    func teardown() {
+        removing = true; controller?.releaseAll();controller?.setSystemKeyboardOcclusion(0);routeEnabled = false
+        link?.invalidate(); link = nil
+        NotificationCenter.default.removeObserver(self)
+        controller?.setSurface(nil); engine?.send = { _ in }; controller = nil
+    }
+    func releaseLocalInput() {
+        registered.removeAll(); mouseMask = 0; ime.clearDraft()
+        link?.invalidate(); link = nil; setNeedsDisplay()
+    }
+    func wakeDisplayLink() {
+        guard window != nil else { return }
+        if let link { link.isPaused=false; return }
+        let display = CADisplayLink(target:GDeskTickForwarder(self),selector:#selector(GDeskTickForwarder.step(_:)))
+        display.preferredFrameRateRange = CAFrameRateRange(minimum:30,maximum:120,preferred:120)
+        display.add(to:.main,forMode:.common); link = display
+    }
+    fileprivate func tick(_ display:CADisplayLink) {
+        guard let engine, window != nil, engine.enabled else { link?.invalidate(); link=nil; return }
+        engine.tick(at:display.timestamp)
+        if !engine.needsTick { display.isPaused=true }
+    }
+    override func draw(_ rect:CGRect) {
+        guard let e = engine, e.enabled, controller?.pointerMode == .trackpad, let ctx = UIGraphicsGetCurrentContext() else { return }
+        let r = e.camera.rect; guard r.width>0 else { return }
+        let point=e.camera.projected(e.cursor),x=point.x,y=point.y
+        ctx.saveGState(); defer { ctx.restoreGState() }
+        ctx.translateBy(x:x,y:y)
+        ctx.scaleBy(x:x+15>bounds.maxX ? -1:1,y:y+20>e.camera.visibleBottom ? -1:1)
+        ctx.move(to:.zero); ctx.addLine(to:CGPoint(x:1,y:18)); ctx.addLine(to:CGPoint(x:5,y:14))
+        ctx.addLine(to:CGPoint(x:9,y:21)); ctx.addLine(to:CGPoint(x:12,y:19))
+        ctx.addLine(to:CGPoint(x:8,y:12)); ctx.addLine(to:CGPoint(x:15,y:12)); ctx.closePath()
+        ctx.setFillColor(UIColor.white.cgColor); ctx.setStrokeColor(UIColor.black.cgColor); ctx.setLineWidth(1.5)
+        ctx.drawPath(using:.fillStroke)
+    }
+    @objc private func hovered(_ g:UIHoverGestureRecognizer) {
+        if g.state == .began || g.state == .changed { _ = engine?.hardwareMouse(g.location(in:self)) }
+    }
+    @objc private func scrolled(_ g:UIPanGestureRecognizer) {
+        let p = g.translation(in:self)
+        if g.state == .began { lastWheel = .zero }
+        if g.state == .began || g.state == .changed || g.state == .ended {
+            guard engine?.hardwareMouse(g.location(in:self)) == true else { lastWheel=p;return }
+            engine?.wheel(dx:p.x-lastWheel.x,dy:p.y-lastWheel.y); lastWheel=p
+        }
+    }
+    @objc private func trackpadPinched(_ g:UIPinchGestureRecognizer) {
+        let p=g.location(in:self)
+        if g.state == .began { lastTrackpadAnchor=p }
+        if g.state == .began || g.state == .changed || g.state == .ended {
+            engine?.hardwarePinch(from:lastTrackpadAnchor,to:p,ratio:g.scale)
+            lastTrackpadAnchor=p; g.scale=1
+        }
+    }
+    func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldReceive event:UIEvent)->Bool {
+        if gestureRecognizer is UIPinchGestureRecognizer { return event.type == .transform }
+        if gestureRecognizer is UIPanGestureRecognizer { return event.type == .scroll }
+        return true
+    }
+    func gestureRecognizer(_ gestureRecognizer:UIGestureRecognizer,shouldRecognizeSimultaneouslyWith otherGestureRecognizer:UIGestureRecognizer)->Bool { true }
+
+    private func contacts(_ set:Set<UITouch>,enter:Bool=false) -> [Int:CGPoint] {
+        var result = [Int:CGPoint]()
+        for touch in set where touch.type != .indirectPointer {
+            let oid = ObjectIdentifier(touch)
+            if enter && registered[oid] == nil { registered[oid] = nextID; nextID &+= 1 }
+            if let id = registered[oid] { result[id] = touch.location(in:self) }
+        }
+        return result
+    }
+    private func pointer(_ set:Set<UITouch>,_ event:UIEvent?,phase:UITouch.Phase) {
+        guard let t = set.first(where:{$0.type == .indirectPointer}), let engine else { return }
+        let point = t.location(in:self)
+        let within = engine.hardwareMouse(point,clamp:mouseMask != 0)
+        var mask = UInt(truncatingIfNeeded:event?.buttonMask.rawValue ?? 0)
+        if phase == .began && mask == 0 { mask = 1 }
+        if phase == .ended || phase == .cancelled { mask = 0 }
+        for i in 0..<5 {
+            let bit = UInt(1)<<i, was = mouseMask&bit != 0, isDown = mask&bit != 0
+            if was != isDown && (!isDown || within) { engine.button(i,down:isDown,source:"mouse:\(i)") }
+        }
+        mouseMask = within ? mask : 0
+    }
+    override func touchesBegan(_ touches:Set<UITouch>,with event:UIEvent?) {
+        if ime.isFirstResponder == false { focusAsNeeded() }
+        pointer(touches,event,phase:.began); let c = contacts(touches,enter:true)
+        if !c.isEmpty { engine?.touchDown(c,at:event?.timestamp ?? CACurrentMediaTime()) }
+    }
+    override func touchesMoved(_ touches:Set<UITouch>,with event:UIEvent?) {
+        pointer(touches,event,phase:.moved); let c = contacts(touches)
+        if !c.isEmpty { engine?.touchMove(c,at:event?.timestamp ?? CACurrentMediaTime()) }
+    }
+    override func touchesEnded(_ touches:Set<UITouch>,with event:UIEvent?) {
+        pointer(touches,event,phase:.ended); let c = contacts(touches)
+        if !c.isEmpty { engine?.touchUp(c,at:event?.timestamp ?? CACurrentMediaTime()) }
+        for touch in touches { registered.removeValue(forKey:ObjectIdentifier(touch)) }
+    }
+    override func touchesCancelled(_ touches:Set<UITouch>,with event:UIEvent?) { controller?.releaseAll() }
+    private func physical(_ presses:Set<UIPress>,down:Bool)->Set<UIPress> {
+        guard !ime.isFirstResponder, let e = engine, e.enabled else { return presses }
+        var unhandled = Set<UIPress>()
+        func isModifier(_ p:UIPress)->Bool { p.key.map { (224...231).contains($0.keyCode.rawValue) } ?? false }
+        let ordered = presses.sorted { a,b in isModifier(a) != isModifier(b) && (down ? isModifier(a):isModifier(b)) }
+        for press in ordered {
+            guard let key = press.key else { unhandled.insert(press); continue }
+            var flags = Set<Int>()
+            for (flag,vk):(UIKeyModifierFlags,Int) in [(.shift,16),(.control,17),(.alternate,18),(.command,91)] {
+                if key.modifierFlags.contains(flag) { flags.insert(vk) }
+            }
+            if !e.physical(hid:key.keyCode.rawValue,down:down,flags:flags,at:CACurrentMediaTime()) { unhandled.insert(press) }
+        }
+        return unhandled
+    }
+    override func pressesBegan(_ presses:Set<UIPress>,with event:UIPressesEvent?) {
+        let other = physical(presses,down:true); if !other.isEmpty { super.pressesBegan(other,with:event) }
+    }
+    override func pressesEnded(_ presses:Set<UIPress>,with event:UIPressesEvent?) {
+        let other = physical(presses,down:false); if !other.isEmpty { super.pressesEnded(other,with:event) }
+    }
+    override func pressesCancelled(_ presses:Set<UIPress>,with event:UIPressesEvent?) {
+        controller?.releaseAll(); super.pressesCancelled(presses,with:event)
+    }
+    override func resignFirstResponder()->Bool {
+        let result = super.resignFirstResponder()
+        if result { controller?.releaseAll() }
+        return result
+    }
+}
+
+private final class GDeskTickForwarder:NSObject {
+    @MainActor weak var view:GDeskInputView?
+    @MainActor init(_ view:GDeskInputView) { self.view=view; super.init() }
+    @MainActor @objc func step(_ display:CADisplayLink) {
+        if let view { view.tick(display) } else { display.invalidate() }
+    }
+}
+#endif

@@ -1,0 +1,151 @@
+import Foundation
+import Metal
+import CoreVideo
+import AVFAudio
+
+struct Failure: Error, CustomStringConvertible { let description: String; init(_ msg: String) { description = msg } }
+func check(_ expression: @autoclosure () -> Bool, _ message: String) throws {
+    if !expression() { throw Failure(message) }
+}
+struct Fixture {
+    let config: Data, frames: [Data]
+    init(_ folder: URL,_ name: String) throws {
+        struct Probe: Decodable { struct Packet: Decodable { let pos: String, size: String }; let packets: [Packet] }
+        let stream = try Data(contentsOf:folder.appendingPathComponent(name+".h264"))
+        let records = try JSONDecoder().decode(Probe.self,from:Data(contentsOf:folder.appendingPathComponent(name+".json")))
+        let startCode = Data([0,0,0,1])
+        var frames = [Data](), config = Data()
+        for p in records.packets {
+            guard let pos = Int(p.pos), let count = Int(p.size), pos >= 0, count > 0, pos+count <= stream.count else { throw Failure("packet bounds") }
+            let au = stream.subdata(in:pos..<(pos+count)), nals = try GDeskAnnexB.units(au)
+            var kept = Data()
+            for n in nals {
+                if n.type == 7 || n.type == 8 {
+                    if frames.isEmpty { config.append(startCode); config.append(au.subdata(in:n.range)) }
+                } else { kept.append(startCode); kept.append(au.subdata(in:n.range)) }
+            }
+            frames.append(kept)
+        }
+        self.config = config; self.frames = frames
+    }
+}
+final class Events: @unchecked Sendable {
+    let lock = NSLock()
+    private var acks = [(UInt64,UInt64)](), errors = [String](), presented = [(UInt64,UInt64)]()
+    let decoded = DispatchSemaphore(value:0), failed = DispatchSemaphore(value:0)
+    func ack(_ h:UInt64,_ g:UInt64) { lock.lock(); acks.append((h,g)); lock.unlock(); decoded.signal() }
+    func show(_ h:UInt64,_ g:UInt64) { lock.lock(); presented.append((h,g)); lock.unlock() }
+    func failure(_ h:UInt64,_ msg:String) { lock.lock(); errors.append(msg); lock.unlock(); failed.signal() }
+    func values() -> (Int,[String],Int) { lock.lock(); defer {lock.unlock()}; return (acks.count,errors,presented.count) }
+}
+@main enum MediaReplay {
+    static func metalProbe(_ frame: GDeskVideoFrame, landscape: Bool) throws {
+        guard let gpu = MTLCreateSystemDefaultDevice(), let painter = GDeskMetalPainter(gpu), let cmd = painter.queue.makeCommandBuffer() else { throw Failure("Metal GPU unavailable") }
+        let side = 160
+        let spec = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.bgra8Unorm,width:side,height:side,mipmapped:false)
+        spec.usage = [.renderTarget,.shaderWrite,.shaderRead]; spec.storageMode = .shared
+        guard let target = gpu.makeTexture(descriptor:spec) else { throw Failure("offscreen texture unavailable") }
+        painter.render(frame,texture:target,command:cmd); cmd.commit(); cmd.waitUntilCompleted()
+        try check(cmd.status == .completed,"Metal render \(String(describing:cmd.error))")
+        var data = [UInt8](repeating:0,count:side*side*4)
+        data.withUnsafeMutableBytes { target.getBytes($0.baseAddress!,bytesPerRow:side*4,from:MTLRegionMake2D(0,0,side,side),mipmapLevel:0) }
+        func rgb(_ x:Int,_ y:Int)->Int { let i=(y*side+x)*4; return Int(data[i])+Int(data[i+1])+Int(data[i+2]) }
+        // Both black letterbox bounds and visible, non-black TESTSRC pixels.
+        let edge = landscape ? rgb(80,2)+rgb(80,157) : rgb(2,80)+rgb(157,80)
+        try check(edge < 12, "incorrect letterbox clear/position \(edge)")
+        let color = (40..<120).reduce(0){ $0+rgb($1,80) }
+        try check(color>2_000,"no visible source pixels")
+    }
+    static func main() throws {
+        let path = URL(fileURLWithPath:CommandLine.arguments[1])
+        let wide = try Fixture(path,"wide"), tall = try Fixture(path,"tall")
+        try check(wide.frames.count==120 && tall.frames.count==3,"fixture packet count")
+        let a = try GDeskAnnexB.units(Data([0,0,0,1,0x67,1,0,0,1,0x68,2,0,0])); try check(a.map(\.type)==[7,8],"mixed start codes")
+        var rejected=false
+        do { _ = try GDeskAnnexB.units(Data([0,0,1,0xe5,1])) } catch { rejected=true }; try check(rejected,"invalid NAL accepted")
+        print("PASS Annex-B start codes, sizes, SPS/PPS and real IDR/P fixtures")
+
+        let d = try GDeskOpusDecoder()
+        for i in 0..<6 {
+            guard let b=try d.decode(Data([0xf4,0xff,0xfe])), let ptr=b.floatChannelData else { throw Failure("silent Opus packet not decoded") }
+            try check(b.format.channelCount==2 && b.format.sampleRate==48_000,"Opus output format")
+            try check(i==0 ? (1...480).contains(b.frameLength) : b.frameLength==480,"Opus sample count \(b.frameLength)")
+            for c in 0..<2 { try check((0..<Int(b.frameLength)).allSatisfy { abs(ptr[c][$0]) < 0.0001 },"silent packet is not silent") }
+        }
+        print("PASS real Apple Opus decoder: 6 packets, 48 kHz stereo, 480 frames/packet after priming; no device output")
+
+        let e = Events()
+        let media = GDeskMediaPipeline(onDecoded:e.ack,onFirstPresented:e.show,onFailure:e.failure)
+        let h:UInt64=49
+        func start(_ fixture:Fixture,_ gen:UInt64,_ w:Int,_ hgt:Int) {
+            media.receive(handle:h,generation:gen,event:"video \(gen) \(w) \(hgt) \(w) \(hgt)",payload:fixture.config)
+        }
+        func push(_ frame:Data,_ gen:UInt64) throws {
+            media.receive(handle:h,generation:gen,event:"frame",payload:frame)
+            try check(e.decoded.wait(timeout:.now()+2) == .success,"missing real VT ACK \(e.values().1)")
+        }
+        media.begin(handle:h); media.markConnectRequested(handle:h); start(wide,1,1920,1080)
+        let begin = DispatchTime.now().uptimeNanoseconds
+        guard let gpu = MTLCreateSystemDefaultDevice(), let painter = GDeskMetalPainter(gpu) else { throw Failure("no Metal") }
+        let spec = MTLTextureDescriptor.texture2DDescriptor(pixelFormat:.bgra8Unorm,width:1920,height:1080,mipmapped:false)
+        spec.usage = [.renderTarget,.shaderWrite,.shaderRead]; spec.storageMode = .private
+        guard let tex = gpu.makeTexture(descriptor:spec) else { throw Failure("no benchmark texture") }
+        var costs = [Double](), totalCosts = [Double]()
+        for (i,au) in wide.frames.enumerated() {
+            let deadline = begin + UInt64(i)*16_666_667, now = DispatchTime.now().uptimeNanoseconds
+            if now<deadline { Thread.sleep(forTimeInterval:Double(deadline-now)/1e9) }
+            let then=DispatchTime.now().uptimeNanoseconds
+            try push(au,1)
+            costs.append(Double(DispatchTime.now().uptimeNanoseconds-then)/1e6)
+            guard let decoded = media.frameForDisplay(), let cmd = painter.queue.makeCommandBuffer() else { throw Failure("no decoded benchmark surface") }
+            painter.render(decoded,texture:tex,command:cmd)
+            cmd.commit(); cmd.waitUntilCompleted()
+            try check(cmd.status == .completed,"1080p GPU pass failed")
+            totalCosts.append(Double(DispatchTime.now().uptimeNanoseconds-then)/1e6)
+        }
+        guard let f = media.frameForDisplay() else { throw Failure("no decoded frame") }
+        try check(f.displaySize == CGSize(width:1920,height:1080),"incorrect display geometry \(f.displaySize)")
+        try check(media.snapshot().decoded==120 && e.values().0==120 && media.snapshot().presented==0,"ACK/display accounting")
+        try metalProbe(f,landscape:true)
+        let met = media.snapshot()
+        print(String(format:"PASS 120 real 1080p frames fed at 60/s: decoded=%d ack=%d firstDecode=%.2fms decoderP95=%.2fms decode + full 1080p offscreen Metal P95=%.2fms rollingFPS=%.1f; letterbox verified",met.decoded,e.values().0,met.firstDecodedMS ?? -1,costs.sorted()[113],totalCosts.sorted()[113],met.decodeFPS))
+
+        for gen in UInt64(2)...51 {
+            let identical = gen % 3 != 0, fixture = identical ? wide:tall
+            let w=identical ? 1920:540, height=identical ? 1080:960
+            media.markSwitchRequested(handle:h)
+            media.receive(handle:h,generation:gen-1,event:"hot-app",payload:Data())
+            try check(media.frameForDisplay()==nil,"old surface survives switch")
+            start(fixture,gen,w,height)
+            media.didPresent(f) // late presentation callback from generation 1
+            media.receive(handle:h,generation:gen-1,event:"frame",payload:wide.frames[1])
+            media.receive(handle:4,generation:gen,event:"frame",payload:fixture.frames[0])
+            try push(fixture.frames[0],gen)
+            guard let current=media.frameForDisplay() else {throw Failure("switch returned no frame")}
+            try check(current.generation==gen && current.displaySize == CGSize(width:w,height:height),"wrong window/geometry")
+            if gen==3 { try metalProbe(current,landscape:false) }
+        }
+        try check(e.values().0==170 && e.values().1.isEmpty && e.values().2==0,"old callbacks incorrectly reported")
+        print("PASS 50 synthetic media generations (including portrait and same-format IDRs), stale session/frame/GPU callback rejection; ACK=170")
+        start(wide,52,1920,1080)
+        media.receive(handle:h,generation:52,event:"frame",payload:wide.frames[1])
+        try check(e.failed.wait(timeout:.now()+1) == .success && e.values().0==170,"P frame accepted as first frame")
+        start(wide,53,1920,1080)
+        try push(wide.frames[0],53)
+        for gen in UInt64(54)...309 {
+            start(wide,gen,1920,1080)
+            media.receive(handle:h,generation:gen,event:"frame",payload:wide.frames[0])
+        }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        while media.frameForDisplay()?.generation != 309 && DispatchTime.now().uptimeNanoseconds < deadline {
+            Thread.sleep(forTimeInterval:0.001)
+        }
+        try check(media.frameForDisplay()?.generation==309 && e.values().1.count==1,"burst left old generation or starved final IDR")
+        print("PASS 256 superseding format/IDR commands without waiting leave the newest generation decoded")
+        media.end(handle:h); try check(media.frameForDisplay()==nil,"disconnect retained remote image")
+        media.begin(handle:99)
+        media.receive(handle:h,generation:99,event:"frame",payload:wide.frames[0])
+        try check(media.snapshot().decoded==0 && media.frameForDisplay()==nil,"prior session image leaked")
+        print("PASS missing-IDR error, fresh generation recovery & disconnect/reconnect; no simulated drawable called a real presentation")
+    }
+}

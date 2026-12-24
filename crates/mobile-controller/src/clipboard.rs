@@ -2,50 +2,17 @@ use super::*;
 
 // The JNI worker queues a single bounded payload. The input channel carries
 // only a notification, never image bytes or a path supplied by the network.
-static OUT: Mutex<Option<(i64, u8, Vec<u8>)>> = Mutex::new(None);
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_fun_gblg_udphole_Main_sendMedia(
-    env: JNIEnv,
-    _: JObject,
-    id: i64,
-    kind: i32,
-    data: JByteArray,
-) -> u8 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if !matches!(kind, 2 | 32) || !matches!(env.get_array_length(&data), Ok(1..=8388608)) {
-            return 0;
-        }
-        let Ok(data) = env.convert_byte_array(&data) else {
-            return 0;
-        };
-        let active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some((generation, tx)) = &*active else {
-            return 0;
-        };
-        if *generation != id {
-            return 0;
-        }
-        let mut out = OUT.lock().unwrap_or_else(|e| e.into_inner());
-        *out = Some((id, kind as u8, data));
-        if tx.try_send(format!("clip-send {id}")).is_err() {
-            *out = None;
-            return 0;
-        }
-        1
-    }))
-    .unwrap_or(0)
+static OUT: Mutex<std::collections::BTreeMap<i64,(u8,Vec<u8>)>>=Mutex::new(std::collections::BTreeMap::new());
+pub(super) fn enqueue(sender:&ControllerTx,kind:i32,data:Vec<u8>)->std::result::Result<(),SubmitError>{
+    if !matches!(kind,2|32) || data.is_empty() || data.len()>8*1024*1024 {return Err(SubmitError::Invalid);}
+    let mut out=OUT.lock().unwrap_or_else(|e|e.into_inner());
+    if out.contains_key(&sender.id){return Err(SubmitError::Full);}
+    out.insert(sender.id,(kind as u8,data));
+    if let Err(e)=sender.send(format!("clip-send {}",sender.id)){out.remove(&sender.id); return Err(e);}
+    Ok(())
 }
-pub(super) fn clear(id: i64) {
-    OUT.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_if(|entry| entry.0 == id);
-}
-pub(super) fn take(id: i64) -> Option<(u8, Vec<u8>)> {
-    OUT.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take_if(|entry| entry.0 == id)
-        .map(|(_, kind, data)| (8 | kind, data))
-}
+pub(super) fn clear(id:i64){ OUT.lock().unwrap_or_else(|e|e.into_inner()).remove(&id); }
+pub(super) fn take(id:i64)->Option<(u8,Vec<u8>)>{OUT.lock().unwrap_or_else(|e|e.into_inner()).remove(&id).map(|(k,v)|(8|k,v))}
 pub(super) async fn run(
     c: &quinn::Connection,
     mut jobs: mpsc::Receiver<(u8, Vec<u8>)>,

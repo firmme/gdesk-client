@@ -1112,3 +1112,372 @@ async fn android_catalog_open_never_falls_back_to_legacy_windows() -> Result<()>
     ensure!(rejected.is_err() && !rejected.unwrap_err().to_string().contains("unexpected viewer event"));
     Ok(())
 }
+
+#[tokio::test]
+async fn clipboard_cancel_interrupts_handshake_and_next_job_still_works() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (jobs, rx) = mpsc::channel(2);
+    let (cancel, cancelled) = tokio::sync::watch::channel(0);
+    let got = RefCell::new(Vec::new());
+    let event = |name:&str, bytes:&[u8]| { got.borrow_mut().push((name.to_owned(), bytes.to_vec())); Ok(()) };
+    let serve = async {
+        let root = std::env::temp_dir().join(format!("gdesk-bulk-{}", token()));
+        jobs.send((0,clipboard_bulk::Job::Fetch(root.clone()))).await?;
+        let (greeting,mut flags)=host.accept_bi().await?;
+        let mut magic=[0;4]; flags.read_exact(&mut magic).await?; ensure!(&magic==b"CLP1");
+        // Deliberately hold the *first* greeting ACK; stopping must not wait 20 s.
+        cancel.send_replace(1);
+        ensure!(timeout(Duration::from_secs(1),greeting.stopped()).await?.is_ok());
+        jobs.send((1,clipboard_bulk::Job::Fetch(root))).await?;
+        let (mut greeting,mut flags)=host.accept_bi().await?;
+        flags.read_exact(&mut magic).await?; ensure!(&magic==b"CLP1");
+        greeting.write_all(b"CLP1").await?;
+        let mut opt_in=[0;6]; flags.read_exact(&mut opt_in).await?;
+        ensure!(opt_in==[0,0,0,0,1,32]);
+        let (mut answer,mut req)=host.accept_bi().await?;ensure!(req.read_u8().await?==2);
+        answer.write_all(&[1,1,0,0,0,2,b'o',b'k']).await?; answer.finish()?;
+        let _=answer.stopped().await;drop(jobs); Ok::<_,anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(4),async{
+        tokio::join!(serve,clipboard_bulk::run(&viewer,rx,cancelled,&event)).0
+    }).await??;
+    ensure!(got.borrow().iter().any(|(e,b)|e=="media 9" && b==b"ok"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn clipboard_cancelling_partial_file_removes_stage_without_publishing() -> Result<()> {
+    let (_s,_c,host,viewer)=pair().await?;
+    let (jobs,rx)=mpsc::channel(1);
+    let(cancel,changed)=tokio::sync::watch::channel(0);
+    let root=std::env::temp_dir().join(format!("gdesk-staging-{}",token()));
+    let published=Cell::new(false);
+    let (flushed,mut written)=tokio::sync::watch::channel(0u64);
+    let event=|e:&str,_:&[u8]| {
+        if e=="media 41" {published.set(true);}
+        if let Some(n)=e.strip_prefix("clip-progress ").and_then(|n|n.parse::<u64>().ok()){
+            flushed.send_replace(n);
+        }
+        Ok(())
+    };
+    let serve=async{
+        jobs.send((0,clipboard_bulk::Job::Fetch(root.clone()))).await?;
+        let(mut greeting,mut flags)=host.accept_bi().await?;
+        let mut magic=[0;4];flags.read_exact(&mut magic).await?;ensure!(&magic==b"CLP1");
+        greeting.write_all(b"CLP1").await?;let mut opts=[0;6];flags.read_exact(&mut opts).await?;
+        let(mut answer,mut req)=host.accept_bi().await?;ensure!(req.read_u8().await?==2);
+        answer.write_all(&[1,32]).await?;
+        answer.write_all(b"GCF1").await?;answer.write_u16(1).await?;
+        let name=b"sample.bin";answer.write_u16(name.len() as u16).await?;
+        answer.write_u64(256*1024).await?;answer.write_all(name).await?;
+        answer.write_all(&vec![0u8;64*1024]).await?;
+        // Directory enumeration on NTFS may still report size zero until the final
+        // writer closes. Wait for the post-write transfer event and verify a staged
+        // file actually exists before cancelling it, on every operating system.
+        timeout(Duration::from_secs(3),written.wait_for(|n|*n>=64*1024)).await??;
+        ensure!(std::fs::read_dir(&root)?.any(|e|e.is_ok_and(|f|f.file_type().is_ok_and(|t|t.is_file()))));
+        cancel.send_replace(1);
+        ensure!(timeout(Duration::from_secs(1),answer.stopped()).await?.is_ok());
+        drop(jobs);Ok::<_,anyhow::Error>(())
+    };
+    timeout(Duration::from_secs(5),async{
+        tokio::join!(serve,clipboard_bulk::run(&viewer,rx,changed,&event)).0
+    }).await??;
+    ensure!(!published.get());ensure!(std::fs::read_dir(&root)?.next().is_none());
+    std::fs::remove_dir(&root)?;
+    Ok(())
+}
+
+#[test]
+fn clipboard_jobs_capture_request_epoch_and_are_isolated_by_controller() {
+    let (a,_ar)=commands(8027101);let (b,_br)=commands(8027102);
+    a.clipboard(1,b"first".to_vec()).unwrap();b.clipboard(1,b"second".to_vec()).unwrap();
+    a.send("clip-cancel".into()).unwrap();
+    let (epoch, job)=clipboard_bulk::take(8027101).unwrap();
+    assert_ne!(epoch,*a.transfer_cancel.borrow());assert!(matches!(job,clipboard_bulk::Job::Inline(1,v) if v==b"first"));
+    let(epoch,job)=clipboard_bulk::take(8027102).unwrap();
+    assert_eq!(epoch,*b.transfer_cancel.borrow());assert!(matches!(job,clipboard_bulk::Job::Inline(1,v) if v==b"second"));
+}
+
+// The mobile UI submits the same files-v2 commands on Android/iOS; these tests
+// exercise the real controller over TLS-authenticated QUIC against an isolated
+// on-loopback fixture. No real host, credentials, or user directory is accessed.
+struct FilesFixtureDir(std::path::PathBuf);
+impl FilesFixtureDir {
+    fn make() -> Result<Self> {
+        let p = std::env::temp_dir().join(format!("gdesk-mobile-f2-fixture-{}", protocol::token()));
+        std::fs::create_dir(&p)?;
+        Ok(Self(p))
+    }
+}
+impl Drop for FilesFixtureDir {
+    fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+}
+async fn files_fixture_hello(host: &quinn::Connection) -> Result<()> {
+    let (mut s, mut b) = host.accept_bi().await?;
+    ensure!(read(&mut b).await?["FileV2"]["Handshake"]["version"] == 2);
+    write(&mut s, &json!({"Ok":{"version":2,"platform":"macos","home":"/fixture","roots":["/"]}}).to_string()).await?;
+    s.finish()?;
+    let (mut s, mut b) = host.accept_bi().await?;
+    ensure!(read(&mut b).await?["FileV2"]["ListPage"]["dir"] == "/fixture");
+    write(&mut s, &json!({"Ok":{"dir":"/fixture","total":0,"offset":0,"has_more":false,"entries":[]}}).to_string()).await?;
+    s.finish()?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_v2_mobile_download_verified_resume_and_unsafe_leaf() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let dir = FilesFixtureDir::make()?;
+    let name = "离线资料.bin";
+    let dst = dir.0.join(name);
+    let part = dir.0.join(format!("{name}.gdesk-part"));
+    let meta = dir.0.join(format!("{name}.gdesk-part.meta"));
+    let bytes: Vec<u8> = (0..590_001).map(|n| (n % 251) as u8).collect();
+    let size = bytes.len();
+    let off = 100_123usize;
+    let modified = 1_700_000_000_000_000_000i64;
+    std::fs::write(&part, &bytes[..off])?;
+    std::fs::write(&meta, json!({"src_size":size,"src_modified_ns":modified}).to_string())?;
+    let (tx, rx) = mpsc::channel(16);
+    let sender = RefCell::new(Some(tx));
+    let requested = Cell::new(false);
+    let rejected = Cell::new(false);
+    let published = Cell::new(false);
+    let serve = async {
+        files_fixture_hello(&host).await?;
+        let (mut s, mut b) = host.accept_bi().await?;
+        ensure!(read(&mut b).await?["FileV2"]["GetFile"]["src"] == "/fixture/离线资料.bin");
+        write(&mut s, &json!({"Ok":{"size":size,"modified_ns":modified}}).to_string()).await?;
+        let offset = read(&mut b).await?;
+        ensure!(offset == json!([off, blake3::hash(&bytes[..off]).to_hex().to_string()]));
+        write(&mut s, &json!({"Resume":{"offset":off}}).to_string()).await?;
+        s.write_all(&bytes[off..]).await?;
+        s.write_all(blake3::hash(&bytes).as_bytes()).await?;
+        s.finish()?;
+        ensure!(read(&mut b).await? == true);
+        Ok::<_, anyhow::Error>(())
+    };
+    let event = |msg: &str, _: &[u8]| -> Result<()> {
+        if msg.starts_with("filePage ") && !requested.replace(true) {
+            sender.borrow().as_ref().unwrap().try_send(json!({"op":"download","local_dir":dir.0,"is_batch":false,"conflict":"Ask","items":[
+                {"name":"../escape","remote":"/fixture/unsafe","size":1,"is_dir":false},
+                {"name":name,"remote":"/fixture/离线资料.bin","size":size,"is_dir":false}
+            ]}).to_string())?;
+        } else if msg.starts_with("fileError 拒绝不安全的文件名") {
+            rejected.set(true);
+        } else if let Some(body) = msg.strip_prefix("fileDownloadReady ") {
+            let obj: Value = serde_json::from_str(body)?;
+            ensure!(obj["local_path"] == dst.to_str().unwrap(), "unexpected download path");
+            ensure!(std::fs::read(&dst)? == bytes, "downloaded bytes differ");
+            ensure!(!part.exists() && !meta.exists(), "temporary files remained after verified completion");
+            ensure!(rejected.get(), "unsafe leaf was not rejected");
+            published.set(true);
+            sender.borrow_mut().take();
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(8), async { tokio::try_join!(serve, files::run(&viewer, rx, &event)) }).await??;
+    ensure!(published.get(), "no successful download");
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_v2_mobile_cancel_stalled_download_without_publishing() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let dir = FilesFixtureDir::make()?;
+    let name = "cancel.bin";
+    let dst = dir.0.join(name);
+    let part = dir.0.join(format!("{name}.gdesk-part"));
+    let meta = dir.0.join(format!("{name}.gdesk-part.meta"));
+    let (tx, rx) = mpsc::channel(16);
+    let sender = RefCell::new(Some(tx));
+    let requested = Cell::new(false);
+    let cancel_sent = Cell::new(false);
+    let finished = Cell::new(false);
+    let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+    let serve = async {
+        files_fixture_hello(&host).await?;
+        let (mut s, mut b) = host.accept_bi().await?;
+        ensure!(read(&mut b).await?["FileV2"]["GetFile"]["src"] == "/fixture/cancel.bin");
+        write(&mut s, &json!({"Ok":{"size":1_048_576,"modified_ns":1700000000000000000i64}}).to_string()).await?;
+        ensure!(read(&mut b).await? == json!([0,null]));
+        write(&mut s, &json!({"Resume":{"offset":0}}).to_string()).await?;
+        // Ensure production code emits its real progress event after this chunk.
+        tokio::time::sleep(Duration::from_millis(240)).await;
+        s.write_all(&vec![0x4au8; 256 * 1024]).await?;
+        // Deliberately never deliver the remaining bytes or close the peer.
+        // The local cancel action, not EOF/disconnect, must unwind the blocked read.
+        timeout(Duration::from_secs(3), done_rx.recv()).await?.ok_or_else(|| anyhow::anyhow!("cancel completion channel closed"))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let event = |msg: &str, _: &[u8]| -> Result<()> {
+        if msg.starts_with("filePage ") && !requested.replace(true) {
+            sender.borrow().as_ref().unwrap().try_send(json!({"op":"download","local_dir":dir.0,"items":[{"name":name,"remote":"/fixture/cancel.bin","size":1048576,"is_dir":false}]}).to_string())?;
+        } else if let Some(body)=msg.strip_prefix("fileTransfers ") {
+            let jobs: Vec<Value> = serde_json::from_str(body)?;
+            for j in jobs {
+                if j["direction"]=="download" && j["status"]=="running" && j["done_bytes"].as_u64().unwrap_or(0)>=256*1024 && !cancel_sent.replace(true) {
+                    ensure!(part.exists() && meta.exists() && !dst.exists(), "partial state missing or prematurely published");
+                    sender.borrow().as_ref().unwrap().try_send(json!({"op":"cancel","job_id":j["id"]}).to_string())?;
+                }
+                if j["direction"]=="download" && j["status"]=="cancelled" {
+                    ensure!(cancel_sent.get() && !part.exists() && !meta.exists() && !dst.exists(), "cancel did not clean temporary artifacts");
+                    finished.set(true);
+                    let _=done_tx.try_send(());
+                    sender.borrow_mut().take();
+                }
+            }
+        } else if msg.starts_with("fileDownloadReady ") {
+            bail!("cancelled fixture was published");
+        }
+        Ok(())
+    };
+    let result=timeout(Duration::from_secs(6), async { tokio::try_join!(serve, files::run(&viewer, rx, &event)) }).await?;
+    if let Err(e)=result {
+        viewer.close(0u32.into(),b"fixture cleanup");
+        return Err(e);
+    }
+    ensure!(finished.get(),"cancel did not finish");
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_v2_mobile_cancel_stalled_upload_before_commit() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let dir = FilesFixtureDir::make()?;
+    let local = dir.0.join("upload.bin");
+    std::fs::write(&local, vec![0x63u8; 650_001])?;
+    let (tx, rx) = mpsc::channel(16);
+    let sender = RefCell::new(Some(tx));
+    let job_id = Cell::new(0u64);
+    let requested = Cell::new(false);
+    let cancelled = Cell::new(false);
+    let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+    let serve = async {
+        files_fixture_hello(&host).await?;
+        let (_send, mut recv) = host.accept_bi().await?;
+        let put = read(&mut recv).await?;
+        ensure!(put["FileV2"]["PutFile"]["dst"] == "/fixture/upload.bin");
+        ensure!(put["FileV2"]["PutFile"]["size"] == 650001);
+        // Peer has received the genuine upload request but does not authorize
+        // a write or send Ready. The requester must still be able to cancel.
+        timeout(Duration::from_secs(2), async {
+            while job_id.get()==0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await?;
+        sender.borrow().as_ref().unwrap().try_send(json!({"op":"cancel","job_id":job_id.get()}).to_string())?;
+        timeout(Duration::from_secs(3), done_rx.recv()).await?.ok_or_else(|| anyhow::anyhow!("upload cancellation channel closed"))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let event = |msg: &str, _: &[u8]| -> Result<()> {
+        if msg.starts_with("filePage ") && !requested.replace(true) {
+            sender.borrow().as_ref().unwrap().try_send(json!({"op":"upload","items":[{"name":"upload.bin","local":local,"remote":"/fixture/upload.bin"}]}).to_string())?;
+        } else if let Some(body) = msg.strip_prefix("fileTransfers ") {
+            let jobs: Vec<Value> = serde_json::from_str(body)?;
+            for j in jobs.into_iter().filter(|j| j["direction"]=="upload") {
+                match j["status"].as_str() {
+                    Some("running") => job_id.set(j["id"].as_u64().unwrap()),
+                    Some("completed") => bail!("upload reported committed without Ready"),
+                    Some("cancelled") => {
+                        ensure!(std::fs::metadata(&local)?.len()==650001,"source modified");
+                        cancelled.set(true);
+                        let _=done_tx.try_send(());
+                        sender.borrow_mut().take();
+                    }
+                    _=>{}
+                }
+            }
+        }
+        Ok(())
+    };
+    let result=timeout(Duration::from_secs(6), async { tokio::try_join!(serve, files::run(&viewer, rx, &event)) }).await?;
+    if let Err(e)=result {
+        viewer.close(0u32.into(),b"fixture cleanup");
+        return Err(e);
+    }
+    ensure!(cancelled.get(),"upload cancel did not finish");
+    Ok(())
+}
+
+#[tokio::test]
+async fn files_v2_mobile_correlates_empty_folder_and_verified_child() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let dir=FilesFixtureDir::make()?;
+    let request="mobile-folder-fixture";
+    let nested=dir.0.join("目录").join("子目录").join("文件.txt");
+    let bytes = "中文文件内容".as_bytes();
+    let (tx,rx)=mpsc::channel(16);
+    let sender=RefCell::new(Some(tx));
+    let requested=Cell::new(false);
+    let empty_received=Cell::new(false);
+    let group_id=Cell::new(0u64);
+    let published=Cell::new(false);
+    let serve=async {
+        files_fixture_hello(&host).await?;
+        let (mut s,mut b)=host.accept_bi().await?;
+        ensure!(read(&mut b).await? == json!({"FileV2":{"WalkTree":{"path":"/fixture/空目录"}}}),"local correlation must not leak to peer");
+        write(&mut s,&json!({"Ok":[]}).to_string()).await?;
+        s.finish()?;
+        let (mut s,mut b)=host.accept_bi().await?;
+        ensure!(read(&mut b).await? == json!({"FileV2":{"WalkTree":{"path":"/fixture/目录"}}}));
+        write(&mut s,&json!({"Ok":[
+            {"rel_path":["子目录"],"is_dir":true},
+            {"rel_path":["空子目录"],"is_dir":true},
+            {"rel_path":["子目录","文件.txt"],"is_dir":false,"size":bytes.len()}
+        ]}).to_string()).await?;
+        s.finish()?;
+        let (mut s,mut b)=host.accept_bi().await?;
+        ensure!(read(&mut b).await? == json!({"FileV2":{"GetFile":{"src":"/fixture/目录/子目录/文件.txt"}}}));
+        write(&mut s,&json!({"Ok":{"size":bytes.len(),"modified_ns":1700000000000000000i64}}).to_string()).await?;
+        ensure!(read(&mut b).await? == json!([0,null]));
+        write(&mut s,&json!({"Resume":{"offset":0}}).to_string()).await?;
+        s.write_all(bytes).await?;
+        s.write_all(blake3::hash(bytes).as_bytes()).await?;
+        s.finish()?;
+        ensure!(read(&mut b).await?==true);
+        Ok::<_,anyhow::Error>(())
+    };
+    let event=|msg:&str,_:&[u8]|->Result<()> {
+        if msg.starts_with("filePage ") && !requested.replace(true) {
+            sender.borrow().as_ref().unwrap().try_send(json!({"op":"download","request":request,"local_dir":dir.0,"is_batch":true,"items":[
+                {"name":"空目录","remote":"/fixture/空目录","is_dir":true},
+                {"name":"目录","remote":"/fixture/目录","is_dir":true}
+            ]}).to_string())?;
+        } else if let Some(body)=msg.strip_prefix("fileDownloadQueued ") {
+            let v:Value=serde_json::from_str(body)?;
+            ensure!(v["request"]==request && v["failed"]==false);
+            match v["name"].as_str() {
+                Some("空目录") => {
+                    ensure!(v["ids"]==json!([]) && v["directories"]==json!([]));
+                    ensure!(dir.0.join("空目录").is_dir());
+                    empty_received.set(true);
+                }
+                Some("目录") => {
+                    ensure!(v["directories"]==json!([["子目录"],["空子目录"]]));
+                    let ids=v["ids"].as_array().unwrap();
+                    ensure!(ids.len()==1);
+                    group_id.set(ids[0].as_u64().unwrap());
+                }
+                _=>bail!("unexpected group"),
+            }
+        } else if let Some(body)=msg.strip_prefix("fileDownloadReady ") {
+            let v:Value=serde_json::from_str(body)?;
+            ensure!(empty_received.get() && group_id.get()>0 && v["job_id"]==group_id.get(),"group callback did not precede publish");
+            ensure!(v["rel_path"]=="目录/子目录/文件.txt");
+            ensure!(std::fs::read(&nested)?==bytes);
+            ensure!(dir.0.join("目录").join("空子目录").is_dir());
+            published.set(true);
+            sender.borrow_mut().take();
+        } else if msg.starts_with("fileError ") {
+            bail!("{msg}");
+        }
+        Ok(())
+    };
+    timeout(Duration::from_secs(8),async{tokio::try_join!(serve,files::run(&viewer,rx,&event))}).await??;
+    ensure!(published.get());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[path = "../../../apps/ios/Tests/Ports/forward_probe.rs"]
+mod ios_ports_contract;

@@ -1,0 +1,147 @@
+#if canImport(UIKit) && canImport(XCTest)
+import SwiftUI
+import XCTest
+import UIKit
+@testable import GDesk
+
+final class ParityShellTests:XCTestCase {
+    @MainActor func testPreferenceMigrationAndResetSurviveReload()throws{
+        let namespace="fun.gblg.gdesk.ios.tests.parity."+UUID().uuidString
+        let d=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{d.removePersistentDomain(forName:namespace)}
+        // A profile created by R4, before transfer/monitor/color existed.
+        d.set(Data(#"{"defaults":{"quality":"smooth","audio":true},"overrides":{"peer":{"direct":true}}}"#.utf8),forKey:"desk.preference.v1")
+        let store=DeskStore(defaults:d)
+        XCTAssertEqual(store.preferences.effective("peer").resolution,.quality)
+        store.persist(.init(quality:.ultra,audio:true,resolution:.p2160,matchDisplay:true,color:.gray),device:nil)
+        store.persist(.init(direct:true,resolution:.p768),device:"peer")
+        let other=DeskStore(defaults:d)
+        let profile=other.preferences.effective("peer")
+        XCTAssertEqual(profile.quality,.ultra);XCTAssertEqual(profile.resolution,.p768)
+        XCTAssertEqual(profile.matchDisplay,true);XCTAssertEqual(profile.color,.gray);XCTAssertEqual(profile.direct,true)
+        other.persist(.init(),device:"peer")
+        let restored=DeskStore(defaults:d)
+        XCTAssertEqual(restored.preferences.effective("peer").resolution,.p2160)
+        XCTAssertNil(restored.preferences.overrides["peer"])
+        XCTAssertFalse(restored.preferences.effective("peer").direct ?? true)
+        XCTAssertEqual(restored.connection,.idle)
+    }
+    @MainActor func testCatalogPersistenceScopeAndNativeLayouts()throws{
+        let namespace="fun.gblg.gdesk.ios.tests.parity."+UUID().uuidString
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        let store=DeskStore(defaults:defaults)
+        let peer=String(repeating:"a",count:64),appID=String(repeating:"b",count:64)
+        // Offline protocol replies from synthetic test peers. No transport.start,
+        // no login provider/browser, no connection to an actual remote device.
+        store.consumeBridgeEvent(0,"account "+#"{"user":123,"providers":["github"]}"#,Data())
+        let row:[String:Any]=["id":peer,"name":"示例电脑","role":"mac","machine":"machine-test","online":true,"controllerOnly":false]
+        store.consumeBridgeEvent(0,"peers "+DeskWire.json([row])!,Data())
+        let device=try XCTUnwrap(store.devices.first)
+        XCTAssertEqual(device.host?.id,peer)
+        let app=DeskCatalogEntry(id:appID,name:"示例应用",icon_png:nil)
+        var catalog=DeskCatalogState(machine:device.id,target:peer,deviceName:device.name,user:123)
+        catalog.loading=false;catalog.entries=[app,app]
+        store.catalog=catalog
+
+        // Host the actual shipping views with the parsed fixture, at iPhone and
+        // iPad logical dimensions. Tests don't expose any synthetic user to app startup.
+        for size in [CGSize(width:393,height:810),CGSize(width:820,height:1180)] {
+            let details=UIHostingController(rootView:NavigationStack{DeviceDetails(deviceID:device.id)}.environmentObject(store))
+            details.loadViewIfNeeded()
+            details.view.frame=CGRect(origin:.zero,size:size)
+            details.view.layoutIfNeeded()
+            XCTAssertEqual(details.view.bounds.size,size)
+            let grid=UIHostingController(rootView:CatalogPage().environmentObject(store))
+            grid.loadViewIfNeeded()
+            grid.view.frame=CGRect(origin:.zero,size:size);grid.view.layoutIfNeeded()
+            XCTAssertEqual(grid.view.bounds.size,size)
+        }
+        store.addShortcuts([app.id],catalogID:catalog.id)
+        XCTAssertEqual(store.shortcutsFor(device.id),[app]);XCTAssertNil(store.catalog)
+        let reloaded=DeskStore(defaults:defaults)
+        XCTAssertEqual(reloaded.shortcuts.entries(user:123,machine:device.id),[app])
+        XCTAssertTrue(reloaded.shortcuts.entries(user:124,machine:device.id).isEmpty)
+        store.consumeBridgeEvent(0,"account "+#"{"user":124,"providers":[]}"#,Data())
+        XCTAssertTrue(store.shortcutsFor(device.id).isEmpty)
+        XCTAssertNil(store.session);XCTAssertNil(store.toolSession)
+        XCTAssertFalse(defaults.bool(forKey:"desk.auto.connect"))
+    }
+    @MainActor func testToolStartupReplayBinaryCoalescingAndDisconnect()throws{
+        var commands=[String](),events=[DeskToolEvent]();var closed=false
+        let wire=DeskToolSession(name:"fixture",machine:"machine-test",kind:.terminal,send:{commands.append($0);return true},hide:{},close:{closed=true})
+        XCTAssertFalse(wire.send("pre-path"))
+        wire.receive(DeskToolEvent("path direct",Data()))
+        wire.receive(DeskToolEvent("termReady {}",Data()))
+        wire.receive(DeskToolEvent("termTab {}",Data()))
+        wire.receive(DeskToolEvent("termScreen 1",Data([1,2])))
+        wire.receive(DeskToolEvent("termScreen 1",Data([3,4])))
+        wire.attach {events.append($0)}
+        XCTAssertEqual(events.map(\.name),["path","termReady","termTab","termScreen"])
+        XCTAssertEqual(events.last?.data,Data([3,4]));XCTAssertEqual(events.last?.payload,"1")
+        XCTAssertTrue(wire.send(#"{"op":"resize","tab_id":1,"rows":24,"cols":80}"#))
+        XCTAssertEqual(commands.count,1)
+        wire.receive(DeskToolEvent("termError one\ntwo  three",Data()))
+        XCTAssertEqual(events.last?.payload,"one\ntwo  three")
+        wire.disconnected("已断开");XCTAssertFalse(wire.connected);XCTAssertTrue(wire.ended)
+        XCTAssertFalse(wire.send("stale"));wire.close();XCTAssertTrue(closed)
+        wire.detach()
+    }
+
+    @MainActor func testAppQualitySelectionPersistsForNextSessionWithoutTouchingCurrentVideo()throws{
+        let namespace="fun.gblg.gdesk.ios.tests.clarity."+UUID().uuidString
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        let store=DeskStore(defaults:defaults)
+        var s=DeskSession(target:"fixture",name:"fixture",preferencesKey:"fixture",kind:.desktop)
+        s.app=true;s.controlReady=true;s.presented=7;s.video=DeskVideoInfo("video 7 720 1392")
+        store.session=s
+        store.setQuality(.sharp);store.setResolution(.p1440)
+        XCTAssertEqual(store.preferences.effective("fixture").quality,.sharp)
+        XCTAssertEqual(store.preferences.effective("fixture").resolution,.p1440)
+        XCTAssertEqual(store.session?.presented,7,"Existing app wire cannot live-update Mode; do not clear its current visible frame")
+        XCTAssertEqual(store.session?.video?.codedW,720)
+        XCTAssertFalse(defaults.bool(forKey:"desk.auto.connect"))
+    }
+    @MainActor func testAccountScopePermissionsAndNativePagesWithoutLiveCommands()throws{
+        let namespace="fun.gblg.gdesk.ios.tests.account."+UUID().uuidString
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{defaults.removePersistentDomain(forName:namespace)}
+        let store=DeskStore(defaults:defaults)
+        let id=String(repeating:"a",count:64)
+        store.consumeBridgeEvent(0,"auditSupported",Data())
+        store.consumeBridgeEvent(0,"feishuToggleSupported",Data())
+        store.consumeBridgeEvent(0,"account "+#"{"user":321,"providers":["github"]}"#,Data())
+        store.consumeBridgeEvent(0,"account-feishu "+#"{"user":321,"state":{"has_webhook":true,"enabled":false}}"#,Data())
+        let row:[String:Any]=["id":id,"name":"测试设备","role":"svc","machine":"fixture","online":true,
+            "permissions":["files":false,"terminal":true,"tcp":false]]
+        store.consumeBridgeEvent(0,"peers "+DeskWire.json([row])!,Data())
+        XCTAssertEqual(store.accountOps.feishu?.enabled,false)
+        XCTAssertEqual(store.accountOps.feishu?.has_webhook,true)
+        let host=try XCTUnwrap(store.devices.first?.host)
+        XCTAssertFalse(host.allows(.files));XCTAssertTrue(host.allows(.terminal));XCTAssertFalse(host.allows(.ports))
+        XCTAssertFalse(store.accountCanManage,"Offline fixtures must not authorize real account operations")
+        XCTAssertFalse(store.changeNotification(user:321,enable:true))
+        store.removeDevice(DeskRemoval(id:id,owner:321,name:"fixture",role:"service"))
+        XCTAssertNil(store.removing)
+        store.beginAccountDeletion(owner:321,provider:"github")
+        XCTAssertNil(store.deletionOwner)
+        // Mount actual shipping native pages with only offline synthetic account state.
+        for size in [CGSize(width:393,height:810),CGSize(width:820,height:1180)]{
+            let audit=UIHostingController(rootView:NavigationStack{AccountAuditPage()}.environmentObject(store))
+            let devices=UIHostingController(rootView:NavigationStack{AccountDevicesPage()}.environmentObject(store))
+            let about=UIHostingController(rootView:NavigationStack{AboutDeskPage()})
+            for view in [audit.view!,devices.view!,about.view!] {
+                view.frame=CGRect(origin:.zero,size:size);view.setNeedsLayout();view.layoutIfNeeded()
+                XCTAssertEqual(view.bounds.size,size)
+            }
+        }
+        store.consumeBridgeEvent(0,"account "+#"{"user":123,"providers":[]}"#,Data())
+        XCTAssertNil(store.accountOps.feishu);XCTAssertNil(store.accountOps.records)
+        store.consumeBridgeEvent(0,"account-feishu "+#"{"user":321,"state":{"has_webhook":true,"enabled":true}}"#,Data())
+        XCTAssertNil(store.accountOps.feishu,"Late response for prior account must not leak state")
+        XCTAssertFalse(defaults.bool(forKey:"desk.auto.connect"))
+        XCTAssertNil(store.session);XCTAssertNil(store.toolSession)
+    }
+}
+#endif

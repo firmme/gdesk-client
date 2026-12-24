@@ -77,6 +77,26 @@ final class GestureMotion {
         return ratio*Math.abs(ratio)*maxSpeed;
     }
 
+    // Reveal a relative pointer by moving only the local viewport. Never
+    // change normalized coordinates or inject a second remote mouse move.
+    static float revealOffset(float point,float content,float viewport,float offset,float margin) {
+        if(content<=viewport || viewport<=0) return 0;
+        margin=Math.max(0,Math.min(viewport/3,margin));
+        float screen=(point-.5f)*content+viewport/2+offset;
+        if(screen<margin) offset+=margin-screen;
+        else if(screen>viewport-margin) offset+=viewport-margin-screen;
+        return clampOffset(offset,content,viewport);
+    }
+
+    static int autoVideoRate(int nominal,int shortEdge) {
+        return Math.max(nominal,Math.min(6,Math.round(nominal*shortEdge*(float)shortEdge/(720f*720))));
+    }
+
+    static int autoVideoShortEdge(int nominal,int displayWidth,int displayHeight) {
+        if(displayWidth<=0 || displayHeight<=0 || nominal<=540) return nominal;
+        return Math.max(nominal,Math.min(1440,Math.min(displayWidth,displayHeight)));
+    }
+
     static float clampOffset(float offset,float content,float viewport) {
         float limit=Math.max(0,(content-viewport)/2);
         return Math.max(-limit,Math.min(limit,offset));

@@ -1,0 +1,93 @@
+// Compiled by verify-loopback.sh only; never belongs to the application/test target.
+import Darwin
+import Foundation
+
+private enum ProbeError: Error { case failed(String) }
+private func require(_ ok: Bool, _ message: String) throws { if !ok { throw ProbeError.failed(message) } }
+private func tell(_ type: String, _ cmd: String = "") {
+    let out = try! JSONSerialization.data(withJSONObject: ["kind":type,"command":cmd])
+    FileHandle.standardOutput.write(out + Data([10]))
+}
+private func openLocal(_ port: Int) throws -> Int32 {
+    let s = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard s >= 0 else { throw ProbeError.failed("socket") }
+    var duration = timeval(tv_sec: 3, tv_usec: 0), noSigPipe: Int32 = 1
+    _ = setsockopt(s,SOL_SOCKET,SO_RCVTIMEO,&duration,socklen_t(MemoryLayout.size(ofValue: duration)))
+    _ = setsockopt(s,SOL_SOCKET,SO_SNDTIMEO,&duration,socklen_t(MemoryLayout.size(ofValue: duration)))
+    _ = setsockopt(s,SOL_SOCKET,SO_NOSIGPIPE,&noSigPipe,socklen_t(MemoryLayout.size(ofValue: noSigPipe)))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = UInt16(port).bigEndian
+    _ = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+    let result = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(s, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    if result < 0 {
+        let e = errno; _ = Darwin.close(s)
+        if e == ECONNREFUSED { return -1 }
+        throw ProbeError.failed("loopback connect error \(e)")
+    }
+    return s
+}
+private func checkReleased(_ port: Int) throws {
+    let s = try openLocal(port)
+    if s >= 0 { _ = Darwin.close(s); throw ProbeError.failed("mapping still accepts connections") }
+    let free = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    try require(free >= 0, "creating rollback verification socket")
+    defer { _ = Darwin.close(free) }
+    var yes: Int32 = 1
+    _ = setsockopt(free, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size); addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = UInt16(port).bigEndian; _ = inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr)
+    let rc = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(free, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    try require(rc == 0, "released loopback port could not be rebound")
+
+}
+private func readHTTP(port: Int) throws {
+    let s = try openLocal(port); try require(s >= 0, "active port refused connection")
+    let file = FileHandle(fileDescriptor: s, closeOnDealloc: true)
+    try file.write(contentsOf: Data("GET /fixture HTTP/1.0\r\nHost: localhost\r\n\r\n".utf8))
+    let response = try file.readToEnd() ?? Data()
+    try require(String(decoding: response, as: UTF8.self).hasSuffix("GDesk native ports OK"), "forwarded HTTP response mismatch")
+}
+
+@main struct PortsProbe {
+    @MainActor static func main() throws {
+        guard CommandLine.arguments.count == 2, let remotePort = Int(CommandLine.arguments[1]) else {
+            throw ProbeError.failed("missing localhost fixture port")
+        }
+        let model = PortsToolModel()
+        let rule = try model.save(PortDraft(name: "swift-loopback", local: 0, remote: remotePort))
+        let send: (String) -> Bool = { tell("command", $0); return true }
+        var step = 0, lastPort = 0
+        while let line = readLine() {
+            let parts = line.split(separator: " ", maxSplits: 1)
+            let kind = String(parts.first ?? ""), payload = parts.count > 1 ? String(parts[1]) : ""
+            model.receive(name: kind, payload: payload)
+            if kind == "portReady" {
+                try model.start(rule.id, send: send)
+                try require(model.needsSession && model.activeCount == 0, "green before authorization")
+            } else if kind == "portState" {
+                if let s = model.states[rule.id], s.status == "error" { throw ProbeError.failed(s.problem ?? s.status) }
+                if let p = model.states[rule.id]?.confirmedPort, step == 0 {
+                    try require(model.activeCount == 1 && model.needsSession, "confirmed mapping not retained")
+                    lastPort = p; try readHTTP(port: p)
+                    try model.stop(rule.id, send: send); step = 1
+                } else if model.states[rule.id]?.status == "stopped", step == 1 {
+                    try require(!model.needsSession && model.activeCount == 0, "stopped rule retained")
+                    try checkReleased(lastPort)
+                    try model.start(rule.id, send: send); step = 2
+                } else if let p = model.states[rule.id]?.confirmedPort, step == 2 {
+                    lastPort = p; tell("disconnect"); step = 3
+                }
+            } else if kind == "portDisconnected" {
+                try require(step == 3 && model.phase == .disconnected && !model.needsSession, "missing disconnect cleanup")
+                try checkReleased(lastPort); tell("done"); return
+            }
+        }
+        throw ProbeError.failed("fixture channel closed before cleanup")
+    }
+}

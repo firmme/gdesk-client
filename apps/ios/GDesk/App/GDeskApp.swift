@@ -1,0 +1,344 @@
+import SwiftUI
+import SafariServices
+
+@main
+struct GDeskApp: App {
+    @StateObject private var store=DeskStore()
+    @Environment(\.scenePhase) private var phase
+    var body:some Scene {
+        WindowGroup {
+            RootView().environmentObject(store)
+                .task{store.launch()}
+                .onChange(of:phase){_,phase in store.scene(phase)}
+        }
+    }
+}
+struct BrowserView: UIViewControllerRepresentable {
+    let url:URL
+    func makeUIViewController(context:Context)->SFSafariViewController {SFSafariViewController(url:url)}
+    func updateUIViewController(_ controller:SFSafariViewController,context:Context){}
+}
+struct ExportSheet:UIViewControllerRepresentable{
+    let items:[URL]
+    func makeUIViewController(context:Context)->UIActivityViewController{UIActivityViewController(activityItems:items,applicationActivities:nil)}
+    func updateUIViewController(_ vc:UIActivityViewController,context:Context){}
+}
+enum DeskRoutePage:String,CaseIterable,Identifiable{
+    case devices,assist,settings,account
+    var id:Self{self}
+    var title:String{switch self{case .devices:"设备";case .assist:"协助";case .settings:"设置";case .account:"账号"}}
+    var icon:String{switch self{case .devices:"desktopcomputer";case .assist:"person.2";case .settings:"slider.horizontal.3";case .account:"person.crop.circle"}}
+}
+struct RootView:View{
+    @EnvironmentObject var store:DeskStore
+    @Environment(\.horizontalSizeClass) var width
+    @State private var page:DeskRoutePage = .devices
+    var body:some View{
+        Group{
+            if width == .regular{
+                NavigationSplitView {
+                    List(DeskRoutePage.allCases,selection:Binding<DeskRoutePage?>(get:{page},set:{if let p=$0{page=p}})) { p in
+                        Label(p.title,systemImage:p.icon).tag(p).accessibilityIdentifier("nav."+p.rawValue)
+                    }.navigationTitle("GDesk")
+                } detail: {NavigationStack{content(page)}}
+            }else{
+                TabView(selection:$page) {
+                    ForEach(DeskRoutePage.allCases){p in
+                        NavigationStack{content(p)}
+                            .tabItem{Label(p.title,systemImage:p.icon).accessibilityIdentifier("nav."+p.rawValue)}.tag(p)
+                    }
+                }
+            }
+        }
+        .safeAreaInset(edge:.top,spacing:0){
+            if let tool=store.toolSession,!store.toolVisible,tool.kind == .ports{
+                HiddenPortsBanner(session:tool).environmentObject(store)
+            }
+        }
+        .tint(.teal)
+        .fullScreenCover(isPresented:Binding(get:{store.session != nil},set:{if !$0{store.endSession()}})){
+            SessionScreen().environmentObject(store).interactiveDismissDisabled()
+        }
+        .fullScreenCover(isPresented:$store.toolVisible,onDismiss:{
+            // Tool views explicitly close or hide; no accidental swipe teardown.
+            if let tool=store.toolSession,tool.kind != .ports {store.closeTool()}
+        }){
+            if let tool=store.toolSession {
+                ToolScreen(session:tool).interactiveDismissDisabled().tint(.teal)
+            }
+        }
+        .sheet(isPresented:Binding(get:{store.catalog != nil},set:{if !$0{store.cancelCatalog()}})){
+            CatalogPage().environmentObject(store)
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(item:$store.browser){b in BrowserView(url:b.url).ignoresSafeArea()}
+        .alert("GDesk",isPresented:Binding(get:{store.notice != nil && store.session==nil && !store.toolVisible},set:{if !$0{store.notice=nil}})){
+            Button("知道了"){store.notice=nil}
+        }message:{Text(store.notice?.message ?? "")}
+    }
+    @ViewBuilder func content(_ p:DeskRoutePage)->some View{
+        switch p{case .devices:DeviceListPage(goAccount:{page = .account})
+        case .assist:AssistPage()
+        case .settings:PreferencesPage(device:nil,name:"连接默认值").accessibilityIdentifier("settings.screen")
+        case .account:AccountPage().accessibilityIdentifier("account.screen")}
+    }
+}
+
+struct DeviceListPage:View{
+    @EnvironmentObject var store:DeskStore
+    @State private var search=""
+    let goAccount:()->Void
+    private var rows:[DeskDevice]{store.devices.filter{search.isEmpty || $0.name.localizedCaseInsensitiveContains(search)}}
+    var body:some View{
+        List{
+            if !store.connected || !store.isLoggedIn {
+                Section{
+                    switch store.connection {
+                    case .idle:Label("在这里连接你的电脑",systemImage:"personalhotspot")
+                        Text("先连接账号服务，再登录与电脑相同的账号。").font(.subheadline).foregroundStyle(.secondary)
+                        Button("连接账号服务"){store.connect()}.accessibilityIdentifier("account.connect")
+                    case .connecting:HStack{ProgressView();Text("正在连接账号服务…")}
+                    case .offline:
+                        Label("账号服务未连接",systemImage:"wifi.slash")
+                        if !store.errorMessage.isEmpty{Text(store.errorMessage).font(.footnote).foregroundStyle(.secondary)}
+                        Button("重新连接"){store.connect()}.accessibilityIdentifier("account.connect")
+                    case .online:Button("登录 GDesk 账号",action:goAccount)
+                    }
+                }
+            }
+            if store.isLoggedIn || !store.localID.isEmpty {
+                group("在线",rows.filter{!$0.local && $0.online})
+                group("本机",rows.filter(\.local))
+                group("离线",rows.filter{!$0.local && !$0.online})
+                if rows.isEmpty{Text(search.isEmpty ? "账号下暂时没有设备。" : "没有匹配的设备。").foregroundStyle(.secondary)}
+            }
+        }.navigationTitle("设备").searchable(text:$search,prompt:"搜索设备")
+        .accessibilityIdentifier("app.home")
+    }
+    @ViewBuilder private func group(_ title:String,_ devices:[DeskDevice])->some View{
+        if !devices.isEmpty{Section(title){
+            ForEach(devices){d in HStack(spacing:14) {
+                Button{store.start(d)} label:{
+                    Image(systemName:d.systemIcon).font(.title2).foregroundStyle(d.online ? Color.teal:.secondary)
+                        .frame(width:48,height:48).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+                }.buttonStyle(.plain).disabled(d.host==nil || d.local || !store.isLoggedIn)
+                .accessibilityLabel("连接 \(d.name) 的远程桌面")
+                NavigationLink{DeviceDetails(deviceID:d.id)}label:{VStack(alignment:.leading,spacing:4){
+                    Text(d.name).font(.headline)
+                    Text(d.local ? "此设备" : d.host != nil ? "可远程连接" : d.online ? "仅主控端" : "离线").font(.caption).foregroundStyle(.secondary)
+                }.frame(maxWidth:.infinity,alignment:.leading)}
+            }}
+        }}
+    }
+}
+
+struct DeviceDetails:View{
+    @EnvironmentObject var store:DeskStore
+    let deviceID:String
+    var body:some View{
+        if let d=store.devices.first(where:{$0.id==deviceID}){
+            List{
+                if !d.local{Section("远程工具"){
+                    Button{store.start(d)}label:{Label("远程桌面",systemImage:"display")}
+                    ForEach(DeskToolKind.allCases.filter{$0 != .benchmark}){kind in
+                        let permitted=d.host?.allows(kind)==true
+                        Button{store.startTool(d,kind:kind)}label:{
+                            if kind == .ports,let active=store.toolSession,active.machine==d.id,active.kind == .ports {
+                                PortToolLabel(session:active)
+                            }else{HStack{
+                                Label(kind.title,systemImage:kind.icon)
+                                if d.host != nil,!permitted{Spacer();Text("未授权").font(.caption).foregroundStyle(.secondary)}
+                            }}
+                        }.accessibilityIdentifier("tool."+kind.rawValue.lowercased()).disabled(!permitted)
+                    }
+                }.disabled(d.host==nil || !store.isLoggedIn)}
+                if !d.local{
+                    Section("应用"){
+                        ShortcutGrid(device:d).disabled(d.host==nil || !store.isLoggedIn)
+                    }
+                }
+                Section("设备信息"){
+                    LabeledContent("状态",value:d.local ? "本机" : d.online ? "在线" : "离线")
+                    if let number=d.representative.number{LabeledContent("设备 ID"){Text(number).monospaced().textSelection(.enabled)}}
+                    if !d.online,let t=d.representative.last_seen,t>0,t<=253402300799{
+                        LabeledContent("最后活动"){Text(Date(timeIntervalSince1970:TimeInterval(t)),format:.dateTime.year().month().day().hour().minute())}
+                    }
+                    if !d.online,let ip=d.representative.last_ip?.nonEmpty{LabeledContent("最后 IP"){Text(ip).textSelection(.enabled)}}
+                    ForEach(d.peers){peer in
+                        VStack(alignment:.leading,spacing:4){
+                            HStack{Text(peer.roleTitle);Spacer();Text(peer.online ? "在线":"离线").foregroundStyle(.secondary)}
+                            LabeledContent("版本",value:peer.app_version ?? "未知").font(.caption)
+                            Text("设备公钥").font(.caption).foregroundStyle(.secondary)
+                            Text(peer.id).font(.caption.monospaced()).textSelection(.enabled)
+                                .lineLimit(3)
+                        }.padding(.vertical,3)
+                    }
+                }
+                Section{NavigationLink("此设备的连接设置"){PreferencesPage(device:d.id,name:d.name)}}
+                if !d.local{
+                    Section{
+                        NavigationLink{BenchmarkEntry(device:d)}label:{Label("上传测速",systemImage:"speedometer")}
+                            .disabled(d.host==nil || !store.isLoggedIn)
+                    }header:{Text("高级工具")}footer:{Text("手动测试本机到此电脑的上传链路。")}
+                }
+            }.navigationTitle(d.name)
+        }else{ContentUnavailableView("设备暂不可用",systemImage:"desktopcomputer.trianglebadge.exclamationmark")}
+    }
+}
+
+struct AccountPage:View{
+    @EnvironmentObject var store:DeskStore
+    @State private var pin=""
+    @State private var confirmLogout=false
+    @State private var deletionCandidate:DeskAccount?
+    @State private var confirmDeletionStart=false
+    @State private var confirmationOwner:UInt64?
+    @State private var confirmDeletionPIN=false
+    var body:some View{
+        Form {
+            Section("GDesk 账号"){
+                if let id=store.account?.user{LabeledContent("已登录",value:"#\(id)")}
+                if !store.connected{
+                    Text(store.connection == .connecting ? "正在连接账号服务…" : "连接账号服务后可登录。")
+                    Button("连接账号服务"){store.connect()}.disabled(store.connection == .connecting).accessibilityIdentifier("account.connect")
+                }else{
+                    ForEach(["github","microsoft"],id:\.self){provider in
+                        let name=provider=="github" ? "GitHub":"Microsoft"
+                        if store.account?.providers.contains(provider)==true{Label("已关联 \(name)",systemImage:"checkmark.circle")}
+                        else{Button((store.isLoggedIn ? "关联 " : "使用 ")+name+(store.isLoggedIn ? "" : " 登录")){store.login(provider)}
+                            .disabled(store.authBusy || store.deletionOwner != nil).accessibilityIdentifier("login."+provider)}
+                    }
+                    if store.waitingForPin {
+                        if store.deletionOwner != nil{
+                            Text("注销账号授权：输入浏览器显示的 8 位确认码后，需再次确认永久注销。")
+                                .font(.footnote).foregroundStyle(.red)
+                            SecureField("注销确认码",text:$pin).keyboardType(.numberPad).textContentType(.oneTimeCode)
+                            Button("确认注销账号",role:.destructive){confirmationOwner=store.deletionOwner;confirmDeletionPIN=true}.disabled(store.authBusy || pin.count != 8)
+                            Button("取消注销",role:.cancel){store.cancelDeletion();pin=""}
+                        }else{
+                            TextField("浏览器显示的 8 位确认码",text:$pin).keyboardType(.numberPad).textContentType(.oneTimeCode)
+                            Button("确认登录"){store.submitPIN(pin);pin=""}.disabled(store.authBusy || pin.count != 8)
+                            Button("取消授权",role:.cancel){store.cancelPin();pin=""}
+                        }
+                    }else if store.deletionOwner != nil{
+                        if store.authBusy{HStack{ProgressView();Text("等待注销授权…")}}
+                        else{Text("授权未完成，请取消后重试。").font(.footnote).foregroundStyle(.secondary)}
+                        Button("取消注销",role:.cancel){store.cancelDeletion();pin=""}
+                    }
+                }
+            }
+            Section("账号与设备"){
+                NavigationLink{AccountAuditPage()}label:{Label("连接日志与通知",systemImage:"clock.arrow.circlepath")}
+                    .accessibilityIdentifier("account.audit")
+                NavigationLink{AccountDevicesPage()}label:{Label("管理设备",systemImage:"desktopcomputer.and.arrow.down")}
+                    .accessibilityIdentifier("account.devices")
+                Button{store.reconnectCoordinator()}label:{Label("重新连接服务器",systemImage:"arrow.clockwise")}
+                    .accessibilityIdentifier("account.reconnect")
+            }
+            Section("本机身份"){
+                LabeledContent("设备",value:store.deviceType)
+                LabeledContent("角色",value:"仅主控")
+                if !store.localID.isEmpty{Text(store.localID).font(.caption.monospaced()).textSelection(.enabled)}
+            }
+            if store.isLoggedIn{
+                Section{
+                    Button("退出登录",role:.destructive){confirmLogout=true}
+                    Button("永久注销账号…",role:.destructive){deletionCandidate=store.account;confirmDeletionStart=true}
+                        .disabled(!store.accountCanManage)
+                }
+            }
+            Section{
+                NavigationLink{AboutDeskPage()}label:{Label("关于与软件更新",systemImage:"info.circle")}.accessibilityIdentifier("about.entry")
+                NavigationLink{DeskHelpPage()}label:{Label("手势和键盘指南",systemImage:"hand.tap")}
+            }
+        }.navigationTitle("账号")
+        .confirmationDialog("退出本机的 GDesk 账号？",isPresented:$confirmLogout,titleVisibility:.visible){
+            Button("退出登录",role:.destructive){store.logout()};Button("取消",role:.cancel){}
+        }
+        .confirmationDialog("永久注销此 GDesk 账号？",isPresented:$confirmDeletionStart,titleVisibility:.visible,presenting:deletionCandidate){account in
+            if let owner=account.user{
+                ForEach(account.providers.filter{["github","microsoft"].contains($0)},id:\.self){provider in
+                    Button("通过 "+(provider=="github" ? "GitHub":"Microsoft")+" 重新授权",role:.destructive){
+                        pin="";store.beginAccountDeletion(owner:owner,provider:provider)
+                    }
+                }
+            }
+            Button("取消",role:.cancel){}
+        }message:{_ in Text("注销会解除该账号所有登录关联及设备授权。接下来还需重新授权并输入确认码。")}
+        .confirmationDialog("确认永久注销账号，断开所有设备？",isPresented:$confirmDeletionPIN,titleVisibility:.visible,presenting:confirmationOwner){owner in
+            Button("永久注销",role:.destructive){store.submitDeletionPIN(pin,owner:owner);pin=""}
+            Button("取消",role:.cancel){}
+        }message:{_ in Text("此操作不可撤销。")}
+        .onChange(of:store.deletionOwner){_,_ in pin="";confirmationOwner=nil;confirmDeletionPIN=false}
+        .onChange(of:store.account?.user){_,_ in deletionCandidate=nil;confirmDeletionStart=false;confirmationOwner=nil;confirmDeletionPIN=false}
+    }
+}
+
+struct AssistPage:View{
+    @EnvironmentObject var store:DeskStore
+    @State private var number=""
+    @State private var code=""
+    var body:some View{
+        Form{
+            Section{
+                TextField("12 位设备 ID",text:$number).textInputAutocapitalization(.characters).autocorrectionDisabled()
+                SecureField("同账号协助验证码（可选）",text:$code).textInputAutocapitalization(.never).autocorrectionDisabled()
+                Button("发起远程协助"){store.assist(number:number,code:code);code=""}
+                    .disabled(!store.connected || !store.isLoggedIn || number.trimmingCharacters(in:.whitespacesAndNewlines).count != 12)
+            } header: { Text("伙伴设备") } footer:{Text("请对方提供桌面端显示的设备 ID。跨账号协助由对方确认。此模式不提供隐私屏、断开锁屏和单应用。")}
+        }.navigationTitle("远程协助")
+    }
+}
+
+struct PreferencesPage:View{
+    @EnvironmentObject var store:DeskStore
+    let device:String?,name:String
+    private var value:DeskPreference{device.flatMap{store.preferences.overrides[$0]} ?? (device==nil ? store.preferences.defaults:DeskPreference())}
+    private var effective:DeskPreference{store.preferences.effective(device)}
+    private func pick<T>(_ key:WritableKeyPath<DeskPreference,T?>)->Binding<T?>{
+        Binding(get:{value[keyPath:key]},set:{newValue in var v=value;v[keyPath:key]=newValue;store.persist(v,device:device)})
+    }
+    var body:some View{
+        Form{
+            Section("画面与线路"){
+                Picker("画质",selection:pick(\.quality)){Text(device==nil ? "清晰自适应（默认）":"跟随默认").tag(nil as DeskQuality?)
+                    ForEach(DeskQuality.allCases){q in Text(q.title).tag(Optional(q))}}
+                Picker("传输分辨率",selection:pick(\.resolution)){
+                    Text(device==nil ? "跟随画质（默认）":"跟随默认（"+(effective.resolution ?? .quality).title+"）").tag(nil as DeskResolution?)
+                    ForEach(DeskResolution.allCases){r in Text(r.title).tag(Optional(r))}
+                }.accessibilityIdentifier("preference.resolution")
+                Picker("远端系统分辨率",selection:pick(\.matchDisplay)){
+                    Text(device==nil ? "保持原样（默认）":"跟随默认").tag(nil as Bool?)
+                    Text("保持原样").tag(Optional(false))
+                    Text("匹配本机显示区域").tag(Optional(true))
+                }.accessibilityIdentifier("preference.matchDisplay")
+                Picker("色彩",selection:pick(\.color)){
+                    Text(device==nil ? "真彩（默认）":"跟随默认（"+(effective.color ?? .trueColor).title+"）").tag(nil as DeskColor?)
+                    ForEach(DeskColor.allCases){color in Text(color.title).tag(Optional(color))}
+                }.accessibilityIdentifier("preference.color")
+                Picker("连接线路",selection:pick(\.route)){Text(device==nil ? "自动（默认）":"跟随默认").tag(nil as DeskRoute?)
+                    ForEach(DeskRoute.allCases){r in Text(r.title).tag(Optional(r))}}
+            }
+            Section{
+                Text("清晰自适应按本机 Retina 可视区域选择传输像素和码率。固定画质与指定分辨率可手动限制流量。匹配本机才会请求调整远端显示器；单应用自动适配视口。").font(.footnote).foregroundStyle(.secondary)
+            }
+            Section("会话偏好"){
+                flag("播放电脑声音",\.audio,effective.audio ?? false)
+                flag("直接触控",\.direct,effective.direct ?? false)
+                flag("剪贴板",\.clipboard,effective.clipboard ?? true)
+                flag("仅观看",\.viewOnly,effective.viewOnly ?? false)
+            }
+            if device != nil{Section{Button("恢复为全局默认值"){store.persist(.init(),device:device)}}}
+            else{Section("帮助与更新"){
+                NavigationLink{AboutDeskPage()}label:{Label("软件更新与关于",systemImage:"info.circle")}.accessibilityIdentifier("settings.about")
+                NavigationLink{DeskHelpPage()}label:{Label("操作指南",systemImage:"hand.tap")}
+            }}
+        }.navigationTitle(name)
+    }
+    private func flag(_ label:String,_ key:WritableKeyPath<DeskPreference,Bool?>,_ state:Bool)->some View{
+        Picker(label,selection:pick(key)){
+            Text(device==nil ? "默认" : "跟随默认").tag(nil as Bool?)
+            Text("开启").tag(Optional(true));Text("关闭").tag(Optional(false))
+        }
+    }
+}

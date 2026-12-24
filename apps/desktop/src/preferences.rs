@@ -182,6 +182,8 @@ impl RouteChoice {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
+    // Invert the persisted flag so existing installations remain borderless.
+    pub framed_remote_windows: bool,
     pub defaults: Profile,
     #[serde(rename = "device_overrides")]
     pub devices: HashMap<String, ProfileOverrides>,
@@ -341,6 +343,17 @@ mod tests {
 
     fn reload(store: &Store) -> Store {
         Store::from_json(&serde_json::to_vec(store).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn native_remote_window_chrome_preference_persists() {
+        assert!(!Store::default().framed_remote_windows);
+        assert!(!Store::from_json(b"{}").unwrap().framed_remote_windows);
+        let mut store = Store::default();
+        store.framed_remote_windows = true;
+        assert!(reload(&store).framed_remote_windows);
+        store.framed_remote_windows = false;
+        assert!(!reload(&store).framed_remote_windows);
     }
 
     #[test]

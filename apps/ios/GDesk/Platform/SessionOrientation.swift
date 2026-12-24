@@ -1,0 +1,224 @@
+import SwiftUI
+import UIKit
+
+/// The rotation control changes the UIKit scene, not a rotated bitmap. The existing
+/// remote viewport/capture/input pipeline continues to consume the actual laid-out size.
+enum DeskInterfaceDirection:Equatable {
+    case portrait,landscape
+    init?(_ orientation:UIInterfaceOrientation){
+        if orientation.isPortrait {self = .portrait}
+        else if orientation.isLandscape {self = .landscape}
+        else{return nil}
+    }
+    var opposite:Self{self == .portrait ? .landscape:.portrait}
+    var title:String{self == .portrait ? "竖屏":"横屏"}
+    var mask:UIInterfaceOrientationMask{self == .portrait ? .portrait:.landscape}
+}
+
+/// The keyboard is a local overlay, not a different remote screen. Measure
+/// the real scene window's safe-area canvas rather than SwiftUI's keyboard
+/// avoidance geometry. The visible crop is handled separately by pointer/IME.
+struct DeskSceneCanvas:Equatable {
+    let size:CGSize
+    let scale:CGFloat
+    init?(bounds:CGRect,insets:UIEdgeInsets,scale:CGFloat){
+        let area=bounds.inset(by:insets)
+        guard area.width.isFinite,area.height.isFinite,area.width>0,area.height>0,
+              scale.isFinite,scale>0 else{return nil}
+        size=area.size;self.scale=scale
+    }
+}
+@MainActor final class DeskSessionOrientation:ObservableObject {
+    @Published private(set) var direction:DeskInterfaceDirection?
+    @Published private(set) var canvas:DeskSceneCanvas?
+    @Published private(set) var isRotating=false
+    @Published private(set) var failure:String?
+    private weak var window:UIWindow?
+    private var anchor:UUID?
+    private var requestID:UUID?
+    private var target:DeskInterfaceDirection?
+    private var watch:Task<Void,Never>?
+    var activeScene:Bool{
+        window?.windowScene?.activationState == .foregroundActive && UIApplication.shared.applicationState == .active
+    }
+    var canRotate:Bool{activeScene && direction != nil && !isRotating}
+    var actionTitle:String{direction.map{"切换为"+$0.opposite.title} ?? "旋转屏幕"}
+
+    /// Only use the actual window containing the screen. Do not pick an arbitrary
+    /// connected scene, use device accelerometer values, or force orientation via KVC.
+    func attach(_ window:UIWindow?,anchor id:UUID){
+        if let window{
+            if self.window !== window || anchor != id{
+                stopRequest();self.window=window;anchor=id
+                if direction != nil {direction=nil};canvas=nil
+            }
+            refresh()
+        }else{detach(anchor:id)}
+    }
+    func detach(anchor id:UUID){
+        guard anchor==id else{return}
+        stopRequest();window=nil;anchor=nil
+        direction=nil;failure=nil;canvas=nil
+    }
+    func refresh(){
+        guard let window,let scene=window.windowScene else{return}
+        let actual=DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)
+        let scale=window.traitCollection.displayScale>0 ? window.traitCollection.displayScale:scene.screen.scale
+        if let newCanvas=DeskSceneCanvas(bounds:window.bounds,insets:window.safeAreaInsets,scale:scale),newCanvas != canvas{
+            canvas=newCanvas
+        }
+        if actual != direction{direction=actual}
+        if target != nil,actual==target{stopRequest()}
+    }
+    func clearFailure(){failure=nil}
+
+    @discardableResult func toggle()->Bool {
+        refresh()
+        guard let actual=direction else{return false}
+        return request(actual.opposite)
+    }
+    /// Requests the supported scene geometry through the iOS 16+ public API.
+    /// Normal automatic device rotation remains available; no global or persistent
+    /// mask/rotation lock is installed, including on iPad multitasking windows.
+    @discardableResult func request(_ wanted:DeskInterfaceDirection)->Bool {
+        refresh()
+        guard !isRotating,let window,let scene=window.windowScene,
+              scene.activationState == .foregroundActive,let current=direction else{return false}
+        if current==wanted{return true}
+        failure=nil
+        // Re-evaluate the real presented controller's orientation support. The
+        // application declares portrait + landscape in Info.plist on both devices.
+        if let root=window.rootViewController{
+            root.setNeedsUpdateOfSupportedInterfaceOrientations()
+            var presented=root
+            while let next=presented.presentedViewController, !next.isBeingDismissed{presented=next}
+            presented.setNeedsUpdateOfSupportedInterfaceOrientations()
+            guard !presented.supportedInterfaceOrientations.intersection(wanted.mask).isEmpty else{
+                failure="当前页面不支持切换方向，请关闭弹窗后重试。";return false
+            }
+        }
+        let id=UUID()
+        requestID=id;target=wanted;isRotating=true
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations:wanted.mask)){[weak self] _ in
+            Task { @MainActor in self?.reject(id) }
+        }
+        // UIKit calls the error handler on denial, but has no success callback.
+        // Real scene geometry (not a requested value) confirms completion.
+        watch=Task{[weak self] in
+            for _ in 0..<75{
+                try? await Task.sleep(nanoseconds:40_000_000)
+                guard !Task.isCancelled,let self,self.requestID==id else{return}
+                self.refresh()
+            }
+            self?.reject(id)
+        }
+        return true
+    }
+    private func reject(_ id:UUID){
+        guard requestID==id else{return}
+        refresh()
+        guard requestID==id else{return}
+        stopRequest()
+        failure="系统未允许当前窗口旋转。请检查方向锁定；iPad 可尝试退出分屏或台前调度后重试。"
+    }
+    private func stopRequest(){
+        watch?.cancel();watch=nil;requestID=nil;target=nil
+        if isRotating{isRotating=false}
+    }
+}
+
+/// Captures the UIView's real UIWindow without creating a second window or reading an
+/// unrelated app scene. Layout/keyboard changes only sample orientation, never request it.
+struct DeskOrientationAnchor:UIViewRepresentable {
+    let orientation:DeskSessionOrientation
+    func makeUIView(context:Context)->DeskOrientationProbe {
+        DeskOrientationProbe(orientation:orientation)
+    }
+    func updateUIView(_ view:DeskOrientationProbe,context:Context){view.sample()}
+    static func dismantleUIView(_ view:DeskOrientationProbe,coordinator:()){view.retire()}
+}
+@MainActor final class DeskOrientationProbe:UIView {
+    private weak var orientation:DeskSessionOrientation?
+    private let id=UUID()
+    private var retired=false,queued=false
+    init(orientation:DeskSessionOrientation){
+        self.orientation=orientation
+        super.init(frame:.zero)
+        isUserInteractionEnabled=false;isOpaque=false;isAccessibilityElement=false
+    }
+    required init?(coder:NSCoder){fatalError()}
+    override func didMoveToWindow(){super.didMoveToWindow();sample()}
+    override func layoutSubviews(){super.layoutSubviews();sample()}
+    func sample(){
+        guard !retired,!queued else{return}
+        queued=true
+        // Never publish ObservableObject changes synchronously from SwiftUI's
+        // UIViewRepresentable update/layout pass.
+        DispatchQueue.main.async {[weak self] in
+            guard let self else{return}
+            self.queued=false
+            guard !self.retired else{return}
+            self.orientation?.attach(self.window,anchor:self.id)
+        }
+    }
+    func retire(){
+        retired=true
+        let owner=orientation,token=id
+        orientation=nil
+        DispatchQueue.main.async{owner?.detach(anchor:token)}
+    }
+}
+
+/// Native target/action control keeps the same compact toolbar styling and permits
+/// iOS accessibility and app-hosted UI tests to activate the exact shipping action.
+struct DeskRotateButton:View {
+    @ObservedObject var orientation:DeskSessionOrientation
+    let beforeRotation:()->Void
+    var body:some View{
+        DeskRotateRepresentation(orientation:orientation,beforeRotation:beforeRotation)
+            .frame(width:44,height:44)
+    }
+}
+private struct DeskRotateRepresentation:UIViewRepresentable{
+    let orientation:DeskSessionOrientation
+    let beforeRotation:()->Void
+    func makeUIView(context:Context)->DeskRotateNativeButton{
+        DeskRotateNativeButton()
+    }
+    func updateUIView(_ button:DeskRotateNativeButton,context:Context){
+        button.configure(orientation:orientation,beforeRotation:beforeRotation)
+    }
+    static func dismantleUIView(_ button:DeskRotateNativeButton,coordinator:()){
+        button.clear()
+    }
+}
+@MainActor final class DeskRotateNativeButton:UIButton{
+    private weak var orientation:DeskSessionOrientation?
+    private var beforeRotation:(()->Void)?
+    init(){
+        super.init(frame:.zero)
+        var cfg=UIButton.Configuration.plain()
+        cfg.baseForegroundColor = .label
+        cfg.contentInsets = NSDirectionalEdgeInsets(top:0,leading:0,bottom:0,trailing:0)
+        cfg.image=UIImage(systemName:"rotate.right",withConfiguration:UIImage.SymbolConfiguration(pointSize:17,weight:.regular))
+        configuration=cfg
+        accessibilityIdentifier="session.rotate"
+        isAccessibilityElement=true
+        addTarget(self,action:#selector(rotate),for:.touchUpInside)
+    }
+    required init?(coder:NSCoder){fatalError()}
+    func configure(orientation:DeskSessionOrientation,beforeRotation:@escaping()->Void){
+        self.orientation=orientation;self.beforeRotation=beforeRotation
+        isEnabled=orientation.canRotate
+        accessibilityLabel=orientation.actionTitle
+        if configuration?.showsActivityIndicator != orientation.isRotating{
+            configuration?.showsActivityIndicator=orientation.isRotating
+        }
+    }
+    @objc private func rotate(){
+        guard let orientation,orientation.canRotate else{return}
+        beforeRotation?()
+        _ = orientation.toggle()
+    }
+    func clear(){orientation=nil;beforeRotation=nil;isEnabled=false}
+}

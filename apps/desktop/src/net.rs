@@ -15,39 +15,87 @@ impl Drop for Link {
         self.conn.close(0u32.into(), b"stop")
     }
 }
-async fn bridge(local: UdpSocket, ep: SocketAddr, ticket: String, ws: bool) -> Result<()> {
-    let mut buf = [0; 1600];
-    local.connect(ep).await?;
-    if ws {
-        let (mut tunnel, _) = connect_async(format!("{URL}/v1/relay")).await?;
-        tunnel.send(Message::Text(ticket.into())).await?;
-        loop {
-            tokio::select! {
-            n=local.recv(&mut buf)=>tunnel.send(Message::Binary(buf[..n?].to_vec().into())).await?,
-            msg = tunnel.next() => match msg {
-                Some(Ok(Message::Binary(b))) => { local.send(&b).await?; }
-                Some(Ok(Message::Ping(p))) => { let _ = tunnel.send(Message::Pong(p)).await; }
-                Some(Ok(Message::Pong(_))) => {}
-                _ => anyhow::bail!("中继关闭"),
-            }
-            }
+/// IPv4 observation is an optional optimization, not a dependency of a
+/// WebSocket relay or of native IPv6. In DNS64-only networks a working
+/// coordinator can legitimately have no IPv4 answer whatsoever.
+async fn mapping_service<F, I>(route: &str, lookup: F) -> Option<IpAddr>
+where
+    F: std::future::Future<Output = std::io::Result<I>>,
+    I: IntoIterator<Item = SocketAddr>,
+{
+    if matches!(route, "ws" | "relay") {
+        return None;
+    }
+    lookup
+        .await
+        .ok()?
+        .into_iter()
+        .find(|a| a.is_ipv4())
+        .map(|a| a.ip())
+}
+
+async fn udp_relay_peer(
+    addresses: impl IntoIterator<Item = SocketAddr>,
+) -> std::io::Result<UdpSocket> {
+    let mut addresses: Vec<_> = addresses.into_iter().take(32).collect();
+    // Retain the existing IPv4 path on dual-stack hosts; a synthesized AAAA
+    // or native IPv6 destination must use an IPv6 socket instead.
+    addresses.sort_by_key(|addr| !addr.is_ipv4());
+    let mut error =
+        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "No UDP relay address");
+    for address in addresses {
+        let bind = if address.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        };
+        match UdpSocket::bind(bind).await {
+            Ok(socket) => match socket.connect(address).await {
+                Ok(()) => return Ok(socket),
+                Err(e) => error = e,
+            },
+            Err(e) => error = e,
         }
-    } else {
-        anyhow::ensure!(ticket.len() == 64, "无效中继票据");
-        let remote = UdpSocket::bind("0.0.0.0:0").await?;
-        remote.connect((HOST, 9011)).await?;
-        let mut beat = tokio::time::interval(Duration::from_secs(3));
-        let mut send = [0; 1664];
-        send[..64].copy_from_slice(ticket.as_bytes());
-        loop {
-            tokio::select! {
-            _=beat.tick()=>{remote.send(&send[..65]).await?;},
-            n=local.recv(&mut send[64..])=>{remote.send(&send[..64+n?]).await?;},
-            n=remote.recv(&mut buf)=>{local.send(&buf[..n?]).await?;}
-            }
+    }
+    Err(error)
+}
+
+async fn websocket_relay(local: UdpSocket, ticket: String, url: &str) -> Result<()> {
+    let mut buf = [0; 1600];
+    let (mut tunnel, _) = connect_async(url).await?;
+    tunnel.send(Message::Text(ticket.into())).await?;
+    loop {
+        tokio::select! {
+        n=local.recv(&mut buf)=>tunnel.send(Message::Binary(buf[..n?].to_vec().into())).await?,
+        msg = tunnel.next() => match msg {
+            Some(Ok(Message::Binary(b))) => { local.send(&b).await?; }
+            Some(Ok(Message::Ping(p))) => { let _ = tunnel.send(Message::Pong(p)).await; }
+            Some(Ok(Message::Pong(_))) => {}
+            _ => anyhow::bail!("中继关闭"),
+        }
         }
     }
 }
+async fn bridge(local: UdpSocket, ep: SocketAddr, ticket: String, ws: bool) -> Result<()> {
+    local.connect(ep).await?;
+    if ws {
+        return websocket_relay(local, ticket, &format!("{URL}/v1/relay")).await;
+    }
+    anyhow::ensure!(ticket.len() == 64, "无效中继票据");
+    let remote = udp_relay_peer(tokio::net::lookup_host((HOST, 9011)).await?).await?;
+    let mut beat = tokio::time::interval(Duration::from_secs(3));
+    let mut send = [0; 1664];
+    let mut buf = [0; 1600];
+    send[..64].copy_from_slice(ticket.as_bytes());
+    loop {
+        tokio::select! {
+        _=beat.tick()=>{remote.send(&send[..65]).await?;},
+        n=local.recv(&mut send[64..])=>{remote.send(&send[..64+n?]).await?;},
+        n=remote.recv(&mut buf)=>{local.send(&buf[..n?]).await?;}
+        }
+    }
+}
+
 async fn authenticate(
     c: Connection,
     caller: bool,
@@ -160,12 +208,9 @@ async fn connect_round(
         })
         .take(20)
         .collect();
-    let host = tokio::net::lookup_host((HOST, 9010))
-        .await?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| anyhow::anyhow!("无 IPv4 协调地址"))?;
-    if !matches!(r.route.as_str(), "ws" | "relay") {
-        addresses.extend(mapping::observe(&sock, host.ip(), r, None).await);
+    let mapping_host = mapping_service(&r.route, tokio::net::lookup_host((HOST, 9010))).await;
+    if let Some(host) = mapping_host {
+        addresses.extend(mapping::observe(&sock, host, r, None).await);
     }
     let own_changed = punch::varying(&addresses) || !addresses.iter().any(|a| punch::public(*a));
     note(
@@ -181,12 +226,13 @@ async fn connect_round(
     let can_direct = matches!(r.route.as_str(), "auto" | "public" | "direct");
     let observed_ip: Option<IpAddr> = crate::observed_peer_ip(state, &r.peer);
     let offer = can_direct
+        && mapping_host.is_some()
         && round == 2
         && observed_ip.is_some()
         && (!own_changed || punch::split_mapping(&addresses))
         && r.kind != Kind::Assist;
     let mut names = vec!["peer.local".to_owned()];
-    if can_direct {
+    if can_direct && mapping_host.is_some() {
         names.push(mapping::CAP.into());
     }
     if offer {
@@ -223,7 +269,10 @@ async fn connect_round(
         r.caller
     };
     let peer_der = hex::decode(&cert)?;
-    let coordinated = can_direct && mapping::capable(&peer_der) && own_changed != peer_changed;
+    let coordinated = can_direct
+        && mapping_host.is_some()
+        && mapping::capable(&peer_der)
+        && own_changed != peer_changed;
     let rendezvous = coordinated
         && offer
         && (own_changed || punch::split_mapping(&addresses))
@@ -252,7 +301,8 @@ async fn connect_round(
                 .copied()
                 .find(|a| punch::public(*a))
                 .unwrap();
-            sock = mapping::refresh(r, host.ip(), peer, &encoded, &local, state).await?;
+            let host = mapping_host.ok_or_else(|| anyhow::anyhow!("缺少 IPv4 映射服务"))?;
+            sock = mapping::refresh(r, host, peer, &encoded, &local, state).await?;
         } else {
             let Some(Msg::Route {
                 sid,
@@ -436,5 +486,99 @@ async fn connect_round(
                 return Ok(Some(Link { conn, path: format!("{path} {addr}"), _ep: ep, _v6: v6, _bridges: bridges }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod ipv6_relay_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[tokio::test]
+    async fn forced_websocket_never_polls_v4_lookup_and_dns64_without_a_is_ok() {
+        let lookups = Cell::new(0);
+        let resolver = || async {
+            lookups.set(lookups.get() + 1);
+            Ok::<_, std::io::Error>(vec!["[64:ff9b::c000:0201]:9010"
+                .parse::<SocketAddr>()
+                .unwrap()])
+        };
+        assert_eq!(mapping_service("ws", resolver()).await, None);
+        assert_eq!(mapping_service("relay", resolver()).await, None);
+        assert_eq!(lookups.get(), 0);
+        assert_eq!(mapping_service("auto", resolver()).await, None);
+        assert_eq!(lookups.get(), 1);
+        assert_eq!(
+            mapping_service("auto", async {
+                Ok(vec![
+                    "[::1]:9010".parse().unwrap(),
+                    "192.0.2.1:9010".parse().unwrap(),
+                ])
+            })
+            .await,
+            Some("192.0.2.1".parse().unwrap())
+        );
+        assert_eq!(
+            mapping_service("direct", async {
+                Err::<Vec<SocketAddr>, _>(std::io::Error::from(std::io::ErrorKind::NotFound))
+            })
+            .await,
+            None
+        );
+    }
+    #[tokio::test]
+    async fn relay_datagrams_reach_an_ipv6_only_udp_server() -> Result<()> {
+        let server = UdpSocket::bind("[::1]:0").await?;
+        let client = udp_relay_peer([server.local_addr()?]).await?;
+        anyhow::ensure!(client.peer_addr()?.is_ipv6());
+        client.send(b"gdesk-ipv6").await?;
+        let mut buf = [0; 128];
+        let (n, src) = timeout(Duration::from_secs(2), server.recv_from(&mut buf)).await??;
+        anyhow::ensure!(&buf[..n] == b"gdesk-ipv6" && src.is_ipv6());
+        server.send_to(b"reply", src).await?;
+        let n = timeout(Duration::from_secs(2), client.recv(&mut buf)).await??;
+        anyhow::ensure!(&buf[..n] == b"reply");
+        Ok(())
+    }
+    #[tokio::test]
+    async fn binary_websocket_relay_works_with_only_ipv6_upstream() -> Result<()> {
+        let server = tokio::net::TcpListener::bind("[::1]:0").await?;
+        let url = format!("ws://{}/v1/relay", server.local_addr()?);
+        let app = UdpSocket::bind("127.0.0.1:0").await?;
+        let relay = UdpSocket::bind("127.0.0.1:0").await?;
+        relay.connect(app.local_addr()?).await?;
+        app.connect(relay.local_addr()?).await?;
+        let exchange = async {
+            let (tcp, peer) = server.accept().await?;
+            anyhow::ensure!(peer.is_ipv6());
+            let mut ws = tokio_tungstenite::accept_async(tcp).await?;
+            let ticket = ws
+                .next()
+                .await
+                .transpose()?
+                .ok_or_else(|| anyhow::anyhow!("missing ticket"))?;
+            anyhow::ensure!(ticket.to_text()? == "fixture-ticket");
+            app.send(b"datagram").await?;
+            let data = ws
+                .next()
+                .await
+                .transpose()?
+                .ok_or_else(|| anyhow::anyhow!("missing packet"))?;
+            anyhow::ensure!(data.is_binary() && &data.into_data()[..] == b"datagram");
+            ws.send(Message::Binary(b"return".to_vec().into())).await?;
+            let mut buf = [0; 128];
+            let n = app.recv(&mut buf).await?;
+            anyhow::ensure!(&buf[..n] == b"return");
+            Ok::<(), anyhow::Error>(())
+        };
+        timeout(Duration::from_secs(3), async {
+            tokio::select! {
+                result=exchange=>result,
+                result=websocket_relay(relay,"fixture-ticket".into(),&url)=>{
+                    result?;anyhow::bail!("relay closed before exchange")},
+            }
+        })
+        .await??;
+        Ok(())
     }
 }
