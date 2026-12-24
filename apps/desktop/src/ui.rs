@@ -2244,6 +2244,20 @@ impl View {
         }
         let actions = egui::Rect::from_min_max(row.min,
             egui::pos2(control_rect(row, if framed { Close } else { Minimize }, framed).left() - 6., row.top() + 30.));
+        let draggable = !framed && !full && local;
+        if draggable {
+            let drag_rect = egui::Rect::from_min_max(
+                egui::pos2(actions.left() - 8., actions.top() - 8.),
+                egui::pos2(actions.right() + 6., actions.bottom() + 8.),
+            );
+            let bg = ui.interact(
+                drag_rect,
+                ui.make_persistent_id("toolbar-drag-bg"),
+                egui::Sense::click_and_drag(),
+            );
+            Self::handle_window_drag(ui, &bg, maximized);
+            bg.on_hover_text("拖动窗口，双击最大化或还原");
+        }
         ui.scope_builder(
             egui::UiBuilder::new()
                 .max_rect(actions)
@@ -2256,18 +2270,61 @@ impl View {
         stop
     }
 
+    fn handle_window_drag(ui: &egui::Ui, response: &egui::Response, maximized: bool) {
+        if response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        if response.double_clicked() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        } else if response.drag_started() {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+    }
+
     fn toolbar_title(&self, ui: &mut egui::Ui, name: &str, width: f32, full: bool) {
         let draggable = !self.framed_window && !full && !self.remote_dragging();
-        let response = ui.add_sized([width,28.],
-            egui::Label::new(egui::RichText::new(name).strong()).truncate()
-                .sense(if draggable { egui::Sense::click_and_drag() } else { egui::Sense::hover() }));
+        let sense = if draggable { egui::Sense::click_and_drag() } else { egui::Sense::hover() };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.), sense);
+        let text_left = if draggable && width >= 36. {
+            let grip_x = rect.left() + 4.;
+            let grip_y = rect.center().y;
+            let dot_color = if response.hovered() || response.dragged() {
+                Color32::from_gray(96)
+            } else {
+                Color32::from_gray(148)
+            };
+            for row in [-4.5_f32, 0.0, 4.5] {
+                for col in [0.0_f32, 4.0] {
+                    ui.painter().circle_filled(egui::pos2(grip_x + col, grip_y + row), 1.25, dot_color);
+                }
+            }
+            rect.left() + 14.
+        } else {
+            rect.left()
+        };
+        let text_rect = egui::Rect::from_min_max(egui::pos2(text_left, rect.top()), rect.max);
+        if text_rect.width() > 2. {
+            let galley = ui.fonts_mut(|f| {
+                f.layout(
+                    name.to_owned(),
+                    egui::FontId::proportional(13.5),
+                    ui.visuals().strong_text_color(),
+                    f32::INFINITY,
+                )
+            });
+            ui.painter()
+                .with_clip_rect(text_rect.intersect(ui.clip_rect()))
+                .galley(
+                    egui::pos2(text_rect.left(), text_rect.center().y - galley.size().y / 2.),
+                    galley,
+                    ui.visuals().strong_text_color(),
+                );
+        }
         if draggable {
             let maximized = ui.input(|i| i.viewport().maximized == Some(true));
-            if response.double_clicked() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
-            } else if response.drag_started() {
-                ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
+            Self::handle_window_drag(ui, &response, maximized);
         }
         response.on_hover_text(if draggable { format!("{name} · 拖动窗口，双击最大化或还原") } else {name.to_owned()});
     }
@@ -3758,9 +3815,9 @@ fn window_recovery_repairs_strip_without_resizing_a_valid_window() {
 fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {
     #[cfg(target_os = "macos")]
     {
+        let zoom = ctx.zoom_factor().max(0.01);
         let center = ctx.input(|i| {
             let rect = i.viewport().outer_rect.or(i.viewport().inner_rect)?;
-            let zoom = ctx.zoom_factor().max(0.01);
             let c = rect.center();
             Some([f64::from(c.x * zoom), f64::from(c.y * zoom)])
         });
@@ -4158,5 +4215,107 @@ mod game_tests {
             mouse.accumulate(egui::vec2(-1., 1.));
         }
         assert_eq!(mouse.total, [1750, (-750i16) as u16]);
+    }
+
+    #[test]
+    fn monitor_pixels_does_not_deadlock_with_outer_rect() {
+        let ctx = egui::Context::default();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800., 600.),
+            )),
+            ..Default::default()
+        };
+        let vp = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
+        vp.outer_rect = Some(egui::Rect::from_min_size(
+            egui::pos2(120., 80.),
+            egui::vec2(800., 600.),
+        ));
+        vp.monitor_size = Some(egui::vec2(1440., 900.));
+        vp.native_pixels_per_point = Some(2.0);
+        let mut result = None;
+        let _ = ctx.run(input, |ctx| {
+            result = monitor_pixels(ctx);
+        });
+        assert!(result.is_some());
+    }
+
+    #[test]
+    fn borderless_toolbar_blank_space_drags_and_double_clicks_without_blocking_controls() {
+        use egui::{ViewportCommand as Cmd, ViewportId};
+        let ctx = egui::Context::default();
+        let mut view = View {
+            framed_window: false,
+            ..Default::default()
+        };
+        let mut panel = Panel {
+            owner_desktop: true,
+            ..Default::default()
+        };
+        let mut t = 0.0;
+        let mut frame = |view: &mut View, ev: Vec<egui::Event>| {
+            t += 0.05;
+            let mut input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900., 400.),
+                )),
+                time: Some(t),
+                events: ev,
+                ..Default::default()
+            };
+            let v = input.viewports.get_mut(&ViewportId::ROOT).unwrap();
+            v.fullscreen = Some(false);
+            v.maximized = Some(false);
+            ctx.run(input, |ctx| {
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ctx, |ui| {
+                        view.session_toolbar(ui, &mut panel, "Mac");
+                    });
+            })
+            .viewport_output[&ViewportId::ROOT]
+                .commands
+                .clone()
+        };
+        for _ in 0..3 {
+            frame(&mut view, vec![]);
+        }
+        let controls: Vec<(WindowControl, egui::Rect)> = ctx
+            .data(|d| d.get_temp(egui::Id::new(("qa-window-controls", ViewportId::ROOT))))
+            .unwrap();
+        let min_rect = controls
+            .iter()
+            .find(|(c, _)| *c == WindowControl::Minimize)
+            .unwrap()
+            .1;
+        // Blank space just to the left of the Minimize button on the wide 900px toolbar.
+        let blank = egui::pos2(min_rect.left() - 24., min_rect.center().y);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(&mut view, vec![egui::Event::PointerMoved(blank), press(blank, true)]);
+        let cmds = frame(
+            &mut view,
+            vec![egui::Event::PointerMoved(blank + egui::vec2(12., 4.))],
+        );
+        assert!(
+            cmds.contains(&Cmd::StartDrag),
+            "expected StartDrag when dragging toolbar blank area, got {cmds:?}"
+        );
+        frame(&mut view, vec![press(blank + egui::vec2(12., 4.), false)]);
+        // Double-clicking blank area toggles maximize.
+        frame(&mut view, vec![egui::Event::PointerMoved(blank), press(blank, true)]);
+        frame(&mut view, vec![press(blank, false)]);
+        frame(&mut view, vec![press(blank, true)]);
+        let cmds = frame(&mut view, vec![press(blank, false)]);
+        assert!(
+            cmds.contains(&Cmd::Maximized(true)),
+            "expected Maximized(true) on double-click, got {cmds:?}"
+        );
     }
 }
