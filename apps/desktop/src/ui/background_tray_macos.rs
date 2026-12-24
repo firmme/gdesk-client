@@ -46,6 +46,7 @@ pub(super) struct Background {
     menu: *mut c_void,
     _context: Box<Context>,
     enabled: bool,
+    autostart: bool,
 }
 
 impl Background {
@@ -70,6 +71,7 @@ impl Background {
             })
             .unwrap_or(std::ptr::null_mut());
         let enabled = background_common::enabled();
+        let autostart = crate::autostart::enabled();
         if enabled && !menu.is_null() {
             unsafe {
                 gdesk_menu_enable(menu, true);
@@ -79,7 +81,12 @@ impl Background {
             menu,
             _context: context,
             enabled,
+            autostart,
         }
+    }
+
+    pub(super) fn start_hidden(&mut self) -> bool {
+        !self.menu.is_null() && unsafe { gdesk_menu_prepare_hide(self.menu) }
     }
 
     pub(super) fn keep_on_close(&mut self) -> bool {
@@ -101,6 +108,7 @@ impl Background {
             }
         }
         ui.weak("点击菜单栏中的 GDesk 可以重新打开主窗口或退出客户端。");
+        background_common::autostart_settings(ui, &mut self.autostart)?;
         Ok(())
     }
 }

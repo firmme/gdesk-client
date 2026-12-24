@@ -109,6 +109,7 @@ pub fn show(
         width,
         height,
     });
+    let start_hidden = autostart::is_autostart() && autostart::supported();
     let options = eframe::NativeOptions {
         // The interactive Windows regression drives the *real* root + session UI
         // from libtest's isolated worker, without contacting the coordination service.
@@ -125,6 +126,7 @@ pub fn show(
         },
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon.clone())
+            .with_visible(!start_hidden)
             .with_transparent(cfg!(target_os = "macos"))
             .with_fullsize_content_view(cfg!(target_os = "macos"))
             .with_titlebar_shown(!cfg!(target_os = "macos"))
@@ -182,7 +184,16 @@ pub fn show(
                 s.spacing.item_spacing = egui::vec2(10., 10.);
                 s.spacing.button_padding = egui::vec2(12., 7.);
             });
-            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            let mut background = background_tray::Background::new(cc, state.clone());
+            if start_hidden {
+                if !background.start_hidden() {
+                    cc.egui_ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            } else {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
             let app_icon = cc.egui_ctx.load_texture(
                 "gdesk-app-icon",
                 egui::ColorImage::from_rgba_unmultiplied(
@@ -193,7 +204,7 @@ pub fn show(
             );
             Ok(Box::new(App {
                 app_icon,
-                background: background_tray::Background::new(cc, state.clone()),
+                background,
                 #[cfg(target_os = "macos")]
                 checks: Default::default(),
                 unattended_error: None,

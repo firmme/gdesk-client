@@ -21,6 +21,32 @@ pub(super) fn save(enabled: bool) -> anyhow::Result<()> {
     crate::preferences::save(SETTINGS, &enabled)
 }
 
+pub(super) fn autostart_settings(
+    ui: &mut eframe::egui::Ui,
+    autostart: &mut bool,
+) -> anyhow::Result<()> {
+    if !crate::autostart::supported() {
+        return Ok(());
+    }
+    let mut enabled = *autostart;
+    let label = if cfg!(target_os = "macos") {
+        "开机自动启动（隐藏到菜单栏）"
+    } else {
+        "开机自动启动（隐藏到系统托盘）"
+    };
+    if ui.checkbox(&mut enabled, label).changed() {
+        crate::autostart::set_enabled(enabled)?;
+        *autostart = enabled;
+    }
+    let hint = if cfg!(target_os = "macos") {
+        "登录系统后自动在后台启动客户端，默认关闭。"
+    } else {
+        "登录 Windows 后自动在后台启动客户端，默认关闭。"
+    };
+    ui.weak(hint);
+    Ok(())
+}
+
 /// Read on menu opening, not from a periodic render: a hidden viewport may not repaint.
 pub(super) fn status(model: &Shared) -> String {
     let Ok(m) = model.try_lock() else {

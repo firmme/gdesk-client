@@ -18,6 +18,7 @@ mod virtual_driver;
 mod assist;
 mod audio;
 mod audit;
+mod autostart;
 mod clipboard;
 #[cfg(windows)]
 mod desktop;

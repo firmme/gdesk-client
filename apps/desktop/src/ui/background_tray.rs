@@ -23,6 +23,7 @@ use super::background_common;
 struct TrayState {
     model: crate::Shared,
     icon: Cell<bool>,
+    close_to_tray: Cell<bool>,
     quitting: Cell<bool>,
     ending_session: Cell<bool>,
     taskbar_created: u32,
@@ -32,6 +33,7 @@ pub(super) struct Background {
     hwnd: HWND,
     tray: Rc<TrayState>,
     enabled: bool,
+    autostart: bool,
     subclassed: bool,
 }
 
@@ -51,6 +53,7 @@ impl Background {
             })
             .unwrap_or(std::ptr::null_mut());
         let enabled = background_common::enabled();
+        let autostart = crate::autostart::enabled();
         let taskbar_created =
             unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) };
         let mut this = Self {
@@ -58,11 +61,13 @@ impl Background {
             tray: Rc::new(TrayState {
                 model,
                 icon: Cell::new(false),
+                close_to_tray: Cell::new(enabled),
                 quitting: Cell::new(false),
                 ending_session: Cell::new(false),
                 taskbar_created,
             }),
             enabled,
+            autostart,
             subclassed: false,
         };
         this.keep_on_close(); // make the menu discoverable while the main window is open
@@ -81,13 +86,38 @@ impl Background {
         if changed {
             background_common::save(enabled)?;
             self.enabled = enabled;
+            self.tray.close_to_tray.set(enabled);
             if enabled {
                 self.keep_on_close();
             } else {
                 remove_icon(self.hwnd, &self.tray);
             }
         }
+        background_common::autostart_settings(ui, &mut self.autostart)?;
         Ok(())
+    }
+
+    fn ensure_tray(&mut self) -> bool {
+        if self.hwnd.is_null() || !regular_client() {
+            return false;
+        }
+        if !self.subclassed {
+            let context = Rc::as_ptr(&self.tray) as usize;
+            self.subclassed =
+                unsafe { SetWindowSubclass(self.hwnd, Some(tray_callback), SUBCLASS, context) }
+                    != 0;
+        }
+        self.subclassed && add_icon(self.hwnd, &self.tray)
+    }
+
+    pub(super) fn start_hidden(&mut self) -> bool {
+        if !self.ensure_tray() {
+            return false;
+        }
+        unsafe {
+            ShowWindow(self.hwnd, SW_HIDE);
+        }
+        true
     }
 
     /// A close is only intercepted when a usable native tray icon exists.
@@ -98,13 +128,7 @@ impl Background {
         {
             return false;
         }
-        if !self.subclassed {
-            let context = Rc::as_ptr(&self.tray) as usize;
-            self.subclassed =
-                unsafe { SetWindowSubclass(self.hwnd, Some(tray_callback), SUBCLASS, context) }
-                    != 0;
-        }
-        self.subclassed && add_icon(self.hwnd, &self.tray)
+        self.ensure_tray()
     }
 }
 
@@ -238,6 +262,7 @@ unsafe extern "system" fn tray_callback(
         WM_ENDSESSION if wparam == 0 => state.ending_session.set(false),
         WM_CLOSE
             if state.icon.get()
+                && state.close_to_tray.get()
                 && !state.quitting.get()
                 && !state.ending_session.get()
                 && state.model.try_lock().is_ok_and(|m| !m.updates.restart) =>
@@ -306,12 +331,14 @@ mod tests {
             hwnd,
             tray: Rc::new(TrayState {
                 icon: Cell::new(false),
+                close_to_tray: Cell::new(true),
                 quitting: Cell::new(false),
                 ending_session: Cell::new(false),
                 taskbar_created: 0,
                 model: Default::default(),
             }),
             enabled: true,
+            autostart: false,
             subclassed: false,
         };
         anyhow::ensure!(
