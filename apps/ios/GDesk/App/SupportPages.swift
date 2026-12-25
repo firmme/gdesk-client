@@ -52,7 +52,8 @@ struct BenchmarkToolView:View{
     @Published private(set) var state:State = .idle
     // Only explicit user checks fetch official public metadata. No account token,
     // local identity, cookies, device credentials, automatic download or execution.
-    func check()async{
+    func reset(){ if state != .loading {state = .idle} }
+    func check(mirror:Bool=false)async{
         guard state != .loading else{return}
         state = .loading
         let config=URLSessionConfiguration.ephemeral
@@ -61,7 +62,7 @@ struct BenchmarkToolView:View{
         let session=URLSession(configuration:config,delegate:ReleaseRedirectPolicy(),delegateQueue:nil)
         defer{session.finishTasksAndInvalidate()}
         do{
-            let url=URL(string:"https://api.github.com/repos/firmme/gdesk-client/releases/latest")!
+            let url=URL(string:mirror ? "https://github.212900.xyz/repos/firmme/gdesk-client/releases/latest" : "https://api.github.com/repos/firmme/gdesk-client/releases/latest")!
             var request=URLRequest(url:url)
             request.setValue("application/vnd.github+json",forHTTPHeaderField:"Accept")
             request.setValue("GDesk-iOS",forHTTPHeaderField:"User-Agent")
@@ -92,6 +93,7 @@ private final class ReleaseRedirectPolicy:NSObject,URLSessionTaskDelegate {
 }
 struct AboutDeskPage:View {
     @StateObject private var release=DeskReleaseCheck()
+    @AppStorage("gdesk.updateViaCloudflare") private var mirror=false
     private var current:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "未知"}
     private var build:String{Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "未知"}
     var body:some View{
@@ -106,7 +108,11 @@ struct AboutDeskPage:View {
                 LabeledContent("系统要求",value:"iOS / iPadOS 17+")
             }
             Section{
-                Button("检查项目版本"){Task{await release.check()}}.disabled(release.state == .loading)
+                Picker("更新渠道",selection:$mirror){Text("GitHub").tag(false);Text("Cloudflare").tag(true)}
+                    .pickerStyle(.segmented).disabled(release.state == .loading)
+                    .accessibilityIdentifier("about.updateChannel")
+                    .onChange(of:mirror){_,_ in release.reset()}
+                Button("检查项目版本"){Task{await release.check(mirror:mirror)}}.disabled(release.state == .loading)
                     .accessibilityIdentifier("about.check")
                 switch release.state{
                 case .idle:Text("可查看 GDesk 最新公开稳定版本。").font(.footnote).foregroundStyle(.secondary)

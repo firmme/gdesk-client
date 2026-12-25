@@ -128,7 +128,7 @@ struct GDeskCamera {
     var fitScale:CGFloat {
         guard stage.width.isFinite,stage.height.isFinite,source.width.isFinite,source.height.isFinite,
               stage.width>0,stage.height>0,source.width>0,source.height>0 else{return 0}
-        return min(stage.width/source.width,visibleBottom/source.height)
+        return min(stage.width/source.width,stage.height/source.height)
     }
     private var preferredZoom:CGFloat{
         guard layout == .fillHeight,fitScale>0 else{return 1}
@@ -136,7 +136,7 @@ struct GDeskCamera {
         // and fill width too when a narrow source meets a wide landscape stage.
         // Uniform scaling only; crop/scroll whichever axis overflows.
         // Bound pathological aspect ratios while covering ordinary ultrawide desktops.
-        let cover=max(visibleBottom/source.height,stage.width/source.width)
+        let cover=max(stage.height/source.height,stage.width/source.width)
         return min(24,max(1,cover/fitScale))
     }
     var rect: CGRect {
@@ -162,6 +162,9 @@ struct GDeskCamera {
     mutating func setLayout(_ value:GDeskCanvasLayout){
         if layout != value{layout=value;reset()}
     }
+    // Keyboard avoidance and relative-cursor movement are not manual zoom.
+    var needsDefaultFit:Bool{layout != .fit || (userAdjustedZoom && abs(zoom-1)>0.005)}
+    mutating func restoreDefaultFit(){layout = .fit;reset()}
     private mutating func reset(){
         zoom=preferredZoom;pan = .zero;userAdjustedZoom=false;constrain()
     }
@@ -190,17 +193,11 @@ struct GDeskCamera {
         guard points.isFinite else{return}
         let next=min(max(0,points),max(0,stage.height-1))
         if next==bottomOcclusion{return}
-        let prior=rect
+        let shift=(next-bottomOcclusion)/2
         bottomOcclusion=next
-        // Docked keyboard reserves the actual visible lower area. Resize/center
-        // the local projection ABOVE it, without touching the stable remote stage.
-        // Preserve explicitly chosen zoom and normalized pan rather than reset.
-        if !userAdjustedZoom { zoom=preferredZoom }
-        if prior.width>0,prior.height>0{
-            let scaled=rect
-            pan.width *= scaled.width/prior.width
-            pan.height *= scaled.height/prior.height
-        }
+        // Keep the frame at its original scale. Translate it upwards so the
+        // dock does not squeeze the remote image or renegotiate its resolution.
+        pan.height -= shift
         constrain()
     }
     /// True only when a user drags a relative virtual cursor. Absolute taps and

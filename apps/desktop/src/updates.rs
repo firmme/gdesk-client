@@ -17,6 +17,35 @@ const ASSET: &str = if cfg!(windows) {
 };
 const MAX_PACKAGE: u64 = 128 * 1024 * 1024;
 const ROUTE_FILE: &str = "update-route.json";
+const SOURCE_FILE: &str = "update-source.json";
+const MIRROR_HOST: &str = "github.212900.xyz";
+const MIRROR_API: &str = "https://github.212900.xyz/repos/firmme/gdesk-client/releases/latest";
+const MIRROR_DOWNLOAD: &str = "https://github.212900.xyz/firmme/gdesk-client/releases/download";
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    #[default]
+    GitHub,
+    Cloudflare,
+}
+impl Source {
+    pub fn load() -> Self {
+        let value = std::fs::read(identity::home().join(SOURCE_FILE)).ok();
+        Self::parse(value.as_deref())
+    }
+    fn parse(value: Option<&[u8]>) -> Self { value.and_then(|b| serde_json::from_slice(b).ok()).unwrap_or_default() }
+    pub fn save(self) -> Result<()> { preferences::save(SOURCE_FILE, &self) }
+    fn api(self) -> &'static str { match self { Self::GitHub => API, Self::Cloudflare => MIRROR_API } }
+    fn download(self) -> &'static str { match self { Self::GitHub => DOWNLOAD, Self::Cloudflare => MIRROR_DOWNLOAD } }
+    fn allows_redirect(self, url: &reqwest::Url) -> bool {
+        url.scheme() == "https" && url.username().is_empty() && url.password().is_none()
+            && url.port().is_none_or(|p| p == 443) && match self {
+                Self::Cloudflare => url.host_str() == Some(MIRROR_HOST),
+                Self::GitHub => matches!(url.host_str(), Some("github.com" | "api.github.com" | "release-assets.githubusercontent.com" | "objects.githubusercontent.com")),
+            }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -47,6 +76,7 @@ impl Route {
 pub struct Updates {
     pub disabled: bool,
     pub route: Route,
+    pub source: Source,
     pub checking: bool,
     pub installing: bool,
     pub restart: bool,
@@ -61,6 +91,7 @@ pub struct Available {
     url: String,
     size: u64,
     digest: [u8; 32],
+    source: Source,
 }
 #[derive(Deserialize)]
 struct Release {
@@ -75,7 +106,7 @@ struct Asset {
     size: u64,
     digest: Option<String>,
 }
-fn select(r: Release) -> Result<Option<Available>> {
+fn select(r: Release, source: Source) -> Result<Option<Available>> {
     let v = Version::parse(r.tag_name.trim_start_matches('v'))?;
     if r.draft || r.prerelease || !v.pre.is_empty() || v <= Version::parse(CURRENT)? {
         return Ok(None);
@@ -97,15 +128,16 @@ fn select(r: Release) -> Result<Option<Available>> {
             .ok_or_else(|| anyhow::anyhow!("发布未提供 SHA-256 校验值"))?,
         &mut digest,
     )?;
-    let url = format!("{DOWNLOAD}/v{v}/{ASSET}");
+    let url = format!("{}/v{v}/{ASSET}", source.download());
     Ok(Some(Available {
         version: v,
         url,
         size: a.size,
         digest,
+        source,
     }))
 }
-fn client(route: Route) -> Result<reqwest::Client> {
+fn client(route: Route, source: Source) -> Result<reqwest::Client> {
     let builder = reqwest::Client::builder();
     let builder = match route {
         Route::Direct => builder.no_proxy(),
@@ -115,30 +147,18 @@ fn client(route: Route) -> Result<reqwest::Client> {
         .user_agent(concat!("GDesk/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(180))
-        .redirect(reqwest::redirect::Policy::custom(|a| {
-            let url = a.url();
-            if a.previous().len() <= 5
-                && url.scheme() == "https"
-                && matches!(
-                    url.host_str(),
-                    Some(
-                        "github.com"
-                            | "api.github.com"
-                            | "release-assets.githubusercontent.com"
-                            | "objects.githubusercontent.com"
-                    )
-                )
-            {
+        .redirect(reqwest::redirect::Policy::custom(move |a| {
+            if a.previous().len() <= 5 && source.allows_redirect(a.url()) {
                 a.follow()
             } else {
-                a.error("拒绝非 GitHub 更新地址")
+                a.error("拒绝非当前更新渠道的地址")
             }
         }))
         .build()?)
 }
-async fn latest(route: Route) -> Result<Option<Available>> {
-    let mut response = client(route)?
-        .get(API)
+async fn latest(route: Route, source: Source) -> Result<Option<Available>> {
+    let mut response = client(route, source)?
+        .get(source.api())
         .timeout(Duration::from_secs(15))
         .send()
         .await?
@@ -148,21 +168,21 @@ async fn latest(route: Route) -> Result<Option<Available>> {
         anyhow::ensure!(body.len() + chunk.len() <= 2 * 1024 * 1024, "发布数据过大");
         body.extend_from_slice(&chunk);
     }
-    select(serde_json::from_slice(&body)?)
+    select(serde_json::from_slice(&body)?, source)
 }
 pub fn check(state: &Shared) {
-    let route = {
+    let (route, source) = {
         let mut m = state.lock().unwrap();
         if m.updates.checking || m.updates.installing || m.updates.restart {
             return;
         }
         m.updates.checking = true;
         m.updates.status = "正在检查…".into();
-        m.updates.route
+        (m.updates.route, m.updates.source)
     };
     let state = state.clone();
     tokio::spawn(async move {
-        let result = latest(route).await;
+        let result = latest(route, source).await;
         let mut m = state.lock().unwrap();
         let u = &mut m.updates;
         u.checking = false;
@@ -187,7 +207,7 @@ async fn download(
     route: Route,
 ) -> Result<()> {
     use tokio::io::AsyncWriteExt;
-    let mut response = client(route)?
+    let mut response = client(route, a.source)?
         .get(&a.url)
         .send()
         .await?
@@ -273,6 +293,8 @@ pub fn start(state: &Shared) {
 pub use install::{helper_mode, started, take_failure};
 #[cfg(target_os = "macos")]
 pub(crate) use install::relaunch_legacy_update;
+#[cfg(target_os="macos")]
+pub(crate) use install::mac_handoff::{receive_key, authorize_in_background, instance_error, remember_key, mark_online, preflight, probe_mode};
 
 #[test]
 fn release_selection() {
@@ -287,16 +309,16 @@ fn release_selection() {
         }],
     };
     let digest = || Some(format!("sha256:{}", "ab".repeat(32)));
-    assert!(select(make("v0.3.0", ASSET, digest())).unwrap().is_none());
+    assert!(select(make("v0.3.0", ASSET, digest()), Source::GitHub).unwrap().is_none());
     assert!(
-        select(make("v9.0.0-rc.1", ASSET, digest()))
+        select(make("v9.0.0-rc.1", ASSET, digest()), Source::GitHub)
             .unwrap()
             .is_none()
     );
-    assert!(select(make("v9.0.0", "GDesk-Windows-x64.exe", digest())).is_err());
-    assert!(select(make("v9.0.0", ASSET, None)).is_err());
+    assert!(select(make("v9.0.0", "GDesk-Windows-x64.exe", digest()), Source::GitHub).is_err());
+    assert!(select(make("v9.0.0", ASSET, None), Source::GitHub).is_err());
     assert!(
-        select(make("v9.0.0", ASSET, digest()))
+        select(make("v9.0.0", ASSET, digest()), Source::GitHub)
             .unwrap()
             .unwrap()
             .url
@@ -327,6 +349,7 @@ fn update_download_routes() {
                 version: Version::new(99, 0, 0),
                 size: PACKAGE.len() as u64,
                 digest: Sha256::digest(PACKAGE).into(),
+                source: Source::GitHub,
                 url,
             };
             download(&available, stage.path(), &state, Route::Direct)
@@ -408,4 +431,22 @@ fn update_download_routes() {
         proxied.recv_timeout(Duration::from_secs(2)).unwrap(),
         format!("GET {url} HTTP/1.1\r\n")
     );
+}
+
+#[test]
+fn update_source_is_independent_and_restricts_redirects() {
+    assert_eq!(Source::parse(None), Source::GitHub);
+    assert_eq!(Source::parse(Some(b"bad")), Source::GitHub);
+    for source in [Source::GitHub, Source::Cloudflare] { assert_eq!(Source::parse(Some(&serde_json::to_vec(&source).unwrap())), source); }
+    let mirror = reqwest::Url::parse(MIRROR_API).unwrap();
+    let github = reqwest::Url::parse(API).unwrap();
+    assert!(Source::Cloudflare.allows_redirect(&mirror));
+    assert!(!Source::Cloudflare.allows_redirect(&github));
+    assert!(Source::GitHub.allows_redirect(&github));
+    assert!(!Source::GitHub.allows_redirect(&mirror));
+    assert!(!Source::Cloudflare.allows_redirect(&reqwest::Url::parse("https://github.212900.xyz.evil.test/a").unwrap()));
+    let release=Release{tag_name:"v9.0.0".into(),draft:false,prerelease:false,assets:vec![Asset{name:ASSET.into(),size:1,digest:Some(format!("sha256:{}","ab".repeat(32)))}]};
+    let a=select(release,Source::Cloudflare).unwrap().unwrap();
+    assert_eq!(a.url,format!("{MIRROR_DOWNLOAD}/v9.0.0/{ASSET}"));
+    assert_eq!(a.source,Source::Cloudflare);
 }

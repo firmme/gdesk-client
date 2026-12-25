@@ -333,6 +333,7 @@ async fn mobile_registration_authenticates_host_role_and_rejects_unentitled_prep
         key,
         &name,
         "host-test",
+        None,
         &url,
         bulk,
         rx,
@@ -394,6 +395,17 @@ async fn mobile_registration_authenticates_host_role_and_rejects_unentitled_prep
         ] {
             send!(prepare(sid, kind, confirm));
             ensure!(matches!(recv!(),Msg::Closed(id) if id==sid));
+        }
+        // The coordinator must receive a close acknowledgement even if Stop
+        // arrives before the media transport has completed its handshake.
+        send!(prepare("takeover-stop", Kind::Desktop, false));
+        send!(Msg::Stop("takeover-stop".into()));
+        loop {
+            match recv!() {
+                Msg::Closed(id) if id == "takeover-stop" => break,
+                Msg::Route { sid, .. } if sid == "takeover-stop" => {},
+                other => bail!("unexpected takeover reply: {other:?}"),
+            }
         }
         send!(Msg::Revoked);
         Ok::<_, anyhow::Error>(())
@@ -460,9 +472,9 @@ async fn full_android_host_through_local_coordinator_and_websocket_relay()->Resu
         ensure!(msg!="frame"&&!msg.starts_with("screens "),"declined cross-account request got a screen");
         Ok(())
     };
-    let host=coordinate(keys[0].clone(),&names[0],"0.0.1",&url,cancel.clone(),hr,&event_host,Some(bridge.clone()));
-    let viewer=coordinate(keys[1].clone(),&names[1],"0.0.1",&url,cancel.clone(),vr,&event_viewer,None);
-    let cross=coordinate(keys[2].clone(),&names[2],"0.0.1",&url,cancel,xr,&event_cross,None);
+    let host=coordinate(keys[0].clone(),&names[0],"0.0.1",None,&url,cancel.clone(),hr,&event_host,Some(bridge.clone()));
+    let viewer=coordinate(keys[1].clone(),&names[1],"0.0.1",None,&url,cancel.clone(),vr,&event_viewer,None);
+    let cross=coordinate(keys[2].clone(),&names[2],"0.0.1",None,&url,cancel,xr,&event_cross,None);
     tokio::pin!(host,viewer,cross);
     let machine=blake3::hash(ids[0].as_bytes()).to_hex()[..12].to_ascii_uppercase();
     let session=async{

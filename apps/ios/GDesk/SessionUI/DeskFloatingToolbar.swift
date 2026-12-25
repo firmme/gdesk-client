@@ -78,6 +78,7 @@ enum DeskToolbarEdge:Equatable { case leading,trailing }
     }()
     init(role:Role){
         self.toolbarRole=role;super.init(frame:.zero)
+        clipsToBounds=true
         isAccessibilityElement=true
         addTarget(self,action:#selector(activate),for:.touchUpInside)
         addGestureRecognizer(panRecognizer)
@@ -95,7 +96,7 @@ enum DeskToolbarEdge:Equatable { case leading,trailing }
             icon="chevron.left.2";label="收起工具栏";identifier="session.toolbar.collapse";color = .label
             panRecognizer.isEnabled=false
         case .disconnect:
-            icon="phone.down.fill";label="断开远程连接";identifier="session.disconnect";color = .systemRed
+            icon="rectangle.portrait.and.arrow.right";label="断开远程连接";identifier="session.disconnect";color = .systemRed
             panRecognizer.isEnabled=false
         }
         var cfg=UIButton.Configuration.plain()
@@ -127,12 +128,75 @@ enum DeskToolbarEdge:Equatable { case leading,trailing }
     func retire(){action=nil;dragAction=nil;cancelAction=nil}
 }
 
+/// A native hit target for menu/keyboard actions inside the glass toolbar.
+/// UIKit buttons retain the entire 44pt interactive area on physical iPad.
+struct DeskToolbarCommand:UIViewRepresentable{
+    let icon:String
+    let label:String
+    var identifier:String?=nil
+    var enabled:Bool=true
+    var title:String?=nil
+    var longAction:(()->Void)?=nil
+    var interaction:(()->Void)?=nil
+    let action:()->Void
+    func makeUIView(context:Context)->DeskToolbarCommandButton{DeskToolbarCommandButton()}
+    func sizeThatFits(_ proposal:ProposedViewSize,uiView:DeskToolbarCommandButton,context:Context)->CGSize?{
+        CGSize(width:max(0,proposal.width ?? 44),height:max(0,proposal.height ?? 44))
+    }
+    func updateUIView(_ view:DeskToolbarCommandButton,context:Context){
+        view.configure(icon:icon,label:label,identifier:identifier,enabled:enabled,title:title,longAction:longAction,interaction:interaction,action:action)
+    }
+    static func dismantleUIView(_ view:DeskToolbarCommandButton,coordinator:()){view.retire()}
+}
+@MainActor final class DeskToolbarCommandButton:UIButton{
+    private var action:(()->Void)?
+    private var longAction:(()->Void)?
+    private var interaction:(()->Void)?
+    private lazy var hold=UILongPressGestureRecognizer(target:self,action:#selector(held(_:)))
+    init(){
+        super.init(frame:.zero)
+        clipsToBounds=true
+        isAccessibilityElement=true
+        addTarget(self,action:#selector(activate),for:.touchUpInside)
+        addTarget(self,action:#selector(touchStarted),for:.touchDown)
+        hold.minimumPressDuration=0.45;hold.cancelsTouchesInView=true
+        addGestureRecognizer(hold)
+    }
+    required init?(coder:NSCoder){fatalError()}
+    func configure(icon:String,label:String,identifier:String?,enabled:Bool,title:String?,longAction:(()->Void)?,interaction:(()->Void)?=nil,action:@escaping()->Void){
+        self.action=action;self.longAction=longAction;self.interaction=interaction
+        var cfg=UIButton.Configuration.plain()
+        cfg.baseForegroundColor = .label
+        cfg.contentInsets = title == nil ? .zero : NSDirectionalEdgeInsets(top:0,leading:5,bottom:0,trailing:5)
+        cfg.image=UIImage(systemName:icon,withConfiguration:UIImage.SymbolConfiguration(pointSize:17,weight:.semibold))
+        cfg.imagePlacement = .leading;cfg.imagePadding=5
+        cfg.title=title;cfg.titleLineBreakMode = .byTruncatingTail
+        cfg.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer{ attrs in
+            var value=attrs;value.font = UIFont.systemFont(ofSize:13,weight:.medium);return value
+        }
+        configuration=cfg;titleLabel?.numberOfLines=1;titleLabel?.lineBreakMode = .byTruncatingTail;titleLabel?.clipsToBounds=true
+        imageView?.setContentCompressionResistancePriority(.required,for:.horizontal)
+        titleLabel?.setContentCompressionResistancePriority(.defaultLow,for:.horizontal)
+        isEnabled=enabled;accessibilityLabel=label;accessibilityIdentifier=identifier
+        hold.isEnabled=longAction != nil
+        accessibilityCustomActions=longAction == nil ? [] : [UIAccessibilityCustomAction(name:"选择键盘"){[weak self] _ in self?.longAction?();return true}]
+    }
+    @objc private func touchStarted(){if isEnabled{interaction?()}}
+    @objc private func activate(){guard isEnabled,hold.state != .began,hold.state != .changed else{return};action?()}
+    override func accessibilityActivate()->Bool{guard isEnabled else{return false};action?();return true}
+    @objc private func held(_ g:UILongPressGestureRecognizer){if g.state == .began && isEnabled{longAction?()}}
+    func retire(){action=nil;longAction=nil;interaction=nil;accessibilityCustomActions=[]}
+}
+
 struct DeskToolbarButton:UIViewRepresentable{
     let role:DeskToolbarNativeButton.Role
     let action:()->Void
     var drag:((CGSize,Bool)->Void)?=nil
     var cancel:(()->Void)?=nil
     func makeUIView(context:Context)->DeskToolbarNativeButton{DeskToolbarNativeButton(role:role)}
+    func sizeThatFits(_ proposal:ProposedViewSize,uiView:DeskToolbarNativeButton,context:Context)->CGSize?{
+        CGSize(width:max(0,proposal.width ?? 44),height:max(0,proposal.height ?? 44))
+    }
     func updateUIView(_ button:DeskToolbarNativeButton,context:Context){
         button.configure(role:role,action:action,drag:drag,cancel:cancel)
     }

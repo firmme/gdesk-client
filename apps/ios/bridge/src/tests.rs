@@ -116,7 +116,7 @@ fn bridge_real_loopback_challenge_roster_browser_and_command() {
             panic!("expected hello")
         };
         let fields = name.split('|').collect::<Vec<_>>();
-        assert_eq!(&fields[..2], &["iPad", "ctrl"]);
+        assert_eq!(fields[0],format!("iPad Air 5 · {}",&id[id.len()-4..]));assert_eq!(fields[1],"ctrl");
         assert_eq!(fields[2].len(), 32);
         assert!(fields[2].bytes().all(|x| x.is_ascii_hexdigit()));
         verify(
@@ -157,11 +157,11 @@ fn bridge_real_loopback_challenge_roster_browser_and_command() {
         server_done.send(()).unwrap();
         let _ = ws.read(); // caller destroys active transport
     });
-    let client = Client::new("iPad");
+    let client = Client::new("iPad\niPad Air 5");
     assert_eq!(
         start(
             client.h,
-            Box::new(move |rx, k, s, e| rx.run_loopback(addr, k, s, env!("CARGO_PKG_VERSION"), e))
+            Box::new(move |rx, k, s, model, e| rx.run_loopback_named(addr, k, s, env!("CARGO_PKG_VERSION"), model.as_deref(), e))
         ),
         0
     );
@@ -195,7 +195,7 @@ fn stop_interrupts_wait_queue_and_delivery_binds_frame_generation() {
     assert_eq!(
         start(
             client.h,
-            Box::new(move |rx, k, s, e| {
+            Box::new(move |rx, k, s, _model, e| {
                 e("video 23 640 360 640 360", &[0, 0, 1, 103]).map_err(|e| e.to_string())?;
                 e("frame", &[0, 0, 1, 101]).map_err(|e| e.to_string())?;
                 entered.send(()).map_err(|e| e.to_string())?;
@@ -250,7 +250,7 @@ fn ffi_preflight_is_offline_and_reentrant_destroy_is_rejected() {
     assert_eq!(
         start(
             h,
-            Box::new(move |_rx, _, _, event| {
+            Box::new(move |_rx, _, _, _model, event| {
                 assert_eq!(gdesk_ios_destroy(h), SELF);
                 event("checked", &[]).map_err(|e| e.to_string())?;
                 Ok(())

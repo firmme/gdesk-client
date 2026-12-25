@@ -475,6 +475,27 @@ fn phone_size(v: protocol::app_window::Viewport, minimum_width: u32) -> (u32, u3
     (width, ((width * h + w / 2) / w.max(1)).clamp(240, 2304))
 }
 
+// Grow the whole virtual desktop proportionally to preserve the requested
+// controller aspect, even if the native app enforces a minimum height.
+// When the display limit rules out exact aspect, retain the bounded full
+// application rather than reporting a cropped/invalid display.
+fn covering_virtual_mode(target:(u32,u32), required:(u32,u32))->Option<(u32,u32)> {
+    let (w,h)=(u64::from(target.0),u64::from(target.1));
+    let (rw,rh)=(u64::from(required.0),u64::from(required.1));
+    if w==0||h==0||rw>2304||rh>2304{return None;}
+    let width=w.max(rw).max((rh*w).div_ceil(h));
+    let height=h.max(rh).max((width*h).div_ceil(w));
+    if width<=2304 && height<=2304 {return Some((width as u32,height as u32));}
+    // Preserve as much of the requested aspect as physically possible,
+    // subject to the app's measured width AND height being fully visible.
+    let (bw,bh)=if width>2304 {
+        (2304, rh.max((2304*h).div_ceil(w)).min(2304))
+    }else{
+        (rw.max((2304*w).div_ceil(h)).min(2304),2304)
+    };
+    Some((bw as u32,bh as u32))
+}
+
 impl AppLayout {
     pub(super) fn new(target: &protocol::app_window::AppWindow, viewport: Option<protocol::app_window::Viewport>) -> Self {
         let pid = target.pid as i32;
@@ -594,18 +615,19 @@ impl AppLayout {
         {
             let [sw, sh] = self.screen_size();
             let [_, y, actual_w, actual_h] = self.state.applied;
-            let width = sw.max(actual_w.ceil() as u32);
-            // Only reserve the actual top inset. Adding padding for a
-            // width-only overflow would shrink the text again on the phone.
+            let measured_width = actual_w.ceil() as u32;
+            // Reserve only the measured top inset, then grow both axes.
             let top = (y - CGDisplay::new(display).bounds().origin.y).clamp(0.0, 96.0);
-            let height = sh.max((actual_h + top).ceil() as u32)
-                .max(viewport.map_or(0, |v| phone_size(v, width).1));
-            if (width > sw || height > sh) && width <= 2304 && height <= 2304 {
+            let required=(sw.max(measured_width),sh.max((actual_h+top).ceil() as u32));
+            let target=if viewport.is_some() { (w,h) } else { (sw,sh) };
+            if let Some((width,height))=covering_virtual_mode(target,required)
+                && (width>sw || height>sh)
+            {
                 tokio::task::block_in_place(|| unsafe {
                     if gd_layout_virtual_resize(screen.handle, display, self.id, self.pid,
                         self.started, &mut self.state, width, height, self.mode.2)
                     {
-                        if width > sw { self.minimum_width = width; }
+                        if measured_width > sw { self.minimum_width = self.minimum_width.max(measured_width); }
                         self.mode = (width, height, self.mode.2);
                         uh_layout_window(self.id, self.pid, self.started, &mut self.state,
                             false, false, width, height, display, std::ptr::null_mut(), self.mode.2);
@@ -1003,6 +1025,14 @@ mod tests {
         assert_eq!(virtual_mode(390, 800, Some(220)), (390, 800, 220));
         assert_eq!(virtual_mode(800, 390, Some(220)), (800, 390, 220));
         assert_eq!(virtual_mode(u32::MAX, u32::MAX, Some(1001)), (2304, 2304, 0));
+    }
+
+    #[test]
+    fn real_landscape_minimum_height_grows_width_proportionally() {
+        assert_eq!(covering_virtual_mode((844,390),(844,780)),Some((1688,780)));
+        assert_eq!(covering_virtual_mode((390,844),(780,844)),Some((780,1688)));
+        assert_eq!(covering_virtual_mode((844,390),(844,1600)),Some((2304,1600)));
+        assert_eq!(covering_virtual_mode((844,390),(844,2500)),None);
     }
 
     #[test]

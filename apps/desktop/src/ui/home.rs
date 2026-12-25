@@ -66,6 +66,7 @@ fn session_and_pending_requests_are_scoped_to_the_service_id() {
             last_seen: None,
             last_ip: None,
             app_version: None,
+            form_factor: None,
             permissions: None,
         });
     }
@@ -201,17 +202,27 @@ fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
     let at = |x, y| center + vec2(x, y) * size;
     let line = Stroke::new((size / 16.).clamp(1.5, 2.5), accent(ui));
     let rect = |x, y, w, h| egui::Rect::from_min_size(at(x, y), vec2(w, h) * size);
-    if group[0].is_android_host() || group[0].controller_only() && group[0].machine.is_none() {
+    let name=group[0].name.to_lowercase();
+    let known=group.iter().find_map(|d|d.form_factor.as_deref());
+    let tablet=matches!(known,Some("ipad"|"android_tablet")) || known.is_none() && (name.contains("ipad") || name.contains("tablet"));
+    let phone=matches!(known,Some("iphone"|"android_phone")) || known.is_none() && (group[0].is_android_host() || name.contains("iphone") || name.contains("android"));
+    if tablet || phone || group[0].controller_only() && group[0].machine.is_none() {
         p.rect_stroke(
-            rect(-0.29, -0.49, 0.58, 0.98),
+            if tablet {rect(-0.40,-0.49,0.80,0.98)}else{rect(-0.29,-0.49,0.58,0.98)},
             3.,
             line,
             egui::StrokeKind::Inside,
         );
         p.line_segment([at(-0.09, 0.34), at(0.09, 0.34)], line);
+    } else if known==Some("macmini") || known.is_none() && (name.contains("mac mini") || name.contains("macmini")) {
+        p.rect_stroke(rect(-0.46,-0.23,0.92,0.46),size*0.10,line,egui::StrokeKind::Inside);
+        p.circle_filled(at(0.31,0.08),size*0.028,accent(ui));
+    } else if matches!(known,Some("macbook"|"win_laptop")) || known.is_none() && (name.contains("macbook") || name.contains("notebook") || name.contains("laptop")) {
+        p.rect_stroke(rect(-0.45,-0.39,0.9,0.64),size*0.06,line,egui::StrokeKind::Inside);
+        p.line_segment([at(-0.52,0.30),at(0.52,0.30)],line);
     } else if group
         .iter()
-        .any(|d| matches!(d.role.as_deref(), Some("win" | "svc" | "ctrl" | "ui")))
+        .any(|d| matches!(d.role.as_deref(), Some("win" | "svc" | "ctrl" | "ui" | "host")))
     {
         for x in [-0.42, 0.04] {
             for y in [-0.42, 0.04] {
@@ -1468,6 +1479,26 @@ impl App {
             }
         }
         let idle = !m.updates.checking && !m.updates.installing && !m.updates.restart;
+        let mut source = m.updates.source;
+        let mut source_changed = false;
+        ui.add_enabled_ui(idle, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("更新渠道");
+                ui.selectable_value(&mut source, updates::Source::GitHub, "GitHub");
+                ui.selectable_value(&mut source, updates::Source::Cloudflare, "Cloudflare");
+            });
+        });
+        if source != m.updates.source {
+            match source.save() {
+                Ok(()) => {
+                    m.updates.source = source;
+                    m.updates.available = None;
+                    m.updates.prompt = false;
+                    source_changed = true;
+                }
+                Err(e) => m.failure = Some(format!("更新渠道保存失败 · {e}")),
+            }
+        }
         let mut route = m.updates.route;
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal(|ui| {
@@ -1511,7 +1542,7 @@ impl App {
             ui.weak(&m.updates.status);
         }
         drop(m);
-        if check {
+        if check || source_changed {
             updates::check(&self.state);
         }
         if install {
@@ -2037,6 +2068,8 @@ impl App {
             let mut dismiss = false;
             egui::Modal::new("update".into()).show(ctx, |ui| {
                 ui.heading(&status);
+                #[cfg(target_os = "macos")]
+                ui.label("更新后若钥匙串询问访问权限，请选择“始终允许”，以保留当前设备身份。");
                 ui.label("将在应用内下载并验证更新，完成后自动重启。");
                 ui.horizontal(|ui| {
                     if ui.add(primary("更新并重启")).clicked() {
@@ -2416,6 +2449,7 @@ impl App {
             last_seen: None,
             last_ip: None,
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
+            form_factor: crate::device_form_factor().map(str::to_owned),
             permissions: Some(self.state.lock().unwrap().self_permissions),
         };
         let mut groups = machine_groups(peers);
@@ -2977,6 +3011,7 @@ impl App {
                 ui.colored_label(if input { positive(ui) } else { negative(ui) },
                     if input { "辅助功能 · 已授权" } else { "辅助功能 · 未授权" });
             }
+            service::privacy_permission_ui(ui);
             self.checks.button(ui);
         }
         ui.separator();

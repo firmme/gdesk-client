@@ -165,6 +165,8 @@ private struct InteractionViewportFixture:View {
             let visible=c.engine.camera.visibleBottom
             XCTAssertLessThan(c.engine.camera.rect.minY,video.minY)
             XCTAssertLessThanOrEqual(c.engine.camera.rect.maxY,visible+0.5)
+            XCTAssertEqual(c.engine.camera.rect.width,video.width,accuracy:0.5)
+            XCTAssertEqual(c.engine.camera.rect.height,video.height,accuracy:0.5)
             XCTAssertEqual(c.engine.camera.rect.width/c.engine.camera.rect.height,1920.0/1080,accuracy:0.0001)
             print("NATIVE_IME_DOCKED occlusion=\(systemOcclusion) rect=\(c.engine.camera.rect)")
         }else{
@@ -214,6 +216,8 @@ private struct InteractionViewportFixture:View {
         let visible=c.engine.camera.visibleBottom
         XCTAssertLessThan(visible,stage.height)
         XCTAssertLessThan(c.engine.camera.rect.minY,full.minY,"Docked keyboard must raise the image into the space above")
+        XCTAssertEqual(c.engine.camera.rect.width,full.width,accuracy:0.5)
+        XCTAssertEqual(c.engine.camera.rect.height,full.height,accuracy:0.5)
         XCTAssertLessThanOrEqual(c.engine.camera.rect.maxY,visible+0.5)
         XCTAssertEqual(c.engine.camera.rect.width/c.engine.camera.rect.height,1920.0/1080,accuracy:0.0001)
         print("DOCKED_KEYBOARD stage=\(stage) before=\(full) after=\(c.engine.camera.rect) visible=\(visible)")

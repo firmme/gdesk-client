@@ -15,12 +15,13 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public final class Main extends Activity {
     static { System.loadLibrary("gdesk_android"); }
-    private native void runClient(long session, byte[] seed);
+    private native void runClient(long session, byte[] seed, boolean tablet);
     private native boolean sendMedia(long id,int kind,byte[] data);
     private native boolean queueClipboardBulk(long id,int kind,byte[] data);
     private static final ExecutorService CLIPS = Executors.newSingleThreadExecutor();
     private boolean mediaEnabled, mediaBulk;
-    private boolean desktopTextInput, keyboardPassthrough;
+    private boolean desktopTextInput, keyboardPassthrough, remoteLocked;
+    private final ImeCommit.LockPrompt lockPrompt=new ImeCommit.LockPrompt();
     private final HardwareKeys hardwareKeys=new HardwareKeys();
     private volatile boolean mediaBusy, mediaDiscard, mediaPreparing;
     private long clipFetchStamp, clipBytes;
@@ -186,6 +187,8 @@ public final class Main extends Activity {
     private String sentVideoMode = "";
     private String delay = "", issue = "";
     private float zoom = 1, offsetX, offsetY, centerX=.5f, centerY=.5f;
+    private TextView restoreFitHint;
+    private boolean manuallyZoomed;
 
     private int connectionChoice(String key,String field,String[] choices,int fallback) {
         int value=prefs.getInt(CONNECTION_DEFAULTS+field,fallback);
@@ -205,7 +208,7 @@ public final class Main extends Activity {
     }
 
     private boolean savedDisplayMatch(String key) {
-        boolean value=connectionToggle(null,"matchRemoteDisplay",false);
+        boolean value=connectionToggle(null,"matchRemoteDisplay",true);
         if(key==null) return value;
         return prefs.getBoolean("matchRemoteDisplay"+key,prefs.getInt("resolution"+key,0)==5 || value);
     }
@@ -778,13 +781,13 @@ public final class Main extends Activity {
         label(picture,"画面",13,SUB);
         defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
         defaultChoice(picture,Symbol.Kind.DISPLAY,"传输分辨率","resolution",RESOLUTIONS,0);
-        defaultToggle(picture,Symbol.Kind.DISPLAY,"远端系统分辨率","matchRemoteDisplay",DISPLAY_MATCH,false);
+        defaultToggle(picture,Symbol.Kind.DISPLAY,"远端系统分辨率","matchRemoteDisplay",DISPLAY_MATCH,true);
         defaultChoice(picture,Symbol.Kind.COLOR,"色彩","color",COLORS,0);
         LinearLayout behavior=lightCard(guidePanel);
         label(behavior,"连接与操作",13,SUB);
         defaultChoice(behavior,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0);
         defaultToggle(behavior,Symbol.Kind.DISPLAY,"输入方式","direct",INPUT_MODES,false);
-        defaultToggle(behavior,Symbol.Kind.SOUND,"远端声音","sound",SWITCHES,false);
+        defaultToggle(behavior,Symbol.Kind.SOUND,"远端声音","sound",SWITCHES,true);
         defaultToggle(behavior,Symbol.Kind.CLIP,"剪贴板","syncClipboard",SWITCHES,true);
         if(position>0) scroll.post(()->{ if(inDetail && guidePanel.isShown()) scroll.scrollTo(0,position); });
     }
@@ -902,7 +905,18 @@ public final class Main extends Activity {
         box.addView(cover,dp(121),-1);
         boolean local=key.equals(localKey);
         boolean mobile=d.optBoolean("controllerOnly");
-        Artwork.Platform devicePlatform=Artwork.Platform.from(role,mobile && d.isNull("machine"),service || (mobile && !d.isNull("machine")));
+        String hardware=d.optString("form_factor").toLowerCase(java.util.Locale.ROOT);
+        // Before the server supports form_factor, only controller-only
+        // iPhone/iPad names are sufficiently specific for display fallback.
+        if(hardware.isEmpty() && mobile) {
+            String legacyName=name.toLowerCase(java.util.Locale.ROOT);
+            if(legacyName.contains("iphone")) hardware="iphone";
+            else if(legacyName.contains("ipad")) hardware="ipad";
+        }
+        Artwork.Platform devicePlatform=hardware.startsWith("win_")?Artwork.Platform.WINDOWS:
+                hardware.startsWith("android_")?Artwork.Platform.ANDROID:
+                hardware.startsWith("mac")||"iphone".equals(hardware)||"ipad".equals(hardware)?Artwork.Platform.MAC:
+                Artwork.Platform.from(role,mobile && d.isNull("machine"),service || (mobile && !d.isNull("machine")));
         cover.addView(new Artwork(this,devicePlatform,machine));
         TextView badge=new TextView(this);
         badge.setText(local?"本机":online?"在线":"离线");
@@ -931,10 +945,17 @@ public final class Main extends Activity {
         final String platform;
         switch(devicePlatform) {
             case WINDOWS: deviceIcon=Artwork.Icon.WINDOWS; platform="Windows"; break;
-            case MAC: deviceIcon=Artwork.Icon.APPLE; iconColor=Color.BLACK; platform="macOS"; break;
+            case MAC: deviceIcon=Artwork.Icon.APPLE; iconColor=Color.BLACK; platform="iphone".equals(hardware)?"iOS":"ipad".equals(hardware)?"iPadOS":"macOS"; break;
             case ANDROID: deviceIcon=Artwork.Icon.ANDROID; iconColor=0xff008554; platform="Android"; break;
             default: platform="客户端"; break;
         }
+        String form=d.optString("form_factor").toLowerCase(java.util.Locale.ROOT);
+        if(form.isEmpty())form=name.toLowerCase(java.util.Locale.ROOT);
+        if(form.contains("ipad")||form.contains("tablet"))deviceIcon=Artwork.Icon.TABLET;
+        else if(form.contains("iphone")||form.contains("android"))deviceIcon=Artwork.Icon.PHONE;
+        else if(form.contains("mac mini")||form.contains("macmini"))deviceIcon=Artwork.Icon.MINI;
+        else if(form.contains("macbook")||form.contains("notebook")||form.contains("laptop"))deviceIcon=Artwork.Icon.LAPTOP;
+        else if("win_desktop".equals(hardware))deviceIcon=Artwork.Icon.DEVICES;
         detail.addView(new Artwork(this,deviceIcon,iconColor),dp(18),dp(18));
         String meta=platform+(mobile?" · 仅主控":AndroidHostController.hostRole(role)?" · 协助需确认":service?" · 服务":"");
         if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
@@ -1676,7 +1697,8 @@ public final class Main extends Activity {
         if(oneApp && (!accountReady || user==0 || byAssistId)) return;
         if(oneApp) assistCode=null;
         releaseHardwareKeys();
-        keyboardPassthrough=desktopTextInput=false;
+        keyboardPassthrough=desktopTextInput=remoteLocked=false;
+        lockPrompt.reset();
         singleApp=oneApp;
         appCatalogScan=false;
         appLaunch=oneApp?application:"";
@@ -1721,7 +1743,7 @@ public final class Main extends Activity {
         sentVideoMode = "";
         color = connectionChoice(key,"color",COLORS,0);
         pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",androidTarget);
-        listening = androidPeer.desktop() && !singleApp && desktopApp==null && connectionToggle(null,"sound",false);
+        listening = androidPeer.desktop() && !singleApp && desktopApp==null && connectionToggle(null,"sound",true);
         pad.pointer.x = pad.pointer.y = .5f;
         expandRail();
         setRequestedOrientation(!androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
@@ -1842,7 +1864,7 @@ public final class Main extends Activity {
             if(unknown) pad.pointer.direct=connectionToggle(peer,"direct",true);
         } else if(unknown) {
             setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
-            listening=connectionToggle(null,"sound",false);
+            listening=connectionToggle(null,"sound",true);
         }
         setWatch(!androidPeer.wantsControl() || !androidPeer.inputsAllowed());
     }
@@ -1876,6 +1898,7 @@ public final class Main extends Activity {
 
     private void showStatus() {
         ready = hasFrame && !paused;
+        maybeOpenLockKeyboard();
         if(!ready || blocked) releaseHardwareKeys();
         waiting.setVisibility(ready?View.GONE:View.VISIBLE);
         if(ready && singleApp && appOpened) unlockCover.setVisibility(View.GONE);
@@ -1899,7 +1922,8 @@ public final class Main extends Activity {
     private ScrollView sessionScroll;
     private LinearLayout rail;
     private TextView handle;
-    private Button sessionInputMode, sessionKeyboard, sessionWatch, sessionSound, sessionFold;
+    private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail;
+    private Button sessionWatch, sessionSound;
     private Button sessionDisplays, sessionQuality, sessionResolution, sessionRemoteDisplay, sessionColor;
     private View appReading, refreshScreen, blackScreenHelp;
     private LinearLayout appActions;
@@ -1908,25 +1932,52 @@ public final class Main extends Activity {
     private TextView appActionHint;
     private static final int TILE=0xff303d50, ACTIVE=0xff3279f6;
 
+    // Draw the glyph at the exact centre of a bounded hit target. A blank
+    // TextView with a top compound drawable still reserves font ascent and
+    // leaves gaps, especially under Android's font and display scaling.
+    private final class RailButton extends Button {
+        private Symbol glyph;
+        private int glyphColor=0xfff1f5f9;
+        RailButton(String title,Symbol.Kind kind,Runnable action) {
+            super(Main.this);
+            setText(""); setAllCaps(false); setMinWidth(0); setMinimumWidth(0);
+            setMinHeight(0); setMinimumHeight(0); setPadding(0,0,0,0);
+            setStateListAnimator(null); setGravity(Gravity.CENTER);
+            setContentDescription(title);setTooltipText(title);setOnClickListener(v->action.run());
+            android.graphics.drawable.StateListDrawable fill=new android.graphics.drawable.StateListDrawable();
+            fill.addState(new int[]{android.R.attr.state_selected},shape(0x334b8df8,18));
+            fill.addState(new int[]{},shape(Color.TRANSPARENT,18));
+            setBackground(new android.graphics.drawable.RippleDrawable(
+                android.content.res.ColorStateList.valueOf(0x38ffffff),fill,shape(Color.WHITE,18)));
+            setGlyph(kind);
+        }
+        void setGlyph(Symbol.Kind kind) {
+            glyph=new Symbol(kind,dp(21));
+            glyph.setColorFilter(new PorterDuffColorFilter(glyphColor,PorterDuff.Mode.SRC_IN));
+            invalidate();
+        }
+        void tint(int color) {glyphColor=color;if(glyph!=null)glyph.setColorFilter(new PorterDuffColorFilter(color,PorterDuff.Mode.SRC_IN));invalidate();}
+        @Override protected void onDraw(Canvas canvas) {
+            if(glyph==null)return;
+            int size=Math.min(dp(21),Math.min(getWidth(),getHeight()));
+            int x=(getWidth()-size)/2,y=(getHeight()-size)/2;
+            glyph.setBounds(x,y,x+size,y+size);glyph.draw(canvas);
+        }
+    }
+    private RailButton railButton(String title,Symbol.Kind icon,Runnable action) {
+        RailButton b=new RailButton(title,icon,action);
+        rail.addView(b,new LinearLayout.LayoutParams(0,-1,1));
+        return b;
+    }
     private Button tile(LinearLayout row,String title,Symbol.Kind icon,Runnable action) {
         Button b=button(row,title,action);
-        boolean floating=row==rail;
-        b.setTextSize(floating?12:11);
-        b.setTextColor(Color.WHITE);
-        b.setGravity(Gravity.CENTER);
-        if(floating) {
-            b.setSingleLine();
-            b.setHorizontallyScrolling(false);
-            b.setIncludeFontPadding(false);
-            b.setAutoSizeTextTypeUniformWithConfiguration(9,12,1,android.util.TypedValue.COMPLEX_UNIT_SP);
-            b.setPadding(0,0,0,0);
-        } else b.setPadding(0,dp(10),0,dp(6));
+        b.setTextSize(11); b.setTextColor(Color.WHITE); b.setGravity(Gravity.CENTER);
+        b.setPadding(0,dp(10),0,dp(6));
         b.setCompoundDrawablePadding(dp(4));
         b.setCompoundDrawables(null,new Symbol(icon,dp(21)),null,null);
-        style(b,floating?Color.TRANSPARENT:TILE,10);
-        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,floating?-1:dp(66),1);
-        if(!floating)lp.setMargins(dp(2),dp(2),dp(2),dp(2));
-        row.updateViewLayout(b,lp);
+        style(b,TILE,10);
+        LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(66),1);
+        lp.setMargins(dp(2),dp(2),dp(2),dp(2));row.updateViewLayout(b,lp);
         return b;
     }
 
@@ -1953,11 +2004,13 @@ public final class Main extends Activity {
         boolean direct=pad.pointer.direct;
         if(direct!=sessionInputMode.isSelected()) {
             sessionInputMode.setSelected(direct);
-            sessionInputMode.setText(direct?"触控":"鼠标");
-            sessionInputMode.setCompoundDrawables(null,new Symbol(direct?Symbol.Kind.TOUCH:Symbol.Kind.MOUSE,dp(21)),null,null);
+            sessionInputMode.setGlyph(direct?Symbol.Kind.TOUCH:Symbol.Kind.MOUSE);
         }
         sessionInputMode.setContentDescription(direct?"触控模式，切换到鼠标":"鼠标模式，切换到触控");
+        sessionInputMode.setTooltipText(sessionInputMode.getContentDescription());
         sessionInputMode.setEnabled(!viewOnly);
+        sessionDock.setVisibility(mac && direct && ownerDesktop && !singleApp ? View.VISIBLE:View.GONE);
+        sessionDock.setEnabled(!viewOnly);
         sessionKeyboard.setEnabled(!viewOnly);
         sessionInputMode.setAlpha(viewOnly?.45f:1f);
         sessionKeyboard.setAlpha(viewOnly?.45f:1f);
@@ -1988,10 +2041,14 @@ public final class Main extends Activity {
         updateAppActions();
         updatePrivacyActions();
         sessionDisplays.setVisibility(screens.length()>1?View.VISIBLE:View.GONE);
+        sessionDisplayRail.setVisibility(androidPeer.desktop() && !singleApp?View.VISIBLE:View.GONE);
+        sessionDisplayRail.setEnabled(screens.length()>0);
+        sessionDisplayRail.setAlpha(screens.length()>0?1f:.45f);
         sessionQuality.setText("画质 · "+QUALITY[Math.max(0,Math.min(QUALITY.length-1,quality))]);
         sessionResolution.setText("传输分辨率 · "+RESOLUTIONS[resolution]);
         sessionRemoteDisplay.setText("远端系统分辨率 · "+(matchRemoteDisplay?"匹配本机":"保持原样"));
         sessionColor.setText("色彩 · "+COLORS[Math.max(0,Math.min(COLORS.length-1,color))]);
+        if(stage.getWidth()>0 && stage.getHeight()>0) layoutSessionControls(stage.getWidth(),stage.getHeight());
     }
 
     private void updateAppActions() {
@@ -2026,7 +2083,7 @@ public final class Main extends Activity {
     private android.animation.Animator reveal;
     private boolean railLeft;
     private float railFraction=.42f;
-    private int controlsWidth, controlsHeight;
+    private int controlsWidth, controlsHeight, controlsCount;
     private final Runnable hideRailWhenIdle=()->{
         if(rail.getVisibility()==View.VISIBLE && !panel.isShown()) foldRail();
     };
@@ -2053,11 +2110,11 @@ public final class Main extends Activity {
     }
 
     private void layoutSessionControls(int width,int height) {
-        if(width==controlsWidth && height==controlsHeight) return;
-        controlsWidth=width;
-        controlsHeight=height;
-        int length=Math.min(dp(398),Math.max(1,width-dp(12)));
-        int thickness=Math.min(dp(58),height);
+        int count=0;for(int i=0;i<rail.getChildCount();i++)if(rail.getChildAt(i).getVisibility()!=View.GONE)count++;
+        if(width==controlsWidth && height==controlsHeight && count==controlsCount) return;
+        controlsWidth=width; controlsHeight=height; controlsCount=count;
+        int length=Math.min(dp(42)*Math.max(1,count)+dp(6),Math.max(1,width-dp(8)));
+        int thickness=Math.min(dp(46),height);
         rail.setLayoutParams(new FrameLayout.LayoutParams(length,thickness,Gravity.LEFT|Gravity.TOP));
         dockRail();
     }
@@ -2065,7 +2122,7 @@ public final class Main extends Activity {
     private void dockRail() {
         int w=stage.getWidth(), h=stage.getHeight();
         if(w<=0 || h<=0)return;
-        int radius=dp(32), hit=dp(48);
+        int radius=dp(24), hit=dp(44);
         handle.setX(railLeft?0:Math.max(0,w-hit));
         handle.setY(railFraction*Math.max(0,h-2*radius));
         handle.setText(railLeft?"›":"‹");
@@ -2081,7 +2138,7 @@ public final class Main extends Activity {
         int margin=Math.min(dp(6),Math.max(0,(w-rw)/2));
         rail.setX(railLeft?margin:Math.max(0,w-rw-margin));
         rail.setY(Math.max(0,Math.min(h-rh,handle.getY()+radius-rh/2f)));
-        sessionFold.setCompoundDrawables(null,new Symbol(railLeft?Symbol.Kind.COLLAPSE_LEFT:Symbol.Kind.COLLAPSE_RIGHT,dp(21)),null,null);
+        sessionFold.setGlyph(railLeft?Symbol.Kind.COLLAPSE_LEFT:Symbol.Kind.COLLAPSE_RIGHT);
     }
 
     private final View.OnTouchListener dragRail=new View.OnTouchListener(){
@@ -2115,6 +2172,7 @@ public final class Main extends Activity {
     };
 
     private void sessionMenu() {
+        controlsWidth=controlsHeight=controlsCount=0;
         rail=new LinearLayout(this){
             @Override public boolean dispatchTouchEvent(MotionEvent event){
                 if(event.getActionMasked()==MotionEvent.ACTION_DOWN)sessionTimer.removeCallbacks(hideRailWhenIdle);
@@ -2127,49 +2185,62 @@ public final class Main extends Activity {
         rail.setOrientation(LinearLayout.HORIZONTAL);
         rail.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         rail.setClickable(true);
-        android.graphics.drawable.GradientDrawable glass=shape(0xb5131f33,22);
-        glass.setStroke(dp(1),0x42ffffff);
+        android.graphics.drawable.GradientDrawable glass=shape(0xed1d2430,23);
+        glass.setStroke(dp(1),0x30ffffff);
         rail.setBackground(glass);
         rail.setElevation(dp(5));
-        rail.setPadding(dp(3),dp(3),dp(3),dp(3));
-        stage.addView(rail,new FrameLayout.LayoutParams(dp(398),dp(58),Gravity.LEFT|Gravity.TOP));
-        sessionWindows=tile(rail,"应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
+        rail.setPadding(dp(3),dp(1),dp(3),dp(1));
+        stage.addView(rail,new FrameLayout.LayoutParams(dp(300),dp(46),Gravity.LEFT|Gravity.TOP));
+        sessionWindows=railButton("应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
         sessionWindows.setContentDescription("选择远程应用窗口");
-        sessionKeyboard=tile(rail,"键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
+        sessionKeyboard=railButton("键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
         sessionKeyboard.setTooltipText("点击打开键盘，开启后再点切换类型");
         sessionKeyboard.setOnLongClickListener(v->{
             keyboard();
             return true;
         });
-        sessionInputMode=tile(rail,"鼠标",Symbol.Kind.MOUSE,this::toggleInput);
-        tile(rail,"更多",Symbol.Kind.MORE,()->{
+        sessionInputMode=railButton("鼠标",Symbol.Kind.MOUSE,this::toggleInput);
+        sessionDock=railButton("Dock",Symbol.Kind.DOCK,()->chord(18,91,68));
+        sessionDock.setVisibility(View.GONE);
+        sessionDisplayRail=railButton("切换显示器",Symbol.Kind.DISPLAY,this::pickSessionDisplay);
+        sessionDisplayRail.setVisibility(View.GONE);
+        railButton("更多",Symbol.Kind.MORE,()->{
             releaseHardwareKeys();
             pad.release();
             rail.setVisibility(View.GONE);
             sessionScroll.scrollTo(0,0);
+            fit();
             panel.setVisibility(View.VISIBLE);
             sessionTimer.removeCallbacks(refreshStats);
             refreshStats.run();
         });
-        tile(rail,"旋转",Symbol.Kind.ROTATE,()->{
+        railButton("旋转",Symbol.Kind.ROTATE,()->{
             boolean landscape=remote.getWidth()>remote.getHeight();
             foldRail();
             setRequestedOrientation(landscape?ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         });
-        Button disconnect=tile(rail,"断开",Symbol.Kind.EXIT,this::disconnectByUser);
-        disconnect.setTextColor(0xffffb7b7);
-        disconnect.getCompoundDrawables()[1].setColorFilter(new PorterDuffColorFilter(0xffffb7b7,PorterDuff.Mode.SRC_IN));
-        sessionFold=tile(rail,"收起",Symbol.Kind.COLLAPSE_RIGHT,this::foldRail);
+        RailButton disconnect=railButton("断开连接",Symbol.Kind.EXIT,this::disconnectByUser);
+        disconnect.tint(0xffff9399);
+        sessionFold=railButton("收起工具栏",Symbol.Kind.COLLAPSE_RIGHT,this::foldRail);
         handle=new TextView(this);
         handle.setText("‹");
-        handle.setTextSize(30);
+        handle.setTextSize(26);
         handle.setContentDescription("展开远控工具");
         handle.setTextColor(Color.WHITE);
         handle.setGravity(Gravity.CENTER);
         handle.setOnClickListener(v->expandRail());
         handle.setOnTouchListener(dragRail);
+        // The actual handle overlaps Android's edge Back gesture. Exclude
+        // only its small hit rectangle (not the remote viewport or the edge
+        // around it), so dragging it never disconnects the active session.
+        if(android.os.Build.VERSION.SDK_INT>=29) {
+            handle.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob)->{
+                if(r>l && b>t) v.setSystemGestureExclusionRects(
+                        java.util.Collections.singletonList(new Rect(0,0,r-l,b-t)));
+            });
+        }
         handle.setIncludeFontPadding(false);
-        stage.addView(handle,new FrameLayout.LayoutParams(dp(48),dp(64),Gravity.LEFT|Gravity.TOP));
+        stage.addView(handle,new FrameLayout.LayoutParams(dp(44),dp(48),Gravity.LEFT|Gravity.TOP));
         handle.setVisibility(View.GONE);
 
         panel=column();
@@ -2215,19 +2286,20 @@ public final class Main extends Activity {
         toolbar(tools);
     }
 
+    private void pickSessionDisplay() {
+        JSONArray choices=screens;
+        if(choices.length()==0)return;
+        String[] items=new String[choices.length()];
+        for(int i=0;i<items.length;i++)items[i]=choices.optJSONArray(i).optString(1);
+        choose("切换远端显示器",items,n->{
+            pad.release();resetZoom();
+            command(session,"{\"Screen\":"+choices.optJSONArray(n).optLong(0)+"}");
+        });
+    }
+
     private void toolbar(LinearLayout bar) {
         sessionHeading(bar,"显示");
-        sessionDisplays=sessionRow(bar,"切换远端显示器",Symbol.Kind.DISPLAY,()->{
-            JSONArray choices=screens;
-            if(choices.length()<2) return;
-            String[] items=new String[choices.length()];
-            for (int i=0;i<items.length;i++) items[i]=choices.optJSONArray(i).optString(1);
-            choose("切换远端显示器",items,n->{
-                pad.release();
-                resetZoom();
-                command(session,"{\"Screen\":"+choices.optJSONArray(n).optLong(0)+"}");
-            });
-        });
+        sessionDisplays=sessionRow(bar,"切换远端显示器",Symbol.Kind.DISPLAY,this::pickSessionDisplay);
         appReading=sessionRow(bar,"自动排版与阅读",Symbol.Kind.IMAGE,()->{
             autoRead=true;
             anchorReading();
@@ -2305,6 +2377,12 @@ public final class Main extends Activity {
         getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("GDesk",text));
     }
     void toast(String text) { Toast.makeText(this,text,Toast.LENGTH_SHORT).show(); }
+    private void maybeOpenLockKeyboard() {
+        if(lockPrompt.take(peer!=null && remoteLocked && ownerDesktop && !singleApp &&
+                keyboard!=null && foreground && resumed && hasWindowFocus() &&
+                ready && !blocked && !viewOnly && !parkingApp)) openKeyboard(2);
+    }
+
     private boolean canInput() {
         if (!foreground || parkingApp) return false;
         if (viewOnly || !ready || blocked) {
@@ -2314,7 +2392,7 @@ public final class Main extends Activity {
         return true;
     }
     boolean directTextAvailable() {
-        return singleApp?appTextInput:desktopTextInput;
+        return singleApp?appTextInput:desktopTextInput && !remoteLocked;
     }
 
     boolean sendDirectText(String text) {
@@ -2550,7 +2628,7 @@ public final class Main extends Activity {
         boolean canText=directTextAvailable();
         boolean floating=prefs.getBoolean("floatingKeyboard",false);
         int active=keyboardPassthrough?4:shown?keyboard.type():-1;
-        PopupMenu menu=new PopupMenu(this,sessionKeyboard,Gravity.END);
+        PopupMenu menu=new PopupMenu(this,sessionKeyboard,railLeft?Gravity.START:Gravity.END);
         if(canText) menu.getMenu().add(1,13,0,"手机输入法");
         menu.getMenu().add(1,14,1,"外接键盘直通");
         menu.getMenu().add(1,11,2,"快捷键");
@@ -2613,6 +2691,7 @@ public final class Main extends Activity {
         releaseHardwareKeys();
         pad.release();
         foldRail();
+        if(remoteLocked && !singleApp && androidPeer.desktop()) page=2;
         if(androidPeer.android()) page=3;
         keyboardPassthrough=page==4;
         if(keyboardPassthrough) {
@@ -2689,6 +2768,7 @@ public final class Main extends Activity {
     }
 
     private void resetZoom() {
+        manuallyZoomed=false;
         zoom=1;
         centerX=centerY=.5f;
         fit();
@@ -2789,6 +2869,19 @@ public final class Main extends Activity {
         waiting.setTextColor(MUTED);
         waiting.setTextSize(15);
         stage.addView(waiting,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER));
+        restoreFitHint=new TextView(this);
+        restoreFitHint.setText("恢复默认屏幕比例");
+        restoreFitHint.setTextColor(0xff65adff);
+        restoreFitHint.setTextSize(13);
+        restoreFitHint.setGravity(Gravity.CENTER);
+        restoreFitHint.setPadding(dp(14),dp(9),dp(14),dp(9));
+        restoreFitHint.setBackground(shape(0xe6202b3c,20));
+        restoreFitHint.setElevation(dp(3));
+        restoreFitHint.setVisibility(View.GONE);
+        restoreFitHint.setOnClickListener(v->{pad.release();autoRead=false;resetZoom();});
+        FrameLayout.LayoutParams resetParams=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
+        resetParams.bottomMargin=dp(14);
+        stage.addView(restoreFitHint,resetParams);
         TextView cover=new TextView(this);
         cover.setText("正在打开远程应用…");
         cover.setTextColor(Color.WHITE);
@@ -2834,28 +2927,45 @@ public final class Main extends Activity {
         if(sw<=0 || sh<=0) return;
         boolean portrait=sw<sh;
         layoutSessionControls(sw,sh);
-        int panelWidth=portrait ? Math.min(dp(460),Math.max(1,sw-dp(16))) : Math.min(dp(316),Math.max(1,sw-dp(16)));
-        int panelHeight=portrait ? Math.min(sh,Math.max(dp(220),(int)(sh*.64f))) : -1;
-        int gravity=portrait?(Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL):Gravity.END;
-        int side=portrait?0:dp(8);
+        int panelWidth=Math.min(dp(316),Math.max(1,sw-dp(12)));
+        int panelHeight=Math.min(sh,dp(480));
+        int gravity=Gravity.TOP|(railLeft?Gravity.LEFT:Gravity.RIGHT);
+        int side=dp(6);
+        int top=Math.max(0,Math.min(sh-panelHeight,Math.round(handle.getY()+handle.getHeight()/2f-panelHeight/2f)));
         FrameLayout.LayoutParams menu=(FrameLayout.LayoutParams)panel.getLayoutParams();
-        if(menu.width!=panelWidth || menu.height!=panelHeight || menu.gravity!=gravity || menu.getMarginEnd()!=side) {
+        if(menu.width!=panelWidth || menu.height!=panelHeight || menu.gravity!=gravity || menu.leftMargin!=(railLeft?side:0) || menu.rightMargin!=(railLeft?0:side) || menu.topMargin!=top) {
             menu.width=panelWidth;
             menu.height=panelHeight;
             menu.gravity=gravity;
-            menu.setMarginEnd(side);
+            menu.leftMargin=railLeft?side:0;
+            menu.rightMargin=railLeft?0:side;
+            menu.topMargin=top;
             panel.setLayoutParams(menu);
         }
         fitVideo(sw,sh,false);
+        if(restoreFitHint!=null) {
+            boolean show=GestureMotion.needsDefaultFit(manuallyZoomed,autoRead,zoom);
+            if(!show && zoom<=1.005f)manuallyZoomed=false;
+            restoreFitHint.setVisibility(show?View.VISIBLE:View.GONE);
+        }
         pad.invalidate();
     }
 
+    // The stage is clipped above a docked keyboard. The video continues to
+    // use its unobstructed canvas (including dock space) for uniform scaling.
+    private int canvasHeight(int visible) {
+        int dock=keyboard!=null && keyboard.isShown() && !keyboard.phoneIme() && !keyboard.floating()
+                ?keyboard.getMeasuredHeight():0;
+        return visible+remote.getPaddingBottom()+dock;
+    }
+
     private void fitVideo(int sw,int sh,boolean measuring) {
-        float scale=GestureMotion.fitScale(displayWidth,displayHeight,sw,sh);
+        int canvas=canvasHeight(sh);
+        float scale=GestureMotion.fitScale(displayWidth,displayHeight,sw,canvas);
         if (scale <= 0) return;
         if(singleApp) zoom=autoRead
-                ?GestureMotion.readableZoom(displayWidth,displayHeight,sw,sh,getResources().getDisplayMetrics().density,appDpi)
-                :Math.min(zoom,GestureMotion.maxZoom(displayWidth,displayHeight,sw,sh));
+                ?GestureMotion.readableZoom(displayWidth,displayHeight,sw,canvas,getResources().getDisplayMetrics().density,appDpi)
+                :Math.min(zoom,GestureMotion.maxZoom(displayWidth,displayHeight,sw,canvas));
         int w=Math.round(displayWidth*scale*zoom), h=Math.round(displayHeight*scale*zoom);
         offsetX=GestureMotion.offset(centerX,w,sw);
         offsetY=GestureMotion.offset(centerY,h,sh);
@@ -2869,14 +2979,13 @@ public final class Main extends Activity {
         video.setTranslationX(offsetX);
         // The tiny, transparent phone-IME editor is not a dock. In particular
         // a floating IME should leave every pixel of the video where it was.
-        float dock=keyboard.isShown() && !keyboard.phoneIme() && !keyboard.floating()?Math.max(0,(sh-h)/2f):0;
-        video.setTranslationY(offsetY+dock);
+        video.setTranslationY(offsetY);
     }
 
     private void positionViewport(float x,float y,float nextZoom,boolean changeX,boolean changeY) {
-        if(Math.abs(zoom-nextZoom)>.001f)autoRead=false;
+        if(Math.abs(zoom-nextZoom)>.001f){autoRead=false;manuallyZoomed=true;}
         zoom=nextZoom;
-        float scale=GestureMotion.fitScale(displayWidth,displayHeight,stage.getWidth(),stage.getHeight());
+        float scale=GestureMotion.fitScale(displayWidth,displayHeight,stage.getWidth(),canvasHeight(stage.getHeight()));
         if(scale<=0) return;
         if(changeX) centerX=GestureMotion.center(x,Math.round(displayWidth*scale*zoom),stage.getWidth());
         if(changeY) centerY=GestureMotion.center(y,Math.round(displayHeight*scale*zoom),stage.getHeight());
@@ -2908,6 +3017,7 @@ public final class Main extends Activity {
         continueAppHandoff();
         resumeUnlockedApp();
         showSessionNotice();
+        maybeOpenLockKeyboard();
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
@@ -2985,7 +3095,7 @@ public final class Main extends Activity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (!focus) { pasteIntent.cancel(); releaseHardwareKeys(); if(pad!=null) pad.release(); }
-        if (focus && remote!=null && remote.isShown()) immersive();
+        if (focus && remote!=null && remote.isShown()) { immersive(); maybeOpenLockKeyboard(); }
     }
     @Override public void onBackPressed() {
         if (switchingApp!=null) {clearAppHandoff(); return;}
@@ -3090,7 +3200,7 @@ public final class Main extends Activity {
         final long id = session = NEXT.incrementAndGet();
         NETWORK.execute(() -> {
             if (id != session) return;
-            try { runClient(id, seed); }
+            try { runClient(id, seed, getResources().getConfiguration().smallestScreenWidthDp>=600); }
             finally {
                 closeDecoderAsync();
                 if (audio!=null) {audio.close(); audio=null;}
@@ -3688,6 +3798,14 @@ public final class Main extends Activity {
                 setWatch(!androidPeer.inputsAllowed());
                 toast(viewOnly?"本次连接仅查看":"对方已允许控制");
             }
+            if(ownerDesktop && v.has("DesktopState")){
+                boolean locked="locked".equals(v.optString("DesktopState"));
+                if(locked!=remoteLocked){
+                    remoteLocked=locked;
+                    lockPrompt.update(locked);
+                    if(!locked && keyboard.isShown())keyboard.close();
+                }
+            }
             if(desktopApp!=null && desktopApp.unlock && v.has("DesktopState")){
                 unlockReady="ready".equals(v.optString("DesktopState"));
                 resumeUnlockedApp();
@@ -3698,9 +3816,10 @@ public final class Main extends Activity {
             if (ownerDesktop && privacy!=null) {
                 privacyAllowed=privacy.optBoolean("allowed");
                 privacyActive=privacy.optBoolean("active");
-                privacyPending=false;
+                privacyPending=privacy.optBoolean("pending");
                 String error=privacy.isNull("error")?"":privacy.optString("error","");
                 if (!error.isEmpty()) toast(error);
+                else if(privacyPending)toast("解锁后自动开启隐私屏");
                 else toast(privacyActive?"隐私屏已开启":"隐私屏已关闭");
                 updatePrivacyActions();
             }

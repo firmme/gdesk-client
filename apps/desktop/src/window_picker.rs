@@ -5,6 +5,7 @@ use protocol::app_window::{MAX_WINDOWS, PickerUpdate};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub const INITIAL: u64 = i64::MAX as u64;
+pub const CATALOG_MASK: u64 = 1u64 << 63;
 
 pub async fn request(c: &quinn::Connection, id: u64) -> Result<()> {
     let mut tx = c.open_uni().await?;
@@ -36,6 +37,10 @@ pub async fn receive(c: &quinn::Connection, mut update: impl FnMut(u64, PickerUp
                 PickerUpdate::Art(items) => {
                     items.truncate(protocol::app_window::MAX_WINDOW_ART);
                     for item in items { item.sanitize(); }
+                }
+                PickerUpdate::Catalog(apps) => {
+                    apps.truncate(protocol::app_window::MAX_SCAN_APPS);
+                    apps.retain(|app|app.validate());
                 }
                 PickerUpdate::Unavailable => {}
             }

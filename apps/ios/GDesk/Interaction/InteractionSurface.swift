@@ -9,6 +9,9 @@ import QuartzCore
         didSet { engine.setMode(pointerMode); surface?.setNeedsDisplay() }
     }
     @Published private(set) var canvasLayout=GDeskCanvasLayout.fit
+    @Published private(set) var needsDefaultFit=false
+    @Published private(set) var capsLocked=false
+    private var capsInjected=Set<String>(),capsSuppressed=Set<String>()
     @Published private(set) var cameraPresentation=GDeskCameraPresentation(stage:.zero,source:.zero,rect:.zero)
     // These remain convenient for existing callers; use the atomic presentation
     // for native-sized Metal cropping rather than transform a rasterized view.
@@ -58,11 +61,17 @@ import QuartzCore
             self.cameraPublishQueued=false
             let latest=self.engine.camera.presentation
             if self.cameraPresentation != latest{self.cameraPresentation=latest}
+            let reset=self.engine.camera.needsDefaultFit
+            if self.needsDefaultFit != reset{self.needsDefaultFit=reset}
         }
     }
     var isMac: Bool { engine.mac }
     func setCanvasLayout(_ layout:GDeskCanvasLayout){
         if canvasLayout != layout{canvasLayout=layout;engine.setCanvasLayout(layout)}
+    }
+    func restoreDefaultFit(){
+        canvasLayout = .fit
+        engine.restoreDefaultFit()
     }
     func setSystemKeyboardOcclusion(_ height:CGFloat){
         let value=height.isFinite ? max(0,height):0
@@ -81,16 +90,18 @@ import QuartzCore
     }
     func releaseAll() {
         tapWork?.cancel(); tapWork = nil
-        engine.release(); if !modifiers.isEmpty { modifiers.removeAll() }
+        engine.release(); capsInjected.removeAll();capsSuppressed.removeAll(); if !modifiers.isEmpty { modifiers.removeAll() }
         surface?.releaseLocalInput()
     }
     fileprivate func clearLocalStateForRouteChange() {
         tapWork?.cancel(); tapWork=nil
         if !modifiers.isEmpty { modifiers.removeAll() }
+        capsInjected.removeAll();capsSuppressed.removeAll();capsLocked=false
         surface?.releaseLocalInput()
     }
     func closeKeyboard() {
         releaseAll(); showing = false
+        if isMac{capsLocked=false}
         setSystemKeyboardOcclusion(0);setComputerKeyboardOcclusion(0)
         surface?.focusAsNeeded()
     }
@@ -114,6 +125,35 @@ import QuartzCore
         DispatchQueue.main.asyncAfter(deadline:.now()+0.27,execute:work)
     }
     func openMenu() { tapWork?.cancel(); tapWork = nil; releaseAll(); choosing = true }
+    func toggleCaps(){
+        guard engine.enabled else{return}
+        // Mac's remote key table has no reliable Caps Lock toggle. Mirror the
+        // Android keyboard: invert Shift for letters, not punctuation/shortcuts.
+        if !isMac{
+            guard engine.allowsKey(20) else{engine.unsupportedKeyHint();return}
+            engine.chord([20])
+        }
+        capsLocked.toggle()
+    }
+    func beginComputerKey(_ vk:Int,source:String,at t:Double){
+        if isMac && capsLocked && (65...90).contains(vk)
+            && modifiers.isDisjoint(with:[17,18,91]){
+            if modifiers.contains(16){
+                if capsSuppressed.isEmpty{engine.key(16,down:false,source:"latch:16")}
+                capsSuppressed.insert(source)
+            }else{
+                engine.key(16,down:true,source:source+":caps");capsInjected.insert(source)
+            }
+        }
+        engine.key(vk,down:true,source:source,repeatable:true,at:t)
+    }
+    func endComputerKey(_ vk:Int,source:String){
+        engine.key(vk,down:false,source:source)
+        if capsInjected.remove(source) != nil{engine.key(16,down:false,source:source+":caps")}
+        if capsSuppressed.remove(source) != nil && capsSuppressed.isEmpty && modifiers.contains(16){
+            engine.key(16,down:true,source:"latch:16")
+        }
+    }
     func toggleModifier(_ vk:Int) {
         guard engine.enabled else { return }
         guard engine.allowsKey(vk) else { engine.unsupportedKeyHint(); return }

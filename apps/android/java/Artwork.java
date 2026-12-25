@@ -7,7 +7,7 @@ import android.view.View;
 
 // Vector artwork only. Never cache remote pixels on the phone.
 final class Artwork extends View {
-    enum Icon { WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID }
+    enum Icon { WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID, LAPTOP, MINI, PHONE, TABLET }
     enum Platform {
         WINDOWS, MAC, ANDROID, GENERIC;
 
@@ -128,6 +128,23 @@ final class Artwork extends View {
                 c.drawLine(9,16,9,20,p);
                 c.drawLine(5,20,12,20,p);
                 c.drawRoundRect(15,9,22,21,1.5f,1.5f,p);
+                break;
+            case LAPTOP:
+                c.drawRoundRect(3,3,21,16,1.5f,1.5f,p);
+                c.drawLine(1,20,23,20,p);
+                c.drawLine(1,20,3,16,p);c.drawLine(21,16,23,20,p);
+                break;
+            case MINI:
+                c.drawRoundRect(2,7,22,17,3,3,p);
+                c.drawCircle(18,13,0.8f,p);
+                break;
+            case PHONE:
+                c.drawRoundRect(6,2,18,22,2.5f,2.5f,p);
+                c.drawLine(10,19,14,19,p);
+                break;
+            case TABLET:
+                c.drawRoundRect(3,2,21,22,2.5f,2.5f,p);
+                c.drawLine(10,19,14,19,p);
                 break;
             case WINDOWS:
                 p.setStyle(Paint.Style.FILL);

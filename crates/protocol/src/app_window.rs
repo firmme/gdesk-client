@@ -278,6 +278,8 @@ pub struct Ready {
     pub virtual_display: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hot_switch: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catalog_switch: bool,
 }
 
 pub fn valid_app_text(text: &str) -> bool {
@@ -288,6 +290,7 @@ pub fn valid_app_text(text: &str) -> bool {
 /// A fresh picker stream publishes window metadata before any previews.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum PickerUpdate {
+    Catalog(Vec<CatalogApp>),
     Windows(Vec<AppWindow>),
     Art(Vec<WindowArt>),
     Unavailable,

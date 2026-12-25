@@ -41,6 +41,8 @@ final class DeskStore: ObservableObject {
     @Published var pickerShown=false
     @Published var pickerLoading=false
     @Published var windows=[DeskWindow]()
+    @Published var pickerApps=[DeskCatalogEntry]()
+    @Published var pickerShowingApps=false
     @Published var art=[String:DeskArt]()
     @Published var pickerError=""
     @Published var clipBusy=false
@@ -98,7 +100,20 @@ final class DeskStore: ObservableObject {
         recentlyUsed=defaults.dictionary(forKey:"desk.mru.v1") as? [String:[String]] ?? [:]
         waitingForPin=defaults.double(forKey:"desk.auth.until")>Date().timeIntervalSince1970
     }
-    var devices:[DeskDevice]{DeskDevice.group(peers,localID:localID)}
+    var devices:[DeskDevice]{
+        var result=DeskDevice.group(peers,localID:localID)
+        // The roster may intentionally omit the requesting controller.
+        // Present our local metadata without adding a fictitious remote peer.
+        if !result.contains(where: \.local){
+            let name=deviceDisplayName
+            let peer=DeskPeer(id:localID,name:name,online:connected,machine:nil,role:"ios",number:nil,
+                              app_version:Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                              form_factor:deviceType == "iPad" ? "ipad":"iphone",last_seen:nil,last_ip:nil,
+                              permissions:nil,controllerOnly:true)
+            result.append(DeskDevice(id:localID.nonEmpty ?? "local-device",peers:[peer],local:true))
+        }
+        return result
+    }
     var isLoggedIn:Bool {(account?.user ?? 0)>0}
     var inputEnabled:Bool{
         guard foreground,!failed,let s=session,s.canControl(viewport:viewport),let v=s.video else{return false}
@@ -108,6 +123,21 @@ final class DeskStore: ObservableObject {
         return current==0 || pipeline.displayReady(handle:current,generation:v.gen) != nil
     }
     var deviceType:String {UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"}
+    var hardwareModelName:String{
+        var info=utsname();uname(&info)
+        let identifier=withUnsafeBytes(of:&info.machine){bytes in
+            String(decoding:bytes.prefix(while:{$0 != 0}),as:UTF8.self)
+        }
+        #if targetEnvironment(simulator)
+        let hardware=ProcessInfo.processInfo.environment["SIMULATOR_MODEL_IDENTIFIER"] ?? identifier
+        #else
+        let hardware=identifier
+        #endif
+        return DeskHardwareName.displayName(hardware,family:deviceType)
+    }
+    var deviceDisplayName:String{
+        localID.count>=4 ? hardwareModelName+" · "+localID.suffix(4):hardwareModelName
+    }
     var connected:Bool {connection == .online}
     private var busy:Bool {session != nil || toolSession != nil || scanning}
     var accountCanManage:Bool{connected && isLoggedIn && !busy && !authBusy && !waitingForPin && current != 0}
@@ -279,7 +309,7 @@ final class DeskStore: ObservableObject {
         guard current==0,foreground,toolSession==nil else{return}
         if tearingDown{reconnectWhenReady=true;return}
         do {
-            let h=try transport.prepare(device:deviceType)
+            let h=try transport.prepare(device:deviceType+"\n"+hardwareModelName)
             beginPreparedTransport(h)
             guard transport.start(h) else{throw DeskTransport.Failure(reason:"无法启动连接组件。")}
             defaults.set(true,forKey:"desk.auto.connect")
@@ -544,25 +574,52 @@ final class DeskStore: ObservableObject {
         if privacy,s.privacyAllowed,!s.pendingPrivacy,sendJSON(["PrivacyScreen":!s.privacy]){session?.pendingPrivacy=true}
         else if !privacy,s.lockAllowed,!s.pendingLock,sendJSON(["LockOnDisconnect":!s.lock]){session?.pendingLock=true}
         let key=s.id
-        Task {try? await Task.sleep(nanoseconds:6_000_000_000);guard session?.id==key else{return}
-            if (privacy ? session?.pendingPrivacy : session?.pendingLock)==true{
+        Task {try? await Task.sleep(nanoseconds:privacy ? 15_000_000_000 : 6_000_000_000);guard session?.id==key else{return}
+            if (privacy ? session?.pendingPrivacy : session?.pendingLock)==true && !(privacy && session?.privacyDeferred==true){
                 if privacy{session?.pendingPrivacy=false}else{session?.pendingLock=false};show("对端尚未确认设置，请重试。")
             }}
     }
     func recover(){guard let s=session,s.app,s.recover,s.blocked,!s.viewOnly else{return};_=cmd("app-recover "+String(UInt64(Date().timeIntervalSince1970*1000)))}
     func openPicker(){
         guard let s=session,s.kind == .desktop,s.android==nil,s.hotSwitch,!s.parking,!s.viewOnly else{return}
-        pickerEpoch &+= 1;let id=pickerEpoch
-        windows=[];art=[:];pickerError="";pickerLoading=true;pickerShown=true
+        pickerEpoch=(pickerEpoch &+ 1) & ~(UInt64(1)<<63);let id=pickerEpoch
+        pickerShowingApps=false;pickerApps=[];windows=[];art=[:];pickerError="";pickerLoading=true;pickerShown=true
         guard cmd("list-windows \(id)") else{pickerLoading=false;pickerError="窗口请求未送出。";return}
         pickerTimeout?.cancel();pickerTimeout=Task{
             try? await Task.sleep(nanoseconds:8_000_000_000)
             guard !Task.isCancelled,pickerEpoch==id,pickerLoading else{return};pickerLoading=false;pickerError="获取窗口超时，请重试。"
         }
     }
+    func openPickerApps(){
+        guard let s=session,s.hotSwitch,!s.viewOnly,!s.parking,!s.firstWindowOffer else{return}
+        pickerEpoch=(pickerEpoch &+ 1) | (UInt64(1)<<63)
+        let id=pickerEpoch
+        pickerShowingApps=true;pickerApps=[];pickerError="";pickerLoading=true
+        guard cmd("list-windows \(id)") else{pickerLoading=false;pickerError="APP 列表请求未送出，请重试。";return}
+        pickerTimeout?.cancel();pickerTimeout=Task{
+            try? await Task.sleep(nanoseconds:12_000_000_000)
+            guard !Task.isCancelled,pickerEpoch==id,pickerLoading else{return}
+            pickerLoading=false;pickerError="获取 APP 列表超时。请确认被控端为最新版本后重试。"
+        }
+    }
+    func launchPickerApp(_ entry:DeskCatalogEntry){
+        guard let s=session,s.kind == .desktop,s.android==nil,s.hotSwitch,!s.viewOnly,!s.parking,
+              let v=viewport,pickerApps.contains(where:{$0.id==entry.id}),
+              let data=DeskWire.json(["app_launch":entry.id,"viewport":v.dictionary,"privacy":s.privacy,"lock_after":s.lock]) else{return}
+        guard !s.app || s.catalogSwitch else{show("请更新被控端以支持单应用之间直接切换。");return}
+        closePicker();_=cmd("\"Release\"");cancelClipboard()
+        guard cmd("switch-app "+data) else{return}
+        pipeline.markSwitchRequested(handle:current)
+        session?.initialApp=true;session?.appLaunch=entry.id;session?.parking=true;session?.status=entry.name;lastViewport=v
+        let token=UUID();pendingSwitch=token
+        Task{try? await Task.sleep(nanoseconds:12_000_000_000)
+            guard pendingSwitch==token,session?.id==s.id else{return}
+            show("对端未确认应用启动")
+        }
+    }
     func closePicker(){
         if session?.firstWindowOffer==true{endSession("已取消窗口选择。");return}
-        pickerTimeout?.cancel();pickerEpoch &+= 1;pickerShown=false;pickerLoading=false;windows=[];art=[:];if session != nil{_=cmd("list-windows 0")}
+        pickerTimeout?.cancel();pickerEpoch &+= 1;pickerShown=false;pickerLoading=false;pickerApps=[];pickerShowingApps=false;windows=[];art=[:];if session != nil{_=cmd("list-windows 0")}
     }
     func select(_ window:DeskWindow?){
         if session?.firstWindowOffer==true{
@@ -608,7 +665,16 @@ final class DeskStore: ObservableObject {
         if !s.parking && !s.waitingUnlock {
             session?.status=s.controlReady ? "已连接":"已收到画面，等待控制状态…"
         }
+        applyInitialSecurityPreferences()
         continuePickerIfRequested()
+    }
+    private func applyInitialSecurityPreferences(){
+        guard let s=session,s.ownerDesktop,s.android==nil,!s.app,!s.parking,!s.waitingUnlock,
+              s.controlReady,inputEnabled,!s.initialSecurityApplied else{return}
+        session?.initialSecurityApplied=true
+        let p=preferences.effective(s.preferencesKey)
+        if p.privacyScreen == true && s.privacyAllowed && !s.privacy{security(privacy:true)}
+        if p.lockAfter == true && s.lockAllowed && !s.lock{security(privacy:false)}
     }
     private func continuePickerIfRequested(){
         guard let s=session,s.requestedWindows,s.controlReady,!s.parking,!s.waitingUnlock,
@@ -745,7 +811,7 @@ final class DeskStore: ObservableObject {
             lastSentMode=nil
             if key=="hot-desktop"{session?.waitingUnlock=false}
             session?.controlReady=false
-            session?.app=key != "hot-desktop";session?.status="正在接收新画面…"
+            session?.app=key != "hot-desktop";session?.catalogSwitch=false;session?.status="正在接收新画面…"
             session?.appTitle=nil;session?.blocked=false;session?.paused=false;session?.displays=[];session?.text=false
             session?.privacyAllowed=false;session?.lockAllowed=false;session?.clipBulk=false;session?.clipLegacy=false
             session?.recover=false;session?.appInteractive=false;session?.viewportUpdates=false
@@ -754,7 +820,7 @@ final class DeskStore: ObservableObject {
                   let rows=DeskWire.parse([DeskWindow].self,arg) else{return}
             let valid=rows.filter{$0.id != 0 && $0.width>0 && $0.height>0}
             guard !valid.isEmpty else{endSession("未找到可用的应用窗口。");return}
-            session?.firstWindowOffer=true;pickerLoading=false;pickerError="";windows=Array(valid.prefix(128));art=[:]
+            session?.firstWindowOffer=true;pickerShowingApps=false;pickerApps=[];pickerLoading=false;pickerError="";windows=Array(valid.prefix(128));art=[:]
             if let inline=DeskWire.parse([DeskArt].self,arg){for image in inline.prefix(128){art[image.key]=image}}
             pickerShown=true
         case "app-art":
@@ -765,7 +831,7 @@ final class DeskStore: ObservableObject {
             guard session?.android==nil,session?.kind == .desktop,let info=DeskWire.parse(DeskAppInfo.self,arg) else{return}
             session?.app=true;session?.blocked=false;session?.waitingUnlock=false;session?.controlReady=true
             session?.appTitle=info.title;session?.appInteractive=info.interactive
-            session?.text=(info.text_input ?? false) && info.interactive;session?.hotSwitch=info.hot_switch ?? false
+            session?.text=(info.text_input ?? false) && info.interactive;session?.hotSwitch=info.hot_switch ?? false;session?.catalogSwitch=info.catalog_switch ?? false
             session?.recover=info.focus_recovery ?? false;session?.viewportUpdates=info.viewport_updates ?? false
             session?.parking=false;pendingSwitch=nil
             if info.viewport_updates==true,let viewport,lastViewport != viewport,let cmd=DeskWire.json(viewport.dictionary) {if self.cmd("app-viewport "+cmd){lastViewport=viewport}}
@@ -801,13 +867,26 @@ final class DeskStore: ObservableObject {
             }
             if active.audio{setAudio(true)}
             reconcileDisplayReady(handle:h)
-        case "switch-denied":session?.parking=false;pendingSwitch=nil;reconcileDisplayReady(handle:h);show("对方无法切到这个窗口，请重新选择。")
+        case "switch-denied":session?.parking=false;session?.initialApp=false;pendingSwitch=nil;reconcileDisplayReady(handle:h);show("对方无法切到这个窗口，请重新选择。")
         case "picker":
             let pair=arg.split(separator:" ",maxSplits:1)
             guard pair.count==2,UInt64(pair[0])==pickerEpoch,pickerShown else{return}
-            if pair[1]=="\"Unavailable\"" {pickerLoading=false;pickerError="当前无法列出窗口，请先解锁被控电脑。";return}
+            if pair[1]=="\"Unavailable\"" {
+                pickerLoading=false;pickerTimeout?.cancel()
+                pickerError=pickerShowingApps ? "暂时无法获取 APP 列表，请确认被控端已解锁且已更新。":"当前无法列出窗口，请先解锁被控电脑。"
+                return
+            }
             guard let packet=DeskWire.parse(DeskPicker.self,String(pair[1])) else{return}
-            if let rows=packet.Windows{
+            if let apps=packet.Catalog,pickerShowingApps{pickerApps=DeskCatalogEntry.clean(apps);pickerLoading=false;pickerTimeout?.cancel()}
+            // Legacy hosts respond to a catalog request with a Windows packet
+            // rather than Catalog. Don't wait for a timeout or disguise it as
+            // a locked desktop; the user can still switch existing windows.
+            if packet.Windows != nil && pickerShowingApps{
+                pickerLoading=false;pickerTimeout?.cancel()
+                pickerError="被控端版本不支持会话内 APP 列表，请升级被控端；当前仍可切换已打开的窗口。"
+                return
+            }
+            if let rows=packet.Windows,!pickerShowingApps{
                 pickerLoading=false;pickerTimeout?.cancel()
                 let mru=recentlyUsed[session?.preferencesKey ?? ""] ?? []
                 windows=Array(rows.prefix(128)).enumerated().sorted {
@@ -832,11 +911,14 @@ final class DeskStore: ObservableObject {
             if let b=status["Paused"] as? Bool{session?.paused=b}
             if let ms=status["Delay"] as? Int{session?.ping=ms}
             if let p=status["PrivacyScreen"] as? [String:Any],session?.ownerDesktop==true{
-                session?.pendingPrivacy=false;session?.privacy=p["active"] as? Bool ?? false;session?.privacyAllowed=p["allowed"] as? Bool ?? false
+                let deferred=p["pending"] as? Bool ?? false
+                session?.privacyDeferred=deferred;session?.pendingPrivacy=deferred;session?.privacy=p["active"] as? Bool ?? false;session?.privacyAllowed=p["allowed"] as? Bool ?? false
+                if deferred{show("远程设备已锁屏，解锁后自动开启隐私屏。")}
                 if let error=p["error"] as? String,!error.isEmpty{show(error)}
             }
             if let value=status["LockOnDisconnect"] as? Bool,session?.ownerDesktop==true{session?.pendingLock=false;session?.lock=value}
             if let text=status["Clipboard"] as? String,pendingClipboard != nil{receiveClipboard(kind:9,data:Data(text.utf8))}
+            if let state=status["DesktopState"] as? String,session?.ownerDesktop==true{session?.lockedDesktop=state=="locked"}
             if let state=status["DesktopState"] as? String,state=="ready",session?.waitingUnlock==true,session?.app==false,session?.parking==false{
                 if cmd("app-continue"){session?.parking=true;session?.status="已解锁，正在恢复应用…"}
             }

@@ -112,11 +112,22 @@ impl ControllerTx {
     }
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-pub enum Identity { Android, IPhone, IPad }
+pub enum Identity { Android, AndroidTablet, IPhone, IPad }
 impl Identity {
+    fn form_factor(self)->&'static str {
+        match self {Self::Android=>"android_phone",Self::AndroidTablet=>"android_tablet",Self::IPhone=>"iphone",Self::IPad=>"ipad"}
+    }
+    fn name_with_model(self,key:&SigningKey,model:Option<&str>)->String {
+        let family=match self {Self::IPhone=>"iPhone",Self::IPad=>"iPad",_=>return self.name(key)};
+        let Some(model)=model.filter(|m|m.starts_with(family) && m.len() <= 64 &&
+            m.bytes().all(|b|b.is_ascii_alphanumeric() || b" -+.,()[]".contains(&b))) else{return self.name(key)};
+        let public=hex::encode(key.verifying_key().as_bytes());
+        let machine=blake3::hash(key.verifying_key().as_bytes()).to_hex();
+        format!("{} · {}|ctrl|{}",model,&public[public.len()-4..],&machine[..32])
+    }
     fn name(self, key:&SigningKey)->String {
         match self {
-            Self::Android => {
+            Self::Android|Self::AndroidTablet => {
                 let machine=blake3::hash(key.verifying_key().as_bytes()).to_hex();
                 format!("Android|android-host|{}",&machine[..32])
             },
@@ -130,18 +141,27 @@ impl Identity {
 pub type Event<'a> = dyn Fn(&str, &[u8]) -> Result<()> + 'a;
 impl ControllerRx {
     pub fn run(self, identity: Identity, seed:[u8;32], version:&str, event:&Event<'_>)->std::result::Result<(),String>{
-        self.run_at(identity,seed,version,event,format!("{URL}/v1/ws"))
+        self.run_at(identity,seed,version,None,event,format!("{URL}/v1/ws"))
+    }
+    pub fn run_named(self,identity:Identity,seed:[u8;32],version:&str,model:Option<&str>,event:&Event<'_>)->std::result::Result<(),String>{
+        self.run_at(identity,seed,version,model,event,format!("{URL}/v1/ws"))
     }
     #[cfg(feature="loopback-tests")]
     #[doc(hidden)]
     pub fn run_loopback(self, address:std::net::SocketAddr, identity:Identity, seed:[u8;32], version:&str, event:&Event<'_>)->std::result::Result<(),String>{
         if !address.ip().is_loopback(){return Err("test endpoint must be loopback".into());}
-        self.run_at(identity,seed,version,event,format!("ws://{address}/v1/ws"))
+        self.run_at(identity,seed,version,None,event,format!("ws://{address}/v1/ws"))
     }
-    fn run_at(mut self,identity:Identity,seed:[u8;32],version:&str,event:&Event<'_>,url:String)->std::result::Result<(),String>{
+    #[cfg(feature="loopback-tests")]
+    #[doc(hidden)]
+    pub fn run_loopback_named(self,address:std::net::SocketAddr,identity:Identity,seed:[u8;32],version:&str,model:Option<&str>,event:&Event<'_>)->std::result::Result<(),String>{
+        if !address.ip().is_loopback(){return Err("test endpoint must be loopback".into());}
+        self.run_at(identity,seed,version,model,event,format!("ws://{address}/v1/ws"))
+    }
+    fn run_at(mut self,identity:Identity,seed:[u8;32],version:&str,model:Option<&str>,event:&Event<'_>,url:String)->std::result::Result<(),String>{
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;
         let key=Arc::new(SigningKey::from_bytes(&seed));
-        let name=identity.name(&key);
+        let name=identity.name_with_model(&key,model);
         // Leave a closed channel behind so Drop still clears any pending bulk jobs.
         let (_, dummy) = mpsc::channel(1);
         let cmds=std::mem::replace(&mut self.rx,dummy);
@@ -149,7 +169,7 @@ impl ControllerRx {
             tokio::select!{
                 biased;
                 _ = self.cancel.wait_for(|v| *v) => Ok(()),
-                res = coordinate(key,&name,version,&url,self.transfer_cancel.clone(),cmds,event,(identity==Identity::Android).then(||self.android_host.clone())) => res,
+                res = coordinate(key,&name,version,Some(identity.form_factor()),&url,self.transfer_cancel.clone(),cmds,event,(matches!(identity,Identity::Android|Identity::AndroidTablet)).then(||self.android_host.clone())) => res,
             }
         }).map_err(|e|friendly_error(&e))
     }
@@ -178,6 +198,7 @@ async fn coordinate(
     key: Arc<SigningKey>,
     name: &str,
     version: &str,
+    form_factor: Option<&str>,
     url: &str,
     cancel_bulk: tokio::sync::watch::Sender<u64>,
     mut cmd: mpsc::Receiver<String>,
@@ -316,7 +337,7 @@ async fn coordinate(
                         if perms_supported {event("permsSupported",&[])?;}
                         cross_supported=supports_cross_assist(&nonce);
                         if cross_supported {event("crossAssistSupported",&[])?;}
-                        Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&hello_proof(&nonce,name)),version:1,app_version:Some(version.into()),assistance:true,controller_roster:true,cross_assist:true}
+                        Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&hello_proof(&nonce,name)),version:1,app_version:Some(version.into()),form_factor:form_factor.map(str::to_owned),assistance:true,controller_roster:true,cross_assist:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
                         if audit_supported {event(&format!("connection-audit {}",json!({"records":records,"feishu":feishu_configured})),&[])?;}
@@ -416,7 +437,10 @@ async fn coordinate(
                     Msg::Prepare{sid,..}=>Msg::Closed(sid),
                     Msg::Stop(id) if id==sid && incoming.is_some()=>{
                         if let Some(h)=host.as_ref(){h.revoke();}
-                        session=None;incoming=None;route=None;sid.clear();continue
+                        session=None;incoming=None;route=None;
+                        // A takeover waits for the host to acknowledge release.
+                        // Revoke and drop the old task before acknowledging.
+                        Msg::Closed(std::mem::take(&mut sid))
                     }
                     Msg::Stop(id) if id==sid=>bail!("会话已结束"),
                     m@Msg::Route{..}|m@Msg::Start(_)=>{
@@ -637,7 +661,7 @@ fn owner_only_desktop_action(input: &str) -> bool {
     let tag = input.trim_start().trim_start_matches('{').trim_start()
         .strip_prefix('"').and_then(|s| s.split('"').next()).unwrap_or("");
     matches!(tag, "CtrlAltDel" | "PrivacyScreen" | "LockOnDisconnect" | "ParkForApp" | "SwitchWindow"
-        | "AppScoped" | "AppRecoverFocus" | "AppViewport" | "ListWindows" | "UnlockAppDesktop")
+        | "SwitchApp" | "AppScoped" | "AppRecoverFocus" | "AppViewport" | "ListWindows" | "UnlockAppDesktop")
 }
 
 #[cfg(test)]
@@ -763,7 +787,7 @@ async fn control_phase(
     requested.request(serde_json::from_value(hello["android_access"].clone()).unwrap_or_default());
     grant.set(requested);
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
-    let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates, hot) = if single_app {
+    let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates, hot, catalog_switch) = if single_app {
         use protocol::app_window::{Catalog, Hello, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
         let options = hello
             .as_object_mut()
@@ -788,18 +812,20 @@ async fn control_phase(
             return Ok(Phase::Done);
         }
         let direct = hello.get("selection").is_some();
-        let (size, interactive, text_input, focus_recovery, viewport_updates, hot) =
+        let (size, interactive, text_input, focus_recovery, viewport_updates, hot, catalog_switch) =
             match negotiate_app(c, &mut tx, &mut rx, actions, hello, event, !parked).await {
                 Err(_) if direct && c.close_reason().is_none() => return Ok(Phase::Desktop),
                 result => result?,
             };
-        (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates, hot)
+        (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates, hot, catalog_switch)
     } else {
         if unlock {
             hello["desktop_state"] = json!(true);
             hello["app_handoff"] = json!(true);
         }
         hello["app_handoff"] = json!(owner_desktop);
+        // Status reporting is separate from the restricted unlock handoff.
+        hello["desktop_status"] = json!(owner_desktop);
         hello["privacy_screen"] = json!(owner_desktop);
         hello["lock_on_disconnect_ack"] = json!(owner_desktop);
         hello["sas_feedback"] = json!(owner_desktop);
@@ -816,7 +842,7 @@ async fn control_phase(
         ensure!(!unlock || screens["app_handoff"] == true, "远端不支持解锁后切换应用，请更新被控端");
         event(&format!("screens {screens}"), &[])?;
         let hot = screens["android_host"] != true && owner_desktop && screens["hot_switch"] == true;
-        (screens, true, None, false, false, false, hot)
+        (screens, true, None, false, false, false, hot, false)
     };
     let (acks, mut decoded) = mpsc::channel::<String>(16);
     let android = screens["android_host"] == true;
@@ -860,6 +886,22 @@ async fn control_phase(
             } else if s.starts_with("{\"Android") { continue; }
             if let Some(raw) = s.strip_prefix("list-windows ") {
                 if hot && let Ok(id) = raw.parse() { window_picker::request(c, id).await?; }
+                continue;
+            }
+            if let Some(raw)=s.strip_prefix("switch-app ") {
+                if !owner_desktop || !hot || parking.get() || unlock {continue;}
+                let data:Value=serde_json::from_str(raw)?;
+                let Some(id)=data["app_launch"].as_str().filter(|id|protocol::app_window::valid_catalog_id(id)) else{continue;};
+                if single_app {
+                    if catalog_switch {
+                        write(&mut tx,&json!({"SwitchApp":{"id":id,"viewport":data["viewport"]}}).to_string()).await?;
+                    } else {event("switch-denied",&[])?;}
+                    continue;
+                }
+                parking.set(true);
+                write(&mut tx,r#""Release""#).await?;
+                write(&mut tx,&json!({"ParkForApp":{"privacy":data["privacy"]==true,"lock_after":data["lock_after"]==true}}).to_string()).await?;
+                *target.borrow_mut()=Some(json!({"app_launch":id,"viewport":data["viewport"]}));
                 continue;
             }
             if let Some(raw) = s.strip_prefix("switch-window ") {
@@ -1207,7 +1249,7 @@ async fn negotiate_app(
     mut settings: Value,
     event: &Event<'_>,
     allow_unlock: bool,
-) -> Result<(Option<[u32; 2]>, bool, bool, bool, bool, bool)> {
+) -> Result<(Option<[u32; 2]>, bool, bool, bool, bool, bool, bool)> {
     use protocol::app_window::{Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION, Viewport, valid_catalog_id};
     let options = settings.as_object_mut().ok_or_else(|| anyhow::anyhow!("应用参数无效"))?;
     let viewport = options.remove("viewport")
@@ -1259,7 +1301,7 @@ async fn negotiate_app(
     if opening && let Ok(ready) = serde_json::from_value::<Ready>(packet.clone()) {
         ensure!(ready.single_app == VERSION, "远端未确认单应用模式");
         event(&format!("app-ready {}", serde_json::to_string(&ready)?), &[])?;
-        return Ok((None, ready.interactive, ready.text_input, ready.focus_recovery, ready.viewport_updates, ready.hot_switch));
+        return Ok((None, ready.interactive, ready.text_input, ready.focus_recovery, ready.viewport_updates, ready.hot_switch, ready.catalog_switch));
     }
     let offer = serde_json::from_value::<Offer>(packet).ok()
         .filter(|offer| offer.single_app == VERSION)
@@ -1324,7 +1366,7 @@ async fn negotiate_app(
         &[],
     )?;
     Ok((Some([window.width, window.height]), ready.interactive, ready.text_input,
-        ready.focus_recovery, ready.viewport_updates, ready.hot_switch))
+        ready.focus_recovery, ready.viewport_updates, ready.hot_switch, ready.catalog_switch))
 }
 
 #[cfg(test)]

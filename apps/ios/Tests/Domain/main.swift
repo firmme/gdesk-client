@@ -10,6 +10,13 @@ check(d.count==3,"controller + service grouped by machine")
 check(d.first(where:{$0.id=="gui"})?.host?.id=="02","only service can receive incoming Win remote")
 check(d.first(where:\.local)?.id=="pad","local controller grouped separately")
 check(d.first(where:{$0.id=="04"})?.host==nil,"offline cannot be connected")
+let classifications=[("macbook","laptopcomputer"),("macmini","macmini"),("iphone","iphone"),("ipad","ipad"),("win_laptop","laptopcomputer"),("win_desktop","desktopcomputer"),("android_phone","iphone"),("android_tablet","ipad")]
+for (hardware,icon) in classifications {
+    let data=try! JSONSerialization.data(withJSONObject:[["id":"generic","name":"arbitrary-identifier","role":"ctrl","online":true,"form_factor":hardware]])
+    let peers=try! JSONDecoder().decode([DeskPeer].self,from:data)
+    check(DeskDevice.group(peers,localID:"").first?.systemIcon==icon,"form factor uses hardware for "+hardware)
+}
+
 let q=DeskViewport(pointsW:393,pointsH:810,scale:3)!
 let r=DeskViewport(pointsW:810,pointsH:393,scale:3)!
 check(q.widthPX==1179 && q.heightPX==2430 && q.width==393 && q.densityDPI==480,"Retina logical points == wire width")
@@ -151,11 +158,16 @@ let launchAdaptive=object(DeskOpenRequest.desktop(target:"peer",kind:.desktop,pr
 let adaptiveWire=launchAdaptive[3] as! [String:Any]
 check((adaptiveWire["fit"] as! [String:Any])["height"] as? Int ?? 0>=1206 && adaptiveWire["viewport"] != nil,"real single-app opening wire includes Retina budget and physical viewport")
 
-let coverBudget=fresh.mode(viewport:phone,allowDisplayMatch:true)
+check(fresh.matchDisplay==true,"new default matches controller display")
+let defaultMonitor=fresh.mode(viewport:phone,allowDisplayMatch:true)["monitor"] as? [Int]
+check(defaultMonitor != nil && defaultMonitor!.count==3,"new default sends physical monitor and DPI")
+var noMatch=fresh
+noMatch.matchDisplay=false
+let coverBudget=noMatch.mode(viewport:phone,allowDisplayMatch:true)
 let coverFit=coverBudget["fit"] as! [String:Any]
 check((coverFit["height"] as! Int)==1800 && (coverFit["width"] as! Int)==3200 && (coverBudget["rate"] as! Int)<=18,"portrait desktop cover reserves detail but does not force 4K")
 check((coverBudget["monitor"] as? [Int])==nil,"cover detail budget alone never modifies the remote monitor")
-let horizontalCover=fresh.mode(viewport:rotatedPhone,allowDisplayMatch:true)
+let horizontalCover=noMatch.mode(viewport:rotatedPhone,allowDisplayMatch:true)
 check((horizontalCover["fit"] as! [String:Any])["height"] as? Int==1800,"normal phone rotation uses a stable orientation-following desktop cap")
 
 var frameState=DeskSession(target:"fixture",name:"fixture",preferencesKey:"fixture",kind:.desktop)
@@ -192,3 +204,16 @@ ac.request(.view);ac.receive("control");ac.handshake("control")
 check(!ac.allowsInput && ac.input(#"{"AppText":"stale"}"#)==nil,"late grant and repeated Screens cannot undo downgrade")
 ac.request(.control);ac.receive("unexpected")
 check(!ac.allowsInput && !ac.isPending,"unknown access value fails to view")
+
+check(DeskHardwareName.displayName("iPhone18,3",family:"iPhone")=="iPhone 17","physical iPhone 17 identifier")
+check(DeskHardwareName.displayName("iPad13,16",family:"iPad")=="iPad Air 5","physical iPad Air 5 identifier")
+check(DeskHardwareName.displayName("iPad99,1",family:"iPad")=="iPad (iPad99,1)","unknown model uses hardware identifier")
+check(DeskHardwareName.displayName("iPhone18,3",family:"iPad")=="iPad","malformed family cannot override local form")
+
+var richer=DeskPreference(coverCanvas:true,keyboard:.computer,floatingKeyboard:true,privacyScreen:true,lockAfter:true)
+let inherited=DeskPreference(direct:false).filling(richer).filling(.standard)
+check(inherited.direct == false && inherited.coverCanvas == true && inherited.keyboard == .computer && inherited.floatingKeyboard == true,"device actual setting overrides default and inherits new defaults")
+check(inherited.privacyScreen == true && inherited.lockAfter == true,"explicit privacy and lock settings inherit")
+check(DeskPreference.standard.privacyScreen == false && DeskPreference.standard.lockAfter == false,"security defaults remain opt-in")
+richer=DeskPreference()
+check(richer.filling(.standard).keyboard == .system && richer.filling(.standard).coverCanvas == false,"reset restores factory default layout and keyboard")

@@ -44,6 +44,8 @@ pub struct Status {
 pub struct PrivacyScreenReply {
     pub allowed: bool,
     pub active: bool,
+    #[serde(default)]
+    pub pending: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -98,6 +100,8 @@ struct VideoHello {
     lock_on_disconnect_ack: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     desktop_state: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    desktop_status: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     app_handoff: bool,
     #[serde(default)]
@@ -1011,6 +1015,30 @@ async fn waking_displays(
     let outputs = enumerate()?;
     anyhow::ensure!(!outputs.is_empty(), "没有活动显示器");
     Ok(outputs)
+}
+
+fn defer_display_match(owner:bool, target:Option<[u32;3]>, state:DesktopState)->bool {
+    owner && target.is_some() && state != DesktopState::Ready
+}
+
+#[test]
+fn resolution_matching_defers_locked_desktop_but_resumes_ready_once() {
+    let target=Some([1920,1080,100]);
+    assert!(defer_display_match(true,target,DesktopState::Locked));
+    assert!(defer_display_match(true,target,DesktopState::Unknown));
+    assert!(!defer_display_match(true,target,DesktopState::Ready));
+    assert!(!defer_display_match(true,None,DesktopState::Locked));
+    assert!(!defer_display_match(false,target,DesktopState::Locked));
+}
+
+#[test]
+fn deferred_privacy_ack_is_distinct_and_old_replies_remain_readable() {
+    let pending=PrivacyScreenReply{allowed:true,active:false,pending:true,error:None};
+    let serialized=serde_json::to_value(&pending).unwrap();
+    assert_eq!(serialized["pending"],true);
+    assert_eq!(serialized["active"],false);
+    let legacy:PrivacyScreenReply=serde_json::from_value(serde_json::json!({"allowed":true,"active":true})).unwrap();
+    assert!(legacy.active && !legacy.pending);
 }
 
 fn display_settled(previous: Display, current: Display, expected: Option<[u32; 2]>) -> bool {
@@ -2461,6 +2489,7 @@ async fn viewer_phases(
                 privacy_screen: owner_desktop,
                 lock_on_disconnect_ack: owner_desktop,
                 desktop_state: owner_desktop,
+                desktop_status: false,
                 app_handoff: owner_desktop,
                 sas_feedback: true,
             },
@@ -2651,7 +2680,7 @@ async fn viewer_phases(
                             panel.privacy_screen_supported = true;
                             panel.privacy_screen_allowed = reply.allowed;
                             panel.privacy_screen_active = reply.active;
-                            panel.privacy_screen_pending = false;
+                            panel.privacy_screen_pending = reply.pending;
                             panel.privacy_screen_error = reply.error;
                             panel.repaint.clone()
                         };
@@ -2929,7 +2958,12 @@ async fn host_phases(
         let mut enabling = None;
         let mut privacy_deferred = false;
         loop {
-            let expected = display_match.update(screen.index, mode.monitor);
+            // The mode APIs cannot reliably modify a locked user desktop.
+            // Do not mark a matching request applied before that desktop exists.
+            let match_deferred=defer_display_match(owner_desktop,mode.monitor,app_desktop_state());
+            let expected = if match_deferred { None } else {
+                display_match.update(screen.index, mode.monitor)
+            };
             if let Some(output) = settle_display(screen.index, screen, expected).await {
                 screen = output;
             }
@@ -3042,7 +3076,7 @@ async fn host_phases(
                         privacy_failed = error.is_some();
                         if hello.privacy_screen {
                             write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
-                                allowed: true, active: !privacy_failed, error,
+                                allowed: true, active: !privacy_failed, pending: false, error,
                             })).await?;
                         }
                     }
@@ -3083,7 +3117,7 @@ async fn host_phases(
                                             &mut tx,
                                             &Reply::PrivacyScreen(PrivacyScreenReply {
                                                 allowed: true,
-                                                active: false,
+                                                active: false, pending: false,
                                                 error: Some(msg),
                                             }),
                                         )
@@ -3106,17 +3140,22 @@ async fn host_phases(
                                 }
                                 continue;
                             }
-                            _=desktop_state_tick.tick(), if owner_desktop && (hello.desktop_state || privacy_deferred) => {
+                            _=desktop_state_tick.tick(), if owner_desktop && (hello.desktop_state || hello.desktop_status || privacy_deferred || match_deferred) => {
                                 // The login UI can disappear a tick before the user session,
                                 // capture services and the app worker are usable again.
                                 let current = if handoff { app::handoff_desktop_state() } else { app_desktop_state() };
                                 let stable = ready_sample;
                                 ready_sample = current == DesktopState::Ready;
-                                if hello.desktop_state && (!handoff || !ready_sample || stable)
+                                if (hello.desktop_state || hello.desktop_status) && (!handoff || !ready_sample || stable)
                                     && last_desktop_state != Some(current)
                                 {
                                     last_desktop_state = Some(current);
                                     write(&mut tx, &Reply::DesktopState(current)).await?;
+                                }
+                                if match_deferred && ready_sample && stable {
+                                    // Exactly one capture restart per deferred request.
+                                    // The next loop applies matching only on a ready desktop.
+                                    break Action::Refresh;
                                 }
                                 if privacy_deferred && ready_sample && stable {
                                     break Action::PrivacyScreen(true);
@@ -3244,11 +3283,18 @@ async fn host_phases(
                             // screen. Keep input live until the session is ready.
                             privacy_deferred = enable && owner_desktop && privacy.guard.is_none()
                                 && app_desktop_state() != DesktopState::Ready;
-                            if privacy_deferred { continue; }
+                            if privacy_deferred {
+                                if hello.privacy_screen && hello.desktop_status {
+                                    write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
+                                        allowed:true, active:false, pending:true, error:None,
+                                    })).await?;
+                                }
+                                continue;
+                            }
                             let reply = if !owner_desktop {
                                 PrivacyScreenReply {
                                     allowed: false,
-                                    active: false,
+                                    active: false, pending: false,
                                     error: Some("隐私屏仅适用于同账号设备的远程桌面".into()),
                                 }
                             } else if !enable {
@@ -3257,13 +3303,13 @@ async fn host_phases(
                                 privacy_loss_rx = None;
                                 PrivacyScreenReply {
                                     allowed: true,
-                                    active: false,
+                                    active: false, pending: false,
                                     error: None,
                                 }
                             } else if privacy.guard.is_some() {
                                 PrivacyScreenReply {
                                     allowed: true,
-                                    active: true,
+                                    active: true, pending: false,
                                     error: None,
                                 }
                             } else {
@@ -3343,7 +3389,7 @@ async fn host_phases(
                             if hello.privacy_screen {
                                 write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
                                     allowed: true,
-                                    active: privacy.guard.is_some(),
+                                    active: privacy.guard.is_some(), pending: false,
                                     error: Some("本机未能确认锁屏，隐私屏保持开启".into()),
                                 })).await?;
                             }
@@ -3961,6 +4007,7 @@ mod tests {
                 privacy_screen: false,
                 lock_on_disconnect_ack: false,
                 desktop_state: true,
+                desktop_status: false,
                 app_handoff: true,
                 sas_feedback: true,
             }).await?;

@@ -25,7 +25,7 @@ pub fn save(name: &str, value: &impl Serialize) -> Result<()> {
     Ok(result?)
 }
 
-#[derive(Default, Copy, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Copy, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     pub mode: Option<video::Settings>,
@@ -43,6 +43,15 @@ pub struct Profile {
     pub color: tools::ColorMode,
     pub mouse: ui::MousePolicy,
     pub gain: Option<f32>,
+}
+
+impl Default for Profile {
+    fn default()->Self {
+        Self { mode:None, match_remote_display:true, clipboard_flags:0,
+            clipboard_files_on_paste:false, watch:false, stats:true, sound:true,
+            zoom:true, arrow:true, privacy_screen:false, lock_on_disconnect:false,
+            color:Default::default(),mouse:Default::default(),gain:None }
+    }
 }
 
 macro_rules! profile_overrides {

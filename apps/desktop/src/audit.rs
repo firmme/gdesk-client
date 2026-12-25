@@ -79,6 +79,7 @@ mod display_tests {
             last_seen: Some(1_767_225_600),
             last_ip: Some("192.0.2.10".into()),
             app_version: None,
+            form_factor: None,
             permissions: None,
         };
         assert!(presence(&device).is_none());

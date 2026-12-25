@@ -63,6 +63,14 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             assertThat(r.messages.count==3)
             for (i,s) in r.messages.enumerated() { assertThat(s.contains("\"seq\":\(i+1)")) }
         }
+        test("direct one-finger swipe scrolls and deliberate long hold drags") {
+            let r=Trace();r.e.setMode(.direct)
+            let p=pt(200,400),q=pt(200,330)
+            r.e.touchDown([1:p],at:1);r.e.touchMove([1:q],at:1.1);r.e.touchUp([1:q],at:1.12)
+            assertThat(!r.arrays("Scroll").isEmpty && r.arrays("Button").isEmpty)
+            r.reset();r.e.touchDown([1:p],at:2);r.e.touchMove([1:q],at:2.6);r.e.touchUp([1:q],at:2.7)
+            assertThat(r.arrays("Scroll").isEmpty && r.arrays("Button").count==2)
+        }
         test("double tap holds left for drag; multiple fingers cancels drag without stray click") {
             let r=Trace(), p=pt(100,100)
             r.e.touchDown([1:p],at:1);r.e.touchUp([1:p],at:1.07)
@@ -202,6 +210,20 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             }
             assertThat(r.messages.filter{$0.contains("\"Release\"")}.count==50)
         }
+        test("default fit hint ignores keyboard and resets user zoom without changing the stage") {
+            var cam=GDeskCamera()
+            let stage=CGSize(width:400,height:800),source=CGSize(width:1200,height:2000)
+            cam.configure(stage:stage,source:source)
+            assertThat(!cam.needsDefaultFit)
+            cam.setBottomOcclusion(260);assertThat(!cam.needsDefaultFit)
+            let mid=CGPoint(x:200,y:250)
+            cam.pinch(first:mid,now:mid,ratio:2)
+            assertThat(cam.needsDefaultFit && cam.zoom>1)
+            cam.restoreDefaultFit()
+            assertThat(!cam.needsDefaultFit && cam.zoom==1 && cam.bottomOcclusion==260 && cam.stage==stage)
+            cam.setBottomOcclusion(0);cam.setLayout(.fillHeight)
+            assertThat(cam.needsDefaultFit);cam.restoreDefaultFit();assertThat(!cam.needsDefaultFit)
+        }
         test("aspect cover fills portrait and landscape at uniform scale; fit remains selectable") {
             var cam=GDeskCamera()
             cam.setLayout(.fillHeight)
@@ -268,7 +290,7 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             r.e.touchDown(a,at:2);r.e.touchMove(b,at:2.1);r.e.touchUp(b,at:2.12)
             assertThat(r.e.camera.pan.width>0 && r.arrays("Scroll").isEmpty)
         }
-        test("default fit shows the entire desktop; docked keyboard refits above itself without host resize") {
+        test("default fit shows the entire desktop; docked keyboard raises it at original scale") {
             let r=Trace()
             let stage=r.e.camera.stage,before=r.e.camera.rect
             assertThat(r.e.camera.layout == .fit && r.e.camera.zoom == 1)
@@ -276,20 +298,20 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             r.e.setKeyboardOcclusion(300)
             let after=r.e.camera.rect
             assertThat(after.minY<before.minY && after.maxY<=500.001 && after.minX>=0 && after.maxX<=stage.width)
-            assertThat(close(after.width/after.height,1920.0/1080) && r.e.camera.stage==stage && r.messages.isEmpty)
+            assertThat(after.size==before.size && close(after.width/after.height,1920.0/1080) && r.e.camera.stage==stage && r.messages.isEmpty)
             let p=pt(0.8,0.9),projected=r.e.camera.projected(p)
             let actual=r.e.camera.normalized(projected,clamp:false)!
             assertThat(close(actual.x,p.x) && close(actual.y,p.y))
             r.e.setKeyboardOcclusion(0)
             assertThat(r.e.camera.rect==before && r.e.camera.stage==stage)
         }
-        test("landscape keyboard refits vertically, cover can follow a cropped cursor, and closing restores projection") {
+        test("landscape keyboard raises without scaling, cover follows cropped cursor, and closing restores projection") {
             let r=Trace()
             let stage=CGSize(width:800,height:400)
             r.e.geometry(stage:stage,source:CGSize(width:1920,height:1080))
             let before=r.e.camera.rect
             r.e.setKeyboardOcclusion(220)
-            assertThat(r.e.camera.rect.height<=180.001 && r.e.camera.rect.width<before.width && r.e.camera.rect.maxY<=180.001)
+            assertThat(r.e.camera.rect.size==before.size && r.e.camera.rect.minY<before.minY && r.e.camera.projected(r.e.cursor).y<=180.001)
             assertThat(r.e.camera.stage==stage && r.messages.isEmpty)
             r.e.setCanvasLayout(.fillHeight)
             for i in 0..<10{

@@ -11,6 +11,10 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "macos")]
+#[path = "mac_handoff.rs"]
+pub(super) mod mac_handoff;
+
 const PREFIX: &str = ".gdesk-update-";
 const APPLY: &str = "--gdesk-apply-update";
 const STARTED: &str = "--gdesk-update-started";
@@ -89,9 +93,14 @@ impl Stage {
             "请从普通用户的客户端更新，不要从管理员或服务进程更新"
         );
         let target = target()?;
-        let dir = tempfile::Builder::new()
-            .prefix(PREFIX)
-            .tempdir_in(target.parent().context("无安装目录")?)
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(PREFIX);
+        #[cfg(target_os="macos")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir_in(target.parent().context("无安装目录")?)
             .context("应用所在目录不可写；请移到可写的安装目录")?;
         Ok(Self { dir, target })
     }
@@ -258,15 +267,17 @@ impl Staged {
             fs::copy(runner, &copy)?;
             copy
         };
-        quiet(&runner)
-            .arg(APPLY)
+        let mut command = quiet(&runner);
+        command.arg(APPLY)
             .arg(std::process::id().to_string())
             .arg(&stage)
             .arg(target)
             .arg(self.version.to_string())
-            .arg(&self.fingerprint)
-            .spawn()
-            .context("启动更新程序失败")?;
+            .arg(&self.fingerprint);
+        #[cfg(windows)]
+        command.spawn().context("启动更新程序失败")?;
+        #[cfg(target_os = "macos")]
+        mac_handoff::spawn_helper(command, &stage)?;
         let _ = self.stage.dir.keep();
         Ok(())
     }
@@ -432,6 +443,13 @@ pub fn helper_mode() -> bool {
             .next()
             .and_then(|s| s.into_string().ok())
             .context("缺少文件校验值")?;
+        #[cfg(target_os="macos")]
+        let grants = {
+            let flag = |arg: Option<std::ffi::OsString>| -> Result<bool> {
+                match arg.as_deref() { Some(s) if s=="1"=>Ok(true),Some(s) if s=="0"=>Ok(false),_=>bail!("更新权限参数无效") }
+            };
+            (flag(args.next())?,flag(args.next())?)
+        };
         ensure!(
             stage_for(&stage, &dest)
                 && version > Version::parse(super::CURRENT)?
@@ -455,6 +473,10 @@ pub fn helper_mode() -> bool {
             validate(&stage.join(PAYLOAD), &version)? == fingerprint,
             "暂存文件校验不一致"
         );
+        #[cfg(target_os="macos")]
+        return mac_handoff::apply(pid, &stage, &dest, &version, &fingerprint, grants);
+        #[cfg(windows)]
+        {
         wait_for_parent(pid)?;
         if let Err(e) = replace(&dest, &stage) {
             let _ = fs::write(failure_path(), format!("更新未安装 · {e}"));
@@ -514,6 +536,7 @@ pub fn helper_mode() -> bool {
             return Err(e);
         }
         Ok(())
+        }
     })();
     if let Err(e) = result {
         if !failure_path().exists() {
@@ -526,6 +549,8 @@ pub fn helper_mode() -> bool {
 // A newly started UI acknowledges readiness. Delay cleanup until the updater's
 // executable is no longer mapped by Windows; retain rollback data on failure.
 pub fn started() -> bool {
+    #[cfg(target_os="macos")]
+    if mac_handoff::is_handoff() { return false; }
     static MARKED: std::sync::Once = std::sync::Once::new();
     let mut updated = false;
     MARKED.call_once(|| {

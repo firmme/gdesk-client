@@ -697,15 +697,29 @@ impl AppLayout {
     pub fn fit(&mut self, root: &Window, viewport: protocol::app_window::Viewport) {
         if !viewport.valid() || !default_desktop() || !root_is_live(root) { return; }
         let Ok(_dpi) = PhysicalDpi::enter() else { return };
-        self.work_area = None;
+        let old_work=self.work_area.take();
         if self.own_output.is_some() {
             let Some(previous) = self.before_mutation(root) else { return };
             // Snapshot before the display change. The system can reposition
             // the HWND while changing modes, before we ask it to move.
             if !self.track_mutation(root, previous) { return; }
             let output = self.own_output.as_mut().unwrap();
-            output.fit(viewport);
+            let fitted=output.fit(viewport);
             self.virtual_screen = output.monitor().map(|monitor| monitor as isize);
+            if !fitted {
+                eprintln!("GDesk: requested virtual display orientation unavailable; preserving last valid layout");
+                self.work_area=old_work;
+                // Do not move an application to a failed or unverified mode.
+                if self.app_screen().is_none(){
+                    self.restore();
+                    drop(self.own_output.take());
+                    self.virtual_initialized=false;
+                    self.virtual_screen=None;
+                }else if let Some(saved)=&mut self.saved{
+                    saved.expected=read_placement(root);
+                }
+                return;
+            }
             if self.virtual_screen.is_none() { return; }
             if read_placement(root).is_some_and(|p| !placement_matches(&p, &previous)) {
                 self.track_mutation(root, previous);
@@ -718,6 +732,15 @@ impl AppLayout {
         if self.virtual_screen.is_some() {
             self.fit_once(root, viewport);
             self.keep_visible_on_output(root);
+            // Display changes and WinUI DPI/layout notifications can arrive after
+            // the first two asynchronous SetWindowPos calls. Retry only while
+            // the actual target frame is outside the newly negotiated output.
+            for _ in 0..4 {
+                if self.app_screen().is_some() { break; }
+                std::thread::sleep(Duration::from_millis(100));
+                self.fit_once(root, viewport);
+                self.keep_visible_on_output(root);
+            }
             // Some native windows refuse our requested geometry because their
             // minimum client size is larger. Accommodate the observed frame
             // using a larger virtual mode before publishing the capture region.
@@ -864,9 +887,11 @@ impl AppLayout {
                     limits[1].min(bounds[1].saturating_sub(margins[1])),
                 ]
             } else { limits };
-            // Driver modes rarely match the controller after subtracting
-            // Explorer's taskbar. Fit the visible document to that aspect.
-            let [width, height] = viewport.fit_window(limits).map(|n| n as i32);
+            // An owned virtual screen is already negotiated for the controller
+            // aspect. Fill its available work area rather than applying another
+            // aspect fit to the window (which left unused strips on that screen).
+            // Ordinary windows on a physical monitor retain the old fit policy.
+            let [width,height]=window_fit_size(viewport,limits,destination.is_some()).map(|n|n as i32);
             if width < 64 || height < 64 { return; }
             let (x, y) = if destination.is_some() {
                 (area.left + current.x - outer.left, area.top + current.y - outer.top)
@@ -897,6 +922,15 @@ impl AppLayout {
     }
 }
 
+fn window_fit_size(viewport: protocol::app_window::Viewport, limits:[u32;2], owned:bool)->[u32;2] {
+    if owned { limits } else { viewport.fit_window(limits) }
+}
+#[test]
+fn owned_virtual_output_fills_work_area_not_double_aspect_fit() {
+    let viewport=protocol::app_window::Viewport::logical(390,844);
+    assert_eq!(window_fit_size(viewport,[1080,2300],true),[1080,2300]);
+    assert_ne!(window_fit_size(viewport,[1080,2300],false),[1080,2300]);
+}
 impl Drop for AppLayout {
     fn drop(&mut self) { self.restore(); }
 }
@@ -1779,3 +1813,79 @@ pub(crate) mod tests {
 
 #[cfg(test)]
 pub(crate) use monitor::test_mobile_mode;
+
+
+#[tokio::test]
+#[ignore = "requires a real Chrome, Explorer or Notepad window on the interactive desktop"]
+async fn native_real_window_picker_geometry() -> Result<()> {
+    let candidates=list()?;
+    let only=std::env::var("GDESK_REAL_WINDOW_TITLE").ok();
+    // The picker lists minimized windows, but read-only acceptance is
+    // intentionally limited to already visible, non-minimized windows.
+    let (window,current)=candidates.into_iter().filter(|w| {
+        let name=catalog::process_name(w.pid).unwrap_or_default().to_ascii_lowercase();
+        ["chrome","explorer","notepad"].iter().any(|n|name.contains(n))
+            && only.as_ref().is_none_or(|title|w.title.contains(title))
+    }).find_map(|w| refresh_root(&w).map(|current|(w,current)))
+        .ok_or_else(||anyhow!("No actual non-minimized Chrome, Explorer or Notepad window available on the interactive desktop"))?;
+    let kind=catalog::process_name(window.pid).unwrap_or_default();
+    ensure!(current.width>0 && current.height>0 && current.pid==window.pid && current.id==window.id);
+    let items=picker_art(vec![current.clone()]).await;
+    ensure!(items.iter().any(|x| x.id==window.id && x.pid==window.pid), "actual window art identity mismatch");
+    let preview=items.iter().any(|x| x.preview_png.is_some());
+    println!("actual {kind}: {}x{}, picker preview={preview}",current.width,current.height);
+    ensure!(preview,"No actual window preview produced; interactive capture grant or desktop missing");
+    Ok(())
+}
+
+#[test]
+#[ignore = "moves only a named disposable real Notepad window to a spare supported VDD, then restores it"]
+fn native_real_notepad_virtual_screen_roundtrip() -> Result<()> {
+    let title=std::env::var("GDESK_REAL_WINDOW_TITLE")
+        .map_err(|_|anyhow!("Explicit disposable real window title required"))?;
+    ensure!(title.starts_with("GDesk-Real-Acceptance-"));
+    let root=list()?.into_iter().find(|w| w.title.contains(&title)
+            && catalog::process_name(w.pid).is_some_and(|n|n.to_ascii_lowercase().contains("notepad")))
+        .ok_or_else(||anyhow!("Disposable native Notepad window missing"))?;
+    let original=read_placement(&root).ok_or_else(||anyhow!("Original placement unavailable"))?;
+    ensure!(spare_virtual_output(),"No disconnected supported private virtual output available");
+    {
+        let mut layout=AppLayout::default();
+        layout.activate(&root);
+        layout.start(&root,Some(protocol::app_window::Viewport::logical(390,844)));
+        ensure!(layout.has_virtual_output(),"Could not exclusively acquire and configure spare VDD");
+        for (label,viewport) in [
+            ("portrait",protocol::app_window::Viewport::logical(390,844)),
+            ("landscape",protocol::app_window::Viewport::logical(844,390)),
+            ("portrait-again",protocol::app_window::Viewport::logical(390,844)),
+            ("landscape-again",protocol::app_window::Viewport::logical(844,390)),
+            ("portrait-final",protocol::app_window::Viewport::logical(390,844)),
+        ] {
+            layout.fit(&root,viewport);
+            let current=refresh_root(&root).ok_or_else(||anyhow!("Real Notepad disappeared"))?;
+            let screen=layout.app_screen().ok_or_else(|| {
+                let full = layout.own_output.as_ref().and_then(|out| out.screen());
+                anyhow!("Notepad not wholly inside virtual screen: window {}x{} @ {},{}; output {:?}; work {:?}; detached {}; saved {}",current.width,current.height,current.x,current.y,full.map(|s|(s.x,s.y,s.width,s.height)),layout.work_area,layout.detached,layout.saved.is_some())
+            })?;
+            ensure!(layout.placed_on_app_screen(&current),"Notepad remains on physical screen");
+            let [left,top,right,bottom]=layout.work_area.ok_or_else(||anyhow!("No monitor work area"))?;
+            let area_w=(right-left).max(1) as f64;
+            let area_h=(bottom-top).max(1) as f64;
+            let coverage=(current.width as f64/area_w)*(current.height as f64/area_h);
+            println!("REAL Notepad {label}: window={}x{} display={}x{} work={}x{} coverage={:.1}%",
+                current.width,current.height,screen.width,screen.height,area_w,area_h,coverage*100.);
+            ensure!(coverage>=0.94,"Real window leaves excessive unused virtual work area");
+        }
+    }
+    let mut restored=false;
+    for _ in 0..100 {
+        if read_placement(&root).is_some_and(|p|placement_matches(&original,&p)) && spare_virtual_output(){
+            restored=true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    ensure!(restored,"Original real window or disconnected VDD not restored");
+    println!("REAL Notepad original layout and idle virtual output restored");
+    Ok(())
+}

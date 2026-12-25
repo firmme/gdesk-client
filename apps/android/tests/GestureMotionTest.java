@@ -79,6 +79,11 @@ public final class GestureMotionTest {
         assert GestureMotion.revealOffset(1,1000,400,0,12)==-300;
         assert GestureMotion.revealOffset(0,1000,400,0,12)==300;
         assert GestureMotion.revealOffset(.9f,300,400,0,12)==0;
+        assert !GestureMotion.needsDefaultFit(false,false,1f);
+        assert !GestureMotion.needsDefaultFit(false,false,1.5f); // layout/IME alone
+        assert GestureMotion.needsDefaultFit(true,false,1.5f);
+        assert !GestureMotion.needsDefaultFit(true,false,1f);
+        assert GestureMotion.needsDefaultFit(false,true,1.5f);
         System.out.println("Gesture intent and viewport tests passed");
     }
 }

@@ -808,7 +808,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
     };
     let client = async {
         let (mut tx, mut rx) = viewer.open_bi().await?;
-        let (source_size, interactive, text_input, focus_recovery, _, _) =
+        let (source_size, interactive, text_input, focus_recovery, _, _, _) =
             negotiate_app(&viewer, &mut tx, &mut rx, &mut actions, json!({"size":2}), &event, true).await?;
         ensure!(!interactive && !text_input && !focus_recovery && ready.get());
         ensure!(source_size == Some([600, 900]));
@@ -834,7 +834,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
         write(
             &mut tx,
             &serde_json::to_string(&Ready {
-                hot_switch: false, single_app: VERSION,
+                hot_switch: false, catalog_switch: false, single_app: VERSION,
                 title: "Report".into(),
                 interactive: false,
                 text_input: false,

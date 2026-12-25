@@ -282,7 +282,7 @@ final class NativeMediaTests: XCTestCase {
         let ready=await wait(3){coherentCanvas()}
         XCTAssertTrue(ready,"Shipping mounted scene must enable local fixture input: viewport=\(String(describing:store.currentViewport)), store=\(store.inputEnabled), engine=\(input.engine.enabled), scene=\(scene.activationState.rawValue), application=\(UIApplication.shared.applicationState.rawValue)")
         guard ready else{return}
-        let rotate=try XCTUnwrap(views(host.view).compactMap{$0 as? DeskRotateNativeButton}.first)
+        let rotateCandidate=views(host.view).compactMap{$0 as? DeskRotateNativeButton}.first
         let ime=try XCTUnwrap(views(host.view).compactMap{$0 as? GDeskIMEView}.first)
         func checkKeyboards(_ name:String)async throws{
             let settled=await wait(2){coherentCanvas()}
@@ -299,7 +299,11 @@ final class NativeMediaTests: XCTestCase {
             XCTAssertEqual(store.currentViewport,baseline)
             XCTAssertEqual(input.cameraPresentation.stage,stage)
             XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY,"Complete image moves toward the top")
-            XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
+            XCTAssertEqual(input.cameraPresentation.rect.width,rect.width,accuracy:0.5)
+            XCTAssertEqual(input.cameraPresentation.rect.height,rect.height,accuracy:0.5)
+            if rect.height <= input.engine.camera.visibleBottom+0.5{
+                XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
+            }
             let dockedHeight=input.engine.camera.bottomOcclusion
             input.closeKeyboard()
             let retracted=await wait(2){input.engine.camera.bottomOcclusion==0 && input.cameraPresentation.rect==rect}
@@ -320,7 +324,11 @@ final class NativeMediaTests: XCTestCase {
             let imeHeight=input.engine.camera.bottomOcclusion
             if imeHeight>20 {
                 XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY)
+                XCTAssertEqual(input.cameraPresentation.rect.width,rect.width,accuracy:0.5)
+            XCTAssertEqual(input.cameraPresentation.rect.height,rect.height,accuracy:0.5)
+            if rect.height <= input.engine.camera.visibleBottom+0.5{
                 XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
+            }
             }else{
                 XCTAssertEqual(input.cameraPresentation.rect,rect,"Undocked/hardware IME should not reserve fictitious space")
             }
@@ -333,6 +341,13 @@ final class NativeMediaTests: XCTestCase {
         }
         try await checkKeyboards(initial.title)
         let prior=try XCTUnwrap(store.currentViewport)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            XCTAssertNil(rotateCandidate,"iPad follows system rotation only")
+            XCTAssertTrue(coherentCanvas())
+            XCTAssertEqual(store.session?.id,session.id)
+            return
+        }
+        let rotate=try XCTUnwrap(rotateCandidate)
         rotate.sendActions(for:.touchUpInside)
         let rotated=await wait(4) {
             DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite &&
@@ -344,11 +359,8 @@ final class NativeMediaTests: XCTestCase {
             let returned=await wait(4){DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial && store.currentViewport==prior && coherentCanvas()}
             XCTAssertTrue(returned,"Returning screen restores actual remote viewport")
             XCTAssertEqual(store.session?.id,session.id,"Orientation doesn't replace the remote session")
-        }else if UIDevice.current.userInterfaceIdiom == .phone{
-            XCTFail("Actual full-screen iPhone rotation should work")
         }else{
-            XCTAssertNotNil(store.notice,"Unsupported iPad rotation reports the OS restriction")
-            print("SESSION_KEYBOARD_VIEWPORT iPad only current orientation; system denied forced rotation")
+            XCTFail("Actual full-screen iPhone rotation should work")
         }
         XCTAssertFalse(defaults.bool(forKey:"desk.auto.connect"))
     }
@@ -454,8 +466,12 @@ final class NativeMediaTests: XCTestCase {
             if let button=view as? DeskRotateNativeButton{return button}
             return view.subviews.lazy.compactMap{rotateButton($0)}.first
         }
-        let rotate=try XCTUnwrap(rotateButton(host.view),"Actual mounted SessionScreen contains the native toolbar button")
-        XCTAssertTrue(rotate.isEnabled && !rotate.isHidden && rotate.window===window && window.bounds.intersects(rotate.convert(rotate.bounds,to:window)))
+        if UIDevice.current.userInterfaceIdiom == .pad{
+            XCTAssertNil(rotateButton(host.view),"No manual rotation on iPad")
+        }else{
+            let rotate=try XCTUnwrap(rotateButton(host.view),"Actual mounted SessionScreen contains the native toolbar button")
+            XCTAssertTrue(rotate.isEnabled && !rotate.isHidden && rotate.window===window && window.bounds.intersects(rotate.convert(rotate.bounds,to:window)))
+        }
         XCTAssertGreaterThan(nativeScale,1,"This Retina simulator exercises actual multi-pixel rendering")
         print("RETINA_DRAWABLE points=\(metal.bounds.size) scale=\(nativeScale) drawable=\(stats.drawablePixelSize) decoded=\(stats.decodedPixelSize)")
         XCTAssertGreaterThan(stats.presented,0,"Mounted real Metal view did not complete/present")

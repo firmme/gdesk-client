@@ -188,6 +188,8 @@ pub struct Device {
     pub last_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_factor: Option<String>,
     /// Server-enforced feature permissions for inbound sessions to this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<FeaturePermissions>,
@@ -217,6 +219,7 @@ fn mobile_is_not_a_host() {
         last_seen: None,
         last_ip: None,
         app_version: None,
+        form_factor: None,
         permissions: None,
     };
     assert!(d.controller_only());
@@ -285,6 +288,8 @@ pub enum Msg {
         version: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app_version: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        form_factor: Option<String>,
         #[serde(default)]
         assistance: bool,
         #[serde(default)]

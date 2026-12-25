@@ -418,6 +418,102 @@ fn automatic_service_upgrade_preserves_start_mode_and_does_not_restart_a_stopped
     assert_eq!(update_target(SERVICE_DISABLED, false, false).unwrap(), (SERVICE_AUTO_START, true));
 }
 
+// Only prune completed, older, app-owned build directories following a
+// successful SCM change. Keep the actual previous image as rollback, skip
+// reparses/unknown contents and never touch a newer/concurrent staging dir.
+fn prune_service_builds(root: &std::path::Path, active: &std::path::Path,
+                       previous: &std::path::Path) -> Result<usize> {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    use std::fs;
+    let clean_dir = |p: &std::path::Path| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()
+            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    };
+    let clean_file = |p: &std::path::Path| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.is_file()
+            && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+    };
+    anyhow::ensure!(clean_dir(root) && active.parent() == Some(root) && clean_dir(active));
+    let cutoff = fs::metadata(active)?.created()?;
+    let mut count = 0;
+    for candidate in fs::read_dir(root)?.flatten() {
+        let dir = candidate.path();
+        if dir == active || dir == previous || !clean_dir(&dir) { continue; }
+        let name = candidate.file_name();
+        let Some((version, nonce)) = name.to_str().and_then(|s| s.rsplit_once('-')) else { continue };
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit())
+            || semver::Version::parse(version).is_err() { continue; }
+        if !fs::metadata(&dir).and_then(|m| m.created()).is_ok_and(|t| t < cutoff) { continue; }
+        let exe = dir.join(format!("UDPHole-{version}.exe"));
+        if !clean_file(&exe) { continue; }
+        let media = dir.join("ffmpeg.exe");
+        if !clean_file(&media) { continue; }
+        let Ok(entries) = fs::read_dir(&dir) else { continue };
+        let mut files=Vec::new();
+        let mut workers=None;
+        let mut valid=true;
+        for entry in entries {
+            let Ok(entry)=entry else { valid=false; break; };
+            let path=entry.path();
+            let n=entry.file_name();
+            if path==exe || path==media || n=="pairing" || n=="app-owner" {
+                if !clean_file(&path){valid=false;break;}
+                files.push(path);
+            }else if n=="app-worker" && clean_dir(&path) {
+                let Ok(children)=fs::read_dir(&path) else {valid=false;break;};
+                let mut known=Vec::new();
+                for child in children {
+                    let Ok(child)=child else {valid=false;break;};
+                    let child_name=child.file_name();
+                    if (child_name!="gdesk-app-worker.exe" && child_name!="ffmpeg.exe")
+                        || !clean_file(&child.path()) {valid=false;break;}
+                    known.push(child.path());
+                }
+                workers=Some((path,known));
+            } else {valid=false;break;}
+        }
+        if !valid {continue;}
+        // An old process may still use a build: Windows rejects opening an
+        // executable in use for writes with exclusive sharing. Skip intact.
+        use std::os::windows::fs::OpenOptionsExt;
+        if files.iter().filter(|p| p.extension().is_some_and(|e| e=="exe"))
+            .chain(workers.iter().flat_map(|(_,paths)|paths.iter()))
+            .any(|p| fs::OpenOptions::new().write(true).share_mode(0).open(p).is_err()) { continue; }
+        // Explicit file list; no recursive delete on stale or untrusted dirs.
+        if let Some((path,known))=workers {
+            if known.iter().any(|p|fs::remove_file(p).is_err()) || fs::remove_dir(path).is_err() {continue;}
+        }
+        if files.iter().any(|p|fs::remove_file(p).is_err()) {continue;}
+        if fs::remove_dir(&dir).is_ok(){count+=1;}
+    }
+    Ok(count)
+}
+
+#[test]
+fn obsolete_service_build_cleanup_preserves_current_previous_and_unknown() -> Result<()> {
+    let root=tempfile::tempdir()?;
+    let make=|version:&str,id:u32| -> Result<PathBuf> {
+        let dir=root.path().join(format!("{version}-{id:032x}"));
+        std::fs::create_dir(&dir)?;
+        std::fs::write(dir.join(format!("UDPHole-{version}.exe")),b"test")?;
+        std::fs::write(dir.join("ffmpeg.exe"),b"test")?;
+        Ok(dir)
+    };
+    let stale=make("0.1.0",1)?;
+    let unexpected=make("0.1.1",2)?;
+    std::fs::write(unexpected.join("user-data"),b"do not delete")?;
+    let previous=make("0.1.2",3)?;
+    std::thread::sleep(Duration::from_millis(50));
+    let active=make("0.1.3",4)?;
+    std::thread::sleep(Duration::from_millis(50));
+    let future=make("0.1.3",5)?;
+    assert_eq!(prune_service_builds(root.path(),&active,&previous)?,1);
+    assert!(!stale.exists());
+    assert!(active.exists() && previous.exists() && unexpected.exists() && future.exists());
+    Ok(())
+}
+
 fn update_service(svc: SC_HANDLE, bin: &[u16], preserve_state: bool) -> Result<()> {
     let (old, start_type) = service_config(svc)?;
     let running = match service_state(svc)? {
@@ -449,6 +545,22 @@ fn update_service(svc: SC_HANDLE, bin: &[u16], preserve_state: bool) -> Result<(
         };
         rollback().with_context(|| format!("{error:#}，恢复旧服务失败"))?;
         return Err(error.context("已恢复旧服务"));
+    }
+    // Best effort after the new binary is confirmed. Cleanup must not turn
+    // a successful upgrade into a failed one.
+    if let Ok(root)=program_files_service_root() {
+        let active_cmd=String::from_utf16_lossy(&bin[..bin.iter().position(|&c|c==0).unwrap_or(bin.len())]);
+        let configured=service_config(svc).ok().map(|x|x.0);
+        let image_dir=|command:&str| -> Option<PathBuf> {
+            if !owns_command(command,&root) {return None;}
+            let path=command.trim().strip_prefix('"')?.strip_suffix("\" --service")?;
+            std::path::Path::new(path).parent().map(std::path::Path::to_path_buf)
+        };
+        if configured.as_deref()==Some(active_cmd.as_str())
+            && let (Some(active),Some(previous))=(image_dir(&active_cmd),image_dir(&old))
+        {
+            let _=prune_service_builds(&root,&active,&previous);
+        }
     }
     Ok(())
 }

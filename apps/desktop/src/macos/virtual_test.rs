@@ -222,3 +222,117 @@ int main(void) {
     assert_eq!((restored.width, restored.height), (root.width, root.height));
     Ok(())
 }
+
+// Actual Chrome application with an isolated empty profile, not a synthetic
+// native window. The user explicitly authorizes the separate acceptance app.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a separately authorized acceptance app on a real Mac"]
+async fn native_real_chrome_acceptance() -> Result<()> {
+    use core_graphics::display::CGDisplay;
+    anyhow::ensure!(crate::service::accessibility(), "Acceptance app Accessibility not granted");
+    anyhow::ensure!(crate::service::screen_access(), "Acceptance app Screen Recording not granted");
+    let mut before = CGDisplay::active_displays().map_err(|e|anyhow::anyhow!("active displays error {e}"))?;
+    before.sort();
+    let temp = tempfile::tempdir()?;
+    let page = temp.path().join("acceptance.html");
+    std::fs::write(&page, "<!doctype html><title>GDesk Real Acceptance</title><body style='background:white;color:black'><h1>GDesk Real Acceptance</h1>")?;
+    let mut cmd=Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    let child = cmd.arg(format!("--user-data-dir={}",temp.path().join("profile").display()))
+        .args(["--no-first-run","--no-default-browser-check","--disable-background-networking","--new-window"])
+        .arg(format!("file://{}",page.display())).kill_on_drop(true)
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
+    let pid=child.id().ok_or_else(||anyhow::anyhow!("Chrome process has no id"))?;
+    let find=||async {
+        for _ in 0..50 {
+            if let Some(w)=app_windows().await?.into_iter().find(|w|w.pid==pid && w.title.contains("GDesk Real Acceptance")){
+                return Ok::<_,anyhow::Error>(w);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("real isolated Chrome window unavailable")
+    };
+    let root=find().await?;
+    let started=unsafe{uh_app_process_start(pid as i32)};
+    let mut original=[0.;4];let mut original_display=0;let mut minimized=false;
+    anyhow::ensure!(unsafe{gd_window_snapshot(root.id as _,pid as _,started,&mut original,&mut original_display,&mut minimized)},"cannot snapshot real Chrome placement");
+    println!("REAL Chrome initial size {}x{}; active displays {}",root.width,root.height,before.len());
+    let portrait=Viewport::logical(390,844);
+    let mut layout=AppLayout::new(&root,Some(portrait));
+    let display=layout.display();
+    anyhow::ensure!(display!=0,"virtual display unavailable (candidate permission or provider)");
+    for (label,v) in [("portrait",portrait),("landscape",Viewport::logical(844,390))] {
+        let w=layout.prepare(true,Some(v)).await?;
+        let [sw,sh]=layout.screen_size();
+        let fit=(w.width as f64/sw as f64)*(w.height as f64/sh as f64);
+        println!("REAL Chrome {label}: window={}x{} screen={}x{} coverage={:.1}%",w.width,w.height,sw,sh,fit*100.);
+        anyhow::ensure!((sw>sh)==(v.width>v.height),"requested orientation not applied");
+        let aspect_err=((sw as f64/sh as f64)/(v.width as f64/v.height as f64)-1.).abs();
+        println!("REAL Chrome {label} requested aspect error={:.2}%",aspect_err*100.);
+        anyhow::ensure!(aspect_err<=0.08,"virtual display aspect differs significantly from requested controller");
+        anyhow::ensure!(unsafe{gd_virtual_contains(display,w.id as _,pid as _)},"real Chrome not completely within virtual screen");
+        anyhow::ensure!(fit>=0.86,"real Chrome leaves excessive work area");
+        let cap_w=sw.min(1280) as usize & !1;
+        let cap_h=((cap_w as u32 * sh)/sw).max(2) as usize & !1;
+        let (frames,mut rx)=watch::channel((Instant::now(),Arc::new(Vec::new())));
+        let (failed,mut error)=watch::channel(None);
+        let output=Box::new(Output{probe:None,size:(cap_w,cap_h),color:ColorMode::True,frames,failed,verified:Default::default(),audio:None,scratch:Mutex::new(Vec::new())});
+        let stream=Stream(unsafe{uh_start_window(Box::into_raw(output).cast(),w.id as _,pid as _,cap_w as _,cap_h as _,30,display)});
+        tokio::select! {
+            _=error.changed()=>anyhow::bail!("real Chrome capture failed"),
+            res=timeout(Duration::from_secs(6),rx.changed())=>res??,
+        }
+        let len=rx.borrow().1.len();
+        anyhow::ensure!(len==cap_w*cap_h*3/2,"incomplete real Chrome frame");
+        println!("REAL Chrome {label} captured frame {}x{} NV12={len}",cap_w,cap_h);
+        drop(stream);
+    }
+    drop(layout);
+    let mut restored=false;
+    for _ in 0..30 {
+        let w=find().await?;
+        let mut current=[0.;4];let mut current_display=0;let mut current_minimized=false;
+        let snapshot=unsafe{gd_window_snapshot(root.id as _,pid as _,started,&mut current,&mut current_display,&mut current_minimized)};
+        let mut active=CGDisplay::active_displays().map_err(|e|anyhow::anyhow!("active displays error {e}"))?;
+        active.sort();
+        if snapshot && (w.width,w.height)==(root.width,root.height)
+            && original.iter().zip(current).all(|(a,b)|(a-b).abs()<1.)
+            && original_display==current_display && minimized==current_minimized && active==before {
+            restored=true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::ensure!(restored,"real Chrome original window dimensions or active topology not restored");
+    println!("REAL Chrome original position, dimensions, display identity and exact display topology restored");
+    drop(child);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires authorized macOS accessibility; toggles and restores the user's existing Dock preference"]
+fn native_dock_shortcut_and_privacy_preflight() -> Result<()> {
+    unsafe extern "C" { fn CGPreflightListenEventAccess()->bool; }
+    println!("REAL privacy Input Monitoring granted={}",unsafe{CGPreflightListenEventAccess()});
+    anyhow::ensure!(crate::service::accessibility(),"candidate Accessibility not granted");
+    fn dock_state()->Option<bool>{
+        let result=std::process::Command::new("/usr/bin/defaults").args(["read","com.apple.dock","autohide"]).output().ok()?;
+        if !result.status.success() {return Some(false);}
+        match String::from_utf8_lossy(&result.stdout).trim() {"1"|"true"=>Some(true),"0"|"false"=>Some(false),_=>None}
+    }
+    fn toggle(){
+        let (worker,_,_)=InputWorker::spawn();
+        for (key,down) in [(18,true),(91,true),(68,true),(68,false),(91,false),(18,false)] {
+            worker.send(InputCmd::Action(Action::Key(key,down)));
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        drop(worker);
+    }
+    let before=dock_state().ok_or_else(||anyhow::anyhow!("cannot determine initial Dock state"))?;
+    toggle();
+    let mut changed=false;
+    for _ in 0..30 {if dock_state()==Some(!before){changed=true;break;}std::thread::sleep(Duration::from_millis(100));}
+    anyhow::ensure!(changed,"native Option-Command-D did not confirm a Dock toggle");
+    toggle();
+    for _ in 0..30 {if dock_state()==Some(before){println!("REAL native Dock shortcut toggled and restored prior state={before}");return Ok(());}std::thread::sleep(Duration::from_millis(100));}
+    anyhow::bail!("Dock state was changed, but restoration could not be verified; user may need to toggle once")
+}

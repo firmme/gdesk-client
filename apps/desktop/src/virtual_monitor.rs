@@ -504,8 +504,8 @@ impl SessionOutput {
         apply(&paths, &modes).then_some(())
     }
 
-    pub fn fit(&mut self, viewport: protocol::app_window::Viewport) {
-        if self.last_viewport != Some(viewport) { self.fit_mode(viewport, None); }
+    pub fn fit(&mut self, viewport: protocol::app_window::Viewport) -> bool {
+        self.last_viewport == Some(viewport) || self.fit_mode(viewport,None)
     }
 
     pub fn invalidate_fit(&mut self) { self.last_viewport = None; }
@@ -557,6 +557,9 @@ impl SessionOutput {
         modes.sort_by_key(|&(w, h, o)| (mode_score([w, h], [width, height]), o != orientation, o));
         let mut probe_source = exact_probe;
         for (w, h, o) in modes {
+            // A driver that cannot rotate must not report a portrait fallback
+            // as successfully fitting the landscape viewport (or vice versa).
+            if (w>h)!=(width>height){continue;}
             if minimum.is_some_and(|[mw, mh]| w < mw || h < mh) { continue; }
             if self.device() != Some(device) || independent_monitor(&device).is_none() { return false; }
             if (w, h, o) != (current.dmPelsWidth, current.dmPelsHeight, orientation) {

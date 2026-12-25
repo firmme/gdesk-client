@@ -762,6 +762,28 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
                 }
             }
         }
+        // The target screen can apply AX move and size asynchronously. During
+        // initial placement only, wait for the move, then retry an ignored
+        // size request once on that display. Never resize a user-moved window
+        // or interfere with a running session's dialogs.
+        if (!restore && destination && resize && !layout->changed) {
+            for (int i = 0; i < 8; i++) {
+                usleep(15000);
+                CGRect current;
+                if (!uh_layout_rect(wid, pid, &current)) break;
+                if (!CGRectIntersectsRect(CGDisplayBounds(destination), current)) continue;
+                if (fabs(current.size.width-wanted.size.width)<2 &&
+                    fabs(current.size.height-wanted.size.height)<2) break;
+                if (i < 3) continue;
+                if (uh_app_process_start(pid) != started || uh_app_desktop_state() != 1) break;
+                AXValueRef finalSize = AXValueCreate(kAXValueCGSizeType, &wanted.size);
+                if (finalSize) {
+                    AXUIElementSetAttributeValue(window, kAXSizeAttribute, finalSize);
+                    CFRelease(finalSize);
+                }
+                break;
+            }
+        }
         if (restore) return;
         if (!layout->changed) layout->original = frame;
         for (int i = 0; i < 12; i++) {

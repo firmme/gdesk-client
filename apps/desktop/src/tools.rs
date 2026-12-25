@@ -51,6 +51,7 @@ pub enum Action {
     AndroidText(String),
     AppRecoverFocus,
     SwitchWindow(Option<protocol::app_window::Selection>),
+    SwitchApp { id: String, viewport: Option<protocol::app_window::Viewport> },
     #[serde(skip)]
     ListWindows(u64),
     AppViewport(protocol::app_window::Viewport),
@@ -300,6 +301,7 @@ fn privacy_features_require_signed_in_own_desktop_and_not_assistance() {
             last_seen: None,
             last_ip: None,
             app_version: None,
+            form_factor: None,
             permissions: None,
         }],
         ..Default::default()

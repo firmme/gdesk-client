@@ -5,7 +5,7 @@ import android.graphics.drawable.Drawable;
 
 // 24-unit monochrome icons for the session controls.
 final class Symbol extends Drawable {
-    enum Kind { USER, FOLDER, TERMINAL, ROUTE, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP, BACK, HOME, RECENTS, MOUSE, TOUCH, MORE, COLLAPSE_LEFT, COLLAPSE_RIGHT }
+    enum Kind { USER, FOLDER, TERMINAL, ROUTE, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, DOCK, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP, BACK, HOME, RECENTS, MOUSE, TOUCH, MORE, COLLAPSE_LEFT, COLLAPSE_RIGHT }
     private static final Path EYE_PATH = new Path();
     static {
         EYE_PATH.moveTo(1, 12);
@@ -91,6 +91,10 @@ final class Symbol extends Drawable {
                 c.drawRoundRect(1,5,23,19,2,2,p);
                 for(int i=4;i<=20;i+=4) for(int j=9;j<=12;j+=3) c.drawPoint(i,j,p);
                 c.drawLine(8,15.5f,16,15.5f,p);
+                break;
+            case DOCK:
+                c.drawRoundRect(2,13,22,21,2,2,p);
+                for(int x=6;x<=18;x+=6)c.drawRoundRect(x-1.6f,5,x+1.6f,11,1,1,p);
                 break;
             case DESKTOP: case DISPLAY: case WINDOWS: case IMAGE:
                 c.drawRoundRect(2,4,22,18,2,2,p);

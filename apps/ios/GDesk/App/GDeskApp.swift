@@ -108,10 +108,12 @@ struct DeviceListPage:View{
             }
             if store.isLoggedIn || !store.localID.isEmpty {
                 group("在线",rows.filter{!$0.local && $0.online})
-                group("本机",rows.filter(\.local))
-                group("离线",rows.filter{!$0.local && !$0.online})
-                if rows.isEmpty{Text(search.isEmpty ? "账号下暂时没有设备。" : "没有匹配的设备。").foregroundStyle(.secondary)}
             }
+            group("本设备",rows.filter(\.local))
+            if store.isLoggedIn || !store.localID.isEmpty {
+                group("离线",rows.filter{!$0.local && !$0.online})
+            }
+            if rows.isEmpty && !search.isEmpty{Text("没有匹配的设备。").foregroundStyle(.secondary)}
         }.navigationTitle("设备").searchable(text:$search,prompt:"搜索设备")
         .accessibilityIdentifier("app.home")
     }
@@ -119,7 +121,8 @@ struct DeviceListPage:View{
         if !devices.isEmpty{Section(title){
             ForEach(devices){d in HStack(spacing:14) {
                 Group{
-                    if d.representative.isAndroidHost{
+                    if d.local{deviceIcon(d).accessibilityLabel("本设备 "+d.name)}
+                    else if d.representative.isAndroidHost{
                         Menu{androidOpenButtons(d,store)}label:{deviceIcon(d)}
                             .accessibilityLabel("连接安卓设备 "+d.name)
                     }else{
@@ -128,7 +131,7 @@ struct DeviceListPage:View{
                 }.buttonStyle(.plain).disabled(d.host==nil || d.local || !store.isLoggedIn)
                 NavigationLink{DeviceDetails(deviceID:d.id)}label:{VStack(alignment:.leading,spacing:4){
                     Text(d.name).font(.headline)
-                    Text(d.local ? "此设备" : d.host != nil ? "可远程连接" : d.online ? "仅主控端" : "离线").font(.caption).foregroundStyle(.secondary)
+                    Text(d.local ? (d.online ? "本设备 · 在线 · 仅主控":"本设备 · 未连接") : d.host != nil ? "可远程连接" : d.online ? "仅主控端" : "离线").font(.caption).foregroundStyle(.secondary)
                 }.frame(maxWidth:.infinity,alignment:.leading)}
             }}
         }}
@@ -185,13 +188,14 @@ struct DeviceDetails:View{
                         VStack(alignment:.leading,spacing:4){
                             HStack{Text(peer.roleTitle);Spacer();Text(peer.online ? "在线":"离线").foregroundStyle(.secondary)}
                             LabeledContent("版本",value:peer.app_version ?? "未知").font(.caption)
-                            Text("设备公钥").font(.caption).foregroundStyle(.secondary)
-                            Text(peer.id).font(.caption.monospaced()).textSelection(.enabled)
-                                .lineLimit(3)
+                            if !peer.id.isEmpty{
+                                Text("设备公钥").font(.caption).foregroundStyle(.secondary)
+                                Text(peer.id).font(.caption.monospaced()).textSelection(.enabled).lineLimit(3)
+                            }
                         }.padding(.vertical,3)
                     }
                 }
-                Section{NavigationLink("此设备的连接设置"){PreferencesPage(device:d.id,name:d.name)}}
+                if !d.local{Section{NavigationLink("此设备的连接设置"){PreferencesPage(device:d.id,name:d.name)}}}
                 if !d.local,!d.representative.isAndroidHost{
                     Section{
                         NavigationLink{BenchmarkEntry(device:d)}label:{Label("上传测速",systemImage:"speedometer")}
@@ -253,7 +257,7 @@ struct AccountPage:View{
                     .accessibilityIdentifier("account.reconnect")
             }
             Section("本机身份"){
-                LabeledContent("设备",value:store.deviceType)
+                LabeledContent("设备",value:store.deviceDisplayName)
                 LabeledContent("角色",value:"仅主控")
                 if !store.localID.isEmpty{Text(store.localID).font(.caption.monospaced()).textSelection(.enabled)}
             }
@@ -322,52 +326,62 @@ struct AssistPage:View{
 struct PreferencesPage:View{
     @EnvironmentObject var store:DeskStore
     let device:String?,name:String
+    @State private var resetConfirmation=false
     private var value:DeskPreference{device.flatMap{store.preferences.overrides[$0]} ?? (device==nil ? store.preferences.defaults:DeskPreference())}
     private var effective:DeskPreference{store.preferences.effective(device)}
-    private func pick<T>(_ key:WritableKeyPath<DeskPreference,T?>)->Binding<T?>{
-        Binding(get:{value[keyPath:key]},set:{newValue in var v=value;v[keyPath:key]=newValue;store.persist(v,device:device)})
+    // Display the inherited effective value, not a third "default" state.
+    // Editing a device creates only that field's explicit override.
+    private func pick<T>(_ key:WritableKeyPath<DeskPreference,T?>,_ fallback:T)->Binding<T>{
+        Binding(get:{effective[keyPath:key] ?? fallback},set:{newValue in
+            var v=value;v[keyPath:key]=newValue;store.persist(v,device:device)
+        })
     }
     var body:some View{
         Form{
-            Section("画面与线路"){
-                Picker("画质",selection:pick(\.quality)){Text(device==nil ? "清晰自适应（默认）":"跟随默认").tag(nil as DeskQuality?)
-                    ForEach(DeskQuality.allCases){q in Text(q.title).tag(Optional(q))}}
-                Picker("传输分辨率",selection:pick(\.resolution)){
-                    Text(device==nil ? "跟随画质（默认）":"跟随默认（"+(effective.resolution ?? .quality).title+"）").tag(nil as DeskResolution?)
-                    ForEach(DeskResolution.allCases){r in Text(r.title).tag(Optional(r))}
+            Section{
+                Picker("画质",selection:pick(\.quality,.adaptive)){
+                    ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}}
+                Picker("传输分辨率",selection:pick(\.resolution,.quality)){
+                    ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
                 }.accessibilityIdentifier("preference.resolution")
-                Picker("远端系统分辨率",selection:pick(\.matchDisplay)){
-                    Text(device==nil ? "保持原样（默认）":"跟随默认").tag(nil as Bool?)
-                    Text("保持原样").tag(Optional(false))
-                    Text("匹配本机显示区域").tag(Optional(true))
-                }.accessibilityIdentifier("preference.matchDisplay")
-                Picker("色彩",selection:pick(\.color)){
-                    Text(device==nil ? "真彩（默认）":"跟随默认（"+(effective.color ?? .trueColor).title+"）").tag(nil as DeskColor?)
-                    ForEach(DeskColor.allCases){color in Text(color.title).tag(Optional(color))}
+                flag("远端分辨率匹配本机",\.matchDisplay,true).accessibilityIdentifier("preference.matchDisplay")
+                Picker("色彩",selection:pick(\.color,.trueColor)){
+                    ForEach(DeskColor.allCases){color in Text(color.title).tag(color)}
                 }.accessibilityIdentifier("preference.color")
-                Picker("连接线路",selection:pick(\.route)){Text(device==nil ? "自动（默认）":"跟随默认").tag(nil as DeskRoute?)
-                    ForEach(DeskRoute.allCases){r in Text(r.title).tag(Optional(r))}}
+                Picker("连接线路",selection:pick(\.route,.auto)){
+                    ForEach(DeskRoute.allCases){r in Text(r.title).tag(r)}}
+                flag("画面铺满（等比裁切）",\.coverCanvas,false)
+            }header:{Text("画面与线路")}footer:{Text("关闭铺满时完整等比适配；仅「匹配本机」请求调整远端显示器，单应用始终按可视区域适配。")}
+            Section("操作与输入"){
+                flag("直接触控",\.direct,true)
+                flag("仅观看",\.viewOnly,false)
+                Picker("默认键盘类型",selection:pick(\.keyboard,.system)){
+                    ForEach(DeskKeyboardPreference.allCases){Text($0.title).tag($0)}
+                }
+                flag("电脑键盘悬浮",\.floatingKeyboard,false)
+                flag("同步剪贴板",\.clipboard,true)
+                flag("播放电脑声音",\.audio,true)
             }
             Section{
-                Text("清晰自适应按本机 Retina 可视区域选择传输像素和码率。固定画质与指定分辨率可手动限制流量。匹配本机才会请求调整远端显示器；单应用自动适配视口。").font(.footnote).foregroundStyle(.secondary)
+                flag("连接时开启隐私屏",\.privacyScreen,false)
+                flag("断开时锁屏",\.lockAfter,false)
+            }header:{Text("隐私与安全")}footer:{Text("仅对支持相应功能的本人电脑完整桌面生效；远程协助与 Android 被控不启用。")}
+            if device != nil{
+                Section{Button("恢复为全局默认值",role:.destructive){resetConfirmation=true}}
+            }else{
+                Section{Button("重置会话默认偏好",role:.destructive){resetConfirmation=true}}
+                Section("帮助与更新"){
+                    NavigationLink{AboutDeskPage()}label:{Label("软件更新与关于",systemImage:"info.circle")}.accessibilityIdentifier("settings.about")
+                    NavigationLink{DeskHelpPage()}label:{Label("操作指南",systemImage:"hand.tap")}
+                }
             }
-            Section("会话偏好"){
-                flag("播放电脑声音",\.audio,effective.audio ?? false)
-                flag("直接触控",\.direct,effective.direct ?? false)
-                flag("剪贴板",\.clipboard,effective.clipboard ?? true)
-                flag("仅观看",\.viewOnly,effective.viewOnly ?? false)
-            }
-            if device != nil{Section{Button("恢复为全局默认值"){store.persist(.init(),device:device)}}}
-            else{Section("帮助与更新"){
-                NavigationLink{AboutDeskPage()}label:{Label("软件更新与关于",systemImage:"info.circle")}.accessibilityIdentifier("settings.about")
-                NavigationLink{DeskHelpPage()}label:{Label("操作指南",systemImage:"hand.tap")}
-            }}
-        }.navigationTitle(name)
+        }.navigationTitle(device == nil ? "默认会话设置":name)
+        .confirmationDialog(device==nil ? "重置会话默认偏好？":"恢复此设备的全局默认偏好？",isPresented:$resetConfirmation,titleVisibility:.visible){
+            Button("重置",role:.destructive){store.persist(.init(),device:device)}
+            Button("取消",role:.cancel){}
+        }message:{Text(device==nil ? "仅重置全局会话偏好，保留各设备的独立设置及账号。":"清除此设备的独立会话设置，重新使用全局生效值。")}
     }
-    private func flag(_ label:String,_ key:WritableKeyPath<DeskPreference,Bool?>,_ state:Bool)->some View{
-        Picker(label,selection:pick(key)){
-            Text(device==nil ? "默认" : "跟随默认").tag(nil as Bool?)
-            Text("开启").tag(Optional(true));Text("关闭").tag(Optional(false))
-        }
+    private func flag(_ label:String,_ key:WritableKeyPath<DeskPreference,Bool?>,_ fallback:Bool)->some View{
+        Toggle(label,isOn:pick(key,fallback)).toggleStyle(.switch).tint(.teal)
     }
 }

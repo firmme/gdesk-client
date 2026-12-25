@@ -20,11 +20,11 @@ pub enum ScreenStatus {
 impl ScreenStatus {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Checking => "屏幕录制 · 正在自动验证",
-            Self::Verified => "屏幕录制 · 已验证实际采集",
-            Self::Denied => "屏幕录制 · 未授权或系统拒绝采集",
-            Self::NoDesktop => "屏幕录制 · 等待解锁或显示器唤醒",
-            Self::Unverified => "屏幕录制 · 暂未取得画面",
+            Self::Checking => "屏幕直接采集 · 正在验证首帧",
+            Self::Verified => "屏幕直接采集 · 首帧已验证",
+            Self::Denied => "屏幕直接采集 · 未授权或系统拒绝",
+            Self::NoDesktop => "屏幕直接采集 · 等待解锁或显示器唤醒",
+            Self::Unverified => "屏幕直接采集 · 暂未取得画面",
         }
     }
 }

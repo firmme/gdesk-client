@@ -17,7 +17,7 @@ private struct DeskGlass:ViewModifier {
         }
     }
 }
-private enum SessionPanel:String,Identifiable{case controls,clipboard;var id:Self{self}}
+private enum SessionPanel:String,Identifiable{case controls,clipboard,displays;var id:Self{self}}
 struct SessionScreen:View {
     @EnvironmentObject var store:DeskStore
     @Environment(\.displayScale) var scale
@@ -31,7 +31,9 @@ struct SessionScreen:View {
         _input=StateObject(wrappedValue:input ?? GDeskInteractionController())
     }
     var body:some View{
-        ZStack{
+        GeometryReader{outer in
+            let logical=orientation.localRotation ? CGSize(width:outer.size.height,height:outer.size.width):outer.size
+            ZStack{
             Color.black.ignoresSafeArea()
             if let s=store.session{
                 GeometryReader{geo in
@@ -48,7 +50,7 @@ struct SessionScreen:View {
                         GDeskInteractionSurface(controller:input,
                             videoPixels:s.presented == s.video?.gen && s.displayPixels != .zero ? s.displayPixels : CGSize(width:s.video?.width ?? 0,height:s.video?.height ?? 0),
                             hostIsMac:s.mac,enabled:store.inputEnabled && panel==nil && !store.pickerShown && !orientation.isRotating && orientation.activeScene && currentCamera,
-                            singleApp:s.app,epoch:s.video?.epoch ?? 0,textInput:s.text,
+                            singleApp:s.app,epoch:s.video?.epoch ?? 0,textInput:s.text && !s.lockedDesktop,
                             send:{store.input($0)})
                         if s.presented==nil || s.parking {
                             VStack(spacing:10){ProgressView().tint(.white);Text(s.status).font(.footnote).foregroundStyle(.white)}
@@ -58,6 +60,14 @@ struct SessionScreen:View {
                             VStack{Spacer();HStack{Text(s.blocked ? "输入已暂停" : "远端已暂停")
                                 if s.recover && s.blocked{Button("恢复控制"){store.recover()}}}
                                 .font(.footnote).padding(12).background(.regularMaterial,in:Capsule()).padding(.bottom,62)}
+                        }
+                        if input.needsDefaultFit && s.presented != nil && !s.parking {
+                            Button("恢复默认屏幕比例"){input.restoreDefaultFit()}
+                                .font(.footnote.weight(.semibold)).foregroundStyle(.blue)
+                                .padding(.horizontal,14).padding(.vertical,9)
+                                .background(.regularMaterial,in:Capsule())
+                                .accessibilityIdentifier("session.reset.fit")
+                                .padding(.bottom,max(12,input.engine.camera.bottomOcclusion+12))
                         }
                         GDeskInteractionAccessories(controller:input)
                     }.frame(width:stage.width,height:stage.height).clipped()
@@ -71,6 +81,13 @@ struct SessionScreen:View {
                     .onChange(of:geo.size){_,_ in orientation.refresh()}
                     .onChange(of:scale){_,_ in orientation.refresh()}
                     .onChange(of:s.direct){_,value in input.pointerMode=value ? .direct:.trackpad}
+                    .onChange(of:s.lockedDesktop){_,locked in
+                        if locked && store.inputEnabled {input.floating=false;input.choose(.computer)}
+                        else if !locked{input.closeKeyboard()}
+                    }
+                    .onChange(of:store.inputEnabled){_,enabled in
+                        if enabled && s.lockedDesktop && !input.showing {input.floating=false;input.choose(.computer)}
+                    }
                     .onChange(of:s.video?.gen){_,_ in input.releaseAll()}
                 }
                 // Chrome overlays only its actual buttons. It does not change
@@ -79,6 +96,19 @@ struct SessionScreen:View {
                     suspended:panel != nil || store.pickerShown || store.prompt != nil || store.notice != nil ||
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
                     visibleHeight:input.engine.camera.bottomOcclusion>0 ? input.engine.camera.visibleBottom:nil){width in
+                    let showDisplays=s.android==nil && !s.app
+                    let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(orientation.manualRotationAvailable ? 9:8)*38+8
+                    let count=6+(showDock ? 1:0)+(showDisplays ? 1:0)+(orientation.manualRotationAvailable ? 1:0)
+                    let wanted:CGFloat=width<355 ? 38:44
+                    let slot=min(wanted,max(1,(width-8)/CGFloat(count)))
+                    let availableTitle=max(0,min(96,width-8-CGFloat(count)*slot))
+                    let titleRoom=s.android==nil && availableTitle>=40 ? availableTitle:0
+                    let barWidth=CGFloat(count)*slot+titleRoom
+                    let openHeader:()->Void = {
+                        toolbar.interact()
+                        if s.kind == .desktop && s.hotSwitch {input.closeKeyboard();store.openPicker()}
+                        else {panel = .controls}
+                    }
                     HStack(spacing:0){
                         if let android=s.android{
                             Menu{
@@ -96,46 +126,70 @@ struct SessionScreen:View {
                                     }
                                 }
                             }label:{
-                                Image(systemName:android.allowsInput ? "hand.tap.fill":"eye").frame(width:44,height:44)
+                                Image(systemName:android.allowsInput ? "hand.tap.fill":"eye").frame(width:slot,height:44)
                             }.accessibilityLabel("安卓屏幕共享："+android.title).accessibilityIdentifier("session.android.access")
-                        }else{Button{
-                            toolbar.interact()
-                            if s.kind == .desktop && s.hotSwitch{input.closeKeyboard();store.openPicker()}
-                            else{panel = .controls}
-                        }label:{
-                            HStack(spacing:4){
-                                Image(systemName:s.app ? "macwindow":"display")
-                                if width>350{
-                                    Text(s.appTitle?.nonEmpty ?? s.name).lineLimit(1)
-                                        .font(.subheadline).frame(maxWidth:min(115,width-280)).fixedSize(horizontal:true,vertical:false)
-                                }
-                            }.padding(.horizontal,8).frame(minWidth:44,minHeight:44)
+                        }else{
+                            DeskToolbarCommand(icon:s.app ? "macwindow":"display",label:s.kind == .desktop && s.hotSwitch ? "切换应用或窗口":"会话详情",identifier:"session.header",interaction:toolbar.interact,action:openHeader)
+                                .frame(width:slot,height:44).clipped().contentShape(Rectangle())
+                            if titleRoom>0 {
+                                Button(action:openHeader){
+                                    Text(s.appTitle?.nonEmpty ?? s.name).font(.system(size:13,weight:.medium))
+                                        .lineLimit(1).truncationMode(.tail)
+                                        .frame(width:max(0,titleRoom-4),height:44,alignment:.leading)
+                                        .clipped().padding(.trailing,4).contentShape(Rectangle())
+                                }.buttonStyle(.plain).frame(width:titleRoom,height:44).clipped()
+                                    .accessibilityIdentifier("session.toolbar.title")
+                            }
                         }
-                        .accessibilityLabel(s.kind == .desktop && s.hotSwitch ? "切换应用或窗口":"会话详情")}
+                        DeskToolbarCommand(icon:s.direct ? "hand.tap":"cursorarrow",label:s.direct ? "触屏模式，切换鼠标":"鼠标模式，切换触屏",identifier:"session.pointer.mode",enabled:store.inputEnabled,interaction:toolbar.interact,action:{
+                            toolbar.interact();input.releaseAll();store.setDirect(!s.direct)
+                        }).frame(width:slot,height:44)
+                        if showDock{
+                            DeskToolbarCommand(icon:"dock.rectangle",label:"Dock",enabled:store.inputEnabled,interaction:toolbar.interact,action:{toolbar.interact();input.engine.chord([18,91,68])}).frame(width:slot,height:44)
+                        }
                         if s.android != nil{
                             Button{
                                 toolbar.interact()
                                 if input.showing{input.closeKeyboard()}else{input.choose(.system)}
-                            }label:{Image(systemName:input.showing ? "keyboard.fill":"keyboard").frame(width:44,height:44)}
+                            }label:{Image(systemName:input.showing ? "keyboard.fill":"keyboard").frame(width:slot,height:44)}
                             .disabled(!store.inputEnabled || !s.text).accessibilityLabel("本机输入法")
-                        }else{GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact)
-                            .frame(width:44,height:44).disabled(!store.inputEnabled)}
-                        Button{toolbar.interact();input.closeKeyboard();panel = .controls}label:{Image(systemName:"ellipsis").frame(width:44,height:44)}
-                            .accessibilityLabel("会话工具").accessibilityIdentifier("session.tools")
-                        DeskRotateButton(orientation:orientation){toolbar.interact();input.releaseAll()}
+                        }else{GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact,width:slot)
+                            .frame(width:slot,height:44).clipped().disabled(!store.inputEnabled)}
+                        if showDisplays{
+                            DeskToolbarCommand(icon:"display.2",label:"切换显示器",identifier:"session.displays",enabled:!s.displays.isEmpty && !s.parking,interaction:toolbar.interact,action:{
+                                toolbar.interact();input.closeKeyboard();panel = .displays
+                            }).frame(width:slot,height:44).clipped().contentShape(Rectangle())
+                        }
+                        DeskToolbarCommand(icon:"ellipsis",label:"会话工具",identifier:"session.tools",interaction:toolbar.interact,action:{toolbar.interact();input.closeKeyboard();panel = .controls})
+                            .frame(width:slot,height:44)
+                        if orientation.manualRotationAvailable {
+                            DeskRotateButton(orientation:orientation){toolbar.interact();input.closeKeyboard()}.frame(width:slot,height:44)
+                        }
                         DeskToolbarButton(role:.disconnect,action:{input.releaseAll();store.endSession()})
-                            .frame(width:44,height:44)
-                        DeskToolbarButton(role:.fold,action:toolbar.fold).frame(width:44,height:44)
-                    }.buttonStyle(.plain).modifier(DeskGlass())
+                            .frame(width:slot,height:44)
+                        DeskToolbarButton(role:.fold,action:toolbar.fold).frame(width:slot,height:44)
+                    }.frame(width:barWidth,height:44).clipped().buttonStyle(.plain).modifier(DeskGlass())
                 }
             }
+            }.frame(width:logical.width,height:logical.height)
+            .rotationEffect(.degrees(orientation.rotationDegrees))
+            .frame(width:outer.size.width,height:outer.size.height)
+            .clipped()
         }
         .background{DeskOrientationAnchor(orientation:orientation).allowsHitTesting(false).accessibilityHidden(true)}
         .ignoresSafeArea(.keyboard)
         .onChange(of:orientation.failure){_,failure in
             if let failure{store.show(failure);orientation.clearFailure()}
         }
-        .onAppear{oldIdle=UIApplication.shared.isIdleTimerDisabled;UIApplication.shared.isIdleTimerDisabled=true}
+        .onAppear{
+            oldIdle=UIApplication.shared.isIdleTimerDisabled;UIApplication.shared.isIdleTimerDisabled=true
+            if let s=store.session{
+                let pref=store.preferences.effective(s.preferencesKey)
+                input.setCanvasLayout(pref.coverCanvas == true ? .fillHeight:.fit)
+                input.kind=GDeskInteractionController.KeyboardKind(rawValue:(pref.keyboard ?? .system).rawValue) ?? .system
+                input.floating=pref.floatingKeyboard ?? false
+            }
+        }
         .onDisappear{input.releaseAll();UIApplication.shared.isIdleTimerDisabled=oldIdle}
         .onChange(of:phase){_,p in orientation.refresh();if p != .active{input.releaseAll()}}
         .onChange(of:store.inputEnabled){_,ok in if !ok{
@@ -146,11 +200,16 @@ struct SessionScreen:View {
                 switch p{
                 case .controls:SessionControls(input:input,orientation:orientation,clipboard:{panel = .clipboard},windows:{panel=nil;DispatchQueue.main.asyncAfter(deadline:.now()+0.3){store.openPicker()}})
                 case .clipboard:ClipboardPanel()
+                case .displays:
+                    List(store.session?.displays ?? []){display in
+                        Button{store.screen(display.id);panel=nil}label:{Label(display.title,systemImage:"display")}
+                    }.navigationTitle("切换显示器").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){panel=nil}}}
+                        .accessibilityIdentifier("session.displays.sheet")
                 }
             }.presentationDragIndicator(.visible).presentationDetents([.medium,.large])
         }
         .sheet(isPresented:$store.pickerShown,onDismiss:{if !store.windows.isEmpty || store.pickerLoading{store.closePicker()}}){
-            WindowPicker().presentationDragIndicator(.visible).presentationDetents([.medium,.large])
+            WindowPicker().presentationDragIndicator(.visible).presentationDetents([.large])
         }
         .confirmationDialog(store.prompt == .replace ? "被控端已有桌面连接" : "被控电脑已锁屏",
             isPresented:Binding(get:{store.prompt != nil},set:{_ in}),titleVisibility:.visible){
@@ -172,7 +231,20 @@ private struct SessionControls:View {
     private func pixelTitle(_ size:CGSize)->String{"\(Int(size.width)) × \(Int(size.height))"}
     var body:some View{
         List{if let s=store.session{
-            Section("当前连接"){LabeledContent("连接",value:s.route.nonEmpty ?? s.status)
+            Section("常用"){
+                if s.ownerDesktop && s.privacyAllowed{
+                    Button{store.security(privacy:true)}label:{
+                        Label(s.privacy ? "关闭隐私屏":"开启隐私屏",systemImage:s.privacy ? "eye":"eye.slash")
+                    }.disabled(s.pendingPrivacy || !store.inputEnabled)
+                }
+                if s.displays.count>1{Menu{ForEach(s.displays){d in Button(d.title){store.screen(d.id)}}}label:{Label("切换显示器",systemImage:"display.2")}}
+                if s.kind == .desktop && s.hotSwitch{Button(action:windows){Label("选择应用或窗口",systemImage:"macwindow.on.rectangle")}.disabled(s.parking || s.viewOnly)}
+                Button{input.toolbarTap();dismiss()}label:{Label("键盘",systemImage:"keyboard")}.disabled(!store.inputEnabled)
+                if s.mac && s.direct && s.ownerDesktop {
+                    Button{input.engine.chord([18,91,68]);dismiss()}label:{Label("显示或隐藏 Dock",systemImage:"dock.rectangle")}.disabled(!store.inputEnabled)
+                }
+            }
+            DisclosureGroup("连接详情"){LabeledContent("连接",value:s.route.nonEmpty ?? s.status)
                 if let v=s.video{LabeledContent("实际视频",value:"\(v.codedW) × \(v.codedH)")}
                 if let v=store.currentViewport{LabeledContent("请求可视区域",value:"\(v.widthPX) × \(v.heightPX)")}
                 if let ms=s.ping{LabeledContent("往返延迟",value:"\(ms) ms")}
@@ -205,13 +277,15 @@ private struct SessionControls:View {
                 }
             }
             Section("显示"){
-                Button{input.releaseAll();_ = orientation.toggle()}label:{
-                    Label(orientation.actionTitle,systemImage:"rotate.right")
-                }.disabled(!orientation.canRotate).accessibilityIdentifier("session.rotate.menu")
+                if orientation.manualRotationAvailable {
+                    Button{input.closeKeyboard();_ = orientation.toggle()}label:{
+                        Label(orientation.actionTitle,systemImage:"rotate.right")
+                    }.disabled(!orientation.canRotate).accessibilityIdentifier("session.rotate.menu")
+                }
                 if let direction=orientation.direction{
                     LabeledContent("本机方向",value:direction.title)
                 }
-                Text(s.android != nil ? "按安卓屏幕方向显示；旋转本机只会改变本机布局。" : "可主动切换横竖屏，也可正常自动旋转。远程应用按实际可视区域适配；整桌面仅在启用远端分辨率匹配时调整被控显示器。")
+                Text(s.android != nil ? "按安卓屏幕方向显示；旋转本机只会改变本机布局。" : orientation.manualRotationAvailable ? "可主动切换横竖屏，也可正常自动旋转。远程应用按实际可视区域适配；整桌面仅在启用远端分辨率匹配时调整被控显示器。" : "iPad 跟随系统自动旋转；远程应用按实际可视区域适配。整桌面仅在启用远端分辨率匹配时调整被控显示器。")
                     .font(.caption).foregroundStyle(.secondary)
                 Picker("画面布局",selection:Binding(get:{input.canvasLayout},set:input.setCanvasLayout)){
                     ForEach(GDeskCanvasLayout.allCases){mode in Text(mode.title).tag(mode)}
@@ -267,9 +341,31 @@ private struct WindowPicker:View{
     @State private var query=""
     var body:some View{
         NavigationStack{ScrollView{
-            if store.pickerLoading {ProgressView("正在获取窗口…").padding(.vertical,40)}
-            else if !store.pickerError.isEmpty {VStack{Text(store.pickerError);Button("重试"){store.openPicker()}}.padding()}
-            else{
+            HStack(spacing:8){
+                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                TextField(store.pickerShowingApps ? "搜索应用名称":"搜索窗口名称",text:$query)
+                    .textInputAutocapitalization(.never).autocorrectionDisabled()
+                    .accessibilityIdentifier("picker.search")
+                if !query.isEmpty{Button{query=""}label:{Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary)}.accessibilityLabel("清空搜索")}
+            }.padding(10).background(.thinMaterial,in:RoundedRectangle(cornerRadius:10)).padding(.horizontal).padding(.top,6)
+            if store.session?.firstWindowOffer != true{
+                Picker("选择类型",selection:Binding(get:{store.pickerShowingApps},set:{if $0{store.openPickerApps()}else{store.openPicker()}})){
+                    Text("窗口").tag(false);Text("APP列表").tag(true)
+                }.pickerStyle(.segmented).padding(.horizontal)
+            }
+            if store.pickerLoading {ProgressView(store.pickerShowingApps ? "正在获取 APP 列表…":"正在获取窗口…").padding(.vertical,40)}
+            else if !store.pickerError.isEmpty {VStack{Text(store.pickerError);Button("重试"){if store.pickerShowingApps{store.openPickerApps()}else{store.openPicker()}}}.padding()}
+            else if store.pickerShowingApps{
+                let rows=store.pickerApps.filter{query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)}
+                if rows.isEmpty{ContentUnavailableView(query.isEmpty ? "没有可用的 APP":"没有匹配的 APP",systemImage:"app.dashed")}
+                LazyVGrid(columns:[GridItem(.adaptive(minimum:120),spacing:12)],spacing:12){
+                    ForEach(rows){entry in Button{store.launchPickerApp(entry)}label:{
+                        VStack{ArtPreview(art:entry.icon_png,small:true).frame(width:30,height:30);Text(entry.name).lineLimit(2).font(.subheadline)}
+                            .frame(maxWidth:.infinity,minHeight:72)
+                            .background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+                    }.buttonStyle(.plain)}
+                }.padding()
+            }else{
                 let rows=store.windows.filter{query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)}
                 if rows.isEmpty{ContentUnavailableView("没有匹配的窗口",systemImage:"macwindow")}
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:155),spacing:12)],spacing:12){
@@ -283,7 +379,7 @@ private struct WindowPicker:View{
                     }.buttonStyle(.plain).accessibilityLabel(w.title)}
                 }.padding(.horizontal)
             }
-        }.navigationTitle("切换窗口").searchable(text:$query,prompt:"搜索窗口名称")
+        }.navigationTitle("切换窗口")
         .toolbar{
             ToolbarItem(placement:.cancellationAction){Button("关闭"){store.closePicker()}}
             if store.session?.app==true,store.session?.firstWindowOffer != true,store.session?.hotSwitch==true{ToolbarItem(placement:.confirmationAction){Button("返回桌面"){store.select(nil)}}}

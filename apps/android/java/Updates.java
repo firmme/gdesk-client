@@ -22,6 +22,11 @@ final class Updates {
     private static final long MAX_APK=64L*1024*1024;
     private static final String API="https://api.github.com/repos/firmme/gdesk-client/releases/latest";
     private static final String DOWNLOAD="https://github.com/firmme/gdesk-client/releases/download/";
+    private static final String MIRROR_HOST="github.212900.xyz";
+    private static final String MIRROR_API="https://github.212900.xyz/repos/firmme/gdesk-client/releases/latest";
+    private static final String MIRROR_DOWNLOAD="https://github.212900.xyz/firmme/gdesk-client/releases/download/";
+    private final SharedPreferences prefs;
+    private final Spinner sourceSelector;
     private final Main app;
     private final TextView status;
     private final String version;
@@ -30,15 +35,16 @@ final class Updates {
 
     private static final class Release {
         final String tag, digest;
-        final long size;
-        Release(String tag,String digest,long size) {
-            this.tag=tag; this.digest=digest; this.size=size;
+        final long size; final boolean mirror;
+        Release(String tag,String digest,long size,boolean mirror) {
+            this.tag=tag; this.digest=digest; this.size=size; this.mirror=mirror;
         }
     }
 
     Updates(Main app,LinearLayout parent,SharedPreferences prefs,String version) {
         this.app=app;
         this.version=version;
+        this.prefs=prefs;
         Switch automatic=new Switch(app);
         automatic.setMinHeight(app.dp(52));
         automatic.setTrackTintList(android.content.res.ColorStateList.valueOf(0xffcadcf2));
@@ -49,8 +55,29 @@ final class Updates {
         automatic.setChecked(prefs.getBoolean("autoUpdate",true));
         automatic.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean("autoUpdate",on).apply());
         parent.addView(automatic);
+        LinearLayout channelRow=new LinearLayout(app);
+        channelRow.setOrientation(LinearLayout.HORIZONTAL);
+        channelRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        TextView sourceLabel=new TextView(app); sourceLabel.setText("更新渠道"); sourceLabel.setTextColor(Main.TEXT); sourceLabel.setTextSize(14);
+        channelRow.addView(sourceLabel,new LinearLayout.LayoutParams(0,app.dp(48),1));
+        sourceSelector=new Spinner(app);
+        ArrayAdapter<String> choices=new ArrayAdapter<>(app,android.R.layout.simple_spinner_item,new String[]{"GitHub","Cloudflare"});
+        choices.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        sourceSelector.setAdapter(choices);sourceSelector.setSelection(prefs.getBoolean("updateViaCloudflare",false)?1:0);
+        sourceSelector.setContentDescription("更新渠道");channelRow.addView(sourceSelector,new LinearLayout.LayoutParams(app.dp(160),app.dp(48)));
+        parent.addView(channelRow);
         app.lightButton(parent,"检查更新",()->check(CheckSource.MANUAL));
         status=app.label(parent,"",14,Main.SUB);
+        sourceSelector.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
+            public void onItemSelected(AdapterView<?> p,android.view.View v,int position,long id){
+                boolean chosen=position==1;
+                if(chosen==prefs.getBoolean("updateViaCloudflare",false)) return;
+                if(busy){sourceSelector.setSelection(prefs.getBoolean("updateViaCloudflare",false)?1:0);return;}
+                prefs.edit().putBoolean("updateViaCloudflare",chosen).apply();
+                ready=false; status.setOnClickListener(null); check(CheckSource.PAGE);
+            }
+            public void onNothingSelected(AdapterView<?> p){}
+        });
         cleanOldApks();
         if(automatic.isChecked()) check(CheckSource.STARTUP);
     }
@@ -89,12 +116,13 @@ final class Updates {
 
     private void check(CheckSource source) {
         if(busy) { if(source==CheckSource.MANUAL) app.toast("正在检查或下载更新"); return; }
-        busy=true;
+        busy=true; sourceSelector.setEnabled(false);
+        final boolean mirror=prefs.getBoolean("updateViaCloudflare",false);
         status.setOnClickListener(null);
         status.setText("正在检查更新…");
         new Thread(()->{
             try {
-                Release release=latest();
+                Release release=latest(mirror);
                 app.runOnUiThread(()->finish(release,release==null?"已是最新版本":"发现新版本 "+release.tag,source));
             } catch(Exception e) {
                 app.runOnUiThread(()->finish(null,"检查失败，请检查网络或稍后重试",source));
@@ -103,7 +131,7 @@ final class Updates {
     }
 
     private void finish(Release release,String text,CheckSource source) {
-        busy=false;
+        busy=false; sourceSelector.setEnabled(true);
         if(!alive()) return;
         status.setOnClickListener(null);
         status.setText(text);
@@ -117,7 +145,8 @@ final class Updates {
 
     private void download(Release release) {
         if(busy) return;
-        busy=true;
+        if(release.mirror!=prefs.getBoolean("updateViaCloudflare",false)){check(CheckSource.PAGE);return;}
+        busy=true; sourceSelector.setEnabled(false);
         ready=false;
         status.setOnClickListener(null);
         status.setText("正在下载 "+release.tag+"…");
@@ -125,7 +154,7 @@ final class Updates {
             try {
                 stage(release);
                 app.runOnUiThread(()->{
-                    busy=false;
+                    busy=false; sourceSelector.setEnabled(true);
                     if(!alive()) return;
                     ready=true;
                     status.setText("更新已校验 · 点击安装");
@@ -178,17 +207,17 @@ final class Updates {
         return false;
     }
 
-    private static boolean trusted(URL u) {
+    static boolean trusted(URL u,boolean mirror) {
         String host=u.getHost();
         return "https".equals(u.getProtocol()) && u.getUserInfo()==null && (u.getPort()==-1 || u.getPort()==443)
-            && ("github.com".equals(host) || "api.github.com".equals(host)
-            || "release-assets.githubusercontent.com".equals(host) || "objects.githubusercontent.com".equals(host));
+            && (mirror ? MIRROR_HOST.equals(host) : ("github.com".equals(host) || "api.github.com".equals(host)
+            || "release-assets.githubusercontent.com".equals(host) || "objects.githubusercontent.com".equals(host)));
     }
 
-    private HttpURLConnection open(String url) throws IOException {
+    private HttpURLConnection open(String url,boolean mirror) throws IOException {
         URL u=new URL(url);
         for(int i=0;i<=5;i++) {
-            if(!trusted(u)) throw new IOException("Untrusted update redirect");
+            if(!trusted(u,mirror)) throw new IOException("Untrusted update redirect");
             HttpURLConnection c=(HttpURLConnection)u.openConnection();
             c.setInstanceFollowRedirects(false);
             c.setConnectTimeout(12000);
@@ -204,8 +233,8 @@ final class Updates {
         throw new IOException("Too many update redirects");
     }
 
-    private Release latest() throws Exception {
-        HttpURLConnection c=open(API);
+    private Release latest(boolean mirror) throws Exception {
+        HttpURLConnection c=open(mirror?MIRROR_API:API,mirror);
         try(InputStream in=c.getInputStream(); ByteArrayOutputStream body=new ByteArrayOutputStream()) {
             byte[] buf=new byte[8192];
             for(int count;(count=in.read(buf))!=-1;) {
@@ -224,7 +253,7 @@ final class Updates {
                 String digest=asset.getString("digest");
                 if(result!=null || size<1 || size>MAX_APK || !digest.matches("sha256:[0-9a-f]{64}"))
                     throw new IOException("Invalid release asset");
-                result=new Release(tag,digest.substring(7),size);
+                result=new Release(tag,digest.substring(7),size,mirror);
             }
             if(result==null) throw new IOException("Missing APK");
             return result;
@@ -234,7 +263,7 @@ final class Updates {
     private void stage(Release release) throws Exception {
         File part=File.createTempFile("gdesk-update-", ".apk",app.getCacheDir());
         try {
-            HttpURLConnection c=open(DOWNLOAD+release.tag+"/"+APK);
+            HttpURLConnection c=open((release.mirror?MIRROR_DOWNLOAD:DOWNLOAD)+release.tag+"/"+APK,release.mirror);
             long size=0;
             MessageDigest digest=MessageDigest.getInstance("SHA-256");
             try(InputStream in=c.getInputStream();FileOutputStream out=new FileOutputStream(part)) {

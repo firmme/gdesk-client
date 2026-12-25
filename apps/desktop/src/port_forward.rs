@@ -1259,6 +1259,7 @@ mod tests {
                 last_seen: None,
                 last_ip: None,
                 app_version: None,
+                form_factor: None,
                 permissions: None,
             });
             model.cancellations.insert(host_req.sid.clone(), tokio::sync::oneshot::channel().0);

@@ -13,6 +13,20 @@ public final class ImeCommitTest {
         String first=new String(new char[255]).replace('\0','a');
         ImeCommit.deliver(first+"👋中文",output::add,k->{throw new AssertionError(k);});
         assert output.equals(Arrays.asList(first,"👋中文")) : output;
-        System.out.println("IME Unicode delivery tests passed");
+        ImeCommit.LockPrompt lock=new ImeCommit.LockPrompt();
+        lock.update(true);
+        assert !lock.take(false); // status arrives before first frame
+        assert lock.take(true);  // first interactive frame opens keyboard
+        assert !lock.take(true); // user dismissal is respected
+        lock.update(true);
+        assert !lock.take(true); // redundant lock status does not reopen
+        lock.update(false);
+        lock.update(true);
+        assert lock.take(true); // a later distinct lock opens again
+        lock.update(false);
+        lock.update(true);
+        lock.reset();
+        assert !lock.take(true); // no stale request on next session
+        System.out.println("IME Unicode delivery and locked desktop keyboard tests passed");
     }
 }

@@ -34,7 +34,17 @@ final class RotationTests:XCTestCase {
         window.rootViewController=UIHostingController(rootView:RotationSurfaceFixture(control:control,measurement:measurement))
         window.makeKeyAndVisible()
         defer{window.isHidden=true;window.rootViewController=nil;original.makeKeyAndVisible()}
-        await waitFor(2.5){control.canRotate && measurement.viewport != nil && self.rotationButton(in:window) != nil}
+        await waitFor(2.5){control.direction != nil && measurement.viewport != nil}
+        if UIDevice.current.userInterfaceIdiom == .pad{
+            XCTAssertFalse(control.manualRotationAvailable)
+            XCTAssertFalse(control.canRotate)
+            XCTAssertFalse(control.toggle())
+            XCTAssertNil(rotationButton(in:window))
+            XCTAssertEqual(control.direction,initial)
+            XCTAssertNotNil(measurement.viewport)
+            return
+        }
+        await waitFor(2.5){control.canRotate && self.rotationButton(in:window) != nil}
         let button=try XCTUnwrap(rotationButton(in:window))
         XCTAssertTrue(control.canRotate,"Shipping scene anchor must bind the real hosting window.")
         XCTAssertEqual(control.direction,initial)
@@ -221,35 +231,37 @@ final class RotationTests:XCTestCase {
         input.closeKeyboard()
         await waitFor(2){input.engine.camera.bottomOcclusion==0}
         dockedHandle.sendActions(for:.touchUpInside)
-        await waitFor(2){self.rotationButton(in:window)?.isEnabled==true && button("session.disconnect") != nil}
-        let rotate=try XCTUnwrap(rotationButton(in:window))
-        XCTAssertTrue(hit(rotate));rotate.sendActions(for:.touchUpInside)
-        await waitFor(4){
-            DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite && store.currentViewport != before
-        }
-        let rotated=DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite
-        if rotated{
-            let rotatedStage=bounds(stageView)
-            let currentFold=try XCTUnwrap(button("session.toolbar.collapse"))
-            currentFold.sendActions(for:.touchUpInside)
-            await waitFor(2){button("session.toolbar.expand").map{hit($0)}==true}
-            let currentHandle=try XCTUnwrap(button("session.toolbar.expand"))
-            XCTAssertLessThan(abs(bounds(currentHandle).maxX-rotatedStage.maxX),2)
-            XCTAssertTrue(rotatedStage.insetBy(dx:-2,dy:-2).contains(bounds(currentHandle)))
-            currentHandle.sendActions(for:.touchUpInside)
-            await waitFor(2){self.rotationButton(in:window)?.isEnabled==true}
-            let reverse=try XCTUnwrap(rotationButton(in:window))
-            reverse.sendActions(for:.touchUpInside)
-            await waitFor(4){DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial && store.currentViewport==before}
-            XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            await waitFor(2){button("session.disconnect") != nil}
+            XCTAssertNil(rotationButton(in:window),"iPad must hide the manual rotate control")
             XCTAssertEqual(store.currentViewport,before)
-            print("TOOLBAR_ROTATION both geometry transitions verified")
-        }else if UIDevice.current.userInterfaceIdiom == .phone{
-            XCTFail("iPhone real scene should rotate")
         }else{
-            XCTAssertNotNil(store.notice,"iPad OS rotation denial must be explicit")
-            store.notice=nil
-            print("TOOLBAR_ROTATION iPad OS denied force rotation")
+            await waitFor(2){self.rotationButton(in:window)?.isEnabled==true && button("session.disconnect") != nil}
+            let rotate=try XCTUnwrap(rotationButton(in:window))
+            XCTAssertTrue(hit(rotate));rotate.sendActions(for:.touchUpInside)
+            await waitFor(4){
+                DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite && store.currentViewport != before
+            }
+            let rotated=DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite
+            if rotated{
+                let rotatedStage=bounds(stageView)
+                let currentFold=try XCTUnwrap(button("session.toolbar.collapse"))
+                currentFold.sendActions(for:.touchUpInside)
+                await waitFor(2){button("session.toolbar.expand").map{hit($0)}==true}
+                let currentHandle=try XCTUnwrap(button("session.toolbar.expand"))
+                XCTAssertLessThan(abs(bounds(currentHandle).maxX-rotatedStage.maxX),2)
+                XCTAssertTrue(rotatedStage.insetBy(dx:-2,dy:-2).contains(bounds(currentHandle)))
+                currentHandle.sendActions(for:.touchUpInside)
+                await waitFor(2){self.rotationButton(in:window)?.isEnabled==true}
+                let reverse=try XCTUnwrap(rotationButton(in:window))
+                reverse.sendActions(for:.touchUpInside)
+                await waitFor(4){DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial && store.currentViewport==before}
+                XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial)
+                XCTAssertEqual(store.currentViewport,before)
+                print("TOOLBAR_ROTATION both geometry transitions verified")
+            }else{
+                XCTFail("iPhone real scene should rotate")
+            }
         }
         checkConnection()
         if let handle=button("session.toolbar.expand"){
@@ -303,7 +315,7 @@ private struct RotationSurfaceFixture:View{
     @Environment(\.displayScale) private var scale
     var body:some View{
         GeometryReader{geo in
-            VStack{DeskRotateButton(orientation:control,beforeRotation:{measurement.activations+=1});Spacer()}
+            VStack{if control.manualRotationAvailable{DeskRotateButton(orientation:control,beforeRotation:{measurement.activations+=1})};Spacer()}
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
                 .background{DeskOrientationAnchor(orientation:control).allowsHitTesting(false)}
                 .onAppear{measurement.record(geo.size,scale:scale)}

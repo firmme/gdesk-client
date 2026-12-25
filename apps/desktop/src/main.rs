@@ -192,6 +192,62 @@ fn interactive_admin() -> bool {
         admin::elevated() && !service::is_host() && !desktop::is_system()
     }
 }
+// Device presentation metadata is never used for identity, role or authorization.
+pub(crate) fn device_form_factor() -> Option<&'static str> {
+    static KIND: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *KIND.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::SystemInformation::GetSystemFirmwareTable;
+            let size = unsafe { GetSystemFirmwareTable(0x52534D42, 0, std::ptr::null_mut(), 0) };
+            if !(8..=1_048_576).contains(&size) { return None; }
+            let mut bytes = vec![0u8; size as usize];
+            if unsafe { GetSystemFirmwareTable(0x52534D42, 0, bytes.as_mut_ptr().cast(), size) } != size { return None; }
+            smbios_form_factor(&bytes[8..])
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let result = std::process::Command::new("/usr/sbin/system_profiler").args(["SPHardwareDataType", "-json"]).output().ok()?;
+            if !result.status.success() { return None; }
+            let v: serde_json::Value = serde_json::from_slice(&result.stdout).ok()?;
+            let name = v["SPHardwareDataType"][0]["machine_name"].as_str()?.to_ascii_lowercase();
+            if name.contains("macbook") { Some("macbook") }
+            else if name.contains("mac mini") { Some("macmini") }
+            else if name.contains("mac") { Some("mac_desktop") }
+            else { None }
+        }
+    })
+}
+
+#[cfg(windows)]
+fn smbios_form_factor(table: &[u8]) -> Option<&'static str> {
+    let mut i=0usize;
+    while i+4<=table.len() {
+        let kind=table[i];
+        let len=table[i+1] as usize;
+        if len<4 || i+len>table.len() { return None; }
+        if kind==3 && len>=6 {
+            return match table[i+5] & 0x7f {
+                8|9|10|14|31|32 => Some("win_laptop"),
+                3|4|5|6|7|13|15|16|17|23|24|34|35|36 => Some("win_desktop"),
+                _ => None
+            };
+        }
+        let tail=&table[i+len..];
+        i += len + tail.windows(2).position(|p|p==[0,0])? + 2;
+    }
+    None
+}
+
+#[cfg(windows)]
+#[test]
+fn hardware_form_factor_uses_chassis_not_hostname() {
+    assert_eq!(smbios_form_factor(&[3,6,0,0,0,9,0,0]),Some("win_laptop"));
+    assert_eq!(smbios_form_factor(&[3,6,0,0,0,3,0,0]),Some("win_desktop"));
+    assert_eq!(smbios_form_factor(&[3,6,0,0,0,0,0,0]),None);
+    assert_eq!(smbios_form_factor(&[3,9,0,0,0,9]),None);
+}
+
 fn main() -> Result<()> {
     #[cfg(windows)]
     virtual_driver::helper();
@@ -217,6 +273,8 @@ fn main() -> Result<()> {
     if let Some(pipe) = service::app_worker::mode() {
         return service::app_worker::run(&pipe);
     }
+    #[cfg(target_os="macos")]
+    if updates::probe_mode() { return Ok(()); }
     if updates::helper_mode() {
         return Ok(());
     }
@@ -229,9 +287,19 @@ fn main() -> Result<()> {
         return service::run_service();
     }
     let diag = std::env::args().any(|x| x == "--diagnostic");
-    let Some(_instance) = instance::acquire(diag)? else {
-        return Ok(());
-    };
+    #[cfg(target_os="macos")]
+    let handed_key=updates::receive_key(URL)?;
+    #[cfg(target_os="macos")]
+    let Some(_instance) = ({
+        let until=Instant::now()+Duration::from_secs(5);
+        loop {
+            let lock=instance::acquire(diag)?;
+            if lock.is_some() || handed_key.is_none() || Instant::now()>=until {break lock;}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }) else {updates::instance_error();return Ok(());};
+    #[cfg(windows)]
+    let Some(_instance) = instance::acquire(diag)? else {return Ok(());};
     let rt = tokio::runtime::Runtime::new()?;
     let _guard = rt.enter();
     if !diag && !service::is_host() {
@@ -245,7 +313,14 @@ fn main() -> Result<()> {
             video::recover_layouts();
         });
     }
+    #[cfg(target_os="macos")]
+    if updates::preflight()? { return Ok(()); }
+    #[cfg(target_os="macos")]
+    let key = Arc::new(match handed_key {Some(key)=>{updates::authorize_in_background(URL);key},None=>identity::load(URL)?});
+    #[cfg(windows)]
     let key = Arc::new(identity::load(URL)?);
+    #[cfg(target_os="macos")]
+    updates::remember_key(key.clone());
     let id = hex::encode(key.verifying_key());
     let state = Shared::default();
     if !diag && !service::is_host() {
@@ -257,6 +332,7 @@ fn main() -> Result<()> {
             let mut m = state.lock().unwrap();
             m.updates.disabled = disabled;
             m.updates.route = updates::Route::load();
+            m.updates.source = updates::Source::load();
         }
         let failure = updates::take_failure();
         if let Some(ref message) = failure {
@@ -531,7 +607,7 @@ fn windows_only_accepts_bound_service_requests() {
     let mut model = Model { online: true, account_ready: true, user: Some(1), ..Default::default() };
     model.peers.push(Device {
         id: "controller".into(), role: Some("ctrl".into()), online: true, name: "PC".into(),
-        machine: None, last_seen: None, last_ip: None, app_version: None, permissions: None,
+        machine: None, last_seen: None, last_ip: None, app_version: None, form_factor: None, permissions: None,
     });
     for kind in [Kind::Desktop, Kind::Files, Kind::Terminal, Kind::Tcp, Kind::Benchmark] {
         assert!(!windows_inbound(&model, false, "controller", kind, false));
@@ -597,7 +673,7 @@ async fn run(
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
             v.cross_assist_supported = supports_cross_assist(&nonce);
-            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),assistance:true,controller_roster:true,cross_assist:!interactive_admin() && !diag}
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,cross_assist:!interactive_admin() && !diag}
         },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
@@ -609,6 +685,8 @@ async fn run(
                 v.audit.feishu_status.clear();
             }
             v.account_ready=true;v.user=user;v.providers=providers;
+            #[cfg(target_os="macos")]
+            if v.online { updates::mark_online(); }
             if perms_supported {
                 let _ = out.try_send(Msg::SubscribePermissions);
             }
@@ -669,6 +747,8 @@ async fn run(
             online
         });
         let mut v=state.lock().unwrap();v.peers=p;if v.online{continue} v.online=true;
+        #[cfg(target_os="macos")]
+        if v.account_ready { updates::mark_online(); }
         #[cfg(windows)]
         if service::is_host() && let Some((ticket,transfer))=service::pairing_ticket(){
             if transfer {Msg::ClaimServiceTransfer(ticket)}else{Msg::ClaimService(ticket)}

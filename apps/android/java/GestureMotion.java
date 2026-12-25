@@ -97,6 +97,11 @@ final class GestureMotion {
         return Math.max(nominal,Math.min(1440,Math.min(displayWidth,displayHeight)));
     }
 
+    // Keyboard docking changes available height, not this user intent.
+    static boolean needsDefaultFit(boolean manuallyZoomed, boolean autoRead, float zoom) {
+        return autoRead || (manuallyZoomed && Float.isFinite(zoom) && Math.abs(zoom-1)>.005f);
+    }
+
     static float clampOffset(float offset,float content,float viewport) {
         float limit=Math.max(0,(content-viewport)/2);
         return Math.max(-limit,Math.min(limit,offset));

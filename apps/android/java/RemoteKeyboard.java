@@ -142,7 +142,7 @@ final class RemoteKeyboard extends LinearLayout {
         if(floating) w=MeasureSpec.makeMeasureSpec(Math.min(MeasureSpec.getSize(w),dp(650)),MeasureSpec.EXACTLY);
         if(page==2 && body.getChildCount()>0) {
             int rows=body.getChildCount();
-            int fixed=(floating?dp(36):0)+dp(38)+body.getPaddingTop()+body.getPaddingBottom()+rows*2*dp(1);
+            int fixed=(floating?dp(36):0)+(tabs.getVisibility()==VISIBLE?dp(38):0)+body.getPaddingTop()+body.getPaddingBottom()+rows*2*dp(1);
             int comfortable=fixed+rows*dp(32);
             cap=Math.min(dp(420),Math.min(Math.round(available*.74f),Math.max(cap,comfortable)));
             int normal=dp(MeasureSpec.getSize(w)>=dp(560)?38:46);
@@ -242,9 +242,9 @@ final class RemoteKeyboard extends LinearLayout {
     private void renderTabs(int active) {
         tabs.removeAllViews();
         boolean directOnly=active==3;
-        tabs.setVisibility(directOnly?GONE:VISIBLE);
+        tabs.setVisibility(directOnly || active==2?GONE:VISIBLE);
         body.setPadding(directOnly?0:dp(4),directOnly?0:dp(3),directOnly?0:dp(4),directOnly?0:dp(4));
-        if(directOnly) return;
+        if(directOnly || active==2) return;
         int imePage = host.directTextAvailable() ? 3 : 0;
         if (!host.inSingleApp() || host.directTextAvailable()) {
             boolean sel = active == 0 || active == 3;
@@ -293,13 +293,20 @@ final class RemoteKeyboard extends LinearLayout {
         t.setText(text);
         t.setTextSize(15);
         t.setIncludeFontPadding(false);
-        host.style(t,color,7);
-        t.setOnClickListener(v->action.run());
+        keyboardStyle(t,color);
+        t.setOnClickListener(v->{v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);action.run();});
         LayoutParams lp=new LayoutParams(0,dp(height),weight);
         int gap=dp(page==2?1:3);
         lp.setMargins(gap,gap,gap,gap);
         line.addView(t,lp);
         return t;
+    }
+
+    private void keyboardStyle(TextView key,int color) {
+        android.graphics.drawable.StateListDrawable state=new android.graphics.drawable.StateListDrawable();
+        state.addState(new int[]{android.R.attr.state_pressed},host.shape(0xff428aff,7));
+        state.addState(new int[]{},host.shape(color,7));
+        key.setBackground(state);
     }
 
     private void shortcuts() {
@@ -336,7 +343,7 @@ final class RemoteKeyboard extends LinearLayout {
         }
     }
 
-    private static final int CHANGE_PAGE=-1;
+    private static final int CHANGE_PAGE=-1, HIDE_KEY=-2;
 
     private void changeComputerPage() {
         // The view instances change, not the pending chord.
@@ -350,19 +357,19 @@ final class RemoteKeyboard extends LinearLayout {
 
     private void computer() {
         if(functions) {
-            keys("F1 F2 F3 F4",112,113,114,115);
-            keys("F5 F6 F7 F8",116,117,118,119);
-            keys("F9 F10 F11 F12",120,121,122,123);
-            keys("Shift Home End PgUp PgDn Del",16,36,35,33,34,46);
+            keys("Esc F1 F2 F3 F4 F5 F6",27,112,113,114,115,116,117);
+            keys("F7 F8 F9 F10 F11 F12",118,119,120,121,122,123);
+            keys("Home End PgUp PgDn Ins Del ⌫",36,35,33,34,45,46,8);
+            keys("Caps - = ` [ ] \\ ; ' Enter",20,189,187,192,219,221,220,186,222,13);
         } else {
-            keys("Esc 1 2 3 4 5 6 7 8 9 0 - = ⌫",27,49,50,51,52,53,54,55,56,57,48,189,187,8);
-            keys("Tab Q W E R T Y U I O P [ ] \\",9,81,87,69,82,84,89,85,73,79,80,219,221,220);
-            keys("Caps A S D F G H J K L ; ' Enter",20,65,83,68,70,71,72,74,75,76,186,222,13);
-            keys("Shift Z X C V B N M , . / ⇧",16,90,88,67,86,66,78,77,188,190,191,16);
+            keys("Esc 1 2 3 4 5 6 7 8 9 0 ⌫",27,49,50,51,52,53,54,55,56,57,48,8);
+            keys("Tab Q W E R T Y U I O P",9,81,87,69,82,84,89,85,73,79,80);
+            keys("Caps A S D F G H J K L Enter",20,65,83,68,70,71,72,74,75,76,13);
+            keys("Shift Z X C V B N M , . /",16,90,88,67,86,66,78,77,188,190,191);
         }
         String modifiers=mac?"Ctrl Opt ⌘":"Ctrl Win Alt";
-        keys(modifiers+" ` 空格 ← ↑ ↓ → "+(functions?"字母":"功能"),
-                17,mac?18:91,mac?91:18,192,32,37,38,40,39,CHANGE_PAGE);
+        if(functions) keys(modifiers+" Shift 空格 ← ↑ ↓ → ABC 收起",17,mac?18:91,mac?91:18,16,32,37,38,40,39,CHANGE_PAGE,HIDE_KEY);
+        else keys(modifiers+" 空格 ← ↑ ↓ → Fn 收起",17,mac?18:91,mac?91:18,32,37,38,40,39,CHANGE_PAGE,HIDE_KEY);
     }
 
     private void keys(String labels,int... codes) {
@@ -380,9 +387,12 @@ final class RemoteKeyboard extends LinearLayout {
             boolean mod=code==16 || code==17 || code==18 || code==91;
             TextView t=key(line,name,weight,wide?36:45,mod?0xff3c4b63:KEY,()->press(code));
             if(code==CHANGE_PAGE) {
-                host.style(t,0xff294266,7);
-                t.setContentDescription(functions?"切换到字母键":"切换到功能键");
-                t.setOnClickListener(v->changeComputerPage());
+                keyboardStyle(t,0xff294266);
+                t.setContentDescription(functions?"切换到常用键":"切换到扩展键");
+                t.setOnClickListener(v->{v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);changeComputerPage();});
+            }else if(code==HIDE_KEY){
+                keyboardStyle(t,0xff294266);
+                t.setOnClickListener(v->close());
             }
             t.setAutoSizeTextTypeUniformWithConfiguration(9,16,1,android.util.TypedValue.COMPLEX_UNIT_SP);
             t.setSingleLine();
@@ -395,7 +405,7 @@ final class RemoteKeyboard extends LinearLayout {
                 modifierKeys.computeIfAbsent(code,k->new java.util.ArrayList<>()).add(t);
                 t.setOnClickListener(v->toggleModifier(code));
                 setModifierStyle(code,modifiers.contains(code));
-            } else if(code!=CHANGE_PAGE && (code<112 || code>123) && code!=20 && code!=27 && code!=13) {
+            } else if(code>0 && (code<112 || code>123) && code!=20 && code!=27 && code!=13) {
                 t.setOnTouchListener((v,event)->holdKey(t,code,event));
             }
         }
@@ -410,6 +420,7 @@ final class RemoteKeyboard extends LinearLayout {
                 heldPointer=e.getPointerId(0);
                 repeated=false;
                 key.setPressed(true);
+                key.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
                 if(modifiers.isEmpty())repeatTimer.postDelayed(repeat,ViewConfiguration.getKeyRepeatTimeout());
                 break;
             case MotionEvent.ACTION_MOVE:
@@ -459,7 +470,7 @@ final class RemoteKeyboard extends LinearLayout {
         if(keys==null) return;
         for(TextView key:keys){
             key.setSelected(active);
-            host.style(key,active?ACCENT:0xff3c4b63,7);
+            keyboardStyle(key,active?ACCENT:0xff3c4b63);
         }
     }
 

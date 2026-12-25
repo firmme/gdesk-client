@@ -79,7 +79,7 @@ final class ControllerSmokeTests: XCTestCase {
         shot.name="Native transfer resolution and remote system display controls"
         shot.lifetime = .keepAlways; add(shot)
         resolution.tap()
-        let reset=app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "跟随画质（默认）")).firstMatch
+        let reset=app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "跟随画质")).firstMatch
         XCTAssertTrue(reset.waitForExistence(timeout:4));reset.tap()
     }
 

@@ -6,6 +6,23 @@ import java.util.function.IntConsumer;
 final class ImeCommit {
     private ImeCommit() {}
 
+    // Desktop state can arrive before the first decoded frame. Remember the
+    // one-shot password-keyboard request until the session is controllable.
+    static final class LockPrompt {
+        private boolean locked, pending;
+        void update(boolean value) {
+            if(value!=locked) pending=value;
+            locked=value;
+        }
+        boolean take(boolean eligible) {
+            if(!locked || !pending || !eligible) return false;
+            pending=false;
+            return true;
+        }
+        void reset() { locked=pending=false; }
+    }
+
+
     static void deliver(String value,Consumer<String> text,IntConsumer key) {
         StringBuilder pending=new StringBuilder();
         for(int i=0;i<value.length();) {

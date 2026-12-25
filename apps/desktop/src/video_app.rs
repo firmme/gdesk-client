@@ -605,6 +605,22 @@ pub(crate) async fn list_windows(tx: &mut quinn::SendStream) -> Result<()> {
     Ok(())
 }
 
+pub(crate) async fn picker_catalog(tx: &mut quinn::SendStream) -> Result<()> {
+    let max=protocol::app_window::MAX_SCAN_APPS;
+    anyhow::ensure!(app_desktop_state() == DesktopState::Ready);
+    #[cfg(windows)]
+    let mut apps=tokio::task::spawn_blocking(move||crate::app_window_windows::scan_catalog(max)).await??;
+    #[cfg(target_os="macos")]
+    let mut apps=mac::list_apps(max).await?;
+    apps.retain(|app|app.validate());
+    apps.truncate(max);
+    // The picker has its own QUIC stream. Bound artwork exactly as the
+    // normal catalog does instead of stripping every actual application icon.
+    catalog_icon_budget(&mut apps);
+    write(tx,&PickerUpdate::Catalog(apps)).await?;
+    Ok(())
+}
+
 async fn serve_picker(c: &Connection, id: u64) -> Result<()> {
     let mut tx = c.open_uni().await?;
     tx.write_u64(id).await?;
@@ -613,10 +629,10 @@ async fn serve_picker(c: &Connection, id: u64) -> Result<()> {
     } else {
         #[cfg(windows)]
         if crate::service::is_host() {
-            crate::service::app_worker::picker(&mut tx).await
-        } else { list_windows(&mut tx).await }
+            crate::service::app_worker::picker(&mut tx,id & window_picker::CATALOG_MASK != 0).await
+        } else if id & window_picker::CATALOG_MASK != 0 {picker_catalog(&mut tx).await} else { list_windows(&mut tx).await }
         #[cfg(target_os = "macos")]
-        list_windows(&mut tx).await
+        if id & window_picker::CATALOG_MASK != 0 {picker_catalog(&mut tx).await} else {list_windows(&mut tx).await}
     };
     if result.is_err() { write(&mut tx, &PickerUpdate::Unavailable).await?; }
     tx.finish()?;
@@ -643,6 +659,7 @@ pub(super) async fn picker(c: &Connection, caller: bool, p: &PanelRef) -> Result
                 PickerUpdate::Art(items) => {
                     if let Some(offer) = &mut panel.picker { offer.merge_art(items); }
                 }
+                PickerUpdate::Catalog(_) => {},
                 PickerUpdate::Unavailable => panel.picker_error = true,
             }
             drop(panel);
@@ -980,7 +997,7 @@ pub(crate) async fn host_inner(
     write(
         &mut tx,
         &Ready {
-            hot_switch: false, single_app: VERSION,
+            hot_switch: false, catalog_switch: false, single_app: VERSION,
             title: target.title.clone(),
             interactive: cfg!(any(windows, target_os = "macos")),
             text_input: cfg!(any(windows, target_os = "macos")),
@@ -1126,6 +1143,33 @@ async fn resolve_window(choice: Selection) -> Result<Root> {
         .ok_or_else(|| anyhow::anyhow!("窗口已关闭或不可用"))
 }
 
+// The catalog ID is resolved against the already-authorized native inventory.
+// If an application owns several windows, use its largest visible window;
+// the window tab remains available for a different document.
+async fn resolve_catalog_window(id:String) -> Result<Root> {
+    anyhow::ensure!(protocol::app_window::valid_catalog_id(&id) && app_desktop_state()==DesktopState::Ready);
+    #[cfg(windows)]
+    {
+        match tokio::task::spawn_blocking(move||crate::app_window_windows::open_app(&id)).await? {
+            Ok(w)=>Ok(w),
+            Err(e)=>match e.downcast::<crate::app_window_windows::AmbiguousAppWindows>() {
+                Ok(multiple)=>multiple.0.into_iter().max_by_key(|w|u64::from(w.width)*u64::from(w.height)).ok_or_else(||anyhow::anyhow!("应用没有可用窗口")),
+                Err(e)=>Err(e),
+            }
+        }
+    }
+    #[cfg(target_os="macos")]
+    {
+        match mac::open_app(&id).await {
+            Ok(w)=>Ok(w),
+            Err(e)=>match e.downcast::<mac::AmbiguousAppWindows>() {
+                Ok(multiple)=>multiple.0.into_iter().max_by_key(|w|u64::from(w.width)*u64::from(w.height)).ok_or_else(||anyhow::anyhow!("应用没有可用窗口")),
+                Err(e)=>Err(e),
+            }
+        }
+    }
+}
+
 struct ScopedSession {
     hot_switch: bool,
     keyboard_hints: bool,
@@ -1137,6 +1181,7 @@ struct ScopedSession {
 impl ScopedSession {
     async fn ready(&mut self, tx: &mut quinn::SendStream, mut ready: Ready) -> Result<()> {
         ready.hot_switch = self.hot_switch;
+        ready.catalog_switch = self.hot_switch;
         if self.started {
             write(tx, &Reply::AppChanged(ready, self.epoch)).await?;
         } else {
@@ -1207,7 +1252,7 @@ async fn stream_target(
     let mut sizes = ViewportChanges::new(viewport);
     let mut active = layout.prepare(true, viewport).await?;
     session.ready(tx, Ready {
-        hot_switch: false, single_app: VERSION, title: active.title.clone(),
+        hot_switch: false, catalog_switch: false, single_app: VERSION, title: active.title.clone(),
         interactive: crate::service::accessibility(), text_input: true,
         virtual_display: layout.display() != 0,
         focus_recovery: true, viewport_updates: viewport.is_some(),
@@ -1246,6 +1291,7 @@ async fn stream_target(
         let captured = AtomicBool::new(false);
         // Stop the old SCK stream before changing AX geometry. No input from
         // this generation can reach the new one before its first decode ACK.
+        let previous_viewport = sizes.applied;
         let (activate, size) = {
             let video = mac::capture_window(c, mode, active.id, active.pid,
                 ColorMode::True, mode.rate, &delay, &captured, Some(&decoded), display);
@@ -1270,6 +1316,22 @@ async fn stream_target(
                             match resolve_window(choice).await {
                                 Ok(next) => return Ok(Some(next)),
                                 Err(_) => write(tx, &Reply::SwitchRejected).await?,
+                            }
+                        }
+                        Action::SwitchApp { id, viewport } if session.hot_switch => {
+                            scoped.release();
+                            match resolve_catalog_window(id).await {
+                                Ok(next) => {
+                                    session.epoch=epoch;
+                                    session.viewport=viewport.filter(Viewport::valid).or(sizes.pending).or(sizes.applied);
+                                    return Ok(Some(next));
+                                }
+                                Err(error) => {
+                                    eprintln!("GDesk: direct app switch rejected: {error:#}");
+                                    write(tx,&Reply::SwitchRejected).await?;
+                                    // The launch may have taken focus. Resume the old app.
+                                    break (true,None);
+                                }
                             }
                         }
                         Action::AppViewport(size) => sizes.update(size, session.hot_switch),
@@ -1325,7 +1387,21 @@ async fn stream_target(
             }
         };
         scoped.release();
-        active = layout.prepare(activate, size).await?;
+        match layout.prepare(activate, size).await {
+            Ok(next) => active = next,
+            Err(error) if size.is_some() && !layout.window_missing() => {
+                // A failed geometry transition is not a window-close event.
+                // Reapply the last known-good viewport before asking the
+                // controller to leave app mode. Do not retry this same mode
+                // forever; a new orientation request can negotiate again.
+                eprintln!("GDesk: app viewport rejected, restoring previous layout: {error:#}");
+                sizes.applied = previous_viewport;
+                sizes.pending = None;
+                active = layout.prepare(false, previous_viewport).await
+                    .map_err(|error| error.context("无法恢复旋转前的应用画面"))?;
+            }
+            Err(error) => return Err(error),
+        }
     }
     anyhow::bail!("Window generation exhausted")
 }
@@ -1418,7 +1494,7 @@ async fn stream_target(
         "所选应用未能移到专用虚拟屏；请重试或改用远程桌面");
     anyhow::ensure!(first.is_some(), "所选应用窗口已关闭或不可用");
     session.ready(tx, Ready {
-        hot_switch: false, single_app: VERSION,
+        hot_switch: false, catalog_switch: false, single_app: VERSION,
         title: root.title.clone(),
         interactive: true,
         text_input: true,
@@ -1473,6 +1549,21 @@ async fn stream_target(
                     match resolve_window(choice).await {
                         Ok(next) => return Ok(Some(next)),
                         Err(_) => write(tx, &Reply::SwitchRejected).await?,
+                    }
+                }
+                Action::SwitchApp { id, viewport } if session.hot_switch => {
+                    if let Some(current)=scoped.as_mut(){current.release();}
+                    match resolve_catalog_window(id).await {
+                        Ok(next)=>{
+                            session.epoch=epoch;
+                            session.viewport=viewport.filter(Viewport::valid).or(sizes.pending).or(sizes.applied);
+                            return Ok(Some(next));
+                        }
+                        Err(error)=>{
+                            eprintln!("GDesk: direct app switch rejected: {error:#}");
+                            write(tx,&Reply::SwitchRejected).await?;
+                            recover=true;
+                        }
                     }
                 }
                 Action::AppViewport(size) => {
@@ -1530,6 +1621,7 @@ async fn stream_target(
         let work_changed = sizes.applied.is_some() && layout.work_area_changed();
         let resizable = (sizes.pending.is_some() || work_changed) && foreground.as_ref().map_or_else(
             || windows::refresh_root(&root).is_some(), |w| w.id == root.id);
+        let previous_viewport = sizes.applied;
         let resized = if resizable && work_changed && sizes.pending.is_none() {
             sizes.applied
         } else { resizable.then(|| sizes.take()).flatten() };
@@ -1538,11 +1630,30 @@ async fn stream_target(
             drop(video.take());
             decoded.store(0, Ordering::Release);
             tokio::task::block_in_place(|| layout.fit(&root, size));
+            if use_screen && layout.app_screen().is_none() && let Some(previous) = previous_viewport
+                && previous != size && layout.has_virtual_output() {
+                // A driver can reject an orientation even after moving the
+                // window. Restore the previous screen geometry and resume
+                // the same scoped application, instead of ending the stream.
+                tokio::task::block_in_place(|| layout.fit(&root, previous));
+                if layout.app_screen().is_some() {
+                    sizes.applied = Some(previous);
+                    sizes.pending = None;
+                }
+            }
             foreground = windows::scoped_foreground(&root);
             retry_at = Some(Instant::now());
         }
         if use_screen {
             let current_screen = layout.app_screen();
+            if current_screen.is_none() && session.hot_switch {
+                // Driver mode/geometry failure: restore the original layout
+                // and leave app mode, instead of streaming a clipped window.
+                if let Some(current)=scoped.as_mut(){current.release();}
+                drop(video.take());
+                write(tx,&Reply::SwitchRejected).await?;
+                return Ok(None);
+            }
             anyhow::ensure!(current_screen.is_some(), "专用虚拟屏已不可用");
             if current_screen != screen || resized.is_some() || (video.is_none()
                 && retry_at.is_some_and(|when| Instant::now() >= when)) {
@@ -1914,7 +2025,7 @@ mod tests {
             write(&mut tx, &Reply::LockOnDisconnect(true)).await?;
             assert!(matches!(read::<Action>(&mut recv).await?, Action::PrivacyScreen(true)));
             write(&mut tx, &Reply::PrivacyScreen(PrivacyScreenReply {
-                active: true, allowed: true, error: None,
+                active: true, pending: false, allowed: true, error: None,
             })).await?;
             // A refused park must leave the desktop control path usable.
             actions.send(Action::ParkForApp { privacy: true, lock_after: true })?;
@@ -2005,7 +2116,7 @@ mod tests {
             assert_eq!(resumed.catalog, Some(protocol::app_window::CatalogRequest::Open { id }));
             assert!(!resumed.wait_for_unlock);
             write(&mut tx, &Ready {
-                hot_switch: false, single_app: VERSION, title: "Notes".into(), interactive: true, text_input: true,
+                hot_switch: false, catalog_switch: false, single_app: VERSION, title: "Notes".into(), interactive: true, text_input: true,
                 focus_recovery: true, viewport_updates: false, virtual_display: false,
             }).await?;
             while panel.lock().unwrap().app_window_title.is_none() {
@@ -2039,7 +2150,7 @@ mod tests {
             assert_eq!(hello.catalog, Some(protocol::app_window::CatalogRequest::Open { id: "a".repeat(64) }));
             assert_eq!(wait_for_unlock(&mut tx, &mut recv, || DesktopState::Ready).await?, UnlockChoice::Wait);
             write(&mut tx, &Ready {
-                hot_switch: false, single_app: VERSION, title: "Notes".into(), interactive: false, text_input: false,
+                hot_switch: false, catalog_switch: false, single_app: VERSION, title: "Notes".into(), interactive: false, text_input: false,
                 focus_recovery: false, viewport_updates: false, virtual_display: false,
             }).await?;
             while panel.lock().unwrap().app_window_title.is_none() {

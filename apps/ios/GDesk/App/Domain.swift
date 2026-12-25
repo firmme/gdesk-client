@@ -33,6 +33,29 @@ struct DeskFeaturePermissions:Decodable,Hashable {
     case .files:files ?? true;case .terminal:terminal ?? true;case .ports:tcp ?? true;case .benchmark:true
     }}
 }
+/// Apple exposes the hardware product identifier, not a guaranteed
+/// marketing name. Known identifiers get a compact friendly model name;
+/// future/unknown identifiers remain distinguishable rather than guessed.
+enum DeskHardwareName {
+    static func displayName(_ identifier:String,family:String)->String{
+        let names:[String:String] = [
+            "iPhone18,3":"iPhone 17", "iPhone18,1":"iPhone 17 Pro", "iPhone18,2":"iPhone 17 Pro Max",
+            "iPhone17,1":"iPhone 16 Pro", "iPhone17,2":"iPhone 16 Pro Max",
+            "iPhone17,3":"iPhone 16", "iPhone17,4":"iPhone 16 Plus",
+            "iPhone16,1":"iPhone 15 Pro", "iPhone16,2":"iPhone 15 Pro Max",
+            "iPhone15,4":"iPhone 15", "iPhone15,5":"iPhone 15 Plus",
+            "iPad13,16":"iPad Air 5", "iPad13,17":"iPad Air 5",
+            "iPad14,8":"iPad Air 11 (M2)", "iPad14,9":"iPad Air 11 (M2)",
+            "iPad14,10":"iPad Air 13 (M2)", "iPad14,11":"iPad Air 13 (M2)",
+            "iPad14,1":"iPad mini 6", "iPad14,2":"iPad mini 6",
+            "iPad15,7":"iPad (A16)", "iPad15,8":"iPad (A16)"
+        ]
+        if let name=names[identifier],name.hasPrefix(family){return name}
+        guard identifier.hasPrefix(family),identifier.utf8.count<=24,
+              identifier.utf8.allSatisfy({($0>=48 && $0<=57)||($0>=65 && $0<=90)||($0>=97 && $0<=122)||$0==44}) else{return family}
+        return family+" ("+identifier+")"
+    }
+}
 struct DeskPeer: Decodable, Identifiable, Hashable {
     let id: String
     let name: String
@@ -41,6 +64,7 @@ struct DeskPeer: Decodable, Identifiable, Hashable {
     let role: String?
     let number: String?
     let app_version: String?
+    let form_factor: String?
     let last_seen: Int64?
     let last_ip:String?
     let permissions:DeskFeaturePermissions?
@@ -68,11 +92,24 @@ struct DeskDevice: Identifiable, Hashable {
     var representative: DeskPeer { host ?? peers.first(where: \.online) ?? peers[0] }
     var name: String { representative.name.components(separatedBy: "|").first?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "未命名设备" }
     var systemIcon: String {
-        if local { return "iphone.and.ipad" }
-        if peers.contains(where: { $0.role == "svc" || $0.role == "win" }) { return "pc" }
-        let s = (name + " " + (representative.role ?? "")).lowercased()
-        if s.contains("mac") { return "desktopcomputer" }
-        if s.contains("android") || s.contains("iphone") || s.contains("ipad") { return "iphone" }
+        switch peers.compactMap(\.form_factor).first{
+        case "ipad","android_tablet":return "ipad"
+        case "iphone","android_phone":return "iphone"
+        case "macbook","win_laptop":return "laptopcomputer"
+        case "macmini":return "macmini"
+        case "mac_desktop","win_desktop":return "desktopcomputer"
+        default:break
+        }
+        let s=(name+" "+(representative.role ?? "")).lowercased()
+        if s.contains("ipad"){return "ipad"}
+        if s.contains("iphone"){return "iphone"}
+        if s.contains("macbook"){return "laptopcomputer"}
+        if s.contains("macmini") || s.contains("mac mini"){return "macmini"}
+        if s.contains("android"){return s.contains("tablet") ? "ipad":"iphone"}
+        if s.contains("laptop") || s.contains("notebook"){return "laptopcomputer"}
+        if s.contains("mac"){return "desktopcomputer"}
+        if local{return "iphone.and.ipad"}
+        if peers.contains(where:{["svc","win","ctrl","host","ui"].contains($0.role ?? "")}){return "pc"}
         return "display"
     }
     static func group(_ peers: [DeskPeer], localID: String) -> [DeskDevice] {
@@ -120,6 +157,11 @@ enum DeskColor:String,Codable,CaseIterable,Identifiable {
     var id:Self{self}
     var title:String{switch self{case .trueColor:"真彩";case .high:"高彩";case .indexed:"256 色";case .gray:"黑白"}}
 }
+enum DeskKeyboardPreference:String,Codable,CaseIterable,Identifiable{
+    case system,computer,external
+    var id:String{rawValue}
+    var title:String{switch self{case .system:"系统输入法";case .computer:"电脑键盘";case .external:"外接键盘直通"}}
+}
 struct DeskPreference: Codable, Equatable {
     var quality: DeskQuality?
     var route: DeskRoute?
@@ -130,13 +172,22 @@ struct DeskPreference: Codable, Equatable {
     var resolution:DeskResolution?
     var matchDisplay:Bool?
     var color:DeskColor?
+    var coverCanvas:Bool?
+    var keyboard:DeskKeyboardPreference?
+    var floatingKeyboard:Bool?
+    var privacyScreen:Bool?
+    var lockAfter:Bool?
     // Missing new fields in older persisted profiles decode as nil: inherit, don't pin them.
-    static let standard = Self(quality: .adaptive, route: .auto, audio: false, direct: false, clipboard: true, viewOnly: false,
-        resolution:.quality,matchDisplay:false,color:.trueColor)
+    static let standard = Self(quality: .adaptive, route: .auto, audio: true, direct: true, clipboard: true, viewOnly: false,
+        resolution:.quality,matchDisplay:true,color:.trueColor,coverCanvas:false,keyboard:.system,
+        floatingKeyboard:false,privacyScreen:false,lockAfter:false)
     func filling(_ base: Self) -> Self {
         Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio,
              direct: direct ?? base.direct, clipboard: clipboard ?? base.clipboard, viewOnly: viewOnly ?? base.viewOnly,
-             resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,color:color ?? base.color)
+             resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,color:color ?? base.color,
+             coverCanvas:coverCanvas ?? base.coverCanvas,keyboard:keyboard ?? base.keyboard,
+             floatingKeyboard:floatingKeyboard ?? base.floatingKeyboard,privacyScreen:privacyScreen ?? base.privacyScreen,
+             lockAfter:lockAfter ?? base.lockAfter)
     }
     var mode:[String:Any]{mode(viewport:nil,allowDisplayMatch:false)}
     func mode(viewport:DeskViewport?,allowDisplayMatch:Bool)->[String:Any] {
@@ -218,7 +269,7 @@ struct DeskWindow: Decodable, Identifiable, Hashable {
     var selection: [String: Any] { ["id":id,"pid":pid] }
 }
 struct DeskArt: Decodable { let id: UInt64; let pid: UInt32; let icon_png, preview_png: String?; var key: String { "\(pid):\(id)" } }
-struct DeskPicker: Decodable { let Windows: [DeskWindow]?; let Art: [DeskArt]? }
+struct DeskPicker: Decodable { let Windows: [DeskWindow]?; let Art: [DeskArt]?; let Catalog:[DeskCatalogEntry]? }
 struct DeskDisplay: Decodable, Identifiable, Equatable {
     var id: UInt32; var title: String
     init(from decoder: Decoder) throws { var c = try decoder.unkeyedContainer(); id = try c.decode(UInt32.self); title = try c.decode(String.self) }
@@ -232,7 +283,7 @@ struct DeskScreenInfo: Decodable {
 struct DeskAppInfo: Decodable {
     var title: String
     var interactive: Bool
-    var hot_switch, text_input, viewport_updates, focus_recovery, virtual_display: Bool?
+    var hot_switch, text_input, viewport_updates, focus_recovery, virtual_display, catalog_switch: Bool?
 }
 struct DeskVideoInfo: Equatable {
     let gen: UInt64, epoch: UInt64
@@ -389,10 +440,11 @@ struct DeskSession: Identifiable {
     var highestVideoGeneration:UInt64=0
     var displayPixels = CGSize.zero
     var displays: [DeskDisplay] = []
-    var mac = false, hotSwitch = false, app = false, blocked = false, paused = false, parking = false
+    var mac = false, hotSwitch = false, catalogSwitch = false, initialSecurityApplied=false, app = false, blocked = false, paused = false, parking = false
+    var lockedDesktop=false
     var appInteractive = false, text = false, viewportUpdates = false, recover = false
     var clipBulk = false, clipLegacy = false, privacy = false, privacyAllowed = false, lock = false, lockAllowed = false
-    var viewOnly = false, audio = false, direct = false, pendingPrivacy = false, pendingLock = false
+    var viewOnly = false, audio = false, direct = false, pendingPrivacy = false, privacyDeferred = false, pendingLock = false
     var ping: Int?
     var requestedAndroid:DeskAndroidMode? // transmitted also when the platform of an Assist-number peer is unknown
     var android:DeskAndroidSessionAccess?

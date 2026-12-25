@@ -39,6 +39,7 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_runClient(
     obj: JObject,
     id: i64,
     seed: JByteArray,
+    tablet: jni::sys::jboolean,
 ) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let Ok(bytes) = env.convert_byte_array(seed) else {
@@ -77,7 +78,7 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_runClient(
             }
             res
         };
-        if let Err(e) = rx.run(Identity::Android, seed, env!("CARGO_PKG_VERSION"), &event) {
+        if let Err(e) = rx.run(if tablet != 0 { Identity::AndroidTablet } else { Identity::Android }, seed, env!("CARGO_PKG_VERSION"), &event) {
             let _ = event(&format!("error {e}"), &[]);
         }
         let mut active = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());

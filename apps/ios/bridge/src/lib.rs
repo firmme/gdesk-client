@@ -38,7 +38,7 @@ impl Sink {
         }
     }
 }
-type Creator = (Zeroizing<[u8; 32]>, Identity, Sink);
+type Creator = (Zeroizing<[u8; 32]>, Identity, Option<String>, Sink);
 struct State {
     pending: Option<Creator>,
     tx: Option<ControllerTx>,
@@ -104,11 +104,13 @@ pub unsafe extern "C" fn gdesk_ios_create(
         else {
             return 0;
         };
-        let kind = match unsafe { bytes(device, len, 16) } {
-            Some(b"iPhone") => Identity::IPhone,
-            Some(b"iPad") => Identity::IPad,
-            _ => return 0,
-        };
+        // Retain the ABI and legacy family-only values. A new Swift client
+        // supplies family + newline + a bounded display-only marketing name.
+        let Some(raw)=(unsafe { bytes(device,len,96) }).and_then(|b|std::str::from_utf8(b).ok()) else{return 0;};
+        let (family,model)=raw.split_once('\n').map_or((raw,None),|(f,m)|(f,Some(m)));
+        let kind=match family{"iPhone"=>Identity::IPhone,"iPad"=>Identity::IPad,_=>return 0};
+        let model=model.filter(|m|m.starts_with(family) && m.len()<=64 &&
+            m.bytes().all(|b|b.is_ascii_alphanumeric()||b" -+.,()[]".contains(&b))).map(str::to_owned);
         let mut map = guard(&ENTRIES);
         if map.len() >= 16 {
             return 0;
@@ -121,7 +123,7 @@ pub unsafe extern "C" fn gdesk_ios_create(
             h,
             Arc::new(Entry {
                 state: Mutex::new(State {
-                    pending: Some((Zeroizing::new(s), kind, Sink { callback: cb, ctx })),
+                    pending: Some((Zeroizing::new(s), kind, model, Sink { callback: cb, ctx })),
                     tx: None,
                     worker: None,
                     worker_id: None,
@@ -141,6 +143,7 @@ type Runner = Box<
             ControllerRx,
             Identity,
             [u8; 32],
+            Option<String>,
             &mobile_controller::Event<'_>,
         ) -> Result<(), String>
         + Send,
@@ -153,7 +156,7 @@ fn start(h: u64, run: Runner) -> i32 {
     if state.destroyed || state.joining {
         return CLOSED;
     }
-    let Some((seed, kind, sink)) = state.pending.take() else {
+    let Some((seed, kind, model, sink)) = state.pending.take() else {
         return if state.tx.is_some() { FULL } else { CLOSED };
     };
     let (tx, rx) = commands(h as i64);
@@ -172,7 +175,7 @@ fn start(h: u64, run: Runner) -> i32 {
                 sink.emit(h, generation.get(), name, data);
                 Ok(())
             };
-            match catch_unwind(AssertUnwindSafe(|| run(rx, kind, *seed, &event))) {
+            match catch_unwind(AssertUnwindSafe(|| run(rx, kind, *seed, model, &event))) {
                 Ok(Ok(())) => (),
                 Ok(Err(e)) => sink.emit(h, generation.get(), &format!("error {e}"), &[]),
                 Err(_) => sink.emit(
@@ -199,7 +202,7 @@ pub extern "C" fn gdesk_ios_start(h: u64) -> i32 {
     catch(|| {
         start(
             h,
-            Box::new(|rx, k, s, event| rx.run(k, s, env!("CARGO_PKG_VERSION"), event)),
+            Box::new(|rx, k, s, model, event| rx.run_named(k, s, env!("CARGO_PKG_VERSION"), model.as_deref(), event)),
         )
     })
 }

@@ -43,8 +43,8 @@ pub fn find_ffmpeg() -> anyhow::Result<PathBuf> {
     .ok_or_else(|| anyhow::anyhow!("未找到 FFmpeg，请运行 brew install ffmpeg"))
 }
 
-// Only ask for system permission on an explicit local click. Recheck when
-// returning from Settings, including after a rebuild with a new signature.
+// Cheap permission preflight. An actual capture probe is still required
+// because a stored grant does not guarantee direct ScreenCaptureKit access.
 pub fn screen_access() -> bool {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -63,6 +63,7 @@ pub fn screen_access() -> bool {
 static SCREEN: Mutex<Monitor> = Mutex::new(Monitor::new());
 static POLLED: Mutex<Option<Instant>> = Mutex::new(None);
 static WAKE: AtomicBool = AtomicBool::new(false);
+static SCREEN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static SETTINGS: AtomicU8 = AtomicU8::new(0);
 static FRAME_EPOCH: AtomicU64 = AtomicU64::new(1);
 
@@ -110,6 +111,14 @@ pub(crate) fn update_screen_check(ctx: &eframe::egui::Context, explicit: bool) {
     OBSERVERS.call_once(|| unsafe { gd_install_screen_check_observers() });
     let now = Instant::now();
     let focus = ctx.input(|i| i.viewport().focused);
+    // One local system authorization request per foreground launch, only on
+    // an interactive ready desktop and only if the public preflight is false.
+    // The OS decides whether to show a sheet. Never simulate approval or alter TCC.
+    if !cfg!(test) && focus==Some(true) && !screen_access()
+        && crate::video::app::app_desktop_state()==protocol::app_window::DesktopState::Ready
+        && !crate::video::capture_busy() && !SCREEN_REQUESTED.swap(true,Ordering::AcqRel) {
+        let _=core_graphics::access::ScreenCaptureAccess.request();
+    }
     if focus == Some(false) {
         let _ = SETTINGS.compare_exchange(1, 2, Ordering::AcqRel, Ordering::Relaxed);
     }
@@ -144,8 +153,13 @@ pub(crate) fn update_screen_check(ctx: &eframe::egui::Context, explicit: bool) {
 }
 
 pub fn screen_settings(ui: &mut eframe::egui::Ui) {
-    if ui.button("打开屏幕录制设置").clicked() {
-        if !screen_access() { let _ = core_graphics::access::ScreenCaptureAccess.request(); }
+    if ui.add_enabled(!crate::video::capture_busy() && !matches!(screen_status(),ScreenStatus::NoDesktop | ScreenStatus::Checking),
+        eframe::egui::Button::new("申请并验证直接采集")).clicked() {
+        SCREEN_REQUESTED.store(true,Ordering::Release);
+        if !screen_access() { let _=core_graphics::access::ScreenCaptureAccess.request(); }
+        update_screen_check(ui.ctx(),true);
+    }
+    if ui.button("打开屏幕与系统音频录制设置").clicked() {
         if std::process::Command::new("/usr/bin/open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")
             .spawn().is_ok() { SETTINGS.store(1, Ordering::Release); }
@@ -197,6 +211,24 @@ fn local_network_setting_supported() -> bool {
     })
 }
 
+#[link(name="ApplicationServices",kind="framework")]
+unsafe extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+}
+pub(crate) fn privacy_permission_ui(ui: &mut eframe::egui::Ui) {
+    // The local escape shortcut uses a listen-only CGEventTap. Accessibility
+    // for remote input does not imply Input Monitoring permission.
+    if unsafe { CGPreflightListenEventAccess() } {
+        ui.label("输入监控 · 隐私屏已授权");
+    } else {
+        ui.label("输入监控 · 隐私屏需授权");
+        if ui.button("打开输入监控设置").clicked() {
+            let _=std::process::Command::new("/usr/bin/open")
+                .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent").spawn();
+        }
+        ui.weak("保留本机退出隐私屏的快捷键。开启后如系统要求重启 GDesk，请按提示操作。");
+    }
+}
 pub fn accessibility() -> bool {
     unsafe { uh_accessibility(false) }
 }
@@ -237,22 +269,20 @@ impl Checks {
             }
         }
         ui.separator();
+        privacy_permission_ui(ui);
+        ui.separator();
         let screen = screen_status();
         ui.label(screen.label());
         match screen {
             ScreenStatus::Denied => {
-                screen_settings(ui);
-                ui.weak("在系统设置中开启屏幕录制；若系统要求重新打开 GDesk，请按提示操作。");
+                ui.weak("在系统设置中允许屏幕与系统音频录制。若 macOS 询问是否略过私密窗口选择器，需要您确认允许；重启要求由系统决定。");
             }
-            ScreenStatus::Unverified => { ui.weak("系统已授权，但本次未取得有效首帧；可以重新检测。"); }
+            ScreenStatus::Unverified => { ui.weak("系统预检已通过，但直接采集首帧尚未验证；可以主动申请并验证。"); }
             ScreenStatus::NoDesktop => { ui.weak("桌面恢复后会自动检测，无需重新授权。"); }
             _ => {}
         }
-        if ui.add_enabled(!matches!(screen, ScreenStatus::Checking | ScreenStatus::NoDesktop)
-            && !crate::video::capture_busy() && screen_access(), egui::Button::new("测试屏幕采集")).clicked() {
-            update_screen_check(ui.ctx(), true);
-        }
-        ui.weak("播放声音后可测试系统音频采集（约 5 秒）。");
+        screen_settings(ui);
+        ui.weak("验证只在本机获取首帧并立即丢弃，不保存、不传输。macOS 的定期确认由系统管理；播放声音后可单独测试系统音频采集（约 5 秒）。");
         if self.sound.as_ref().is_some_and(|t| t.is_finished()) {
             self.result = self
                 .sound

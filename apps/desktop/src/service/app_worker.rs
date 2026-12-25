@@ -460,6 +460,7 @@ fn end_of_app(reply: &serde_json::Value) -> bool {
 enum Task {
     Application,
     Picker,
+    CatalogPicker,
     Recover,
     Files,
     TrustedFiles,
@@ -510,9 +511,9 @@ pub(crate) async fn recover_on_startup() {
     let _ = timeout(Duration::from_secs(20), recover).await;
 }
 
-pub(crate) async fn picker(remote: &mut SendStream) -> Result<()> {
+pub(crate) async fn picker(remote: &mut SendStream,catalog:bool) -> Result<()> {
     let worker = connect().await?;
-    let (_tx, mut rx) = start(&worker, Task::Picker).await?;
+    let (_tx, mut rx) = start(&worker, if catalog {Task::CatalogPicker}else{Task::Picker}).await?;
     let mut first = true;
     while let Ok(packet) = read::<protocol::app_window::PickerUpdate>(&mut rx).await {
         ensure!(unlocked_owner());
@@ -782,9 +783,10 @@ pub(crate) fn run(name: &str) -> Result<()> {
                     let _ = timeout(Duration::from_secs(2), tx.stopped()).await;
                     Ok(())
                 }
-                Task::Picker => {
+                Task::Picker | Task::CatalogPicker => {
                     let mut tx = tx;
-                    video::app::list_windows(&mut tx).await?;
+                    if matches!(task,Task::CatalogPicker){video::app::picker_catalog(&mut tx).await?;}
+                    else{video::app::list_windows(&mut tx).await?;}
                     tx.finish()?;
                     let _ = timeout(Duration::from_secs(2), tx.stopped()).await;
                     Ok(())
@@ -1240,7 +1242,7 @@ mod tests {
             write(
                 &mut control,
                 &Ready {
-                    hot_switch: false, single_app: protocol::app_window::VERSION,
+                    hot_switch: false, catalog_switch: false, single_app: protocol::app_window::VERSION,
                     title: "Scoped test".into(),
                     interactive: true,
                     text_input: true,

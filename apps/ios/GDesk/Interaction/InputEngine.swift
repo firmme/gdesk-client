@@ -74,6 +74,11 @@ final class GDeskInputEngine {
         if mode == .trackpad{camera.reveal(cursor)}
         changed()
     }
+    func restoreDefaultFit(){
+        if !touches.isEmpty || !buttonSources.isEmpty{release()}
+        camera.restoreDefaultFit();lastTap=nil;coast = .zero
+        changed()
+    }
     func setKeyboardOcclusion(_ points:CGFloat){
         let previous=camera.bottomOcclusion
         camera.setBottomOcclusion(points)
@@ -182,14 +187,16 @@ final class GDeskInputEngine {
             guard directEligible, moved || total.length >= 5 else { return }
             if !moved {
                 if mode == .direct, let p = camera.normalized(mean(start),clamp:true) { move(p) }
-                if mode == .direct || secondTap || t-firstTime>=0.48 {
+                if (mode == .direct && t-firstTime>=0.48) || (mode == .trackpad && (secondTap || t-firstTime>=0.48)) {
                     if mode == .trackpad{revealRelativeCursor()}
                     button(0,down:true,source:"finger"); drag = true
                 }
             }
             moved = true
-            if mode == .direct { if let p = camera.normalized(center,clamp:true) { move(p) } }
-            else { let r=camera.rect;move(cursor+CGPoint(x:d.x/r.width,y:d.y/r.height),follow:true) }
+            if mode == .direct {
+                if drag { if let p=camera.normalized(center,clamp:true){move(p)} }
+                else { wheel(dx:d.x,dy:d.y) }
+            }else { let r=camera.rect;move(cursor+CGPoint(x:d.x/r.width,y:d.y/r.height),follow:true) }
         case .three:
             guard threeAction == nil else { return }
             let common = total.x < 0 ? -CGFloat(1) : 1
