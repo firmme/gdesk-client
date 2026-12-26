@@ -204,6 +204,24 @@ impl Scale {
         request.value <= self.max && unsafe { DisplayConfigSetDeviceInfo(&request.header) == 0 }
     }
 }
+pub(super) fn options(index:u32) -> super::DisplayOptions {
+    let Some(device)=name(index) else{return super::DisplayOptions::unavailable(index,"显示器不可用");};
+    let Some((current,bpp,hz))=current_mode(&device) else{return super::DisplayOptions::unavailable(index,"无法读取显示模式");};
+    let scale=scale(&device);
+    let pct=scale.as_ref().and_then(Scale::percent).unwrap_or(100);
+    // Available DPI levels may change after resizing: report the actual
+    // result after applying, without writing unsupported global DPI settings.
+    let scales=scale.as_ref().map(Scale::available_steps).unwrap_or(&[pct]);
+    let mut resolutions:Vec<_>=supported_modes(&device,bpp,hz).into_iter().map(|(size,_)|size)
+        .filter(|[w,h]|*w<=16384 && *h<=16384).collect();
+    resolutions.push(current);resolutions.sort_unstable();resolutions.dedup();
+    let mut modes=Vec::new();
+    for [w,h] in resolutions.into_iter().take(256) {
+        for &s in scales { modes.push([w,h,s]); }
+    }
+    super::DisplayOptions {index,current:Some([current[0],current[1],pct]),modes,
+        message:scale.is_none().then(||"当前驱动不提供独立缩放档位".into())}
+}
 struct Restore {
     device: Name,
     original: [u32; 2],

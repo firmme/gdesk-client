@@ -2354,7 +2354,13 @@ impl App {
                             egui::Sense::click_and_drag(),
                         );
                         if drag.drag_started() {
-                            ctx.send_viewport_cmd(Cmd::StartDrag);
+                            #[cfg(windows)]
+                            let handled = self.background.begin_remote_drag();
+                            #[cfg(not(windows))]
+                            let handled = false;
+                            if !handled {
+                                ctx.send_viewport_cmd(Cmd::StartDrag);
+                            }
                         }
                         if drag.double_clicked() {
                             maximize();

@@ -68,6 +68,63 @@ enum Reply {
     AppEnded(bool),
     AppChanged(protocol::app_window::Ready, u64),
     SwitchRejected,
+    DisplayOptions(DisplayOptions),
+}
+
+/// Read back native display modes on demand; never guess choices from the video tier.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct DisplayOptions {
+    index: u32,
+    current: Option<[u32; 3]>,
+    modes: Vec<[u32; 3]>,
+    #[serde(default)]
+    message: Option<String>,
+}
+impl DisplayOptions {
+    fn unavailable(index:u32, message:&str) -> Self {
+        Self { index, current:None, modes:vec![], message:Some(message.into()) }
+    }
+}
+fn display_options(index:u32) -> DisplayOptions {
+    if app_desktop_state() != DesktopState::Ready {
+        return DisplayOptions::unavailable(index,"请先解锁被控端");
+    }
+    if !displays().is_ok_and(|list| list.iter().any(|d| d.index==index)) {
+        return DisplayOptions::unavailable(index,"显示器已断开");
+    }
+    display_mode::options(index)
+}
+
+#[test]
+fn display_mode_wire_roundtrip_keeps_display_id_and_explicit_restore() {
+    let action:Action=serde_json::from_value(serde_json::json!({"SetDisplayMode":{"index":44,"target":[1920,1080,125]}})).unwrap();
+    assert!(matches!(action,Action::SetDisplayMode{index:44,target:Some([1920,1080,125])}));
+    let restore:Action=serde_json::from_value(serde_json::json!({"SetDisplayMode":{"index":44,"target":null}})).unwrap();
+    assert!(matches!(restore,Action::SetDisplayMode{index:44,target:None}));
+    let info=DisplayOptions{index:44,current:Some([1920,1080,125]),modes:vec![[1920,1080,100],[1920,1080,125]],message:None};
+    let wire=serde_json::to_value(Reply::DisplayOptions(info)).unwrap();
+    assert_eq!(wire["DisplayOptions"]["current"],serde_json::json!([1920,1080,125]));
+}
+#[test]
+#[ignore="requires interactive native desktop; briefly changes display and restores"]
+fn display_modes_native_roundtrip() {
+    let screen=displays().unwrap()[0];
+    let before=display_mode::options(screen.index);
+    let initial=before.current.expect("native current mode");
+    assert!(before.modes.contains(&initial),"current mode should be offered: {before:?}");
+    let choice=before.modes.iter().copied().filter(|m|*m!=initial && m[0]>=1024 && m[1]>=768)
+        .min_by_key(|m|m[0].abs_diff(initial[0])+m[1].abs_diff(initial[1])+m[2].abs_diff(initial[2])*8)
+        .expect("at least one alternate native mode");
+    let mut session=display_mode::Session::default();
+    session.update(screen.index,Some(choice));
+    std::thread::sleep(Duration::from_millis(500));
+    let after=display_mode::options(screen.index);
+    drop(session);
+    std::thread::sleep(Duration::from_millis(500));
+    let restored=display_mode::options(screen.index);
+    eprintln!("native screen={} before={initial:?}, wanted={choice:?}, actual={:?}, restored={:?}",screen.index,after.current,restored.current);
+    assert_eq!(after.current,Some(choice));
+    assert_eq!(restored.current,Some(initial));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -135,6 +192,8 @@ enum Screens {
         desktop_text_input: bool,
         #[serde(default)]
         hot_switch: bool,
+        #[serde(default)]
+        display_options: bool,
     },
 }
 
@@ -668,6 +727,61 @@ enum InputCmd {
     PollCursor,
 }
 
+// Native injection can block behind the OS. Consume only already queued
+// absolute moves on the same screen. Never wait for another sample, merge
+// relative deltas, or reorder input across a release or a mode change.
+fn input_commands(
+    rx: std::sync::mpsc::Receiver<(u64, InputCmd)>,
+) -> impl Iterator<Item = (u64, InputCmd)> {
+    let mut queued = None;
+    std::iter::from_fn(move || {
+        let (generation, mut cmd) = queued.take().or_else(|| rx.recv().ok())?;
+        if let InputCmd::Move { pos, screen } = &mut cmd
+            && !pos.relative
+        {
+            while let Ok((epoch, next)) = rx.try_recv() {
+                if epoch == generation
+                    && let InputCmd::Move { pos: newer, screen: target } = &next
+                    && target == screen && !newer.relative
+                {
+                    if newer.seq > pos.seq {
+                        *pos = *newer;
+                    }
+                } else {
+                    queued = Some((epoch, next));
+                    break;
+                }
+            }
+        }
+        Some((generation, cmd))
+    })
+}
+
+#[test]
+fn drag_backlog_keeps_newest_position_and_transition_boundaries() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let sample = |seq, relative, index| InputCmd::Move {
+        pos: Position { seq, relative, ..Position::default() },
+        screen: Display { index, x: 0, y: 0, w: 100, h: 100 },
+    };
+    for seq in [1, 4, 3, 2] {
+        tx.send((0, sample(seq, false, 0))).unwrap();
+    }
+    tx.send((0, InputCmd::Action(Action::Release))).unwrap();
+    tx.send((1, sample(5, false, 0))).unwrap();
+    tx.send((1, sample(6, false, 1))).unwrap();
+    tx.send((2, sample(7, false, 1))).unwrap();
+    tx.send((2, sample(8, true, 1))).unwrap();
+    tx.send((2, sample(9, true, 1))).unwrap();
+    drop(tx);
+    let ids: Vec<_> = input_commands(rx).map(|(_, cmd)| match cmd {
+        InputCmd::Move { pos, .. } => pos.seq,
+        InputCmd::Action(Action::Release) => 0,
+        _ => unreachable!(),
+    }).collect();
+    assert_eq!(ids, [4, 0, 5, 6, 7, 8, 9]);
+}
+
 /// Dedicated OS thread for input injection and cursor inspection.
 /// Keeps no GUI windows so `SetThreadDesktop` can follow UAC and Winlogon transitions.
 struct InputWorker {
@@ -711,28 +825,7 @@ impl InputWorker {
                 });
             };
 
-            let mut queued = None;
-            while let Some((generation, mut cmd)) = queued.take().or_else(|| rx.recv().ok()) {
-                // Positions are cumulative. Collapse a backlog of absolute drag
-                // samples without crossing a button, mode or desktop transition.
-                if let InputCmd::Move { pos, .. } = &cmd
-                    && !pos.relative
-                {
-                    while let Ok((epoch, next)) = rx.try_recv() {
-                        if epoch == generation
-                            && let InputCmd::Move { pos: a, .. } = &cmd
-                            && let InputCmd::Move { pos: b, .. } = &next
-                            && !b.relative
-                        {
-                            if b.seq > a.seq {
-                                cmd = next;
-                            }
-                        } else {
-                            queued = Some((epoch, next));
-                            break;
-                        }
-                    }
-                }
+            for (generation, cmd) in input_commands(rx) {
                 if generation != active.load(std::sync::atomic::Ordering::Acquire)
                     && !matches!(cmd, InputCmd::PointerMode { .. })
                 {
@@ -1792,8 +1885,14 @@ async fn encode_observed(
 ) -> Result<()> {
     let (w, h, fps, _) = profile(mode);
     let lan = is_lan_ip(c.remote_address().ip());
-    for enc in encoders {
-        let enc = enc.as_str();
+    let mut choices = encoders.iter();
+    let mut retry = None;
+    loop {
+        let retrying = retry.is_some();
+        let Some(encoder) = retry.take().or_else(|| choices.next()) else {
+            break;
+        };
+        let enc = encoder.as_str();
         let hevc = enc.starts_with("hevc_") || enc == "libx265";
         let bufsize_kbps = encoder_bufsize_kbps(enc, rate, lan);
         let mut cmd = ffmpeg()?;
@@ -1921,6 +2020,10 @@ async fn encode_observed(
         } else {
             Duration::from_secs(6)
         };
+        // A live control channel says nothing about FFmpeg or decode progress.
+        // Bound a stalled pipe as well as a full ACK window, even after startup.
+        let mut stalled = false;
+        let timed_out = &mut stalled;
         let feed = async move {
             let startup = tokio::time::Instant::now() + first_budget;
             if mode.app_media && rx.borrow().1.is_empty() {
@@ -1930,11 +2033,12 @@ async fn encode_observed(
             // next input. A single repeat drains an isolated image, including
             // the IDR and the final position of a drag. No periodic idle feed.
             let amf = enc.ends_with("_amf");
-            let mut pending = VecDeque::<Option<Instant>>::new();
+            let mut pending = VecDeque::<(Option<Instant>, tokio::time::Instant)>::new();
             let mut drain = None;
             let mut drain_at = tokio::time::Instant::now();
             let mut first = true;
             let mut primed = false;
+            let mut deadline = startup;
             let interval = Duration::from_secs_f64(1.0 / fps as f64);
             let mut window = FrameWindow::default();
             loop {
@@ -1946,7 +2050,13 @@ async fn encode_observed(
                         biased;
                         result=ack.read_u8(),if !pending.is_empty()=>{
                             result?;
-                            let Some(stamp) = pending.pop_front().unwrap() else { continue };
+                            let (stamp, _) = pending.pop_front().unwrap();
+                            // Do not extend an older outstanding frame's budget
+                            // merely because another frame (or AMF drain) was
+                            // acknowledged. A static desktop with no pending
+                            // actual image remains idle indefinitely.
+                            deadline = oldest_media_deadline(&pending, lan, c.rtt());
+                            let Some(stamp) = stamp else { continue };
                             let elapsed=stamp.elapsed();
                             if primed {window.observe(elapsed,interval);}
                             if !primed && let (Some(out), Some(epoch)) = (decoded_epoch, mode.app_epoch) {
@@ -1958,7 +2068,10 @@ async fn encode_observed(
                             delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);
                             continue;
                         }
-                        _=tokio::time::sleep_until(startup),if !primed=>anyhow::bail!("首帧解码超时"),
+                        _=tokio::time::sleep_until(deadline),if !primed || pending.iter().any(|(stamp, _)| stamp.is_some())=>{
+                            *timed_out = primed;
+                            anyhow::bail!("视频解码确认超时");
+                        },
                         changed=rx.changed(),if primed && room=>{changed?; false},
                         _=tokio::time::sleep_until(drain_at),if room && drain.is_some()=>true,
                     }
@@ -1979,21 +2092,32 @@ async fn encode_observed(
                     }
                     (Some(stamp), frame)
                 };
+                let submitted = tokio::time::Instant::now();
+                if primed && !pending.iter().any(|(stamp, _)| stamp.is_some()) {
+                    // A new burst after idle gets a full budget. Additional
+                    // captures must never extend an outstanding frame's wait.
+                    deadline = submitted + media_progress_budget(lan, c.rtt());
+                }
                 let write_frame = tokio::task::spawn_blocking(move || {
                     let result = std::io::Write::write_all(&mut writer, &frame);
                     (writer, result)
                 });
-                let (pipe, result) = if primed {
-                    write_frame.await?
-                } else {
-                    tokio::time::timeout_at(startup, write_frame).await??
+                let (pipe, result) = match tokio::time::timeout_at(deadline, write_frame).await {
+                    Ok(result) => result?,
+                    Err(_) => {
+                        *timed_out = primed;
+                        anyhow::bail!("视频编码输入超时");
+                    }
                 };
                 if let Err(e) = result {
                     break Err::<(), anyhow::Error>(e.into());
                 }
                 writer = pipe;
-                pending.push_back(stamp);
+                pending.push_back((stamp, submitted));
                 crate::trace("inflight", pending.len() as u64);
+                if let Some((_, oldest)) = pending.iter().find(|(stamp, _)| stamp.is_some()) {
+                    crate::trace("oldest-frame-ms", oldest.elapsed().as_millis() as u64);
+                }
             }
         };
         tokio::select! {
@@ -2004,8 +2128,55 @@ async fn encode_observed(
                 }
             }
         }
+        if stalled {
+            crate::trace("media-stall", u64::from(retrying));
+            // Reset only this stream. The replacement sends an IDR from
+            // the latest capture, keeping transport, capture and input live.
+            if !retrying {
+                retry = Some(encoder);
+            }
+        }
     }
     anyhow::bail!("采集或编码失败")
+}
+
+fn media_progress_budget(lan: bool, rtt: Duration) -> Duration {
+    // Healthy LAN sessions should never replay seconds-old compressed video.
+    // Allow several RTTs for retransmission; preserve longer WAN recovery.
+    if lan {
+        (rtt * 8).clamp(Duration::from_millis(450), Duration::from_secs(2))
+    } else {
+        (rtt * 8).clamp(Duration::from_secs(2), Duration::from_secs(10))
+    }
+}
+
+fn oldest_media_deadline(
+    pending: &VecDeque<(Option<Instant>, tokio::time::Instant)>,
+    lan: bool, rtt: Duration,
+) -> tokio::time::Instant {
+    let submitted = pending.iter().find(|(stamp, _)| stamp.is_some())
+        .map(|(_, submitted)| *submitted)
+        .unwrap_or_else(tokio::time::Instant::now);
+    submitted + media_progress_budget(lan, rtt)
+}
+
+#[test]
+fn stale_video_deadline_does_not_slide_with_ack_progress() {
+    let now = tokio::time::Instant::now();
+    let stamp = Instant::now();
+    let rtt = Duration::from_millis(4);
+    let mut pending = VecDeque::from([
+        (None, now - Duration::from_millis(100)),
+        (Some(stamp), now - Duration::from_millis(400)),
+        (Some(stamp), now),
+    ]);
+    let expires = oldest_media_deadline(&pending, true, rtt);
+    assert_eq!(expires, now + Duration::from_millis(50));
+    pending.pop_front();
+    assert_eq!(oldest_media_deadline(&pending, true, rtt), expires);
+    pending.pop_front();
+    assert_eq!(oldest_media_deadline(&pending, true, rtt), now + Duration::from_millis(450));
+    assert_eq!(media_progress_budget(false, rtt), Duration::from_secs(2));
 }
 // A short network RTT can hide two frame periods spent encoding and
 // decoding. Allow one more frame only after repeated late ACKs. Back off
@@ -2524,6 +2695,7 @@ async fn viewer_phases(
                     app_handoff,
                     desktop_text_input: _,
                     hot_switch,
+                    display_options: _,
                 } => {
                     panel.app_handoff = !android && owner_desktop && app_handoff;
                     panel.hot_switch = panel.app_handoff && hot_switch;
@@ -2734,7 +2906,7 @@ async fn viewer_phases(
                             return Ok::<(), anyhow::Error>(());
                         }
                     }
-                    Reply::AppChanged(..) | Reply::SwitchRejected | Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) | Reply::AppEnded(_) => {}
+                    Reply::DisplayOptions(_) | Reply::AppChanged(..) | Reply::SwitchRejected | Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) | Reply::AppEnded(_) => {}
                 }
             }
         };
@@ -2914,6 +3086,7 @@ async fn host_phases(
                     app_handoff: handoff,
                     desktop_text_input: !hello.desktop_state,
                     hot_switch: handoff,
+                    display_options: owner_desktop,
                 },
             )
             .await?;
@@ -2951,6 +3124,10 @@ async fn host_phases(
         let mut clips = Box::pin(crate::clipboard::run(c, p, false, staged));
         let mut retry = tokio::time::Instant::now();
         let mut display_match = display_mode::Session::default();
+        // Manual settings belong to the selected output, never to another monitor.
+        // The existing native session guard restores an output when switching away.
+        let mut manual_modes = std::collections::BTreeMap::<u32,[u32;3]>::new();
+        let mut mode_reply:Option<(u32,Option<[u32;3]>)> = None;
         #[cfg(windows)]
         frame_tap_tx.send_replace(None);
         // A capture restart cancels the commands future. Keep an in-flight
@@ -2960,12 +3137,22 @@ async fn host_phases(
         loop {
             // The mode APIs cannot reliably modify a locked user desktop.
             // Do not mark a matching request applied before that desktop exists.
-            let match_deferred=defer_display_match(owner_desktop,mode.monitor,app_desktop_state());
+            let target=owner_desktop.then(||manual_modes.get(&screen.index).copied().or(mode.monitor)).flatten();
+            let match_deferred=defer_display_match(owner_desktop,target,app_desktop_state());
             let expected = if match_deferred { None } else {
-                display_match.update(screen.index, mode.monitor)
+                display_match.update(screen.index, target)
             };
             if let Some(output) = settle_display(screen.index, screen, expected).await {
                 screen = output;
+            }
+            if let Some((index,requested))=mode_reply.take() {
+                let mut options=display_options(index);
+                if let Some(want)=requested {
+                    if options.current!=Some(want) && options.message.is_none() {
+                        options.message=Some("系统已选择可用模式，显示实际分辨率和缩放".into());
+                    }
+                }
+                write(&mut tx,&Reply::DisplayOptions(options)).await?;
             }
             // Releasing a dedicated virtual screen on a headless Mac can give
             // the ordinary desktop a new WindowServer display ID. This is
@@ -3185,6 +3372,8 @@ async fn host_phases(
                                 | Action::LockOnDisconnect(_)
                                 | Action::ParkForApp { .. }
                                 | Action::Screen(_)
+                                | Action::DisplayOptions(_)
+                                | Action::SetDisplayMode { .. }
                                 | Action::CtrlAltDel
                                 | Action::Refresh
                         )
@@ -3333,6 +3522,26 @@ async fn host_phases(
                             return Ok::<_, anyhow::Error>(Some((m.desktop_request()?, screen, color)));
                         }
                         Action::Color(new) => return Ok(Some((mode, screen, new))),
+                        Action::DisplayOptions(index) => {
+                            if owner_desktop {
+                                write(&mut tx,&Reply::DisplayOptions(display_options(index))).await?;
+                            }
+                        }
+                        Action::SetDisplayMode {index,target} => {
+                            if !owner_desktop { continue; }
+                            let mut options=display_options(index);
+                            if options.current.is_none() || target.is_some_and(|t| !options.modes.contains(&t)) {
+                                if options.message.is_none(){options.message=Some("该显示模式已不可用，请重新选择".into());}
+                                write(&mut tx,&Reply::DisplayOptions(options)).await?;
+                                continue;
+                            }
+                            if let Some(next)=displays().ok().and_then(|list|list.into_iter().find(|d|d.index==index)) {
+                                worker.send(InputCmd::Action(Action::Release));
+                                if let Some(target)=target {manual_modes.insert(index,target);} else {manual_modes.remove(&index);}
+                                mode_reply=Some((index,target));
+                                return Ok(Some((mode,next,color)));
+                            }
+                        }
                         Action::Screen(i) => {
                             let target = displays()
                                 .ok()
@@ -3626,7 +3835,7 @@ mod tests {
                 screens: vec![(0, "test".into())], mac: true, clip_files: true,
                 clipboard_bulk: true, clipboard_copy_gesture: true, clipboard_changes: true,
                 privacy_screen_allowed: true, privacy_screen_supported: true,
-                lock_on_disconnect_supported: true, app_handoff: true, hot_switch: true, desktop_text_input: true,
+                lock_on_disconnect_supported: true, app_handoff: true, hot_switch: true, desktop_text_input: true, display_options:false,
             }).await?;
             let p = {state.lock().unwrap().panels["assist-test"].clone()};
             while p.lock().unwrap().video.started.is_none() { tokio::time::sleep(Duration::from_millis(4)).await; }
@@ -4580,6 +4789,45 @@ mod tests {
             res=encode(&host,mode,rate,&encoders,rx,&delay)=>res?,
             res=render(&client,&p)=>res?,
             res=timeout(Duration::from_secs(20),check)=>res??,
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[ignore = "requires FFmpeg with libx264"]
+    async fn stalled_ack_restarts_only_media_and_idle_does_not() -> Result<()> {
+        let (_a, _b, client, host) = crate::tests::pair().await?;
+        let mode = Settings { size: 0, ..Settings::default() };
+        let (w, h, _, rate) = profile(mode);
+        let make = |value| (Instant::now(), Arc::new(vec![value; w * h * 3 / 2]));
+        let (tx, rx) = watch::channel(make(128));
+        let (delay, mut samples) = watch::channel(0);
+        let codecs = ["libx264".to_owned()];
+        let check = async {
+            let (mut ack, mut media) = client.accept_bi().await?;
+            let _ = read::<Settings>(&mut media).await?;
+            let mut buf = [0; 65536];
+            media.read_exact(&mut buf[..128]).await?;
+            ack.write_u8(1).await?;
+            samples.changed().await?;
+            assert!(timeout(Duration::from_millis(2300), client.accept_bi()).await.is_err());
+            tx.send_replace(make(80));
+            // Keep reading media but withhold the second ACK.
+            let drain = async { while let Ok(Some(_)) = media.read(&mut buf).await {} };
+            let next = async {
+                let (mut ack, mut media) = client.accept_bi().await?;
+                let _ = read::<Settings>(&mut media).await?;
+                media.read_exact(&mut [0; 128]).await?;
+                ack.write_u8(1).await?;
+                samples.changed().await?;
+                Ok::<(), anyhow::Error>(())
+            };
+            let (_, result) = tokio::join!(drain, next);
+            result
+        };
+        tokio::select! {
+            result = encode(&host,mode,rate,&codecs,rx,&delay) => result?,
+            result = timeout(Duration::from_secs(9),check) => result??,
         }
         Ok(())
     }

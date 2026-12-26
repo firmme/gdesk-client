@@ -211,6 +211,17 @@ fn choose_macos_mode(modes: &[RawMode], [req_w, req_h, req_pct]: [u32; 3]) -> Op
     usable.into_iter().min_by_key(score)
 }
 
+pub(super) fn options(index:u32) -> super::DisplayOptions {
+    fn tuple(m:&RawMode)->Option<[u32;3]> {
+        if m.usable_for_gui==0 || m.logical_w<320 || m.logical_h<240 || m.pixel_w>16384 || m.pixel_h>16384 {return None;}
+        Some([m.pixel_w,m.pixel_h,(m.pixel_w as f64*100.0/m.logical_w as f64).round() as u32])
+    }
+    let (id,modes)=list_modes(index);
+    let current=modes.iter().find(|m|m.mode_id==id).and_then(tuple);
+    let mut modes:Vec<_>=modes.iter().filter_map(tuple).collect();
+    modes.sort_unstable();modes.dedup();
+    super::DisplayOptions {index,current,modes,message:None}
+}
 #[derive(Default)]
 pub(super) struct Session {
     requested: Option<(u32, [u32; 3])>,

@@ -16,6 +16,27 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 0x421;
 const SUBCLASS: usize = 0x474454;
 const TRAY_ICON: u32 = 1;
+// Dedicated timer for a non-modal remote title drag. Never queues historical
+// coordinates; every tick reads the current physical cursor position.
+const DRAG_TIMER: usize = 0x474455;
+#[derive(Clone, Copy)]
+struct DragAnchor {
+    offset_x: i32,
+    offset_y: i32,
+}
+
+impl DragAnchor {
+    fn new(cursor: POINT, rect: windows_sys::Win32::Foundation::RECT) -> Self {
+        Self {
+            offset_x: cursor.x - rect.left,
+            offset_y: cursor.y - rect.top,
+        }
+    }
+
+    fn origin(self, cursor: POINT) -> (i32, i32) {
+        (cursor.x - self.offset_x, cursor.y - self.offset_y)
+    }
+}
 const OPEN: usize = 1;
 const EXIT: usize = 2;
 use super::background_common;
@@ -27,6 +48,8 @@ struct TrayState {
     quitting: Cell<bool>,
     ending_session: Cell<bool>,
     taskbar_created: u32,
+    remote_press: Cell<Option<DragAnchor>>,
+    dragging: Cell<bool>,
 }
 
 pub(super) struct Background {
@@ -65,11 +88,15 @@ impl Background {
                 quitting: Cell::new(false),
                 ending_session: Cell::new(false),
                 taskbar_created,
+                remote_press: Cell::new(None),
+                dragging: Cell::new(false),
             }),
             enabled,
             autostart,
             subclassed: false,
         };
+        // The drag hook is needed independently of the background/tray setting.
+        this.ensure_subclass();
         this.keep_on_close(); // make the menu discoverable while the main window is open
         this
     }
@@ -97,7 +124,7 @@ impl Background {
         Ok(())
     }
 
-    fn ensure_tray(&mut self) -> bool {
+    fn ensure_subclass(&mut self) -> bool {
         if self.hwnd.is_null() || !regular_client() {
             return false;
         }
@@ -107,7 +134,35 @@ impl Background {
                 unsafe { SetWindowSubclass(self.hwnd, Some(tray_callback), SUBCLASS, context) }
                     != 0;
         }
-        self.subclassed && add_icon(self.hwnd, &self.tray)
+        self.subclassed
+    }
+
+    fn ensure_tray(&mut self) -> bool {
+        self.ensure_subclass() && add_icon(self.hwnd, &self.tray)
+    }
+
+    /// The native move loop can replay old absolute mouse positions for
+    /// seconds. Keep ordinary local drags native (Snap, system gestures).
+    /// Only an authenticated input event carrying the existing remote tag
+    /// takes this non-modal path, and only from the actual blank titlebar.
+    pub(super) fn begin_remote_drag(&self) -> bool {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        if !self.subclassed
+            || self.tray.remote_press.get().is_none()
+            || unsafe {
+                GetForegroundWindow() != self.hwnd
+                    || IsZoomed(self.hwnd) != 0
+                    || GetAsyncKeyState(VK_LBUTTON as i32) >= 0
+            }
+        {
+            return false;
+        }
+        if unsafe { SetTimer(self.hwnd, DRAG_TIMER, 10, None) } == 0 {
+            return false;
+        }
+        self.tray.dragging.set(true);
+        update_remote_drag(self.hwnd, &self.tray);
+        true
     }
 
     // Route custom titlebar buttons through the same HWND paths as taskbar actions.
@@ -142,6 +197,7 @@ impl Background {
 impl Drop for Background {
     fn drop(&mut self) {
         if self.subclassed {
+            stop_remote_drag(self.hwnd, &self.tray);
             remove_icon(self.hwnd, &self.tray);
             unsafe { RemoveWindowSubclass(self.hwnd, Some(tray_callback), SUBCLASS) };
         }
@@ -249,6 +305,41 @@ fn menu(hwnd: HWND, state: &TrayState) {
     }
 }
 
+fn stop_remote_drag(hwnd: HWND, state: &TrayState) {
+    if state.dragging.replace(false) {
+        unsafe { KillTimer(hwnd, DRAG_TIMER) };
+    }
+    state.remote_press.set(None);
+}
+
+fn update_remote_drag(hwnd: HWND, state: &TrayState) {
+    if !state.dragging.get() {
+        return;
+    }
+    let Some(anchor) = state.remote_press.get() else { return };
+    unsafe {
+        // A local intervention, system dialog, or session transition ends
+        // the drag instead of moving a window no longer in the foreground.
+        if GetForegroundWindow() != hwnd || IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+            stop_remote_drag(hwnd, state);
+            return;
+        }
+        let mut cursor = POINT::default();
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        if GetCursorPos(&mut cursor) == 0 || GetWindowRect(hwnd, &mut rect) == 0 {
+            stop_remote_drag(hwnd, state);
+            return;
+        }
+        let (x, y) = anchor.origin(cursor);
+        if (x, y) != (rect.left, rect.top) {
+            SetWindowPos(
+                hwnd, std::ptr::null_mut(), x, y, 0, 0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn tray_callback(
     hwnd: HWND,
     message: u32,
@@ -265,6 +356,33 @@ unsafe extern "system" fn tray_callback(
         Rc::from_raw(pointer)
     };
     match message {
+        WM_LBUTTONDOWN => {
+            stop_remote_drag(hwnd, &state);
+            // Capture the press anchor before egui crosses its drag
+            // threshold. This is only a hint: egui still decides whether
+            // the pointer is on a draggable blank area or a control.
+            if unsafe { GetMessageExtraInfo() as usize } == crate::privacy_screen::REMOTE_INPUT_TAG {
+                let mut cursor = POINT::default();
+                let mut rect = windows_sys::Win32::Foundation::RECT::default();
+                if unsafe { GetCursorPos(&mut cursor) != 0 && GetWindowRect(hwnd, &mut rect) != 0 } {
+                    state.remote_press.set(Some(DragAnchor::new(cursor, rect)));
+                }
+            }
+        }
+        WM_MOUSEMOVE if state.dragging.get() => update_remote_drag(hwnd, &state),
+        WM_TIMER if wparam == DRAG_TIMER => {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+            update_remote_drag(hwnd, &state);
+            if unsafe { GetAsyncKeyState(VK_LBUTTON as i32) } >= 0 {
+                stop_remote_drag(hwnd, &state);
+            }
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            update_remote_drag(hwnd, &state);
+            stop_remote_drag(hwnd, &state);
+        }
+        WM_CANCELMODE | WM_KILLFOCUS => stop_remote_drag(hwnd, &state),
         WM_QUERYENDSESSION => state.ending_session.set(true),
         WM_ENDSESSION if wparam == 0 => state.ending_session.set(false),
         WM_CLOSE
@@ -298,6 +416,7 @@ unsafe extern "system" fn tray_callback(
         }
     }
     if message == WM_NCDESTROY {
+        stop_remote_drag(hwnd, &state);
         remove_icon(hwnd, &state);
         unsafe { RemoveWindowSubclass(hwnd, Some(tray_callback), SUBCLASS) };
     }
@@ -342,6 +461,8 @@ mod tests {
                 quitting: Cell::new(false),
                 ending_session: Cell::new(false),
                 taskbar_created: 0,
+                remote_press: Cell::new(None),
+                dragging: Cell::new(false),
                 model: Default::default(),
             }),
             enabled: true,

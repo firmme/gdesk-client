@@ -267,6 +267,15 @@ final class GDeskMediaPipeline: @unchecked Sendable {
             draw?()
         }
     }
+    // Keep UIKit's normal redraw path for isolated updates and initial layout.
+    func isDecodingContinuously() -> Bool {
+        locked {
+            guard newest != nil, decodeTimes.count >= 3 else { return false }
+            let start = decodeTimes[decodeTimes.count - 3]
+            let now = Self.now
+            return now >= start && now - start <= 100_000_000
+        }
+    }
     func frameForDisplay() -> GDeskVideoFrame? { locked { newest } }
     private func noteReadyLocked(_ frame:GDeskVideoFrame)->Bool{
         guard frame.handle != 0,stats.handle==frame.handle,opened,!terminated,
@@ -296,12 +305,15 @@ final class GDeskMediaPipeline: @unchecked Sendable {
     /// Device telemetry uses the actual positive CAMetalDrawable presentedTime.
     /// The Simulator uses a separately-labelled GPU completion proxy. This
     /// measurement is independent from didRenderToDrawable UI readiness.
-    func didPresent(_ frame: GDeskVideoFrame) {
+    func didPresent(_ frame: GDeskVideoFrame, at presentedNS: UInt64? = nil) {
         let result = locked { () -> (Bool,Bool) in
             guard stats.handle == frame.handle, opened, !terminated, stats.generation == frame.generation, frame.serial > lastPresented else { return (false,false) }
             let becameReady=noteReadyLocked(frame)
             lastPresented = frame.serial; stats.presented += 1
-            let now = Self.now; Self.stamp(&presentTimes,now)
+            // CAMetalDrawable timestamps use the host uptime clock. A busy
+            // callback queue can report several vsyncs in a single burst.
+            let now = presentedNS ?? Self.now
+            Self.stamp(&presentTimes,now)
             guard !firstPresented else { return (becameReady,false) }
             firstPresented = true
             if stats.firstPresentedMS == nil { stats.firstPresentedMS = ms(beganAt,now) }

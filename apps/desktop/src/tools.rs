@@ -68,6 +68,8 @@ pub enum Action {
     Scroll(i32, i32, Position),
     Release,
     Screen(u32),
+    DisplayOptions(u32),
+    SetDisplayMode { index: u32, target: Option<[u32; 3]> },
     Mode(crate::video::Settings),
     Refresh,
     Color(ColorMode),

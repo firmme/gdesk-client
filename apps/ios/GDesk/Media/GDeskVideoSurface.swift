@@ -122,7 +122,20 @@ final class GDeskMetalDriver: NSObject, MTKViewDelegate {
         #endif
         (v.layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         v.delegate = self
-        observation = pipeline.observeDraw { [weak self] in self?.redraw() }
+        observation = pipeline.observeDraw { [weak self] in
+            guard let self else { return }
+            #if canImport(UIKit)
+            // The pipeline has already coalesced decoded frames into one
+            // main-queue callback. Submit the newest one before the next
+            // display deadline instead of waiting for a UIKit invalidation.
+            if let view = self.view, view.window != nil, self.painter != nil,
+               self.pipeline.isDecodingContinuously() {
+                view.draw()
+                return
+            }
+            #endif
+            self.redraw()
+        }
         return v
     }
     func unmount() {
@@ -175,7 +188,10 @@ final class GDeskMetalDriver: NSObject, MTKViewDelegate {
         #if !targetEnvironment(simulator)
         if usable,let frame {
             drawable.addPresentedHandler { [weak pipeline] drawable in
-                if drawable.presentedTime > 0 { pipeline?.didPresent(frame) }
+                let time = drawable.presentedTime
+                if time > 0 && time.isFinite {
+                    pipeline?.didPresent(frame, at: UInt64(time * 1e9))
+                }
             }
         }
         #endif

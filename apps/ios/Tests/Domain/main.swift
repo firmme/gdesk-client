@@ -235,3 +235,7 @@ check(inherited.privacyScreen == true && inherited.lockAfter == true,"explicit p
 check(DeskPreference.standard.privacyScreen == false && DeskPreference.standard.lockAfter == false,"security defaults remain opt-in")
 richer=DeskPreference()
 check(richer.filling(.standard).keyboard == .system && richer.filling(.standard).coverCanvas == false,"reset restores factory default layout and keyboard")
+
+let nativeModes = DeskWire.parse(DeskDisplayOptions.self,#"{"index":42,"current":[1920,1080,125],"modes":[[1920,1080,100],[1920,1080,125],[2560,1440,200],[0,1080,100],[1920]]}"#)!
+precondition(nativeModes.index == 42 && nativeModes.validModes.count == 3 && nativeModes.current == [1920,1080,125])
+print("PASS native display modes retain per-output resolution and scale; discard invalid options")

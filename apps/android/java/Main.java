@@ -177,6 +177,11 @@ public final class Main extends Activity {
     private static final String CONNECTION_DEFAULTS = "connectionDefault.";
     private SharedPreferences prefs;
     private JSONArray peers = new JSONArray(), screens = new JSONArray();
+    private boolean screenModeCapability;
+    private long expandedScreen=-1;
+    private android.app.AlertDialog screenDialog;
+    private LinearLayout screenModePanel;
+    private int screenModeRequest;
     private EditText search;
     android.app.Dialog dialog;
     private LinearLayout tools;
@@ -1806,7 +1811,7 @@ public final class Main extends Activity {
         autoRead=false;
         updateClipAction();
         tools.setVisibility(View.GONE);
-        screens = new JSONArray();
+        screens = new JSONArray();screenModeCapability=false;expandedScreen=-1;
         quality = connectionChoice(key,"quality",QUALITY,singleApp && mac?4:1);
         resolution = savedResolution(key);
         matchRemoteDisplay = androidPeer.desktop() && !singleApp && desktopApp==null && savedDisplayMatch(key);
@@ -2113,7 +2118,7 @@ public final class Main extends Activity {
         appReading.setVisibility(singleApp?View.VISIBLE:View.GONE);
         updateAppActions();
         updatePrivacyActions();
-        sessionDisplays.setVisibility(screens.length()>1?View.VISIBLE:View.GONE);
+        sessionDisplays.setVisibility(screens.length()>1 || (screenModeCapability && screens.length()>0)?View.VISIBLE:View.GONE);
         sessionDisplayRail.setVisibility(androidPeer.desktop() && !singleApp?View.VISIBLE:View.GONE);
         sessionDisplayRail.setEnabled(screens.length()>0);
         sessionDisplayRail.setAlpha(screens.length()>0?1f:.45f);
@@ -2360,14 +2365,115 @@ public final class Main extends Activity {
     }
 
     private void pickSessionDisplay() {
-        JSONArray choices=screens;
-        if(choices.length()==0)return;
-        String[] items=new String[choices.length()];
-        for(int i=0;i<items.length;i++)items[i]=choices.optJSONArray(i).optString(1);
-        choose("切换远端显示器",items,n->{
-            pad.release();resetZoom();
-            command(session,"{\"Screen\":"+choices.optJSONArray(n).optLong(0)+"}");
+        if(screens.length()==0)return;
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout list=column();
+        list.setPadding(dp(16),dp(6),dp(16),dp(12));scroll.addView(list);
+        expandedScreen=-1;screenModePanel=null;
+        final long active=session;
+        for(int i=0;i<screens.length();i++){
+            JSONArray item=screens.optJSONArray(i);if(item==null)continue;
+            long id=item.optLong(0,-1);if(id<0)continue;
+            LinearLayout row=row(list);
+            Button select=lightButton(row,item.optString(1),()->{
+                if(active!=session)return;
+                pad.release();resetZoom();command(session,"{\"Screen\":"+id+"}");
+                if(screenDialog!=null)screenDialog.dismiss();
+            });
+            select.setAllCaps(false);select.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
+            LinearLayout details=column();
+            if(screenModeCapability && ownerDesktop && !viewOnly && !singleApp){
+                Button arrow=button(row,"›",()->{
+                    if(active!=session)return;
+                    if(expandedScreen==id){details.setVisibility(View.GONE);expandedScreen=-1;screenModePanel=null;return;}
+                    if(screenModePanel!=null)screenModePanel.setVisibility(View.GONE);
+                    expandedScreen=id;screenModePanel=details;details.setVisibility(View.VISIBLE);
+                    requestScreenModes(id);
+                });
+                arrow.setAllCaps(false);arrow.setContentDescription("展开 "+item.optString(1)+" 设置");
+                arrow.setLayoutParams(new LinearLayout.LayoutParams(dp(48),dp(46)));
+            }
+            list.addView(details,-1,-2);details.setVisibility(View.GONE);
+        }
+        screenDialog=new android.app.AlertDialog.Builder(this).setTitle("远端显示器").setView(scroll)
+            .setPositiveButton("完成",null).create();
+        screenDialog.setOnDismissListener(d->{expandedScreen=-1;screenModePanel=null;screenDialog=null;++screenModeRequest;});
+        dialog=screenDialog;screenDialog.show();
+    }
+
+    private void screenModeWaiting(String text){
+        if(screenModePanel==null)return;
+        screenModePanel.removeAllViews();
+        label(screenModePanel,text,14,SUB);
+        final int request=++screenModeRequest;
+        final long active=session;
+        screenModePanel.postDelayed(()->{
+            if(active==session && request==screenModeRequest && screenModePanel!=null && expandedScreen>=0){
+                screenModePanel.removeAllViews();
+                label(screenModePanel,"显示器查询超时，请重试",14,SUB);
+                lightButton(screenModePanel,"重新查询",()->requestScreenModes(expandedScreen));
+            }
+        },6000);
+    }
+    private void requestScreenModes(long id){
+        if(!screenModeCapability || screenModePanel==null || id<0)return;
+        screenModeWaiting("正在读取显示器模式…");
+        command(session,"{\"DisplayOptions\":"+id+"}");
+    }
+    private void applyScreenMode(long id,String target){
+        if(id!=expandedScreen || !ownerDesktop || viewOnly || singleApp)return;
+        pad.release();resetZoom();screenModeWaiting("正在应用显示设置…");
+        command(session,"{\"SetDisplayMode\":{\"index\":"+id+",\"target\":"+target+"}}");
+    }
+    private void showScreenModes(JSONObject info){
+        long id=info.optLong("index",-1);
+        if(screenModePanel==null || screenDialog==null || !screenDialog.isShowing() || id!=expandedScreen)return;
+        ++screenModeRequest;
+        LinearLayout panel=screenModePanel;panel.removeAllViews();
+        JSONArray current=info.optJSONArray("current"), modes=info.optJSONArray("modes");
+        if(current!=null && current.length()==3)label(panel,"当前 "+current.optInt(0)+"×"+current.optInt(1)+" · "+current.optInt(2)+"%",13,SUB);
+        String msg=info.optString("message","");
+        if(!msg.isEmpty() && !"null".equals(msg))label(panel,msg,13,SUB);
+        java.util.LinkedHashMap<String,java.util.ArrayList<Integer>> byResolution=new java.util.LinkedHashMap<>();
+        if(modes!=null)for(int i=0;i<modes.length();i++){
+            JSONArray m=modes.optJSONArray(i);if(m==null || m.length()!=3)continue;
+            int w=m.optInt(0),h=m.optInt(1),pct=m.optInt(2);
+            if(w<320||h<240||pct<1)continue;
+            java.util.ArrayList<Integer> scales=byResolution.computeIfAbsent(w+"×"+h,k->new java.util.ArrayList<>());
+            if(!scales.contains(pct))scales.add(pct);
+        }
+        if(byResolution.isEmpty()){lightButton(panel,"重新查询",()->requestScreenModes(id));return;}
+        String[] sizes=byResolution.keySet().toArray(new String[0]);
+        Spinner resolution=new Spinner(this), scale=new Spinner(this);
+        resolution.setContentDescription("显示器分辨率");scale.setContentDescription("显示器缩放");
+        label(panel,"分辨率",13,SUB);panel.addView(resolution,-1,dp(48));
+        label(panel,"缩放比例",13,SUB);panel.addView(scale,-1,dp(48));
+        ArrayAdapter<String> ra=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,sizes);
+        ra.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);resolution.setAdapter(ra);
+        String actual=current==null?"":current.optInt(0)+"×"+current.optInt(1);
+        int initial=java.util.Arrays.asList(sizes).indexOf(actual);
+        int currentScale=current==null?100:current.optInt(2,100);
+        java.util.function.IntConsumer setScales=n->{
+            if(n<0||n>=sizes.length)return;
+            java.util.ArrayList<Integer> values=byResolution.get(sizes[n]);
+            String[] labels=new String[values.size()];
+            int closest=0;for(int j=0;j<values.size();j++){labels[j]=values.get(j)+"%";if(Math.abs(values.get(j)-currentScale)<Math.abs(values.get(closest)-currentScale))closest=j;}
+            ArrayAdapter<String> adapter=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,labels);
+            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);scale.setAdapter(adapter);scale.setSelection(closest);
+        };
+        resolution.setSelection(Math.max(0,initial));setScales.accept(Math.max(0,initial));
+        resolution.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            public void onItemSelected(AdapterView<?> p,View v,int n,long unused){setScales.accept(n);}
+            public void onNothingSelected(AdapterView<?> p){}
         });
+        LinearLayout actions=row(panel);
+        lightButton(actions,"应用",()->{
+            int n=resolution.getSelectedItemPosition(),k=scale.getSelectedItemPosition();
+            if(n<0||n>=sizes.length||k<0||k>=byResolution.get(sizes[n]).size())return;
+            String[] wh=sizes[n].split("×");
+            applyScreenMode(id,"["+wh[0]+","+wh[1]+","+byResolution.get(sizes[n]).get(k)+"]");
+        });
+        lightButton(actions,"恢复默认",()->applyScreenMode(id,"null"));
     }
 
     private void toolbar(LinearLayout bar) {
@@ -3927,13 +4033,14 @@ public final class Main extends Activity {
                 JSONObject obj = header;
                 hotSwitch=ownerDesktop && obj.optBoolean("hot_switch");
                 screens=obj.getJSONArray("screens");
+                screenModeCapability=ownerDesktop && obj.optBoolean("display_options");
                 mac=obj.optBoolean("mac");
                 desktopTextInput=obj.optBoolean("desktop_text_input");
                 mediaBulk=androidPeer.desktop() && desktopApp==null && obj.optBoolean("clipboard_bulk");
                 mediaEnabled=mediaBulk || (androidPeer.desktop() && obj.optBoolean("clip_files"));
                 privacyAllowed=ownerDesktop && obj.optBoolean("privacy_screen_supported") && obj.optBoolean("privacy_screen_allowed");
                 lockSupported=ownerDesktop && obj.optBoolean("lock_on_disconnect_supported");
-            } else screens=new JSONArray(s.substring(8));
+            } else {screens=new JSONArray(s.substring(8));screenModeCapability=false;}
             tools.setVisibility(View.VISIBLE);
             updateControls();
             if (color!=0 && androidPeer.desktop()) sendColor();
@@ -3941,6 +4048,7 @@ public final class Main extends Activity {
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));
+            if(v.optJSONObject("DisplayOptions")!=null)showScreenModes(v.optJSONObject("DisplayOptions"));
             if(androidPeer.android() && v.has("AndroidAccess")) {
                 androidPeer.status(v.optString("AndroidAccess","view"));
                 setWatch(!androidPeer.inputsAllowed());

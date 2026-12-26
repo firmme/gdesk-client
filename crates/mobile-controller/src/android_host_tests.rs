@@ -336,7 +336,7 @@ async fn mobile_registration_authenticates_host_role_and_rejects_unentitled_prep
         None,
         &url,
         bulk,
-        rx,
+        crate::CommandQueues { commands: rx, decoded: mpsc::channel(1).1 },
         &ui,
         Some(Bridge::default()),
     );
@@ -472,9 +472,10 @@ async fn full_android_host_through_local_coordinator_and_websocket_relay()->Resu
         ensure!(msg!="frame"&&!msg.starts_with("screens "),"declined cross-account request got a screen");
         Ok(())
     };
-    let host=coordinate(keys[0].clone(),&names[0],"0.0.1",None,&url,cancel.clone(),hr,&event_host,Some(bridge.clone()));
-    let viewer=coordinate(keys[1].clone(),&names[1],"0.0.1",None,&url,cancel.clone(),vr,&event_viewer,None);
-    let cross=coordinate(keys[2].clone(),&names[2],"0.0.1",None,&url,cancel,xr,&event_cross,None);
+    let (_feedback, decoded) = mpsc::channel(4);
+    let host=coordinate(keys[0].clone(),&names[0],"0.0.1",None,&url,cancel.clone(),crate::CommandQueues { commands: hr, decoded: mpsc::channel(1).1 },&event_host,Some(bridge.clone()));
+    let viewer=coordinate(keys[1].clone(),&names[1],"0.0.1",None,&url,cancel.clone(),crate::CommandQueues { commands: vr, decoded },&event_viewer,None);
+    let cross=coordinate(keys[2].clone(),&names[2],"0.0.1",None,&url,cancel,crate::CommandQueues { commands: xr, decoded: mpsc::channel(1).1 },&event_cross,None);
     tokio::pin!(host,viewer,cross);
     let machine=blake3::hash(ids[0].as_bytes()).to_hex()[..12].to_ascii_uppercase();
     let session=async{

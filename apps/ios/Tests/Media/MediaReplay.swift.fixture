@@ -121,6 +121,7 @@ final class Events: @unchecked Sendable {
             media.receive(handle:h,generation:gen-1,event:"frame",payload:wide.frames[1])
             media.receive(handle:4,generation:gen,event:"frame",payload:fixture.frames[0])
             try push(fixture.frames[0],gen)
+            try check(!media.isDecodingContinuously(),"a switch must not inherit the previous stream cadence")
             guard let current=media.frameForDisplay() else {throw Failure("switch returned no frame")}
             try check(current.generation==gen && current.displaySize == CGSize(width:w,height:height),"wrong window/geometry")
             if gen==3 { try metalProbe(current,landscape:false) }

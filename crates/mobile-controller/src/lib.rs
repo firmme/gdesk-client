@@ -54,13 +54,18 @@ pub(crate) fn observed_peer_ip(_: &Shared, _: &str) -> Option<std::net::IpAddr> 
 pub struct ControllerTx {
     id: i64,
     tx: mpsc::Sender<String>,
+    decoded: mpsc::Sender<u64>,
     cancelled: tokio::sync::watch::Sender<bool>,
     transfer_cancel:tokio::sync::watch::Sender<u64>,
     android_host:android_host::Bridge,
 }
+struct CommandQueues {
+    commands: mpsc::Receiver<String>,
+    decoded: mpsc::Receiver<u64>,
+}
 pub struct ControllerRx {
     id: i64,
-    rx: mpsc::Receiver<String>,
+    queues: Option<CommandQueues>,
     cancel: tokio::sync::watch::Receiver<bool>,
     transfer_cancel:tokio::sync::watch::Sender<u64>,
     android_host:android_host::Bridge,
@@ -73,10 +78,22 @@ impl Drop for ControllerRx {
 }
 pub fn commands(id: i64) -> (ControllerTx, ControllerRx) {
     let (tx, rx) = mpsc::channel(256);
+    // At most four outstanding frames per stream, including an AMF drain.
+    // Leave room for callbacks from just-retired streams during a switch.
+    let (decoded, feedback) = mpsc::channel(16);
     let (cancelled, cancel) = tokio::sync::watch::channel(false);
     let (transfer_cancel, _) = tokio::sync::watch::channel(0);
     let android_host=android_host::Bridge::default();
-    (ControllerTx { id, tx, cancelled, transfer_cancel:transfer_cancel.clone(), android_host:android_host.clone() }, ControllerRx { id, rx, cancel, transfer_cancel, android_host })
+    let sender = ControllerTx {
+        id, tx, decoded, cancelled,
+        transfer_cancel: transfer_cancel.clone(),
+        android_host: android_host.clone(),
+    };
+    let receiver = ControllerRx {
+        id, cancel, transfer_cancel, android_host,
+        queues: Some(CommandQueues { commands: rx, decoded: feedback }),
+    };
+    (sender, receiver)
 }
 #[derive(Copy,Clone,Debug,Eq,PartialEq)]
 pub enum SubmitError { Closed, Full, Invalid }
@@ -92,6 +109,15 @@ impl ControllerTx {
     pub fn send(&self, command: String) -> std::result::Result<(),SubmitError> {
         if command == "stop" { self.stop(); return Ok(()); }
         if *self.cancelled.borrow() { return Err(SubmitError::Closed); }
+        // Decode credits must get through even if an ordered input write is
+        // waiting for QUIC flow control. Never make the native callback block.
+        if let Some(id) = command.strip_prefix("ack ") {
+            let generation = id.parse::<u64>().map_err(|_| SubmitError::Invalid)?;
+            return self.decoded.try_send(generation).map_err(|e| match e {
+                mpsc::error::TrySendError::Closed(_) => SubmitError::Closed,
+                mpsc::error::TrySendError::Full(_) => SubmitError::Full,
+            });
+        }
         if command == "clip-cancel" {self.transfer_cancel.send_modify(|v|*v=v.wrapping_add(1));return Ok(());}
         if command.starts_with("repeat-key ") && self.tx.capacity() <= self.tx.max_capacity()-4 { return Err(SubmitError::Full); }
         self.tx.try_send(command).map_err(|e| match e {
@@ -162,14 +188,13 @@ impl ControllerRx {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e|e.to_string())?;
         let key=Arc::new(SigningKey::from_bytes(&seed));
         let name=identity.name_with_model(&key,model);
-        // Leave a closed channel behind so Drop still clears any pending bulk jobs.
-        let (_, dummy) = mpsc::channel(1);
-        let cmds=std::mem::replace(&mut self.rx,dummy);
+        // run_at consumes self. Keep Drop responsible for clearing bulk jobs.
+        let queues = self.queues.take().expect("controller queues already consumed");
         rt.block_on(async {
             tokio::select!{
                 biased;
                 _ = self.cancel.wait_for(|v| *v) => Ok(()),
-                res = coordinate(key,&name,version,Some(identity.form_factor()),&url,self.transfer_cancel.clone(),cmds,event,(matches!(identity,Identity::Android|Identity::AndroidTablet)).then(||self.android_host.clone())) => res,
+                res = coordinate(key,&name,version,Some(identity.form_factor()),&url,self.transfer_cancel.clone(),queues,event,(matches!(identity,Identity::Android|Identity::AndroidTablet)).then(||self.android_host.clone())) => res,
             }
         }).map_err(|e|friendly_error(&e))
     }
@@ -201,7 +226,7 @@ async fn coordinate(
     form_factor: Option<&str>,
     url: &str,
     cancel_bulk: tokio::sync::watch::Sender<u64>,
-    mut cmd: mpsc::Receiver<String>,
+    CommandQueues { commands: mut cmd, decoded }: CommandQueues,
     event: &Event<'_>,
     host: Option<android_host::Bridge>,
 ) -> Result<()> {
@@ -212,7 +237,7 @@ async fn coordinate(
     let mut incoming:Option<(String,bool)>=None;
     let mut online=std::collections::HashMap::<String,String>::new();
     let (input, actions) = mpsc::channel(256);
-    let mut actions = Some(actions);
+    let mut actions = Some((actions, decoded));
     let mut tick = tokio::time::interval(Duration::from_secs(3));
     tick.reset();
     let mut last = Instant::now();
@@ -474,7 +499,7 @@ async fn write(tx: &mut quinn::SendStream, text: &str) -> Result<()> {
 async fn outbound(
     r: net::Request,
     mut routes: mpsc::Receiver<Msg>,
-    actions: mpsc::Receiver<String>,
+    (actions, decoded): (mpsc::Receiver<String>, mpsc::Receiver<u64>),
     mode: Value,
     event: &Event<'_>,
     confirm_only: bool,
@@ -494,8 +519,8 @@ async fn outbound(
     )?;
     let work = async {
         match r.kind {
-            Kind::Desktop => control_with_cancel(c, actions, mode, event, true,cancel_bulk).await,
-            Kind::Assist if confirm_only => control_with_cancel(c, actions, mode, event, false,cancel_bulk).await,
+            Kind::Desktop => control_with_cancel(c, actions, decoded, mode, event, true,cancel_bulk).await,
+            Kind::Assist if confirm_only => control_with_cancel(c, actions, decoded, mode, event, false,cancel_bulk).await,
             Kind::Assist => {
                 let mut options = mode;
                 let code = options["code"].take();
@@ -504,7 +529,7 @@ async fn outbound(
                 let mut stream = c.open_uni().await?;
                 stream.write_all(code.as_bytes()).await?;
                 stream.finish()?;
-                control_with_cancel(c, actions, options, event, false,cancel_bulk).await
+                control_with_cancel(c, actions, decoded, options, event, false,cancel_bulk).await
             }
             Kind::Files => files::run(c, actions, event).await,
             Kind::Terminal => terminal::run(c, actions, event).await,
@@ -662,17 +687,27 @@ fn owner_only_desktop_action(input: &str) -> bool {
     let tag = input.trim_start().trim_start_matches('{').trim_start()
         .strip_prefix('"').and_then(|s| s.split('"').next()).unwrap_or("");
     matches!(tag, "CtrlAltDel" | "PrivacyScreen" | "LockOnDisconnect" | "ParkForApp" | "SwitchWindow"
-        | "SwitchApp" | "AppScoped" | "AppRecoverFocus" | "AppViewport" | "ListWindows" | "UnlockAppDesktop")
+        | "SwitchApp" | "AppScoped" | "AppRecoverFocus" | "AppViewport" | "ListWindows" | "UnlockAppDesktop" | "DisplayOptions" | "SetDisplayMode")
 }
 
+#[test]
+fn display_options_are_owner_desktop_actions_only() {
+    assert!(owner_only_desktop_action(r#"{"DisplayOptions":42}"#));
+    assert!(owner_only_desktop_action(r#"{"SetDisplayMode":{"index":42,"target":[1920,1080,125]}}"#));
+    assert!(!owner_only_desktop_action(r#"{"Screen":42}"#));
+    let grant=Cell::new(protocol::AndroidGrant::default());
+    assert!(!android_controller_action(&json!({"DisplayOptions":42}),&grant));
+}
 #[cfg(test)]
 async fn control(c:&quinn::Connection, actions:mpsc::Receiver<String>,mode:Value,event:&Event<'_>,owner_desktop:bool)->Result<()> {
     let(cancel,_)=tokio::sync::watch::channel(0);
-    control_with_cancel(c,actions,mode,event,owner_desktop,cancel).await
+    let (_tx, decoded) = mpsc::channel(16);
+    control_with_cancel(c,actions,decoded,mode,event,owner_desktop,cancel).await
 }
 async fn control_with_cancel(
     c: &quinn::Connection,
     mut actions: mpsc::Receiver<String>,
+    mut decoded: mpsc::Receiver<u64>,
     mode: Value,
     event: &Event<'_>,
     owner_desktop: bool,
@@ -698,7 +733,7 @@ async fn control_with_cancel(
                 mode[key] = value.clone();
             }
         }
-        let result = control_phase(c, &mut actions, mode, event, owner_desktop,
+        let result = control_phase(c, &mut actions, &mut decoded, mode, event, owner_desktop,
             unlock, parked, &mut generation, &cancel_bulk).await;
         match result {
             Err(e) if e.is::<RemoteUnlock>() && owner_desktop && !parked => {
@@ -773,6 +808,7 @@ fn android_viewer_rejects_input_and_unsupported_tools_on_each_session() {
 async fn control_phase(
     c: &quinn::Connection,
     actions: &mut mpsc::Receiver<String>,
+    decoded: &mut mpsc::Receiver<u64>,
     mut hello: Value,
     event: &Event<'_>,
     owner_desktop: bool,
@@ -845,7 +881,6 @@ async fn control_phase(
         let hot = screens["android_host"] != true && owner_desktop && screens["hot_switch"] == true;
         (screens, true, None, false, false, false, hot, false)
     };
-    let (acks, mut decoded) = mpsc::channel::<String>(16);
     let android = screens["android_host"] == true;
     let media_enabled = !android && screens["clip_files"] == true;
     let (jobs, media) = mpsc::channel(1);
@@ -873,7 +908,6 @@ async fn control_phase(
     let controls = async {
         while let Some(s) = actions.recv().await {
             if android {
-                if s.starts_with("ack ") { let _=acks.try_send(s); continue; }
                 if let Some(id)=s.strip_prefix("clip-bulk ").and_then(|v| v.parse().ok()) { let _=clipboard_bulk::take(id); continue; }
                 if let Some(id)=s.strip_prefix("clip-send ").and_then(|v| v.parse().ok()) { let _=clipboard::take(id); continue; }
                 if s.starts_with("repeat-key ") {
@@ -929,7 +963,7 @@ async fn control_phase(
                 }
                 continue;
             }
-            if parking.get() && !s.starts_with("ack ") { continue; }
+            if parking.get() { continue; }
             if let Some(raw) = s.strip_prefix("app-viewport ") {
                 if single_app && viewport_updates
                     && let Ok(size) = serde_json::from_str::<protocol::app_window::Viewport>(raw)
@@ -963,9 +997,7 @@ async fn control_phase(
                 continue;
             }
             if single_app {
-                if s.starts_with("ack ") {
-                    let _ = acks.try_send(s);
-                } else if s=="\"Refresh\"" || (interactive && app_input(&s, text_input, app_epoch.get())) {
+                if s=="\"Refresh\"" || (interactive && app_input(&s, text_input, app_epoch.get())) {
                     write(&mut tx, &s).await?;
                 }
                 continue;
@@ -990,13 +1022,20 @@ async fn control_phase(
                         event("media 6", "剪贴板不可用".as_bytes())?;
                     }
                 }
-            } else if s.starts_with("ack ") {
-                let _ = acks.try_send(s);
             } else {
                 // The app emits compact enum JSON; apply the session policy to
                 // queued UI actions too (e.g. an old dialog after reconnect).
                 // The authenticated host checks independently of this UI filter.
                 if !owner_desktop && owner_only_desktop_action(&s) { continue; }
+                if (s.starts_with("{\"DisplayOptions\":") || s.starts_with("{\"SetDisplayMode\":"))
+                    && let Ok(value)=serde_json::from_str::<Value>(&s) {
+                    if value.get("DisplayOptions").is_some() || value.get("SetDisplayMode").is_some() {
+                        if screens["display_options"]!=true || !owner_desktop || unlock {continue;}
+                        if let Some(id)=value["SetDisplayMode"]["index"].as_u64().and_then(|n|u32::try_from(n).ok()) {
+                            selected.set(Some(id));
+                        }
+                    }
+                }
                 if s.starts_with("{\"Screen\":")
                     && let Ok(value) = serde_json::from_str::<Value>(&s)
                     && let Some(id) = value
@@ -1127,9 +1166,8 @@ async fn control_phase(
                 }
             };
             let feedback = async {
-                let expected = format!("ack {generation}");
                 while let Some(id) = decoded.recv().await {
-                    if id == expected && ack.write_u8(1).await.is_err() {
+                    if id == generation && ack.write_u8(1).await.is_err() {
                         break;
                     }
                 }

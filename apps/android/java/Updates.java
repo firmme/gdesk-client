@@ -26,11 +26,16 @@ final class Updates {
     private static final String MIRROR_API="https://github.212900.xyz/repos/firmme/gdesk-client/releases/latest";
     private static final String MIRROR_DOWNLOAD="https://github.212900.xyz/firmme/gdesk-client/releases/download/";
     private final SharedPreferences prefs;
-    private final Spinner sourceSelector;
+    private final Button sourceSelector;
+    private final ProgressBar progress;
+    private AlertDialog downloadDialog;
+    private ProgressBar dialogProgress;
+    private TextView dialogStatus;
+    private long checkGeneration;
     private final Main app;
     private final TextView status;
     private final String version;
-    private boolean busy, ready;
+    private boolean checking, downloading, ready;
     private enum CheckSource { STARTUP, PAGE, MANUAL }
 
     private static final class Release {
@@ -60,24 +65,28 @@ final class Updates {
         channelRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
         TextView sourceLabel=new TextView(app); sourceLabel.setText("更新渠道"); sourceLabel.setTextColor(Main.TEXT); sourceLabel.setTextSize(14);
         channelRow.addView(sourceLabel,new LinearLayout.LayoutParams(0,app.dp(48),1));
-        sourceSelector=new Spinner(app);
-        ArrayAdapter<String> choices=new ArrayAdapter<>(app,android.R.layout.simple_spinner_item,new String[]{"GitHub","Cloudflare"});
-        choices.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        sourceSelector.setAdapter(choices);sourceSelector.setSelection(prefs.getBoolean("updateViaCloudflare",false)?1:0);
-        sourceSelector.setContentDescription("更新渠道");channelRow.addView(sourceSelector,new LinearLayout.LayoutParams(app.dp(160),app.dp(48)));
+        sourceSelector=new Button(app);
+        sourceSelector.setAllCaps(false);
+        sourceSelector.setTextColor(Main.BLUE);
+        sourceSelector.setText(channelName());
+        sourceSelector.setContentDescription("更新渠道");
+        channelRow.addView(sourceSelector,new LinearLayout.LayoutParams(app.dp(160),app.dp(48)));
         parent.addView(channelRow);
         app.lightButton(parent,"检查更新",()->check(CheckSource.MANUAL));
+        progress=new ProgressBar(app,null,android.R.attr.progressBarStyleHorizontal);
+        progress.setMax(100);progress.setVisibility(android.view.View.GONE);
+        parent.addView(progress,new LinearLayout.LayoutParams(-1,app.dp(8)));
         status=app.label(parent,"",14,Main.SUB);
-        sourceSelector.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener(){
-            public void onItemSelected(AdapterView<?> p,android.view.View v,int position,long id){
+        sourceSelector.setOnClickListener(v->new AlertDialog.Builder(app).setTitle("更新渠道")
+            .setSingleChoiceItems(new String[]{"GitHub","Cloudflare"},prefs.getBoolean("updateViaCloudflare",false)?1:0,(dialog,position)->{
+                dialog.dismiss();
+                if(downloading)return;
                 boolean chosen=position==1;
-                if(chosen==prefs.getBoolean("updateViaCloudflare",false)) return;
-                if(busy){sourceSelector.setSelection(prefs.getBoolean("updateViaCloudflare",false)?1:0);return;}
+                if(chosen==prefs.getBoolean("updateViaCloudflare",false))return;
                 prefs.edit().putBoolean("updateViaCloudflare",chosen).apply();
-                ready=false; status.setOnClickListener(null); check(CheckSource.PAGE);
-            }
-            public void onNothingSelected(AdapterView<?> p){}
-        });
+                sourceSelector.setText(channelName());
+                ready=false;check(CheckSource.PAGE);
+            }).setNegativeButton("取消",null).show());
         cleanOldApks();
         if(automatic.isChecked()) check(CheckSource.STARTUP);
     }
@@ -111,58 +120,90 @@ final class Updates {
     }
 
     private boolean alive() { return !app.isFinishing() && !app.isDestroyed(); }
+    private String channelName(){return prefs.getBoolean("updateViaCloudflare",false)?"Cloudflare  ▾":"GitHub  ▾";}
 
-    void onPageOpened() { check(CheckSource.PAGE); }
+    void onPageOpened() { if(!checking && !downloading && !ready)check(CheckSource.PAGE); }
 
     private void check(CheckSource source) {
-        if(busy) { if(source==CheckSource.MANUAL) app.toast("正在检查或下载更新"); return; }
-        busy=true; sourceSelector.setEnabled(false);
+        if(downloading) { if(source==CheckSource.MANUAL) app.toast("正在下载更新"); return; }
+        if(checking && source==CheckSource.MANUAL) app.toast("正在检查所选渠道…");
+        // A slow GitHub request must never hold the channel selector hostage.
+        // Ignore callbacks from the previous source even if they arrive later.
+        final long generation=++checkGeneration;
+        checking=true;ready=false;
         final boolean mirror=prefs.getBoolean("updateViaCloudflare",false);
         status.setOnClickListener(null);
-        status.setText("正在检查更新…");
+        status.setText("正在检查 "+(mirror?"Cloudflare":"GitHub")+"…");
         new Thread(()->{
             try {
                 Release release=latest(mirror);
-                app.runOnUiThread(()->finish(release,release==null?"已是最新版本":"发现新版本 "+release.tag,source));
+                app.runOnUiThread(()->finishCheck(generation,release,release==null?"已是最新版本":"发现新版本 "+release.tag,source));
             } catch(Exception e) {
-                app.runOnUiThread(()->finish(null,"检查失败，请检查网络或稍后重试",source));
+                app.runOnUiThread(()->finishCheck(generation,null,"检查失败，请切换渠道或稍后重试",source));
             }
         },"GDesk-update").start();
     }
 
-    private void finish(Release release,String text,CheckSource source) {
-        busy=false; sourceSelector.setEnabled(true);
-        if(!alive()) return;
+    private void finishCheck(long generation,Release release,String text,CheckSource source) {
+        if(generation!=checkGeneration || downloading || !alive())return;
+        checking=false;
         status.setOnClickListener(null);
         status.setText(text);
         if(release==null) { if(source==CheckSource.MANUAL) app.toast(text); return; }
         status.setText(text+" · 点击更新");
         status.setOnClickListener(v->download(release));
         if(source==CheckSource.MANUAL || (source==CheckSource.STARTUP && app.isForeground())) new AlertDialog.Builder(app).setTitle(text)
-            .setMessage("应用会在内部下载并验证 APK，随后打开系统安装确认。")
+            .setMessage("通过 "+(release.mirror?"Cloudflare":"GitHub")+" 下载并验证 APK，随后打开系统安装确认。")
             .setPositiveButton("下载并安装",(d,i)->download(release)).setNegativeButton("稍后",null).show();
     }
 
+    private void showDownloadProgress(String text,int percent){
+        if(!alive())return;
+        progress.setVisibility(android.view.View.VISIBLE);
+        progress.setProgress(percent);status.setText(text);
+        if(dialogProgress!=null)dialogProgress.setProgress(percent);
+        if(dialogStatus!=null)dialogStatus.setText(text);
+    }
+    private void openDownloadProgress(){
+        if(!alive() || !app.isForeground())return;
+        LinearLayout body=new LinearLayout(app);body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(app.dp(24),app.dp(12),app.dp(24),app.dp(12));
+        dialogProgress=new ProgressBar(app,null,android.R.attr.progressBarStyleHorizontal);dialogProgress.setMax(100);
+        body.addView(dialogProgress,new LinearLayout.LayoutParams(-1,app.dp(12)));
+        dialogStatus=app.label(body,"正在连接下载源…",14,Main.SUB);
+        downloadDialog=new AlertDialog.Builder(app).setTitle("下载 GDesk 更新").setView(body)
+            .setNegativeButton("后台下载",null).create();
+        downloadDialog.setOnDismissListener(d->{downloadDialog=null;dialogProgress=null;dialogStatus=null;});
+        downloadDialog.show();
+    }
+    private void finishDownload(){
+        downloading=false;sourceSelector.setEnabled(true);
+        if(downloadDialog!=null)downloadDialog.dismiss();
+        progress.setVisibility(android.view.View.GONE);
+    }
     private void download(Release release) {
-        if(busy) return;
+        if(downloading)return;
         if(release.mirror!=prefs.getBoolean("updateViaCloudflare",false)){check(CheckSource.PAGE);return;}
-        busy=true; sourceSelector.setEnabled(false);
-        ready=false;
-        status.setOnClickListener(null);
-        status.setText("正在下载 "+release.tag+"…");
+        ++checkGeneration;checking=false;downloading=true;sourceSelector.setEnabled(false);
+        ready=false;status.setOnClickListener(null);
+        openDownloadProgress();showDownloadProgress("正在连接下载源…",0);
         new Thread(()->{
             try {
                 stage(release);
                 app.runOnUiThread(()->{
-                    busy=false; sourceSelector.setEnabled(true);
-                    if(!alive()) return;
-                    ready=true;
+                    if(!alive())return;
+                    finishDownload();ready=true;
                     status.setText("更新已校验 · 点击安装");
                     status.setOnClickListener(v->install());
                     if(app.isForeground()) install();
                 });
             } catch(Exception e) {
-                app.runOnUiThread(()->finish(release,"下载或验证失败，请重试",CheckSource.PAGE));
+                app.runOnUiThread(()->{
+                    if(!alive())return;
+                    finishDownload();
+                    status.setText("下载或验证失败 · 点击重试");
+                    status.setOnClickListener(v->download(release));
+                });
             }
         },"GDesk-download").start();
     }
@@ -264,7 +305,7 @@ final class Updates {
         File part=File.createTempFile("gdesk-update-", ".apk",app.getCacheDir());
         try {
             HttpURLConnection c=open((release.mirror?MIRROR_DOWNLOAD:DOWNLOAD)+release.tag+"/"+APK,release.mirror);
-            long size=0;
+            long size=0, lastReport=0, start=android.os.SystemClock.elapsedRealtime();
             MessageDigest digest=MessageDigest.getInstance("SHA-256");
             try(InputStream in=c.getInputStream();FileOutputStream out=new FileOutputStream(part)) {
                 byte[] buf=new byte[65536];
@@ -273,9 +314,18 @@ final class Updates {
                     if(size>release.size) throw new IOException("Oversized update");
                     digest.update(buf,0,n);
                     out.write(buf,0,n);
+                    long now=android.os.SystemClock.elapsedRealtime();
+                    if(now-lastReport>=200 || size==release.size){
+                        lastReport=now;
+                        final int percent=(int)(size*100/release.size);
+                        final String text=String.format(java.util.Locale.ROOT,"%d%% · %.1f / %.1f MB · %.1f MB/s",
+                            percent,size/1048576.0,release.size/1048576.0,size/1048576.0*1000/Math.max(1,now-start));
+                        app.runOnUiThread(()->{if(downloading)showDownloadProgress(text,percent);});
+                    }
                 }
                 out.getFD().sync();
             } finally {c.disconnect();}
+            app.runOnUiThread(()->{if(downloading)showDownloadProgress("下载完成，正在校验签名和完整性…",100);});
             StringBuilder hex=new StringBuilder();
             for(byte b:digest.digest()) hex.append(String.format(java.util.Locale.ROOT,"%02x",b&255));
             if(size!=release.size || !release.digest.contentEquals(hex)) throw new IOException("APK SHA-256 mismatch");

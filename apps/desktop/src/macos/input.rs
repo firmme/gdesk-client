@@ -262,7 +262,7 @@ impl InputWorker {
                 pointer: PointerTrack::default(),
                 click: None,
             };
-            for (generation, cmd) in rx {
+            for (generation, cmd) in input_commands(rx) {
                 if matches!(cmd, InputCmd::PollCursor) {
                     continue;
                 }

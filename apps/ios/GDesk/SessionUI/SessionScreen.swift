@@ -218,9 +218,7 @@ struct SessionScreen:View {
                 case .controls:SessionControls(input:input,orientation:orientation,clipboard:{panel = .clipboard},windows:{panel=nil;DispatchQueue.main.asyncAfter(deadline:.now()+0.3){store.openPicker()}})
                 case .clipboard:ClipboardPanel()
                 case .displays:
-                    List(store.session?.displays ?? []){display in
-                        Button{store.screen(display.id);panel=nil}label:{Label(display.title,systemImage:"display")}
-                    }.navigationTitle("切换显示器").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){panel=nil}}}
+                    DeskDisplayPicker{panel=nil}.navigationTitle("远端显示器").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){panel=nil}}}
                         .accessibilityIdentifier("session.displays.sheet")
                 }
             }.presentationDragIndicator(.visible).presentationDetents([.medium,.large])
@@ -240,6 +238,77 @@ struct SessionScreen:View {
         .alert("GDesk",isPresented:Binding(get:{store.notice != nil},set:{if !$0{store.notice=nil}})){
             Button("知道了"){store.notice=nil}
         }message:{Text(store.notice?.message ?? "")}
+    }
+}
+
+private struct DeskDisplayPicker:View {
+    @EnvironmentObject var store:DeskStore
+    let close:()->Void
+    @State private var expanded:UInt32?
+    var body:some View{
+        List(store.session?.displays ?? []){display in
+            VStack(alignment:.leading,spacing:8){
+                HStack {
+                    Button{store.screen(display.id);close()}label:{Label(display.title,systemImage:"display")}
+                        .buttonStyle(.borderless)
+                    Spacer()
+                    if let s=store.session,s.displayOptionsSupported,s.ownerDesktop,!s.viewOnly,!s.parking {
+                        Button {
+                            if expanded==display.id{expanded=nil}
+                            else{expanded=display.id;store.queryDisplayOptions(display.id)}
+                        }label:{Image(systemName:expanded==display.id ? "chevron.down":"chevron.right").frame(width:36,height:36)}
+                        .buttonStyle(.borderless).accessibilityLabel("展开 \(display.title) 设置")
+                    }
+                }
+                if expanded==display.id {
+                    DeskDisplayEditor(id:display.id).id(display.id)
+                }
+            }
+        }
+    }
+}
+private struct DeskDisplayEditor:View {
+    @EnvironmentObject var store:DeskStore
+    let id:UInt32
+    @State private var resolution=""
+    @State private var scale=100
+    @State private var timedOut=false
+    var options:DeskDisplayOptions?{store.session?.displayOptions[id]}
+    private func key(_ m:[Int])->String{"\(m[0])×\(m[1])"}
+    private var resolutions:[String]{Array(Set((options?.validModes ?? []).map(key))).sorted{
+        let a=$0.split(separator:"×").compactMap{Int($0)},b=$1.split(separator:"×").compactMap{Int($0)}
+        return a.lexicographicallyPrecedes(b)
+    }}
+    private var scales:[Int]{Array(Set((options?.validModes ?? []).filter{key($0)==resolution}.map{$0[2]})).sorted()}
+    private func selectScale(){if !scales.contains(scale){scale=scales.min(by:{abs($0-scale)<abs($1-scale)}) ?? 100}}
+    private func sync(){
+        if let current=options?.current,current.count==3{resolution=key(current);scale=current[2]}
+        if !resolutions.contains(resolution){resolution=resolutions.first ?? ""}
+        selectScale()
+    }
+    var body:some View{
+        Group{
+            if let o=options {
+                if let c=o.current,c.count==3{Text("当前 \(key(c)) · \(c[2])%").font(.footnote).foregroundStyle(.secondary)}
+                if let message=o.message{Text(message).font(.footnote).foregroundStyle(.secondary)}
+                if !resolutions.isEmpty {
+                    Picker("分辨率",selection:$resolution){ForEach(resolutions,id:\.self){Text($0).tag($0)}}
+                    Picker("缩放比例",selection:$scale){ForEach(scales,id:\.self){Text("\($0)%").tag($0)}}
+                    HStack{
+                        Button("应用"){if let mode=o.validModes.first(where:{key($0)==resolution && $0[2]==scale}){store.applyDisplayOptions(id,mode)}}
+                            .buttonStyle(.borderedProminent).disabled(o.current==nil)
+                        Button("恢复默认"){store.applyDisplayOptions(id,nil)}.buttonStyle(.bordered).disabled(o.current==nil)
+                    }
+                }else{Button("重新查询"){store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
+            }else{
+                if timedOut{Button("查询超时 · 重试"){timedOut=false;store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
+                else{ProgressView("正在读取或应用显示模式…")}
+            }
+        }
+        .onAppear{sync()}
+        .onChange(of:resolution){_,_ in selectScale()}
+        .onChange(of:options){_,_ in timedOut=false;sync()}
+        .task(id:options == nil){if options==nil{try? await Task.sleep(for:.seconds(6));if !Task.isCancelled && options==nil{timedOut=true}}}
     }
 }
 

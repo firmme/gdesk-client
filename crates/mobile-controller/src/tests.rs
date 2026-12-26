@@ -48,6 +48,8 @@ async fn desktop_loopback() -> Result<()> {
         .output()?;
     ensure!(video.status.success());
     let (tx, rx) = mpsc::channel(8);
+    let (credits, decoded) = mpsc::channel(16);
+    let (cancel, _) = tokio::sync::watch::channel(0);
     let generation = RefCell::new(String::new());
     let seen = RefCell::new(Vec::new());
     let on_event = |msg: &str, bytes: &[u8]| -> Result<()> {
@@ -58,7 +60,9 @@ async fn desktop_loopback() -> Result<()> {
             *generation.borrow_mut() = msg.split_whitespace().nth(1).unwrap().to_owned();
         } else if msg == "frame" {
             ensure!(bytes.len() > 100);
-            tx.try_send(format!("ack {}", generation.borrow()))?;
+            let id = generation.borrow().parse::<u64>()?;
+            credits.try_send(id - 1)?;
+            credits.try_send(id)?;
             tx.try_send(r#"{"Button":[0,true,{"seq":1,"x":123,"y":456}]}"#.into())?;
             tx.try_send(r#""Release""#.into())?;
         }
@@ -85,7 +89,7 @@ async fn desktop_loopback() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     };
     tokio::select! {
-        res=control(&viewer,rx,json!({"size":2,"fps":30,"rate":3,"hevc":false}),&on_event,true)=>{res?;bail!("unexpected disconnect")},
+        res=control_with_cancel(&viewer,rx,decoded,json!({"size":2,"fps":30,"rate":3,"hevc":false}),&on_event,true,cancel)=>{res?;bail!("unexpected disconnect")},
         res=timeout(Duration::from_secs(5),serve)=>res??,
     }
     ensure!(seen.borrow().iter().any(|m| m.contains("screen")));
@@ -1481,3 +1485,23 @@ async fn files_v2_mobile_correlates_empty_folder_and_verified_child() -> Result<
 #[cfg(target_os = "macos")]
 #[path = "../../../apps/ios/Tests/Ports/forward_probe.rs"]
 mod ios_ports_contract;
+
+#[tokio::test]
+async fn decode_feedback_survives_a_full_input_queue() {
+    let (tx, mut rx) = commands(314159);
+    while tx.tx.capacity() > 0 {
+        tx.send(r#"{"Move":{"seq":1,"x":100,"y":200}}"#.into()).unwrap();
+    }
+    assert_eq!(tx.send("another".into()), Err(SubmitError::Full));
+    for id in [7, 7, 7, 8] {
+        tx.send(format!("ack {id}")).unwrap();
+    }
+    let feedback = &mut rx.queues.as_mut().unwrap().decoded;
+    for id in [7, 7, 7, 8] {
+        assert_eq!(feedback.try_recv().unwrap(), id);
+    }
+    assert!(feedback.try_recv().is_err());
+    assert_eq!(tx.send("ack invalid".into()), Err(SubmitError::Invalid));
+    tx.stop();
+    assert_eq!(tx.send("ack 8".into()), Err(SubmitError::Closed));
+}

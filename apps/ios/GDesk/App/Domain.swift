@@ -299,8 +299,16 @@ struct DeskDisplay: Decodable, Identifiable, Equatable {
     var id: UInt32; var title: String
     init(from decoder: Decoder) throws { var c = try decoder.unkeyedContainer(); id = try c.decode(UInt32.self); title = try c.decode(String.self) }
 }
+struct DeskDisplayOptions: Decodable, Equatable {
+    var index:UInt32
+    var current:[Int]?
+    var modes:[[Int]]
+    var message:String?
+    var validModes:[[Int]] {modes.filter{$0.count==3 && $0[0]>=320 && $0[1]>=240 && $0[2]>0}}
+}
 struct DeskScreenInfo: Decodable {
     var screens: [DeskDisplay]
+    var display_options:Bool?
     var android_host:Bool?
     var android_access:String?
     var mac, hot_switch, desktop_text_input, clip_files, clipboard_bulk, privacy_screen_supported, privacy_screen_allowed, lock_on_disconnect_supported: Bool?
@@ -481,6 +489,8 @@ struct DeskSession: Identifiable {
     var highestVideoGeneration:UInt64=0
     var displayPixels = CGSize.zero
     var displays: [DeskDisplay] = []
+    var displayOptionsSupported=false
+    var displayOptions:[UInt32:DeskDisplayOptions]=[:]
     var remoteCursor:DeskRemoteCursor = .arrow
     var nativeCursor=false
     var mac = false, hotSwitch = false, catalogSwitch = false, initialSecurityApplied=false, app = false, blocked = false, paused = false, parking = false

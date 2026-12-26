@@ -686,6 +686,18 @@ final class DeskStore: ObservableObject {
     func setAudio(_ value:Bool){guard session?.android==nil,session?.app == false else{return}
         if sendJSON(["Sound":value]){session?.audio=value;pipeline.setAudioEnabled(value)}else{show("声音请求未送出。")}
     }
+    func queryDisplayOptions(_ id:UInt32){
+        guard let s=session,s.ownerDesktop,s.displayOptionsSupported,!s.viewOnly,!s.parking,!s.waitingUnlock,s.displays.contains(where:{$0.id==id}) else{return}
+        session?.displayOptions.removeValue(forKey:id)
+        if !sendJSON(["DisplayOptions":id]){show("显示器查询未送出")}
+    }
+    func applyDisplayOptions(_ id:UInt32,_ target:[Int]?){
+        guard let s=session,s.ownerDesktop,s.displayOptionsSupported,!s.viewOnly,!s.parking,!s.waitingUnlock,
+              s.displayOptions[id]?.current != nil,target==nil || s.displayOptions[id]?.validModes.contains(target!)==true else{return}
+        session?.displayOptions.removeValue(forKey:id)
+        let value:Any=target.map{$0 as Any} ?? NSNull()
+        if !sendJSON(["SetDisplayMode":["index":id,"target":value]]){show("显示设置请求未送出")}
+    }
     func screen(_ id:UInt32){guard session?.displays.contains(where:{$0.id==id})==true else{return};_=sendJSON(["Screen":id])}
     func security(privacy:Bool){
         guard let s=session,s.ownerDesktop,inputEnabled else{return}
@@ -964,7 +976,7 @@ final class DeskStore: ObservableObject {
             guard let active=session else{return}
             let info=DeskWire.parse(DeskScreenInfo.self,arg)
             guard let displays=info?.screens ?? DeskWire.parse([DeskDisplay].self,arg) else{return}
-            session?.parking=false;session?.app=false;session?.controlReady=true;session?.blocked=false;session?.displays=displays;pendingSwitch=nil
+            session?.parking=false;session?.app=false;session?.controlReady=true;session?.blocked=false;session?.displays=displays;session?.displayOptionsSupported=active.ownerDesktop && info?.display_options==true;session?.displayOptions=[:];pendingSwitch=nil
             if active.android != nil || info?.android_host==true {
                 var state=active.android ?? DeskAndroidSessionAccess(active.requestedAndroid ?? .view)
                 if info?.android_host==true { state.handshake(info?.android_access) }
@@ -1031,6 +1043,12 @@ final class DeskStore: ObservableObject {
             if parts.count==2,let g=UInt64(parts[0]),g==session?.video?.gen {session?.nativeCursor=parts[1]=="1"}
         case "status":
             guard let status=(try? JSONSerialization.jsonObject(with:Data(arg.utf8))) as? [String:Any] else{return}
+            if let raw=status["DisplayOptions"],session?.ownerDesktop==true,
+               let data=try? JSONSerialization.data(withJSONObject:raw),
+               let display=try? JSONDecoder().decode(DeskDisplayOptions.self,from:data),
+               session?.displays.contains(where:{$0.id==display.index})==true {
+                session?.displayOptions[display.index]=display
+            }
             if status["AndroidAccess"] != nil,session?.android != nil{
                 session?.android?.receive(status["AndroidAccess"] as? String)
             }
