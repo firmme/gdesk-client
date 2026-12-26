@@ -117,7 +117,7 @@ public final class Main extends Activity {
     private final Runnable retryExpiry = this::endDesktopRetry;
     private volatile SessionMetrics metrics = new SessionMetrics();
     private TextView statistics,performanceHUD;
-    private android.widget.Switch performanceHUDToggle;
+    private android.widget.Switch performanceHUDToggle, nativeGPUToggle;
     private boolean syncingPerformanceHUD;
     private final Runnable refreshStats = new Runnable() {
         @Override public void run() {
@@ -349,7 +349,7 @@ public final class Main extends Activity {
         int selectedRate=bitrateLimit(peer);
         if(selectedRate>0)rate=selectedRate;
         String fit=",\"fit\":{\"width\":"+w+",\"height\":"+h+",\"follow_source\":true}";
-        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"cursor_updates\":true,\"relative_input\":false"+fit+monitor+"}";
+        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"native_gpu\":"+connectionToggle(peer,"nativeGPU",false)+",\"cursor_updates\":true,\"relative_input\":false"+fit+monitor+"}";
     }
 
     private void applyVideoMode() {
@@ -893,6 +893,7 @@ public final class Main extends Activity {
         defaultToggle(behavior,Symbol.Kind.SOUND,"远端声音","sound",SWITCHES,true);
         defaultToggle(behavior,Symbol.Kind.SOUND,"被控端同时播放","sound_both",SWITCHES,false);
         defaultToggle(behavior,Symbol.Kind.CLIP,"剪贴板","syncClipboard",SWITCHES,true);
+        defaultToggle(behavior,Symbol.Kind.DISPLAY,"Windows GPU 零拷贝（实验）","nativeGPU",SWITCHES,false);
         defaultToggle(behavior,Symbol.Kind.DISPLAY,"性能浮窗","performanceHUD",SWITCHES,false);
         if(position>0) scroll.post(()->{ if(inDetail && guidePanel.isShown()) scroll.scrollTo(0,position); });
     }
@@ -2347,7 +2348,7 @@ public final class Main extends Activity {
     private void updatePerformanceHUD(){
         if(performanceHUD==null)return;
         boolean enabled=peer!=null && connectionToggle(peer,"performanceHUD",false);
-        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);syncingPerformanceHUD=false;}
+        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUToggle!=null){nativeGPUToggle.setChecked(peer!=null && connectionToggle(peer,"nativeGPU",false));nativeGPUToggle.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
         performanceHUD.setVisibility(enabled?View.VISIBLE:View.GONE);
         sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
     }
@@ -2697,6 +2698,14 @@ public final class Main extends Activity {
         performanceHUDToggle.setOnCheckedChangeListener((v,on)->{
             if(syncingPerformanceHUD || peer==null)return;
             prefs.edit().putBoolean("performanceHUD"+peer,on).apply();updatePerformanceHUD();
+        });
+        nativeGPUToggle=new android.widget.Switch(this);
+        nativeGPUToggle.setText("Windows GPU 零拷贝（实验）");nativeGPUToggle.setTextColor(Color.WHITE);
+        nativeGPUToggle.setMinHeight(dp(44));nativeGPUToggle.setPadding(dp(8),dp(4),dp(8),dp(4));
+        bar.addView(nativeGPUToggle,new LinearLayout.LayoutParams(-1,-2));nativeGPUToggle.setChecked(peer!=null && connectionToggle(peer,"nativeGPU",false));nativeGPUToggle.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);
+        nativeGPUToggle.setOnCheckedChangeListener((v,on)->{
+            if(syncingPerformanceHUD || peer==null)return;
+            prefs.edit().putBoolean("nativeGPU"+peer,on).apply();applyVideoMode();
         });
         statistics=label(bar,"正在统计视频…",12,MUTED);
         refreshScreen=sessionRow(bar,"刷新画面",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));

@@ -248,17 +248,18 @@ struct DeskPreference: Codable, Equatable {
     var performanceHUD:Bool?
     var bitrate:DeskBitrate?
     var pixelExact:Bool?
+    var nativeGPU:Bool?
     // Missing new fields in older persisted profiles decode as nil: inherit, don't pin them.
     static let standard = Self(quality: .adaptive, route: .auto, audio: true, audioBoth: false, direct: true, clipboard: true, viewOnly: false,
         resolution:.quality,matchDisplay:false,displayDensity:.automatic,color:.trueColor,coverCanvas:false,avoidDisplayObstructions:true,keyboard:.system,
-        floatingKeyboard:false,privacyScreen:false,lockAfter:false,performanceHUD:false,bitrate:.automatic,pixelExact:false)
+        floatingKeyboard:false,privacyScreen:false,lockAfter:false,performanceHUD:false,bitrate:.automatic,pixelExact:false,nativeGPU:false)
     func filling(_ base: Self) -> Self {
         Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio, audioBoth: audioBoth ?? base.audioBoth,
              direct: direct ?? base.direct, clipboard: clipboard ?? base.clipboard, viewOnly: viewOnly ?? base.viewOnly,
              resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,displayDensity:displayDensity ?? base.displayDensity,color:color ?? base.color,
              coverCanvas:coverCanvas ?? base.coverCanvas,avoidDisplayObstructions:avoidDisplayObstructions ?? base.avoidDisplayObstructions,keyboard:keyboard ?? base.keyboard,
              floatingKeyboard:floatingKeyboard ?? base.floatingKeyboard,privacyScreen:privacyScreen ?? base.privacyScreen,
-             lockAfter:lockAfter ?? base.lockAfter,performanceHUD:performanceHUD ?? base.performanceHUD,bitrate:bitrate ?? base.bitrate,pixelExact:pixelExact ?? base.pixelExact)
+             lockAfter:lockAfter ?? base.lockAfter,performanceHUD:performanceHUD ?? base.performanceHUD,bitrate:bitrate ?? base.bitrate,pixelExact:pixelExact ?? base.pixelExact,nativeGPU:nativeGPU ?? base.nativeGPU)
     }
     var mode:[String:Any]{mode(viewport:nil,allowDisplayMatch:false)}
     func mode(viewport:DeskViewport?,allowDisplayMatch:Bool)->[String:Any] {
@@ -271,7 +272,7 @@ struct DeskPreference: Codable, Equatable {
         let recommended = selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.rate(width:width,height:height) : fixedRate
         let rate = (bitrate ?? .automatic).limit(recommended)
         var settings:[String:Any]=["size":index,"fps":fps,"rate":rate,"hevc":false,
-            "fit":["width":width,"height":height,"follow_source":true] as [String:Any],"cursor_updates":true,"relative_input":false]
+            "fit":["width":width,"height":height,"follow_source":true] as [String:Any],"cursor_updates":true,"relative_input":false,"native_gpu":nativeGPU == true]
         if allowDisplayMatch,matchDisplay==true,let viewport {settings["monitor"]=viewport.monitor}
         return settings
     }

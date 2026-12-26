@@ -699,7 +699,7 @@ fn connection_video_controls(ui:&mut egui::Ui,mode:&mut video::Settings,android:
     ui.label("传输分辨率");super::resolution_controls(ui,mode);
     ui.label("帧率");super::fps_controls(ui,&mut mode.fps);
     super::bitrate_control(ui,"connection-bitrate",&mut mode.rate);
-    if !android{super::codec_controls(ui,&mut mode.hevc);}
+    if !android{super::codec_controls(ui,&mut mode.hevc);ui.checkbox(&mut mode.native_gpu,"Windows GPU 零拷贝（实验）").on_hover_text("适用于支持的 Windows 局域网 H.264 桌面，失败自动回退。");}
 }
 
 fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, android: bool) {

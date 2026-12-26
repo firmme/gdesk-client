@@ -1683,6 +1683,7 @@ impl View {
             if !p.android_host {
                 ui.collapsing("高级画质",|ui| {
                     codec_controls(ui,&mut mode.hevc);
+                    ui.checkbox(&mut mode.native_gpu,"Windows GPU 零拷贝（实验）").on_hover_text("适用于支持的 Windows 局域网 H.264 桌面，失败自动回退。");
                     ui.horizontal_wrapped(|ui| {
                         use tools::ColorMode::*;
                         for color in [True,High,Indexed,Gray] {

@@ -770,6 +770,7 @@ final class DeskStore: ObservableObject {
         if applyMode(p.filling(preferences.effective(s.preferencesKey))){persist(p,device:s.preferencesKey)}
         else{show("画面设置请求未送出。")}
     }
+    func setNativeGPU(_ enabled:Bool){changeMode(forNextApp:true){$0.nativeGPU=enabled}}
     func setBitrate(_ rate:DeskBitrate){changeMode(forNextApp:true){$0.bitrate=rate}}
     func setPixelExact(_ enabled:Bool){
         guard let s=session else{return};var p=preferences.overrides[s.preferencesKey] ?? .init()

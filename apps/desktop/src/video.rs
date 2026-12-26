@@ -1517,6 +1517,9 @@ pub struct Settings {
     pub app_media: bool,
     #[serde(default)]
     pub target_cursor: bool,
+    /// Explicit client opt-in to native Windows GPU encoding. Unknown old peers ignore it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_gpu: bool,
     #[serde(default)]
     pub cursor_updates: bool,
     #[serde(default)]
@@ -1537,6 +1540,7 @@ impl Default for Settings {
             app_media: false,
             monitor: None,
             target_cursor: false,
+            native_gpu: false,
             cursor_updates: true,
             relative_input: true,
         }
@@ -1557,6 +1561,7 @@ impl Settings {
             app_media: false,
             monitor: None,
             target_cursor: false,
+            native_gpu: false,
             cursor_updates: true,
             relative_input: true,
         }
@@ -1726,6 +1731,7 @@ async fn capture(
     let (w, h, fps, max) = profile(mode);
     let mut initial_rate=max;
     if allow_native {
+        crate::trace("native-gpu-start",1);
         // The opt-in native candidate only runs on an authorized ordinary
         // desktop. Any encoder, packetization, transport or GPU failure
         // retires the generation and falls back to the established pipeline.
@@ -3420,7 +3426,7 @@ async fn host_phases(
             let mut issue = CaptureIssue::Video;
             #[cfg(windows)]
             let native_candidate = native_gpu_eligible(
-                std::env::var("GDESK_NATIVE_GPU").as_deref()==Ok("1"),
+                mode.native_gpu || std::env::var("GDESK_NATIVE_GPU").as_deref()==Ok("1"),
                 owner_desktop, native_disabled_for_privacy || privacy_deferred || privacy.guard.is_some() || enabling.is_some(),
                 app_desktop_state()==DesktopState::Ready,is_lan_ip(c.remote_address().ip()),mode,color,
             );
@@ -4804,6 +4810,7 @@ mod tests {
                         app_media: false,
                         monitor: None,
                         target_cursor: hevc,
+                        native_gpu: false,
                         cursor_updates: true,
                         relative_input: true,
                     };
@@ -5372,4 +5379,14 @@ mod tests {
         );
         assert_eq!(windows_encoders(&[], false), vec!["libx264"]);
     }
+}
+
+#[test]
+fn native_gpu_wire_opt_in_is_backward_compatible(){
+    let default=Settings::default();
+    let v=serde_json::to_value(default).unwrap();
+    assert!(v.get("native_gpu").is_none());
+    assert!(!serde_json::from_value::<Settings>(v).unwrap().native_gpu);
+    let requested=Settings{native_gpu:true,..default};
+    assert!(serde_json::from_value::<Settings>(serde_json::to_value(requested).unwrap()).unwrap().native_gpu);
 }
