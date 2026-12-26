@@ -2,6 +2,14 @@ package fun.gblg.udphole;
 
 public final class GestureMotionTest {
     public static void main(String[] args) {
+        assert Math.abs(GestureMotion.railTop(.8f,2800,120)+60-2240)<.01f;
+        float saved=GestureMotion.railCenterFraction(840,2800,120);
+        assert Math.abs(GestureMotion.railTop(saved,2800,120)-840)<.01f;
+        assert Math.abs(GestureMotion.railTop(saved,1260,120)+60-saved*1260)<.01f;
+        assert GestureMotion.railTop(1f,100,48)==52;
+        assert GestureMotion.railTop(0f,100,48)==0;
+        assert GestureMotion.validRailFraction(Float.NaN)==.8f;
+
         assert !GestureMotion.matchesViewport(false,1080,2148,320,1080,2148,320);
         assert !GestureMotion.matchesViewport(true,2148,1080,320,1080,2148,320);
         assert !GestureMotion.matchesViewport(true,2148,1080,320,2148,1080,240);

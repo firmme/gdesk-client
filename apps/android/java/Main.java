@@ -2049,7 +2049,7 @@ public final class Main extends Activity {
     private LinearLayout panel, sessionInputActions, androidNavigation;
     private ScrollView sessionScroll;
     private LinearLayout rail;
-    private TextView handle;
+    private RailHandle handle;
     private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail;
     private Button sessionWatch, sessionSound, sessionAudioMode;
     private Button sessionDisplays, sessionQuality, sessionBitrate, sessionResolution, sessionRemoteDisplay, sessionDensity, sessionColor;
@@ -2218,7 +2218,7 @@ public final class Main extends Activity {
 
     private android.animation.Animator reveal;
     private boolean railLeft;
-    private float railFraction=.42f;
+    private float railFraction=GestureMotion.DEFAULT_RAIL_FRACTION;
     private int controlsWidth, controlsHeight, controlsCount;
     private final Runnable hideRailWhenIdle=()->{
         if(rail.getVisibility()==View.VISIBLE && !panel.isShown()) foldRail();
@@ -2259,22 +2259,16 @@ public final class Main extends Activity {
     private void dockRail() {
         int w=stage.getWidth(), h=stage.getHeight();
         if(w<=0 || h<=0)return;
-        int radius=dp(24), hit=dp(44);
+        int hit=dp(44);
         handle.setX(railLeft?0:Math.max(0,w-hit));
-        handle.setY(railFraction*Math.max(0,h-2*radius));
-        handle.setText(railLeft?"›":"‹");
-        int inset=hit-radius;
-        android.graphics.drawable.GradientDrawable arc=shape(0x99202e42,0);
-        arc.setCornerRadii(railLeft
-                ?new float[]{0,0,radius,radius,radius,radius,0,0}
-                :new float[]{radius,radius,0,0,0,0,radius,radius});
-        handle.setBackground(new android.graphics.drawable.InsetDrawable(arc,railLeft?0:inset,0,railLeft?inset:0,0));
-        handle.setPadding(railLeft?0:inset,0,railLeft?inset:0,0);
+        int hh=handle.getLayoutParams().height;
+        handle.setY(GestureMotion.railTop(railFraction,h,hh));
+        handle.setSide(railLeft);
         int rw=rail.getLayoutParams().width, rh=rail.getLayoutParams().height;
         if(reveal!=null){reveal.cancel();reveal=null;}
         int margin=Math.min(dp(6),Math.max(0,(w-rw)/2));
         rail.setX(railLeft?margin:Math.max(0,w-rw-margin));
-        rail.setY(Math.max(0,Math.min(h-rh,handle.getY()+radius-rh/2f)));
+        rail.setY(Math.max(0,Math.min(h-rh,handle.getY()+hh/2f-rh/2f)));
         sessionFold.setGlyph(railLeft?Symbol.Kind.COLLAPSE_LEFT:Symbol.Kind.COLLAPSE_RIGHT);
     }
 
@@ -2297,7 +2291,8 @@ public final class Main extends Activity {
                 case MotionEvent.ACTION_UP:
                     if(!moved){v.performClick();return true;}
                     railLeft=v.getX()+v.getWidth()/2f<stage.getWidth()/2f;
-                    railFraction=v.getY()/Math.max(1,stage.getHeight()-v.getHeight());
+                    railFraction=GestureMotion.railCenterFraction(v.getY(),stage.getHeight(),v.getHeight());
+                    prefs.edit().putBoolean("remoteRailLeft",railLeft).putFloat("remoteRailCenter",railFraction).apply();
                     dockRail();
                     return true;
                 case MotionEvent.ACTION_CANCEL:
@@ -2316,7 +2311,32 @@ public final class Main extends Activity {
         sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
     }
 
+    // Use a symmetric vector chevron instead of a font glyph: text baseline
+    // metrics introduce optical shifts on different Android system fonts.
+    private final class RailHandle extends View {
+        private final Paint ink=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path arrow=new Path();
+        private boolean leftSide;
+        RailHandle(){super(Main.this);setFocusable(true);}
+        void setSide(boolean value){if(leftSide!=value){leftSide=value;invalidate();}}
+        @Override protected void onDraw(Canvas c){
+            super.onDraw(c);
+            float cy=getHeight()/2f, radius=Math.min(cy,dp(24));
+            float edge=leftSide?0:getWidth(), direction=leftSide?1:-1;
+            ink.setStyle(Paint.Style.FILL);ink.setColor(0xb21d2938);
+            c.drawCircle(edge,cy,radius,ink);
+            ink.setStyle(Paint.Style.STROKE);ink.setColor(0x48ffffff);ink.setStrokeWidth(Math.max(1f,dp(1)));
+            c.drawCircle(edge,cy,radius-ink.getStrokeWidth()/2f,ink);
+            float cx=edge+direction*radius*.50f, halfW=dp(2.6f), halfH=dp(5);
+            arrow.reset();arrow.moveTo(cx-direction*halfW,cy-halfH);arrow.lineTo(cx+direction*halfW,cy);arrow.lineTo(cx-direction*halfW,cy+halfH);
+            ink.setColor(0xf2ffffff);ink.setStrokeWidth(Math.max(1f,dp(1.8f)));ink.setStrokeCap(Paint.Cap.ROUND);ink.setStrokeJoin(Paint.Join.ROUND);
+            c.drawPath(arrow,ink);
+        }
+    }
+
     private void sessionMenu() {
+        railLeft=prefs.getBoolean("remoteRailLeft",false);
+        railFraction=GestureMotion.validRailFraction(prefs.getFloat("remoteRailCenter",GestureMotion.DEFAULT_RAIL_FRACTION));
         controlsWidth=controlsHeight=controlsCount=0;
         rail=new LinearLayout(this){
             @Override public boolean dispatchTouchEvent(MotionEvent event){
@@ -2330,8 +2350,10 @@ public final class Main extends Activity {
         rail.setOrientation(LinearLayout.HORIZONTAL);
         rail.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         rail.setClickable(true);
-        android.graphics.drawable.GradientDrawable glass=shape(0xed1d2430,23);
-        glass.setStroke(dp(1),0x30ffffff);
+        android.graphics.drawable.GradientDrawable glass=new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0xc02a3544,0xa5192433});
+        glass.setCornerRadius(dp(23));
+        glass.setStroke(dp(1),0x42ffffff);
         rail.setBackground(glass);
         rail.setElevation(dp(5));
         rail.setPadding(dp(3),dp(1),dp(3),dp(1));
@@ -2367,12 +2389,8 @@ public final class Main extends Activity {
         RailButton disconnect=railButton("断开连接",Symbol.Kind.EXIT,this::disconnectByUser);
         disconnect.tint(0xffff9399);
         sessionFold=railButton("收起工具栏",Symbol.Kind.COLLAPSE_RIGHT,this::foldRail);
-        handle=new TextView(this);
-        handle.setText("‹");
-        handle.setTextSize(26);
+        handle=new RailHandle();
         handle.setContentDescription("展开远控工具");
-        handle.setTextColor(Color.WHITE);
-        handle.setGravity(Gravity.CENTER);
         handle.setOnClickListener(v->expandRail());
         handle.setOnTouchListener(dragRail);
         // The actual handle overlaps Android's edge Back gesture. Exclude
@@ -2384,7 +2402,6 @@ public final class Main extends Activity {
                         java.util.Collections.singletonList(new Rect(0,0,r-l,b-t)));
             });
         }
-        handle.setIncludeFontPadding(false);
         stage.addView(handle,new FrameLayout.LayoutParams(dp(44),dp(48),Gravity.LEFT|Gravity.TOP));
         handle.setVisibility(View.GONE);
 

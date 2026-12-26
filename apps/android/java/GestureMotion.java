@@ -2,6 +2,17 @@ package fun.gblg.udphole;
 
 final class GestureMotion {
     enum Intent { UNDECIDED, TRANSLATE, PINCH }
+    static final float DEFAULT_RAIL_FRACTION=.8f;
+    static float validRailFraction(float fraction){
+        return Float.isFinite(fraction)?Math.max(0,Math.min(1,fraction)):DEFAULT_RAIL_FRACTION;
+    }
+    static float railTop(float fraction,int stageHeight,int handleHeight){
+        return Math.max(0,Math.min(Math.max(0,stageHeight-handleHeight),validRailFraction(fraction)*stageHeight-handleHeight/2f));
+    }
+    static float railCenterFraction(float top,int stageHeight,int handleHeight){
+        return stageHeight>0?validRailFraction((top+handleHeight/2f)/stageHeight):DEFAULT_RAIL_FRACTION;
+    }
+
 
     private final float travel, separation;
     private float ax, ay, bx, by, span;
