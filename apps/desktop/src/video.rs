@@ -6,6 +6,9 @@ use std::{
 };
 use tokio::sync::watch;
 #[cfg(all(test, windows))]
+#[path = "gpu_direct.rs"]
+mod gpu_direct;
+#[cfg(all(test, windows))]
 #[path = "drag_test.rs"]
 mod drag_test;
 #[cfg(target_os = "macos")]
