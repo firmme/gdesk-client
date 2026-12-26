@@ -163,12 +163,16 @@ for v in [phone,rotatedPhone] {
     let cap=mode["fit"] as! [String:Any]
     let w=cap["width"] as! Int,h=cap["height"] as! Int,rate=mode["rate"] as! Int
     check(h>=min(v.widthPX,v.heightPX) && h<2160 && w*h<=3840*2160,"iPhone Retina budget covers short axis without forcing 4K")
-    check(rate>3 && rate<=18 && mode["fps"] as? Int==30 && cap["follow_source"] as? Bool==true && mode["monitor"]==nil,"adaptive uses bounded bitrate and orientation-aware fit without changing host resolution")
+    check(rate>3 && rate<=8 && mode["fps"] as? Int==30 && cap["follow_source"] as? Bool==true && mode["monitor"]==nil,"adaptive uses bounded bitrate and orientation-aware fit without changing host resolution")
 }
 let pad=DeskViewport(pointsW:1180,pointsH:820,scale:2)!
 let big=fresh.mode(viewport:pad,allowDisplayMatch:false)
 let padCap=big["fit"] as! [String:Any]
 check((padCap["height"] as! Int)>=1640 && (padCap["width"] as! Int)*(padCap["height"] as! Int)<=3840*2160,"iPad budget follows high-density viewport within host encoder limits")
+check((big["rate"] as! Int)<=8,"iPad adaptive bitrate capped at 8 Mbps")
+check(DeskAdaptiveVideoBudget.rate(width:1920,height:1080)==4,"1080p adaptive bitrate 4 Mbps")
+check(DeskPreference(quality:.adaptive,bitrate:.m4).mode(viewport:pad,allowDisplayMatch:false)["rate"] as? Int==4,"manual bitrate independent of resolution")
+check(DeskPreference(bitrate:.automatic).filling(DeskPreference(bitrate:.m6)).bitrate == .automatic,"explicit automatic bitrate overrides inherited manual limit")
 let manual=DeskPreference(quality:.adaptive,resolution:.p768).mode(viewport:phone,allowDisplayMatch:false)
 check((manual["fit"] as! [String:Any])["height"] as? Int==768 && manual["size"] as? Int==3,"explicit transmission resolution overrides adaptive native cap")
 let launchAdaptive=object(DeskOpenRequest.desktop(target:"peer",kind:.desktop,profile:fresh,viewport:phone,app:appID)!)
@@ -184,7 +188,7 @@ var noMatch=fresh
 noMatch.matchDisplay=false;noMatch.coverCanvas=true
 let coverBudget=noMatch.mode(viewport:phone,allowDisplayMatch:true)
 let coverFit=coverBudget["fit"] as! [String:Any]
-check((coverFit["height"] as! Int)==1800 && (coverFit["width"] as! Int)==3200 && (coverBudget["rate"] as! Int)<=18,"portrait desktop cover reserves detail but does not force 4K")
+check((coverFit["height"] as! Int)==1800 && (coverFit["width"] as! Int)==3200 && (coverBudget["rate"] as! Int)<=8,"portrait desktop cover reserves detail but does not force 4K")
 check((coverBudget["monitor"] as? [Int])==nil,"cover detail budget alone never modifies the remote monitor")
 let horizontalCover=noMatch.mode(viewport:rotatedPhone,allowDisplayMatch:true)
 check((horizontalCover["fit"] as! [String:Any])["height"] as? Int==1800,"normal phone rotation uses a stable orientation-following desktop cap")
@@ -239,6 +243,8 @@ let inherited=DeskPreference(direct:false).filling(richer).filling(.standard)
 check(inherited.direct == false && inherited.coverCanvas == true && inherited.keyboard == .computer && inherited.floatingKeyboard == true,"device actual setting overrides default and inherits new defaults")
 check(inherited.privacyScreen == true && inherited.lockAfter == true,"explicit privacy and lock settings inherit")
 check(DeskPreference().filling(.standard).avoidDisplayObstructions == true && DeskPreference(avoidDisplayObstructions:false).filling(.standard).avoidDisplayObstructions == false,"safe area defaults on and explicit off survives inheritance")
+check(DeskPreference().filling(.standard).performanceHUD == false && DeskPreference(performanceHUD:true).filling(.standard).performanceHUD == true,"HUD defaults off and explicit override survives inheritance")
+check(DeskPreference(performanceHUD:false).filling(DeskPreference(performanceHUD:true)).performanceHUD == false,"explicit HUD off overrides enabled defaults")
 check(DeskPreference.standard.privacyScreen == false && DeskPreference.standard.lockAfter == false,"security defaults remain opt-in")
 richer=DeskPreference()
 check(richer.filling(.standard).keyboard == .system && richer.filling(.standard).coverCanvas == false,"reset restores factory default layout and keyboard")

@@ -744,8 +744,14 @@ impl Worker {
             let _ = timeout(Duration::from_secs(2), output.stopped()).await;
             Ok::<_, anyhow::Error>(())
         };
+        let audio = async {
+            while let Ok(packet) = self.connection.read_datagram().await {
+                if (5..=1100).contains(&packet.len()) { let _ = remote.send_datagram(packet); }
+            }
+            Ok::<(), anyhow::Error>(())
+        };
         let input = relay(receive, out);
-        tokio::pin!(input, replies, media);
+        tokio::pin!(input, replies, media, audio);
         let mut input_done = false;
         let side_exit = loop {
             let result = tokio::select! {
@@ -761,6 +767,7 @@ impl Worker {
                 // process exit can otherwise leave QUIC waiting for idle timeout.
                 _ = self._pipe.read_u8(), if self._child.is_some() => Err(anyhow::anyhow!("远程应用组件已退出")),
                 result = &mut media => result,
+                result = &mut audio => result,
             };
             break result;
         };
@@ -1307,7 +1314,7 @@ mod tests {
                     interactive: true,
                     text_input: true,
                     focus_recovery: true,
-                    viewport_updates: false, virtual_display: false,
+                    viewport_updates: false, live_mode: false, audio_playback: false, virtual_display: false,
                 },
             )
             .await?;

@@ -98,6 +98,13 @@ struct SessionScreen:View {
                                 .padding(.bottom,max(remaining.bottom+12,input.engine.camera.bottomOcclusion+12))
                         }
                         GDeskInteractionAccessories(controller:input,safeInsets:remaining)
+                        if store.preferences.effective(s.preferencesKey).performanceHUD == true {
+                            DeskPerformanceHUD(pipeline:store.pipeline,route:s.route,ping:s.ping,video:s.video)
+                                .padding(.trailing,max(8,remaining.right+8))
+                                .padding(.bottom,max(8,remaining.bottom+8,input.engine.camera.bottomOcclusion+8))
+                                .frame(maxWidth:.infinity,maxHeight:.infinity,alignment:.bottomTrailing)
+                                .allowsHitTesting(false)
+                        }
                     }.frame(width:stage.width,height:stage.height).clipped()
                     .onAppear {
                         store.setViewport(stage,scale:scale)
@@ -370,6 +377,28 @@ private struct DeskDisplayEditor:View {
     }
 }
 
+private struct DeskPerformanceHUD:View {
+    let pipeline:GDeskMediaPipeline
+    let route:String
+    let ping:Int?
+    let video:DeskVideoInfo?
+    var body:some View {
+        TimelineView(.periodic(from:.now,by:1.0)) { _ in
+            let t=pipeline.snapshot()
+            let size=t.decodedPixelSize.width>0 ? t.decodedPixelSize : CGSize(width:video?.codedW ?? 0,height:video?.codedH ?? 0)
+            let resolution=size.width>0 ? "\(Int(size.width))×\(Int(size.height))" : "—"
+            VStack(alignment:.trailing,spacing:2) {
+                Text("\(route.isEmpty ? "连接中" : route) · \(resolution) · \(ping.map{String($0)+" ms"} ?? "— ms")")
+                Text(String(format:"解码 %.0f / 呈现 %.0f FPS · %.2f Mbps",t.decodeFPS,t.presentedFPS,t.videoMbps))
+                Text(String(format:"呈现 P95 %.1f ms · 流重建 %d",t.presentedIntervalP95MS,t.generation>0 ? max(0,Int(clamping:t.generation)-1):0))
+            }.font(.system(size:10,weight:.medium,design:.monospaced)).foregroundStyle(.white.opacity(0.9))
+                .padding(.horizontal,7).padding(.vertical,5)
+                .background(.black.opacity(0.58),in:RoundedRectangle(cornerRadius:6))
+                .accessibilityIdentifier("session.performance.hud")
+        }
+    }
+}
+
 private struct SessionControls:View {
     @EnvironmentObject var store:DeskStore
     @Environment(\.dismiss) var dismiss
@@ -393,6 +422,8 @@ private struct SessionControls:View {
                     Button{input.engine.chord([18,91,68]);dismiss()}label:{Label("显示或隐藏 Dock",systemImage:"dock.rectangle")}.disabled(!store.inputEnabled)
                 }
             }
+            Toggle("性能浮窗",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).performanceHUD == true},set:store.setPerformanceHUD))
+                .accessibilityIdentifier("session.performance.hud.toggle")
             DisclosureGroup("连接详情"){LabeledContent("连接",value:s.route.nonEmpty ?? s.status)
                 if let v=s.video{LabeledContent("实际视频",value:"\(v.codedW) × \(v.codedH)")}
                 if let v=store.currentViewport{LabeledContent("请求可视区域",value:"\(v.widthPX) × \(v.heightPX)")}
@@ -455,6 +486,9 @@ private struct SessionControls:View {
                     Picker("画质",selection:Binding(get:{store.preferences.effective(s.preferencesKey).quality ?? .adaptive},set:store.setQuality)){
                         ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}
                     }
+                    Picker("码率上限",selection:Binding(get:{store.preferences.effective(s.preferencesKey).bitrate ?? .automatic},set:store.setBitrate)){
+                        ForEach(DeskBitrate.allCases){Text($0.title).tag($0)}
+                    }.accessibilityIdentifier("session.bitrate")
                     Picker("传输分辨率",selection:Binding(get:{store.preferences.effective(s.preferencesKey).resolution ?? .quality},set:store.setResolution)){
                         ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
                     }
@@ -465,20 +499,26 @@ private struct SessionControls:View {
                     if s.displays.count>1{Menu("切换显示器"){ForEach(s.displays){d in Button(d.title){store.screen(d.id)}}}}
                     Button("重新请求画面"){store.refreshMedia()}
                 }else if s.app && !s.parking && !s.waitingUnlock {
-                    Picker("画质（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).quality ?? .adaptive},set:store.setQuality)){
+                    Picker(s.liveAppMode ? "画质":"画质（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).quality ?? .adaptive},set:store.setQuality)){
                         ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}
                     }
-                    Picker("传输分辨率（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).resolution ?? .quality},set:store.setResolution)){
+                    Picker(s.liveAppMode ? "码率上限":"码率上限（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).bitrate ?? .automatic},set:store.setBitrate)){
+                        ForEach(DeskBitrate.allCases){Text($0.title).tag($0)}
+                    }.accessibilityIdentifier("session.bitrate")
+                    Picker(s.liveAppMode ? "传输分辨率":"传输分辨率（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).resolution ?? .quality},set:store.setResolution)){
                         ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
                     }
-                    Text("画质和传输分辨率会保存，下次建立会话时生效。当前应用仍随实际可视区域调整；无需为旋转重新连接。").font(.footnote).foregroundStyle(.secondary)
+                    Text(s.liveAppMode ? "传输分辨率实时生效，受远端真实窗口和可视区域物理像素限制。":"画质和传输分辨率会保存，下次连接生效。").font(.footnote).foregroundStyle(.secondary)
                 }
             }
             Section("操作"){
                 if s.android==nil{Toggle("仅观看",isOn:Binding(get:{s.viewOnly},set:store.setWatch))}
                 Toggle("直接触控",isOn:Binding(get:{s.direct},set:store.setDirect)).disabled(s.viewOnly || s.android?.allowsInput==false)
-                if !s.app && s.android==nil {
+                if s.android==nil && (!s.app || s.audioPlayback) {
                     Toggle("电脑声音",isOn:Binding(get:{s.audio},set:store.setAudio))
+                    if s.audioPlayback {Toggle("被控端同时播放",isOn:Binding(get:{s.audioBoth},set:store.setAudioBoth))}
+                }
+                if !s.app && s.android==nil {
                     Button(action:clipboard){Label("剪贴板与文件",systemImage:"doc.on.clipboard")}.disabled(!store.clipboardAvailable)
                 }
                 if s.blocked && s.recover{Button("恢复窗口控制"){store.recover()}}

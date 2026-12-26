@@ -400,6 +400,9 @@ struct PreferencesPage:View{
             Section{
                 Picker("画质",selection:pick(\.quality,.adaptive)){
                     ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}}
+                Picker("码率上限",selection:pick(\.bitrate,.automatic)){
+                    ForEach(DeskBitrate.allCases){Text($0.title).tag($0)}
+                }.accessibilityIdentifier("preference.bitrate")
                 Picker("传输分辨率",selection:pick(\.resolution,.quality)){
                     ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
                 }.accessibilityIdentifier("preference.resolution")
@@ -414,6 +417,7 @@ struct PreferencesPage:View{
                     ForEach(DeskRoute.allCases){r in Text(r.title).tag(r)}}
                 flag("画面铺满（等比裁切）",\.coverCanvas,false)
                 flag("单应用防遮挡",\.avoidDisplayObstructions,true)
+                flag("性能浮窗",\.performanceHUD,false).accessibilityIdentifier("preference.performanceHUD")
             }header:{Text("画面与线路")}footer:{Text("关闭铺满时完整等比适配；仅「匹配本机」请求调整远端显示器，单应用始终按可视区域适配。")}
             Section("操作与输入"){
                 flag("直接触控",\.direct,true)
@@ -424,6 +428,7 @@ struct PreferencesPage:View{
                 flag("电脑键盘悬浮",\.floatingKeyboard,false)
                 flag("同步剪贴板",\.clipboard,true)
                 flag("播放电脑声音",\.audio,true)
+                flag("被控端同时播放",\.audioBoth,false)
             }
             Section{
                 flag("连接时开启隐私屏",\.privacyScreen,false)

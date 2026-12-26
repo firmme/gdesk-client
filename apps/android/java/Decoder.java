@@ -19,6 +19,7 @@ final class Decoder implements AutoCloseable {
     private final Surface surface;
     private final MediaFormat format;
     private final Runnable decoded, presented;
+    private final java.util.function.LongConsumer rendered;
     private boolean revealed;
     private final Consumer<Exception> failed;
     private final CountDownLatch first = new CountDownLatch(1);
@@ -28,11 +29,12 @@ final class Decoder implements AutoCloseable {
     private long pts, firstPts;
 
     Decoder(Surface surface, int width, int height, byte[] config, Runnable decoded,
-            Runnable presented, Consumer<Exception> failed, Decoder previous) throws Exception {
+            Runnable presented, java.util.function.LongConsumer rendered, Consumer<Exception> failed, Decoder previous) throws Exception {
         this.configuration = config.clone();
         this.surface = surface;
         this.decoded = decoded;
         this.presented = presented;
+        this.rendered = rendered;
         this.failed = failed;
         format = MediaFormat.createVideoFormat("video/avc", width, height);
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
@@ -99,7 +101,10 @@ final class Decoder implements AutoCloseable {
         try {
             if (!warm) codec.configure(format, surface, null, 0);
             codec.setOnFrameRenderedListener((source, timestamp, nanoTime) -> {
-                if (timestamp >= firstPts) reveal(source);
+                if (running && source == codec && timestamp >= firstPts) {
+                    rendered.accept(nanoTime);
+                    reveal(source);
+                }
             }, main);
             if (!warm) codec.start();
         } catch (Exception ex) {

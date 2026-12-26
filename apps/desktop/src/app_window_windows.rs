@@ -674,6 +674,7 @@ impl AppLayout {
         if !default_desktop() || !root_is_live(root) { return; }
         let Some(before) = self.before_mutation(root) else { return };
         if !self.track_mutation(root, before) { return; }
+        let fallback_pixels = viewport.and_then(|v| physical_fallback_pixels(root,v));
         self.prepare_virtual_output();
         if let Some(size) = viewport {
             self.fit(root, size);
@@ -684,11 +685,16 @@ impl AppLayout {
                 (root.height * 96 / dpi).clamp(120, 2048) as _,
             ));
         }
-        if self.has_virtual_output() && self.app_screen().is_none() && self.saved.is_some() && !self.detached {
+        let inadequate_virtual = self.app_screen().zip(viewport.zip(fallback_pixels))
+            .is_some_and(|(screen,(v,fallback))| prefer_real_monitor_for_detail([screen.view[2],screen.view[3]], v, fallback));
+        if self.has_virtual_output() && (self.app_screen().is_none() || inadequate_virtual) && self.saved.is_some() && !self.detached {
             // If the driver's advertised modes cannot contain this window,
             // fall back to its original display and native window capture.
             // Do this before the first stream/Ready message, while the saved
             // layout and virtual output are exclusively owned by this session.
+            if inadequate_virtual {
+                eprintln!("GDesk: virtual display has insufficient pixels; using native window capture");
+            }
             self.restore();
             self.virtual_screen = None;
             drop(self.own_output.take());
@@ -858,9 +864,11 @@ impl AppLayout {
                 ((i32::from(viewport.width) * dpi + 48) / 96) as u32,
                 ((i32::from(viewport.height) * dpi + 48) / 96) as u32,
             ];
-            let limits = if destination.is_some() {
-                bounds
-            } else { [bounds[0].min(logical[0]), bounds[1].min(logical[1])] };
+            // If a virtual output is unavailable, the physical monitor cannot
+            // negotiate a separate DPI. Fit the actual controller pixels (not
+            // its Retina logical points) into the existing monitor work area.
+            // Otherwise a 2360x1640 iPad at 300% requests a ~786x547 HWND.
+            let limits = window_fit_limits(viewport, bounds, logical, destination.is_some());
             let mut previous = before;
             if IsZoomed(hwnd) != 0 {
                 if !self.track_mutation(root, before) { return; }
@@ -926,8 +934,97 @@ impl AppLayout {
     }
 }
 
+fn physical_fallback_pixels(root:&Window, viewport:protocol::app_window::Viewport)->Option<[u32;2]> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+    let _dpi=PhysicalDpi::enter().ok()?;
+    let requested=viewport.physical()?;
+    let mut info=MONITORINFO{cbSize:size_of::<MONITORINFO>() as u32,..Default::default()};
+    let monitor=unsafe{MonitorFromWindow(root.id as usize as HWND,MONITOR_DEFAULTTONEAREST)};
+    if monitor.is_null() || unsafe{GetMonitorInfoW(monitor,&mut info)}==0{return None}
+    let area=info.rcWork;
+    let bounds=[(area.right-area.left).max(0) as u32,(area.bottom-area.top).max(0) as u32];
+    Some(viewport.fit_window([bounds[0].min(requested[0]),bounds[1].min(requested[1])]))
+}
+fn prefer_real_monitor_for_detail(virtual_pixels:[u32;2],viewport:protocol::app_window::Viewport,real:[u32;2])->bool {
+    let Some(wanted)=viewport.physical() else{return false};
+    let short=virtual_pixels[0].min(virtual_pixels[1]) as u64;
+    let requested=wanted[0].min(wanted[1]) as u64;
+    let fallback=real[0].min(real[1]) as u64;
+    // Preserve dedicated virtual output whenever it is usable. If the driver
+    // rejected high-res modes (e.g. 800x600 fallback on Retina), use the
+    // already available real monitor only if it offers materially more detail.
+    short*100<requested*60 && fallback*100>=short*135
+}
+#[test]
+fn low_resolution_virtual_display_prefers_readable_real_window() {
+    let v=protocol::app_window::Viewport { width:787,height:547,width_px:Some(2360),height_px:Some(1640),density_dpi:Some(480) };
+    assert!(prefer_real_monitor_for_detail([784,544],v,[2360,1640]));
+    assert!(!prefer_real_monitor_for_detail([1920,1080],v,[2360,1640]));
+    assert!(!prefer_real_monitor_for_detail([784,544],v,[800,600]));
+}
+fn window_fit_limits(viewport: protocol::app_window::Viewport, bounds:[u32;2], logical:[u32;2], owned:bool)->[u32;2] {
+    let requested = viewport.physical().unwrap_or(logical);
+    if owned { bounds } else { [bounds[0].min(requested[0]), bounds[1].min(requested[1])] }
+}
+#[test]
+fn retina_window_fallback_uses_physical_pixels_not_logical_size() {
+    let v=protocol::app_window::Viewport { width:787,height:547,width_px:Some(2360),height_px:Some(1640),density_dpi:Some(480) };
+    assert!(v.valid());
+    let bounds=[1920,1032];
+    let limits=window_fit_limits(v,bounds,[787,547],false);
+    assert_eq!(limits,bounds);
+    assert_eq!(window_fit_size(v,limits,false),[1485,1032]);
+}
 fn window_fit_size(viewport: protocol::app_window::Viewport, limits:[u32;2], owned:bool)->[u32;2] {
     if owned { limits } else { viewport.fit_window(limits) }
+}
+#[test]
+#[ignore = "uses a disposable real Chrome window, no user browser profile"]
+fn native_real_ipad_chrome_fallback() -> Result<()> {
+    let title=std::env::var("GDESK_REAL_WINDOW_TITLE")?;
+    ensure!(title.starts_with("GDesk-Real-Acceptance-"));
+    let root=list()?.into_iter().find(|w| w.title.contains(&title)
+        && catalog::process_name(w.pid).is_some_and(|n|n.to_ascii_lowercase().contains("chrome")))
+        .ok_or_else(||anyhow!("Disposable Chrome window unavailable"))?;
+    let placement=read_placement(&root).ok_or_else(||anyhow!("Original placement unavailable"))?;
+    let viewport=protocol::app_window::Viewport { width:787,height:547,width_px:Some(2360),height_px:Some(1640),density_dpi:Some(480) };
+    {
+        let mut layout=AppLayout::default();
+        let _=layout.activate(&root);
+        layout.fit_once(&root,viewport);
+        let current=refresh_root(&root).ok_or_else(||anyhow!("Chrome window disappeared"))?;
+        println!("REAL Chrome iPad fallback: {}x{} => {}x{}",root.width,root.height,current.width,current.height);
+        ensure!(current.width>1100 && current.height>760,"Actual Chrome still too small");
+        ensure!(current.width.abs_diff((current.height as u64*2360/1640) as u32)<20,"Actual Chrome aspect mismatch");
+    }
+    ensure!(read_placement(&root).is_some_and(|p|placement_matches(&placement,&p)),"Chrome placement was not restored");
+    Ok(())
+}
+#[test]
+#[ignore = "moves a disposable real Chrome window to an available virtual screen"]
+fn native_real_ipad_chrome_virtual() -> Result<()> {
+    let title=std::env::var("GDESK_REAL_WINDOW_TITLE")?;
+    ensure!(title.starts_with("GDesk-Real-Acceptance-"));
+    let root=list()?.into_iter().find(|w| w.title.contains(&title)
+        && catalog::process_name(w.pid).is_some_and(|n|n.to_ascii_lowercase().contains("chrome")))
+        .ok_or_else(||anyhow!("Disposable Chrome window unavailable"))?;
+    let placement=read_placement(&root).ok_or_else(||anyhow!("Original placement unavailable"))?;
+    let viewport=protocol::app_window::Viewport { width:915,height:636,width_px:Some(2746),height_px:Some(1908),density_dpi:Some(480) };
+    ensure!(viewport.valid());
+    {
+        let mut layout=AppLayout::default();
+        let _=layout.activate(&root);
+        layout.start(&root,Some(viewport));
+        for v in [viewport,protocol::app_window::Viewport{width:787,height:547,width_px:Some(2360),height_px:Some(1640),density_dpi:Some(480)}]{
+            layout.fit(&root,v);
+            let current=refresh_root(&root).ok_or_else(||anyhow!("Chrome window disappeared"))?;
+            let output=layout.app_screen();
+            println!("REAL Chrome iPad viewport={:?} virtual={} window={}x{} dpi={} screen={:?}",v.physical(),layout.has_virtual_output(),current.width,current.height,window_dpi(&current),output.map(|s|(s.width,s.height,s.view)));
+            ensure!(current.width>1100 && current.height>760,"Virtual display fallback still too blurry");
+        }
+    }
+    ensure!(read_placement(&root).is_some_and(|p|placement_matches(&placement,&p)),"Chrome placement was not restored");
+    Ok(())
 }
 #[test]
 fn owned_virtual_output_fills_work_area_not_double_aspect_fit() {

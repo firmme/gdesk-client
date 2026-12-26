@@ -553,8 +553,8 @@ final class DeskStore: ObservableObject {
                         Task{@MainActor in self?.backgroundExpired()}
                     }
                 }
-                if let s=session,s.audio && !s.app && s.android==nil{
-                    backgroundAudio=true;_=sendJSON(["Sound":false]);pipeline.setAudioEnabled(false)
+                if let s=session,s.audio && (!s.app || s.audioPlayback) && s.android==nil{
+                    backgroundAudio=true;_=sendAudio(false);pipeline.setAudioEnabled(false)
                 }
             }else if current != 0 && retryPlan==nil{teardown(reconnect:false);connection = .idle}
         case .inactive:
@@ -573,7 +573,7 @@ final class DeskStore: ObservableObject {
             foreground=true;endBackgroundTask()
             if backgroundAudio {
                 backgroundAudio=false
-                if session?.audio==true{_=sendJSON(["Sound":true]);pipeline.setAudioEnabled(true)}
+                if session?.audio==true{_=sendAudio(true);pipeline.setAudioEnabled(true)}
             }
             if current==0 && defaults.bool(forKey:"desk.auto.connect"){connect()}
             if wasBackgrounded,session != nil,!failed{
@@ -669,7 +669,7 @@ final class DeskStore: ObservableObject {
         guard permitNewOperation(recovering:recovering) else{return}
         let p=preferences.effective(preferenceKey)
         var s=DeskSession(target:target,name:name,preferencesKey:preferenceKey,kind:kind)
-        s.viewOnly=p.viewOnly ?? false;s.audio=p.audio ?? false;s.direct=p.direct ?? false
+        s.viewOnly=p.viewOnly ?? false;s.audio=p.audio ?? false;s.audioBoth=p.audioBoth ?? false;s.direct=p.direct ?? false
         s.requestedAndroid=androidMode
         if peers.first(where:{$0.id==target})?.isAndroidHost==true{
             s.android=DeskAndroidSessionAccess(androidMode ?? .view);s.status=s.android!.title
@@ -734,7 +734,7 @@ final class DeskStore: ObservableObject {
         }
     }
     @discardableResult private func applyMode(_ profile:DeskPreference)->Bool{
-        guard let s=session,s.android==nil,!s.app,!s.parking,s.controlReady,let json=DeskWire.json(profile.mode(viewport:viewport,allowDisplayMatch:true)) else{return false}
+        guard let s=session,s.android==nil,(!s.app || s.liveAppMode),!s.parking,s.controlReady,let json=DeskWire.json(profile.mode(viewport:viewport,allowDisplayMatch:!s.app)) else{return false}
         if lastSentMode==json{return true}
         guard cmd("{\"Mode\":"+json+"}") else{return false}
         noteModeSent(json)
@@ -751,10 +751,7 @@ final class DeskStore: ObservableObject {
         guard let s=session,!s.parking,!s.waitingUnlock else{return}
         var p=preferences.overrides[s.preferencesKey] ?? .init()
         change(&p)
-        if s.app {
-            // Existing single-app transports do not accept Action::Mode.
-            // Remember the explicitly chosen preference for the next open;
-            // the actual current app viewport continues its live negotiation.
+        if s.app && (!s.liveAppMode || !forNextApp) {
             if forNextApp {persist(p,device:s.preferencesKey)}
             return
         }
@@ -762,9 +759,15 @@ final class DeskStore: ObservableObject {
         if applyMode(p.filling(preferences.effective(s.preferencesKey))){persist(p,device:s.preferencesKey)}
         else{show("画面设置请求未送出。")}
     }
+    func setBitrate(_ rate:DeskBitrate){changeMode(forNextApp:true){$0.bitrate=rate}}
     func setQuality(_ q:DeskQuality){changeMode(forNextApp:true){$0.quality=q}}
     func setResolution(_ r:DeskResolution){changeMode(forNextApp:true){$0.resolution=r}}
     func setMatchDisplay(_ match:Bool){changeMode{$0.matchDisplay=match}}
+    func setPerformanceHUD(_ enabled:Bool){
+        guard let s=session else{return}
+        var p=preferences.overrides[s.preferencesKey] ?? .init()
+        p.performanceHUD=enabled;persist(p,device:s.preferencesKey)
+    }
     func setAvoidDisplayObstructions(_ enabled:Bool){
         guard let s=session else{return}
         var p=preferences.overrides[s.preferencesKey] ?? .init()
@@ -803,8 +806,18 @@ final class DeskStore: ObservableObject {
     }
     func setWatch(_ value:Bool){guard session?.android==nil,session != nil else{return};if value{_=cmd("\"Release\"");cancelClipboard()};session?.viewOnly=value}
     func setDirect(_ value:Bool){guard let s=session else{return};session?.direct=value;var p=preferences.overrides[s.preferencesKey] ?? .init();p.direct=value;persist(p,device:s.preferencesKey)}
-    func setAudio(_ value:Bool){guard session?.android==nil,session?.app == false else{return}
-        if sendJSON(["Sound":value]){session?.audio=value;pipeline.setAudioEnabled(value)}else{show("声音请求未送出。")}
+    @discardableResult private func sendAudio(_ value:Bool)->Bool{
+        guard let s=session,s.android==nil,(!s.app || s.audioPlayback) else{return false}
+        return s.audioPlayback ? sendJSON(["SoundMode":["enabled":value,"both":s.audioBoth]]) : sendJSON(["Sound":value])
+    }
+    func setAudio(_ value:Bool){
+        if sendAudio(value){session?.audio=value;pipeline.setAudioEnabled(value)}else{show("声音请求未送出。")}
+    }
+    func setAudioBoth(_ both:Bool){
+        guard let s=session,s.audioPlayback else{return}
+        session?.audioBoth=both
+        if s.audio && !sendAudio(true){session?.audioBoth=s.audioBoth;return}
+        var p=preferences.overrides[s.preferencesKey] ?? .init();p.audioBoth=both;persist(p,device:s.preferencesKey)
     }
     func queryDisplayOptions(_ id:UInt32){
         guard let s=session,s.ownerDesktop,s.displayOptionsSupported,!s.viewOnly,!s.parking,!s.waitingUnlock,s.displays.contains(where:{$0.id==id}) else{return}
@@ -1140,7 +1153,7 @@ final class DeskStore: ObservableObject {
             session?.appTitle=info.title;session?.appInteractive=info.interactive
             DeskQATrace.event("app text=\(info.text_input ?? false) interactive=\(info.interactive)")
             session?.text=(info.text_input ?? false) && info.interactive;session?.hotSwitch=info.hot_switch ?? false;session?.catalogSwitch=info.catalog_switch ?? false
-            session?.recover=info.focus_recovery ?? false;session?.viewportUpdates=info.viewport_updates ?? false
+            session?.recover=info.focus_recovery ?? false;session?.viewportUpdates=info.viewport_updates ?? false;session?.liveAppMode=info.live_mode ?? false;session?.audioPlayback=info.audio_playback ?? false
             session?.parking=false;pendingSwitch=nil
             // Let the safe-area layout settle before sending any correction.
             // A fast response may still see the previous desktop's full bounds.
@@ -1153,6 +1166,7 @@ final class DeskStore: ObservableObject {
                     lastViewport=v
                 }
             }
+            if session?.audioPlayback==true && session?.audio==true{setAudio(true)}
             reconcileDisplayReady(handle:h)
         case "screens":
             guard let active=session else{return}
@@ -1184,6 +1198,7 @@ final class DeskStore: ObservableObject {
                 _=applyMode(pref)
                 if let color=pref.color,color != .trueColor{_=sendJSON(["Color":color.rawValue])}
             }
+            session?.audioPlayback=info?.audio_playback ?? false
             if active.audio{setAudio(true)}
             reconcileDisplayReady(handle:h)
         case "switch-failed":

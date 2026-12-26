@@ -335,6 +335,8 @@ pub(super) async fn view(
         panel.app_window_interactive = ready.interactive;
         panel.app_text_input = ready.text_input;
         panel.app_focus_recovery = ready.focus_recovery;
+        panel.live_app_mode = ready.live_mode;
+        panel.audio_playback = ready.audio_playback;
         panel.video.blocked = ready.focus_recovery;
         panel.view_only = !ready.interactive || panel.profile.watch;
         panel.video.started = Some(Instant::now());
@@ -353,10 +355,20 @@ pub(super) async fn view(
     }
     notify(p);
     let send_input = async {
+        let mut sound = None;
         loop {
             tokio::select! {
                 action = rx.recv() => match action {
                     Some(a @ Action::Refresh) => write(&mut tx,&a).await?,
+                    Some(a @ Action::Mode(_)) if ready.live_mode => write(&mut tx,&a).await?,
+                    Some(a @ Action::SoundMode { enabled, .. }) if ready.audio_playback => {
+                        if enabled != sound.is_some() { sound=enabled.then(|| crate::audio::Audio::start(c.clone(),true)); }
+                        write(&mut tx,&a).await?;
+                    }
+                    Some(Action::Sound(enabled)) if ready.audio_playback => {
+                        if enabled != sound.is_some() { sound=enabled.then(|| crate::audio::Audio::start(c.clone(),true)); }
+                        write(&mut tx,&Action::SoundMode {enabled,both:false}).await?;
+                    }
                     Some(Action::ListWindows(id)) if ready.hot_switch => window_picker::request(c, id).await?,
                     Some(a @ Action::SwitchWindow(_)) if ready.hot_switch => write(&mut tx, &a).await?,
                     Some(a @ Action::AppViewport(_)) if ready.hot_switch || ready.viewport_updates => write(&mut tx, &a).await?,
@@ -1003,7 +1015,7 @@ pub(crate) async fn host_inner(
             interactive: cfg!(any(windows, target_os = "macos")),
             text_input: cfg!(any(windows, target_os = "macos")),
             focus_recovery: false,
-            viewport_updates: false, virtual_display: false,
+            viewport_updates: false, live_mode: false, audio_playback: false, virtual_display: false,
         },
     )
     .await?;
@@ -1182,6 +1194,8 @@ struct ScopedSession {
     started: bool,
     epoch: u64,
     viewport: Option<Viewport>,
+    mode: Settings,
+    audio: crate::audio::HostAudio,
 }
 
 impl ScopedSession {
@@ -1202,7 +1216,7 @@ async fn host_scoped(
     c: &Connection, p: &PanelRef, mut tx: quinn::SendStream, input: quinn::RecvStream,
     mut root: Root, original: Settings, viewport: Option<Viewport>, keyboard_hints: bool, hot_switch: bool,
 ) -> Result<()> {
-    let mut session = ScopedSession { hot_switch, keyboard_hints, started: false, epoch: 1, viewport };
+    let mut session = ScopedSession { hot_switch, keyboard_hints, started: false, epoch: 1, viewport, mode: original, audio: Default::default() };
     // Keep partial control packets across target changes. Never restart an
     // epoch on this stream, even when a resize and a switch arrive together.
     let mut actions = std::pin::pin!(futures_util::stream::unfold(
@@ -1249,7 +1263,7 @@ async fn host_scoped(
 async fn stream_target(
     c: &Connection, p: &PanelRef, tx: &mut quinn::SendStream,
     actions: &mut (impl futures_util::Stream<Item = Result<Action>> + Unpin),
-    session: &mut ScopedSession, layout: &mut mac::AppLayout, _root: AppWindow, original: Settings,
+    session: &mut ScopedSession, layout: &mut mac::AppLayout, _root: AppWindow, _original: Settings,
 ) -> Result<Option<Root>> {
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -1261,7 +1275,7 @@ async fn stream_target(
         hot_switch: false, catalog_switch: false, single_app: VERSION, title: active.title.clone(),
         interactive: crate::service::accessibility(), text_input: true,
         virtual_display: layout.display() != 0,
-        focus_recovery: true, viewport_updates: viewport.is_some(),
+        focus_recovery: true, viewport_updates: viewport.is_some(), live_mode: true, audio_playback: crate::audio::playback_modes_supported(),
     }).await?;
     crate::audit::opened(p).await;
     let mut focus = tokio::time::interval(Duration::from_millis(125));
@@ -1280,6 +1294,7 @@ async fn stream_target(
         write(tx, &Reply::Blocked(true)).await?;
         let [width, height] = layout.screen_size();
         let scale = if sizes.controller.is_some() { 2 } else { 1 };
+        let original = session.mode;
         let fit = original.fit.unwrap_or_else(|| original.preset(original.size).fit.unwrap());
         let mut mode = Settings {
             app_epoch: Some(epoch),
@@ -1337,6 +1352,17 @@ async fn stream_target(
                                     write(tx,&Reply::SwitchRejected).await?;
                                     // The launch may have taken focus. Resume the old app.
                                     break (true,None);
+                                }
+                            }
+                        }
+                        Action::SoundMode {enabled,both} => session.audio.set(c,enabled,both),
+                        Action::Sound(enabled) => session.audio.set(c,enabled,true),
+                        Action::Mode(request) => {
+                            if let Ok(next) = request.checked() {
+                                let next = Settings { monitor: None, ..next };
+                                if next != session.mode {
+                                    session.mode = next;
+                                    break (false, None);
                                 }
                             }
                         }
@@ -1487,7 +1513,7 @@ async fn stream_target(
     c: &Connection, p: &PanelRef, tx: &mut quinn::SendStream,
     actions: &mut (impl futures_util::Stream<Item = Result<Action>> + Unpin),
     session: &mut ScopedSession, layout: &mut crate::app_window_windows::AppLayout,
-    root: Root, original: Settings,
+    root: Root, _original: Settings,
 ) -> Result<Option<Root>> {
     use crate::app_window_windows as windows;
     use futures_util::StreamExt;
@@ -1516,7 +1542,7 @@ async fn stream_target(
         text_input: true,
         focus_recovery: true,
         virtual_display: use_screen,
-        viewport_updates: viewport.is_some(),
+        viewport_updates: viewport.is_some(), live_mode: true, audio_playback: crate::audio::playback_modes_supported(),
     }).await?;
     write(tx, &Reply::Blocked(true)).await?;
     crate::audit::opened(p).await;
@@ -1524,10 +1550,10 @@ async fn stream_target(
     let mut epoch = session.epoch;
     let (delay, mut samples) = watch::channel(0u64);
     let decoded = AtomicU64::new(0);
-    let stream = |active, display, size, epoch| {
-        Box::pin(send_window(c, root.clone(), active, original, display, size, epoch, &delay, &decoded))
+    let stream = |active, display, size, epoch, mode| {
+        Box::pin(send_window(c, root.clone(), active, mode, display, size, epoch, &delay, &decoded))
     };
-    let mut video = first.clone().map(|w| stream(w, screen, viewport, epoch));
+    let mut video = first.clone().map(|w| stream(w, screen, viewport, epoch, session.mode));
     let mut scoped = first.map(WindowInput::new);
     if let Some(current) = scoped.as_mut() { current.screen = screen; }
     let mut clicked = None::<Instant>;
@@ -1581,6 +1607,19 @@ async fn stream_target(
                             eprintln!("GDesk: direct app switch rejected: {error:#}");
                             write(tx,&Reply::SwitchRejected).await?;
                             recover=true;
+                        }
+                    }
+                }
+                Action::SoundMode {enabled,both} => session.audio.set(c,enabled,both),
+                Action::Sound(enabled) => session.audio.set(c,enabled,true),
+                Action::Mode(request) => {
+                    if let Ok(next) = request.checked() {
+                        let next = Settings { monitor: None, ..next };
+                        if next != session.mode {
+                            session.mode = next;
+                            if let Some(current)=scoped.as_mut(){current.release();}
+                            drop(video.take());decoded.store(0,Ordering::Release);
+                            retry_at=Some(Instant::now());retries=0;
                         }
                     }
                 }
@@ -1640,7 +1679,7 @@ async fn stream_target(
             return Ok(None);
         }
         let mut foreground = windows::scoped_foreground(&root);
-        if original.cursor_updates && !blocked {
+        if session.mode.cursor_updates && !blocked {
             if let Some(shape) = CursorShape::current(&mut cursor_handle, &mut cursor_scrolling) {
                 write(tx,&Reply::Cursor(shape)).await?;
             }
@@ -1697,7 +1736,7 @@ async fn stream_target(
                 decoded.store(0, Ordering::Release);
                 clicked = None;
                 retry_at = None;
-                video = Some(stream(root.clone(), screen, sizes.controller, epoch));
+                video = Some(stream(root.clone(), screen, sizes.controller, epoch, session.mode));
             }
             if decoded.load(Ordering::Acquire) == epoch { retries = 0; }
             if let Some(current) = scoped.as_mut()
@@ -1738,7 +1777,7 @@ async fn stream_target(
             epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
             clicked = None;
             scoped = Some(WindowInput::new(active.clone()));
-            video = Some(stream(active.clone(), None, sizes.controller, epoch));
+            video = Some(stream(active.clone(), None, sizes.controller, epoch, session.mode));
         }
         let denied = (resizable && sizes.pending.is_some()) || decoded.load(Ordering::Acquire) != epoch
             || scoped.as_ref().zip(foreground.as_ref())
@@ -2170,7 +2209,7 @@ mod tests {
             assert!(!resumed.wait_for_unlock);
             write(&mut tx, &Ready {
                 hot_switch: false, catalog_switch: false, single_app: VERSION, title: "Notes".into(), interactive: true, text_input: true,
-                focus_recovery: true, viewport_updates: false, virtual_display: false,
+                focus_recovery: true, viewport_updates: false, live_mode: false, audio_playback: false, virtual_display: false,
             }).await?;
             while panel.lock().unwrap().app_window_title.is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2204,7 +2243,7 @@ mod tests {
             assert_eq!(wait_for_unlock(&mut tx, &mut recv, || DesktopState::Ready).await?, UnlockChoice::Wait);
             write(&mut tx, &Ready {
                 hot_switch: false, catalog_switch: false, single_app: VERSION, title: "Notes".into(), interactive: false, text_input: false,
-                focus_recovery: false, viewport_updates: false, virtual_display: false,
+                focus_recovery: false, viewport_updates: false, live_mode: false, audio_playback: false, virtual_display: false,
             }).await?;
             while panel.lock().unwrap().app_window_title.is_none() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

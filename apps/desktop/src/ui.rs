@@ -1603,6 +1603,7 @@ impl View {
             watch: self.view_only,
             stats: self.show_stats,
             sound: self.audio,
+            sound_both: p.profile.sound_both,
             zoom: self.remote_zoom,
             arrow: self.local_arrow,
             privacy_screen: p.profile.privacy_screen,
@@ -1946,6 +1947,17 @@ impl View {
         }); });
     }
 
+    fn send_audio(&self,p:&mut Panel) {
+        p.profile.sound=self.audio;
+        if p.audio_playback {send(p,Action::SoundMode{enabled:self.audio,both:p.profile.sound_both});}
+        else if !p.app_window {send(p,Action::Sound(self.audio));}
+    }
+    fn audio_menu(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
+        if !p.app_window || p.audio_playback {
+            if ui.checkbox(&mut self.audio,"远程声音").changed() {self.send_audio(p);}
+        }
+        if p.audio_playback && ui.checkbox(&mut p.profile.sound_both,"被控端同时播放").changed() {self.send_audio(p);}
+    }
     fn desktop_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel, compact: bool) {
         ui.set_min_width(208.);
         if p.android_host {
@@ -1955,14 +1967,13 @@ impl View {
         }
         if compact {
             ui.weak("快捷控制");
-            if ui.checkbox(&mut self.audio, "声音").changed() {
-                send(p, Action::Sound(self.audio));
-            }
+            self.audio_menu(ui,p);
             ui.add_enabled_ui(!self.view_only, |ui| {
                 ui.menu_button("剪贴板", |ui| self.clipboard_menu(ui, p));
             });
             ui.separator();
         }
+        if !compact && p.audio_playback && ui.checkbox(&mut p.profile.sound_both,"被控端同时播放").changed() {self.send_audio(p);}
         ui.weak("会话");
         if ui
             .checkbox(&mut self.view_only, "仅观看（禁用控制）")
@@ -2420,6 +2431,15 @@ impl View {
         if p.app_window {
             ui.menu_button("显示",|ui|{
                 density_menu(ui,&mut p.profile.display_density);
+                if p.live_app_mode {
+                    let before=p.video.mode;
+                    for &size in video::TARGET_SIZES {
+                        if ui.selectable_label(p.video.mode.size==size,video::SIZES[size as usize].2).clicked() {
+                            p.video.mode=p.video.mode.preset(size);
+                        }
+                    }
+                    if p.video.mode!=before {p.profile.mode=Some(p.video.mode);send(p,Action::Mode(p.video.mode));}
+                }
                 if ui.button("适合窗口").on_hover_text("取消本地放大，显示完整窗口").clicked() {
                     self.surface.crop = Default::default();
                     ui.close();
@@ -2436,7 +2456,7 @@ impl View {
             let tip = if self.audio { "关闭远端声音" } else { "开启远端声音" };
             if toolbar_icon(ui, ToolbarIcon::Sound(self.audio), tip, self.audio).clicked() {
                 self.audio = !self.audio;
-                send(p, Action::Sound(self.audio));
+                self.send_audio(p);
             }
             ui.add_enabled_ui(!self.view_only, |ui| {
                 let active = !p.clip_closed && p.clipboard & clipboard::TEXT != 0;
@@ -2460,6 +2480,7 @@ impl View {
         egui::Popup::menu(&more).show(|ui| {
             if p.app_window {
                 ui.label("远程应用 · Beta");
+                self.audio_menu(ui,p);
                 ui.checkbox(&mut self.show_stats, "帧率、延迟与码率");
             } else {
                 self.desktop_menu(ui, p, compact);
@@ -3089,9 +3110,9 @@ impl View {
             }
 
             p.view_only = self.view_only;
-            if !p.android_host && !p.app_window && p.app_switch_intent.is_none() && (profile.sound || std::env::args().any(|arg| arg == "--preview-audio")) {
-                self.audio = true;
-                send(p, Action::Sound(true));
+            if !p.android_host && (!p.app_window || p.audio_playback) {
+                self.audio = profile.sound || std::env::args().any(|arg| arg == "--preview-audio");
+                if self.audio {self.send_audio(p);}
             }
         }
         if p.android_host {

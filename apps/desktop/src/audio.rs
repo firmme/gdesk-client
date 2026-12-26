@@ -4,14 +4,71 @@ use opus::{Application, Channels, Decoder, Encoder};
 use quinn::Connection;
 use std::collections::VecDeque;
 pub struct Audio {
-    _stop: std::sync::mpsc::Sender<()>,
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Audio {
+    fn drop(&mut self) {
+        drop(self.stop.take());
+        if let Some(thread) = self.thread.take() {
+            // A system permission prompt or a stalled device must not block
+            // a video hot-switch or the session close indefinitely.
+            let until=Instant::now()+Duration::from_millis(250);
+            while !thread.is_finished() && Instant::now()<until {std::thread::sleep(Duration::from_millis(5));}
+            if thread.is_finished(){let _=thread.join();}
+        }
+    }
+}
+#[cfg(windows)]
+mod endpoint;
+#[cfg(target_os = "macos")]
+mod tap;
+
+#[derive(Default)]
+pub struct HostAudio {
+    stream: Option<Audio>,
+    both: Option<bool>,
+}
+impl HostAudio {
+    pub fn set(&mut self, conn: &Connection, enabled: bool, both: bool) {
+        if enabled && self.both == Some(both) { return; }
+        self.stream = None;
+        self.both = None;
+        if enabled {
+            self.stream = Some(Audio::capture(conn.clone(), both));
+            self.both = Some(both);
+        }
+    }
+}
+#[cfg(windows)]
+pub fn restore_helper() -> bool { endpoint::restore_helper() }
+#[cfg(windows)]
+pub fn test_loopback()->Result<()> {endpoint::test_loopback()}
+#[cfg(windows)]
+pub fn test_crash_restore()->Result<()> {endpoint::test_crash_restore()}
+#[cfg(windows)]
+pub fn test_crash_child()->Result<()> {endpoint::test_crash_child()}
+pub fn playback_modes_supported()->bool {
+    #[cfg(windows)] {true}
+    #[cfg(target_os="macos")] {tap::supported()}
 }
 impl Audio {
     pub fn start(conn: Connection, playback: bool) -> Self {
+        Self::start_inner(conn, playback, true)
+    }
+    pub fn capture(conn: Connection, both: bool) -> Self {
+        Self::start_inner(conn, false, both)
+    }
+    fn start_inner(conn: Connection, playback: bool, both: bool) -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         let runtime = tokio::runtime::Handle::current();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             let _guard = runtime.enter();
+            #[cfg(target_os = "macos")]
+            if !playback {
+                tap::run(conn, both, rx);
+                return;
+            }
             loop {
                 if conn.close_reason().is_some() {
                     return;
@@ -19,7 +76,15 @@ impl Audio {
                 let (failed, errors) = std::sync::mpsc::channel();
                 let stream = open(conn.clone(), playback, failed);
                 if let Ok((stream, pump)) = stream {
-                    let _ = stream.play();
+                    if stream.play().is_err() { if let Some(t)=pump {t.abort();} return; }
+                    // Never change host output before a loopback stream is running.
+                    #[cfg(windows)]
+                    let _mute = if !playback && !both {
+                        match endpoint::Mute::new() {
+                            Ok(guard) => Some(guard),
+                            Err(error) => { eprintln!("GDesk: unable to mute local audio: {error:#}"); return; }
+                        }
+                    } else { None };
                     while errors.try_recv().is_err() && conn.close_reason().is_none() {
                         if rx.recv_timeout(Duration::from_millis(100))
                             != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
@@ -41,7 +106,7 @@ impl Audio {
                 }
             }
         });
-        Self { _stop: tx }
+        Self { stop: Some(tx), thread: Some(thread) }
     }
 }
 fn convert_from_48k_stereo(src: &[f32], dst_rate: u32, dst_ch: usize, out: &mut Vec<f32>) {
@@ -262,8 +327,8 @@ pub struct Sender {
     enc: Encoder,
     block: [f32; 960],
     used: usize,
-    seq: u32,
 }
+static AUDIO_SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 impl Sender {
     pub fn new(conn: Connection) -> Result<Self> {
         let mut enc = Encoder::new(48000, Channels::Stereo, Application::LowDelay)?;
@@ -273,7 +338,6 @@ impl Sender {
             enc,
             block: [0.; 960],
             used: 0,
-            seq: 0,
         })
     }
     pub fn push(&mut self, samples: &[f32]) {
@@ -283,8 +347,8 @@ impl Sender {
             if self.used == self.block.len() {
                 self.used = 0;
                 let mut packet = [0u8; 1100];
-                packet[..4].copy_from_slice(&self.seq.to_be_bytes());
-                self.seq = self.seq.wrapping_add(1);
+                let seq=AUDIO_SEQUENCE.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+                packet[..4].copy_from_slice(&seq.to_be_bytes());
                 if let Ok(n) = self.enc.encode_float(&self.block, &mut packet[4..]) {
                     let _ = self.conn.send_datagram(packet[..4 + n].to_vec().into());
                 }

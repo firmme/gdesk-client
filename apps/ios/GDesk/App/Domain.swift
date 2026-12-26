@@ -163,6 +163,12 @@ enum DeskQuality: String, Codable, CaseIterable, Identifiable {
     case .adaptive: (5,30,6,1920,1080); case .saver: (1,24,2,960,540); case .standard: (2,30,3,1280,720); case .sharp: (5,30,6,1920,1080)
     case .smooth: (5,60,12,1920,1080); case .ultra: (8,30,16,2560,1440) } }
 }
+enum DeskBitrate: Int, Codable, CaseIterable, Identifiable {
+    case automatic=0, m2=2, m3=3, m4=4, m6=6, m8=8, m10=10, m12=12, m16=16, m20=20, m30=30
+    var id:Self{self}
+    var title:String{self == .automatic ? "自动" : "\(rawValue) Mbps"}
+    func limit(_ recommended:Int)->Int {self == .automatic ? recommended : rawValue}
+}
 enum DeskRoute: String, Codable, CaseIterable, Identifiable {
     case auto, direct, udp, ws
     var id: Self { self }
@@ -205,6 +211,7 @@ struct DeskPreference: Codable, Equatable {
     var quality: DeskQuality?
     var route: DeskRoute?
     var audio: Bool?
+    var audioBoth: Bool?
     var direct: Bool?
     var clipboard: Bool?
     var viewOnly: Bool?
@@ -218,17 +225,19 @@ struct DeskPreference: Codable, Equatable {
     var floatingKeyboard:Bool?
     var privacyScreen:Bool?
     var lockAfter:Bool?
+    var performanceHUD:Bool?
+    var bitrate:DeskBitrate?
     // Missing new fields in older persisted profiles decode as nil: inherit, don't pin them.
-    static let standard = Self(quality: .adaptive, route: .auto, audio: true, direct: true, clipboard: true, viewOnly: false,
+    static let standard = Self(quality: .adaptive, route: .auto, audio: true, audioBoth: false, direct: true, clipboard: true, viewOnly: false,
         resolution:.quality,matchDisplay:false,displayDensity:.automatic,color:.trueColor,coverCanvas:false,avoidDisplayObstructions:true,keyboard:.system,
-        floatingKeyboard:false,privacyScreen:false,lockAfter:false)
+        floatingKeyboard:false,privacyScreen:false,lockAfter:false,performanceHUD:false,bitrate:.automatic)
     func filling(_ base: Self) -> Self {
-        Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio,
+        Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio, audioBoth: audioBoth ?? base.audioBoth,
              direct: direct ?? base.direct, clipboard: clipboard ?? base.clipboard, viewOnly: viewOnly ?? base.viewOnly,
              resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,displayDensity:displayDensity ?? base.displayDensity,color:color ?? base.color,
              coverCanvas:coverCanvas ?? base.coverCanvas,avoidDisplayObstructions:avoidDisplayObstructions ?? base.avoidDisplayObstructions,keyboard:keyboard ?? base.keyboard,
              floatingKeyboard:floatingKeyboard ?? base.floatingKeyboard,privacyScreen:privacyScreen ?? base.privacyScreen,
-             lockAfter:lockAfter ?? base.lockAfter)
+             lockAfter:lockAfter ?? base.lockAfter,performanceHUD:performanceHUD ?? base.performanceHUD,bitrate:bitrate ?? base.bitrate)
     }
     var mode:[String:Any]{mode(viewport:nil,allowDisplayMatch:false)}
     func mode(viewport:DeskViewport?,allowDisplayMatch:Bool)->[String:Any] {
@@ -238,7 +247,8 @@ struct DeskPreference: Codable, Equatable {
         let (index,width,height)=explicitResolution ?? (selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.fit(viewport,coverDesktop:allowDisplayMatch && coverCanvas==true): (size,w,h))
         // A larger manual resolution must not silently inherit the adaptive
         // 1080p fallback bitrate. Fixed quality presets stay exactly as chosen.
-        let rate = selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.rate(width:width,height:height) : fixedRate
+        let recommended = selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.rate(width:width,height:height) : fixedRate
+        let rate = (bitrate ?? .automatic).limit(recommended)
         var settings:[String:Any]=["size":index,"fps":fps,"rate":rate,"hevc":false,
             "fit":["width":width,"height":height,"follow_source":true] as [String:Any],"cursor_updates":true,"relative_input":false]
         if allowDisplayMatch,matchDisplay==true,let viewport {settings["monitor"]=viewport.monitor}
@@ -272,9 +282,9 @@ enum DeskAdaptiveVideoBudget {
         return (index,long,short)
     }
     static func rate(width:Int,height:Int)->Int{
-        // Approx. 6 Mbps at 1080p/30, capped to avoid overloading ordinary
-        // links on large iPad/4K surfaces; smaller surfaces save bandwidth.
-        min(18,max(3,Int(ceil(6 * Double(width*height) / Double(1920*1080)))))
+        // Mobile Retina targets need detail, not a linear pixel-area bitrate.
+        // Approximately 4 Mbps at 1080p, 6 Mbps at 1440p and at most 8 Mbps.
+        min(8,max(3,Int(ceil(4 * sqrt(Double(width*height) / Double(1920*1080))))))
     }
 }
 struct DeskPreferences: Codable, Equatable {
@@ -328,13 +338,13 @@ struct DeskScreenInfo: Decodable {
     var display_options:Bool?
     var android_host:Bool?
     var android_access:String?
-    var mac, hot_switch, desktop_text_input, clip_files, clipboard_bulk, privacy_screen_supported, privacy_screen_allowed, lock_on_disconnect_supported: Bool?
+    var mac, hot_switch, desktop_text_input, clip_files, clipboard_bulk, privacy_screen_supported, privacy_screen_allowed, lock_on_disconnect_supported, audio_playback: Bool?
 }
 struct DeskAppInfo: Decodable {
     var epoch: UInt64?
     var title: String
     var interactive: Bool
-    var hot_switch, text_input, viewport_updates, focus_recovery, virtual_display, catalog_switch: Bool?
+    var hot_switch, text_input, viewport_updates, focus_recovery, virtual_display, catalog_switch, live_mode, audio_playback: Bool?
 }
 enum DeskRemoteCursor: String, Equatable {
     case arrow="Default", hidden="Hidden", hand="PointingHand", text="Text", wait="Wait", crosshair="Crosshair", progress="Progress", help="Help", forbidden="NotAllowed", move="Move", vertical="ResizeVertical", horizontal="ResizeHorizontal", nwse="ResizeNwSe", nesw="ResizeNeSw"
@@ -513,8 +523,9 @@ struct DeskSession: Identifiable {
     var nativeCursor=false
     var mac = false, hotSwitch = false, catalogSwitch = false, initialSecurityApplied=false, app = false, blocked = false, paused = false, parking = false
     var lockedDesktop=false
-    var appInteractive = false, text = false, viewportUpdates = false, recover = false
+    var appInteractive = false, text = false, viewportUpdates = false, recover = false, liveAppMode = false
     var clipBulk = false, clipLegacy = false, privacy = false, privacyAllowed = false, lock = false, lockAllowed = false
+    var audioPlayback = false, audioBoth = false
     var viewOnly = false, audio = false, direct = false, pendingPrivacy = false, privacyDeferred = false, pendingLock = false
     var ping: Int?
     var requestedAndroid:DeskAndroidMode? // transmitted also when the platform of an Assist-number peer is unknown

@@ -711,7 +711,7 @@ fn real_minimum_never_crops_window() {
     assert_eq!(covering_mode([2200, 1000], [8200, 600]), None);
 }
 
-fn mode_score([w, h]: [u32; 2], [wanted_w, wanted_h]: [u32; 2]) -> (bool, u64, u64) {
+fn mode_score([w, h]: [u32; 2], [wanted_w, wanted_h]: [u32; 2]) -> (bool, bool, u64, u64, u64) {
     let (w, h, a, b) = (
         u64::from(w),
         u64::from(h),
@@ -722,6 +722,10 @@ fn mode_score([w, h]: [u32; 2], [wanted_w, wanted_h]: [u32; 2]) -> (bool, u64, u
     // Equal-aspect candidates are ordered by their distance in pixels.
     (
         (w > h) != (a > b),
+        // A near-perfect aspect ratio is not useful if the source has less
+        // than 60% of the requested pixel dimensions. Prefer usable modes.
+        w * 100 < a * 60 || h * 100 < b * 60,
+        if w * 100 < a * 60 || h * 100 < b * 60 { 1000u64.saturating_sub((w*1000/a).min(h*1000/b)) } else { 0 },
         // Rank by the fraction of the phone-shaped window that can fill the
         // display. Cross products make the ranking identical after rotation.
         ((w * b).abs_diff(h * a) * 100 + (w * b).max(h * a) / 2) / (w * b).max(h * a),
@@ -735,6 +739,9 @@ fn session_mode_prefers_exact_then_orientation_and_aspect() {
     assert!(mode_score(target, target) < mode_score([720, 1600], target));
     assert!(mode_score([720, 1600], target) < mode_score([1080, 1920], target));
     assert!(mode_score([1080, 1920], target) < mode_score([2400, 1080], target));
+    // A near-aspect 800x600 mode must not beat a readable 2K mode on iPad.
+    assert!(mode_score([2560,1440],[2360,1640]) < mode_score([800,600],[2360,1640]));
+    assert!(mode_score([1920,1080],[2746,1908]) < mode_score([800,600],[2746,1908]));
     // Tiny aspect differences must not choose a much lower-resolution mode.
     assert!(mode_score([1080, 1920], [1080, 2280]) < mode_score([768, 1366], [1080, 2280]));
     for (phone, mobile, standard) in [

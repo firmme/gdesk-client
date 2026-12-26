@@ -812,7 +812,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
     };
     let client = async {
         let (mut tx, mut rx) = viewer.open_bi().await?;
-        let (source_size, interactive, text_input, focus_recovery, _, _, _) =
+        let (source_size, interactive, text_input, focus_recovery, _, _, _, _, _) =
             negotiate_app(&viewer, &mut tx, &mut rx, &mut actions, json!({"size":2}), &event, true).await?;
         ensure!(!interactive && !text_input && !focus_recovery && ready.get());
         ensure!(source_size == Some([600, 900]));
@@ -843,7 +843,7 @@ async fn single_app_chooses_offered_window_before_video() -> Result<()> {
                 interactive: false,
                 text_input: false,
                 focus_recovery: false,
-                viewport_updates: false, virtual_display: false,
+                viewport_updates: false, live_mode: false, audio_playback: false, virtual_display: false,
             })?,
         )
         .await?;
@@ -1545,4 +1545,30 @@ async fn rejected_hot_launch_reports_reason_before_resuming_desktop() -> Result<
         }
     }
     Ok(())
+}
+
+
+#[test]
+fn mobile_observed_peer_ips_follow_authenticated_online_roster() {
+    let peer = |id: &str, online: bool, ip: Option<&str>| -> Device {
+        serde_json::from_value(json!({
+            "id": id, "name": "peer", "online": online, "last_ip": ip
+        })).unwrap()
+    };
+    let state = Shared::default();
+    update_observed_peers(&state, &[
+        peer("online", true, Some("8.8.8.8")),
+        peer("offline", false, Some("1.1.1.1")),
+        peer("fake", true, Some("198.18.0.1")),
+        peer("private", true, Some("192.168.11.1")),
+        peer("none", true, None),
+    ]);
+    assert_eq!(observed_peer_ip(&state,"online"),Some("8.8.8.8".parse().unwrap()));
+    for id in ["offline","fake","private","none","unrostered"] {
+        assert_eq!(observed_peer_ip(&state,id),None);
+    }
+    update_observed_peers(&state,&[peer("online",true,Some("1.1.1.1"))]);
+    assert_eq!(observed_peer_ip(&state,"online"),Some("1.1.1.1".parse().unwrap()));
+    clear_observed_peers(&state);
+    assert_eq!(observed_peer_ip(&state,"online"),None);
 }

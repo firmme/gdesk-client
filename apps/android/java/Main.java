@@ -115,12 +115,19 @@ public final class Main extends Activity {
     private boolean resumed;
     private final Runnable retryExpiry = this::endDesktopRetry;
     private volatile SessionMetrics metrics = new SessionMetrics();
-    private TextView statistics;
+    private TextView statistics,performanceHUD;
+    private android.widget.Switch performanceHUDToggle;
+    private boolean syncingPerformanceHUD;
     private final Runnable refreshStats = new Runnable() {
         @Override public void run() {
-            if (!foreground || peer == null || statistics == null || !statistics.isShown()) return;
+            if (!foreground || peer == null) return;
+            boolean showPanel=statistics!=null && statistics.isShown();
+            boolean showHUD=performanceHUD!=null && performanceHUD.isShown();
+            if(!showPanel && !showHUD)return;
             String sample = metrics.sample(android.os.SystemClock.elapsedRealtime());
-            statistics.setText(sample.isEmpty() ? "正在统计视频…" : sample);
+            String summary=sample.isEmpty()?"正在统计视频…":sample;
+            if(showPanel)statistics.setText(summary);
+            if(showHUD)performanceHUD.setText((route.isEmpty()?"连接中":route)+" · "+(hasFrame?width+"×"+height:"—")+delay+"\n"+summary);
             sessionTimer.postDelayed(this, 1000);
         }
     };
@@ -166,6 +173,8 @@ public final class Main extends Activity {
     private static final String[] QUALITY = {"流畅 · 540p / 24 FPS / 2 Mbps", "标准 · 720p / 30 FPS / 3 Mbps",
             "高清 · 1080p / 30 FPS / 6 Mbps", "高帧率 · 1080p / 60 FPS / 12 Mbps",
             "超清 · 2K / 30 FPS / 16 Mbps"};
+    private static final int[] BITRATES={0,2,3,4,6,8,10,12,16,20,30};
+    private static final String[] BITRATE_OPTIONS={"自动","2 Mbps","3 Mbps","4 Mbps","6 Mbps","8 Mbps","10 Mbps","12 Mbps","16 Mbps","20 Mbps","30 Mbps"};
     private static final String[] RESOLUTIONS = {"自动清晰", "768p", "1080p", "2K（1440p）", "4K（2160p）"};
     private static final String[] DISPLAY_DENSITIES = {"自动（适合本机）","100%","125%","150%","175%","200%","250%","300%"};
     private static final String[] DISPLAY_MATCH = {"不改变远端显示器", "让远端显示器匹配本机"};
@@ -199,7 +208,7 @@ public final class Main extends Activity {
     private AppReturn desktopApp, switchingApp;
     private boolean switchingBack, switchingWatch, unlockReady, parkingApp;
     private View unlockCover;
-    private boolean appViewportUpdates, autoRead, appViewportLayoutReady;
+    private boolean appViewportUpdates, autoRead, appViewportLayoutReady, appLiveMode;
     private int appViewportOrientation;
     private ViewTreeObserver.OnPreDrawListener appViewportLayout;
     private String sentAppViewport="", switchingViewport="";
@@ -234,6 +243,11 @@ public final class Main extends Activity {
     boolean inSingleApp() { return singleApp; }
     boolean appTextInput() { return appTextInput; }
     private volatile boolean listening;
+    private boolean audioPlayback, audioBoth;
+    private void sendAudio(boolean enabled) {
+        if(singleApp && !audioPlayback)return;
+        command(session,audioPlayback?"{\"SoundMode\":{\"enabled\":"+enabled+",\"both\":"+audioBoth+"}}":"{\"Sound\":"+enabled+"}");
+    }
     private Sound audio;
     private int quality, color, resolution;
     private boolean matchRemoteDisplay;
@@ -283,7 +297,7 @@ public final class Main extends Activity {
 
     private void useGlobalConnectionDefaults(String key) {
         SharedPreferences.Editor edit=prefs.edit();
-        for(String field:new String[]{"quality","resolution","matchRemoteDisplay","displayDensity","direct","color","route","syncClipboard"})
+        for(String field:new String[]{"quality","bitrate","resolution","matchRemoteDisplay","displayDensity","direct","color","route","syncClipboard"})
             edit.remove(field+key);
         edit.apply();
     }
@@ -316,18 +330,20 @@ public final class Main extends Activity {
                     rate=GestureMotion.autoVideoRate(rate,h);
             }
         }
-        if(matchRemoteDisplay) {
+        if(matchRemoteDisplay && !singleApp) {
             android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
             getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
             monitor=",\"monitor\":["+metrics.widthPixels+","+metrics.heightPixels+","+
                 Math.round(effectiveRemoteDpi()*100f/160)+"]";
         }
+        int selectedRate=BITRATES[connectionChoice(peer,"bitrate",BITRATE_OPTIONS,0)];
+        if(selectedRate>0)rate=selectedRate;
         String fit=",\"fit\":{\"width\":"+w+",\"height\":"+h+",\"follow_source\":true}";
         return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"cursor_updates\":true,\"relative_input\":false"+fit+monitor+"}";
     }
 
     private void applyVideoMode() {
-        if(peer==null || work.active() || !requested || singleApp) return;
+        if(peer==null || work.active() || !requested || (singleApp && !appLiveMode)) return;
         String settings=settings();
         if(!settings.equals(sentVideoMode)) {
             sentVideoMode=settings;
@@ -854,6 +870,7 @@ public final class Main extends Activity {
         LinearLayout picture=lightCard(guidePanel);
         label(picture,"画面",13,SUB);
         defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
+        defaultChoice(picture,Symbol.Kind.IMAGE,"码率上限","bitrate",BITRATE_OPTIONS,0);
         defaultChoice(picture,Symbol.Kind.DISPLAY,"传输分辨率","resolution",RESOLUTIONS,0);
         defaultToggle(picture,Symbol.Kind.DISPLAY,"远端系统分辨率","matchRemoteDisplay",DISPLAY_MATCH,false);
         defaultChoice(picture,Symbol.Kind.DISPLAY,"远端显示缩放","displayDensity",DISPLAY_DENSITIES,0);
@@ -863,7 +880,9 @@ public final class Main extends Activity {
         defaultChoice(behavior,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0);
         defaultToggle(behavior,Symbol.Kind.DISPLAY,"输入方式","direct",INPUT_MODES,false);
         defaultToggle(behavior,Symbol.Kind.SOUND,"远端声音","sound",SWITCHES,true);
+        defaultToggle(behavior,Symbol.Kind.SOUND,"被控端同时播放","sound_both",SWITCHES,false);
         defaultToggle(behavior,Symbol.Kind.CLIP,"剪贴板","syncClipboard",SWITCHES,true);
+        defaultToggle(behavior,Symbol.Kind.DISPLAY,"性能浮窗","performanceHUD",SWITCHES,false);
         if(position>0) scroll.post(()->{ if(inDetail && guidePanel.isShown()) scroll.scrollTo(0,position); });
     }
 
@@ -1193,6 +1212,9 @@ public final class Main extends Activity {
         externalDeviceChoice(body,Symbol.Kind.ROUTE,"连接线路",ROUTES,routeIndex,n->{
             prefs.edit().putInt("route"+key,n).apply();
             refresh.run();
+        });
+        externalDeviceChoice(body,Symbol.Kind.IMAGE,"码率上限",BITRATE_OPTIONS,connectionChoice(key,"bitrate",BITRATE_OPTIONS,0),n->{
+            prefs.edit().putInt("bitrate"+key,n).apply(); refresh.run();
         });
         externalDeviceChoice(body,Symbol.Kind.IMAGE,"传输分辨率",RESOLUTIONS,savedResolution(key),n->{
             saveResolution(key,n);
@@ -1813,13 +1835,14 @@ public final class Main extends Activity {
         updateClipAction();
         tools.setVisibility(View.GONE);
         screens = new JSONArray();screenModeCapability=false;expandedScreen=-1;
-        quality = connectionChoice(key,"quality",QUALITY,singleApp && mac?4:1);
+        quality = connectionChoice(key,"quality",QUALITY,1);
         resolution = savedResolution(key);
         matchRemoteDisplay = androidPeer.desktop() && !singleApp && desktopApp==null && savedDisplayMatch(key);
         sentVideoMode = "";
         color = connectionChoice(key,"color",COLORS,0);
         pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",androidTarget);
-        listening = androidPeer.desktop() && !singleApp && desktopApp==null && connectionToggle(null,"sound",true);
+        listening = androidPeer.desktop() && connectionToggle(null,"sound",true);
+        audioBoth=connectionToggle(key,"sound_both",false);audioPlayback=false;
         pad.pointer.x = pad.pointer.y = .5f;
         expandRail();
         setRequestedOrientation(getResources().getConfiguration().smallestScreenWidthDp>=600 || !androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
@@ -1833,6 +1856,7 @@ public final class Main extends Activity {
         waiting.setVisibility(View.VISIBLE);
         showHome(false);
         remote.setVisibility(View.VISIBLE);
+        updatePerformanceHUD();
         setRemoteInsets(true);
         remote.setKeepScreenOn(true);
         immersive();
@@ -2027,8 +2051,8 @@ public final class Main extends Activity {
     private LinearLayout rail;
     private TextView handle;
     private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail;
-    private Button sessionWatch, sessionSound;
-    private Button sessionDisplays, sessionQuality, sessionResolution, sessionRemoteDisplay, sessionDensity, sessionColor;
+    private Button sessionWatch, sessionSound, sessionAudioMode;
+    private Button sessionDisplays, sessionQuality, sessionBitrate, sessionResolution, sessionRemoteDisplay, sessionDensity, sessionColor;
     private View appReading, refreshScreen, blackScreenHelp;
     private LinearLayout appActions;
     private View recoverControl, openFullDesktop;
@@ -2130,11 +2154,16 @@ public final class Main extends Activity {
         style(sessionWatch,viewOnly?ACTIVE:TILE,10);
         style(sessionSound,listening?ACTIVE:TILE,10);
         sessionInputActions.setVisibility(!androidPeer.desktop() || viewOnly || singleApp?View.GONE:View.VISIBLE);
-        sessionSound.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
+        sessionSound.setVisibility(!androidPeer.desktop() || (singleApp && !audioPlayback)?View.GONE:View.VISIBLE);
+        sessionAudioMode.setVisibility(audioPlayback && androidPeer.desktop()?View.VISIBLE:View.GONE);
+        sessionAudioMode.setText(audioBoth?"声音 · 两端播放":"声音 · 仅主控播放");
         sessionWatch.setVisibility(singleApp && !appInteractive?View.GONE:View.VISIBLE);
         for(View option:new View[]{sessionQuality,sessionResolution,sessionRemoteDisplay,
                 sessionColor,refreshScreen,blackScreenHelp})
             option.setVisibility(singleApp?View.GONE:View.VISIBLE);
+        sessionQuality.setVisibility(singleApp && !appLiveMode?View.GONE:View.VISIBLE);
+        sessionBitrate.setVisibility(singleApp && !appLiveMode?View.GONE:View.VISIBLE);
+        sessionResolution.setVisibility(singleApp && !appLiveMode?View.GONE:View.VISIBLE);
         sessionRemoteDisplay.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
         sessionDensity.setVisibility(androidPeer.desktop() && (singleApp || matchRemoteDisplay)?View.VISIBLE:View.GONE);
         sessionDensity.setText("远端显示缩放 · "+DISPLAY_DENSITIES[displayDensityChoice(peer)]);
@@ -2151,6 +2180,7 @@ public final class Main extends Activity {
         sessionDisplayRail.setEnabled(screens.length()>0);
         sessionDisplayRail.setAlpha(screens.length()>0?1f:.45f);
         sessionQuality.setText("画质 · "+QUALITY[Math.max(0,Math.min(QUALITY.length-1,quality))]);
+        sessionBitrate.setText("码率上限 · "+BITRATE_OPTIONS[connectionChoice(peer,"bitrate",BITRATE_OPTIONS,0)]);
         sessionResolution.setText("传输分辨率 · "+RESOLUTIONS[resolution]);
         sessionRemoteDisplay.setText("远端系统分辨率 · "+(matchRemoteDisplay?"匹配本机":"保持原样"));
         sessionColor.setText("色彩 · "+COLORS[Math.max(0,Math.min(COLORS.length-1,color))]);
@@ -2277,6 +2307,14 @@ public final class Main extends Activity {
         }
     };
 
+    private void updatePerformanceHUD(){
+        if(performanceHUD==null)return;
+        boolean enabled=peer!=null && connectionToggle(peer,"performanceHUD",false);
+        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);syncingPerformanceHUD=false;}
+        performanceHUD.setVisibility(enabled?View.VISIBLE:View.GONE);
+        sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
+    }
+
     private void sessionMenu() {
         controlsWidth=controlsHeight=controlsCount=0;
         rail=new LinearLayout(this){
@@ -2374,7 +2412,13 @@ public final class Main extends Activity {
         sessionSound=tile(quick,"声音关",Symbol.Kind.SOUND,()->{
             listening=!listening;
             updateControls();
-            command(session,"{\"Sound\":"+listening+"}");
+            sendAudio(listening);
+        });
+        sessionAudioMode=tile(quick,"仅主控播放",Symbol.Kind.SOUND,()->{
+            audioBoth=!audioBoth;
+            prefs.edit().putBoolean("sound_both"+peer,audioBoth).apply();
+            if(listening)sendAudio(true);
+            updateControls();
         });
         sessionWatch=tile(quick,"仅观看",Symbol.Kind.EYE,this::toggleWatch);
         path=label(content,"",13,0xffcdd9ee);
@@ -2546,6 +2590,10 @@ public final class Main extends Activity {
             applyVideoMode();
             updateControls();
         }));
+        sessionBitrate=sessionRow(bar,"码率上限",Symbol.Kind.IMAGE,()->choose("码率上限（网络拥塞时自动降低）",BITRATE_OPTIONS,n->{
+            if(peer==null)return;
+            prefs.edit().putInt("bitrate"+peer,n).apply(); applyVideoMode(); updateControls();
+        }));
         sessionResolution=sessionRow(bar,"传输分辨率",Symbol.Kind.DISPLAY,()->choose(
                 "传输画质，不改变远端显示器",RESOLUTIONS,n->{
             resolution=n;
@@ -2608,6 +2656,14 @@ public final class Main extends Activity {
         lockAction=sessionRow(securityActions,"断开时锁屏",Symbol.Kind.SETTINGS,()->requestPrivacySetting(false));
         updatePrivacyActions();
         sessionHeading(bar,"排障");
+        performanceHUDToggle=new android.widget.Switch(this);
+        performanceHUDToggle.setText("性能浮窗");performanceHUDToggle.setTextColor(Color.WHITE);
+        performanceHUDToggle.setMinHeight(dp(44));performanceHUDToggle.setPadding(dp(8),dp(4),dp(8),dp(4));
+        bar.addView(performanceHUDToggle,new LinearLayout.LayoutParams(-1,-2));
+        performanceHUDToggle.setOnCheckedChangeListener((v,on)->{
+            if(syncingPerformanceHUD || peer==null)return;
+            prefs.edit().putBoolean("performanceHUD"+peer,on).apply();updatePerformanceHUD();
+        });
         statistics=label(bar,"正在统计视频…",12,MUTED);
         refreshScreen=sessionRow(bar,"刷新画面",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
         blackScreenHelp=sessionRow(bar,"黑屏帮助",Symbol.Kind.HELP,()->dialog=new android.app.AlertDialog.Builder(this)
@@ -3137,6 +3193,14 @@ public final class Main extends Activity {
         cover.setVisibility(View.GONE);
         unlockCover=cover;
         stage.addView(cover,new FrameLayout.LayoutParams(-1,-1));
+        performanceHUD=new TextView(this);
+        performanceHUD.setTextSize(10);performanceHUD.setTextColor(0xe6ffffff);
+        performanceHUD.setTypeface(Typeface.MONOSPACE);performanceHUD.setIncludeFontPadding(false);
+        performanceHUD.setPadding(dp(7),dp(5),dp(7),dp(5));performanceHUD.setGravity(Gravity.END);
+        performanceHUD.setBackground(shape(0x99000000,6));performanceHUD.setVisibility(View.GONE);
+        performanceHUD.setClickable(false);performanceHUD.setFocusable(false);
+        FrameLayout.LayoutParams hudParams=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.END);
+        hudParams.setMarginEnd(dp(8));hudParams.bottomMargin=dp(8);stage.addView(performanceHUD,hudParams);
         sessionMenu();
         keyboard=new RemoteKeyboard(this);
         remote.addView(keyboard,new LinearLayout.LayoutParams(-1,-2));
@@ -3278,7 +3342,7 @@ public final class Main extends Activity {
         else if (peer!=null && backgroundSound) {
             backgroundSound=false;
             listening=true;
-            command(session,"{\"Sound\":true}");
+            sendAudio(true);
             updateControls();
         }
         sessionTimer.removeCallbacks(refreshStats);
@@ -3340,7 +3404,7 @@ public final class Main extends Activity {
             waitingCopy=mediaBusy=false;
             backgroundSound=listening;
             listening=false;
-            if (backgroundSound) command(session,"{\"Sound\":false}");
+            if (backgroundSound) sendAudio(false);
             sessionTimer.postDelayed(backgroundExpiry,BACKGROUND_GRACE_MS);
         } else if(!isFinishing() && retryPeer!=null){
             // A planned reconnection waits for foreground, without copying stale input.
@@ -3658,7 +3722,7 @@ public final class Main extends Activity {
                     audio.push(data);
                 } catch (Exception ex) {
                     listening=false;
-                    command(id,"{\"Sound\":false}");
+                    sendAudio(false);
                     if (audio!=null) {audio.close(); audio=null;}
                     runOnUiThread(()->{
                         if (session==id) {updateControls(); toast("音频解码失败");}
@@ -3724,7 +3788,7 @@ public final class Main extends Activity {
                             }
                             revealFrame();
                             showStatus();
-                        }, ex -> {if(decodeGen.get()==dg)recoverMedia(id,"解码失败 "+ex);}, previous);
+                        }, ns -> {if(session==id && decodeGen.get()==dg)current.rendered(ns);}, ex -> {if(decodeGen.get()==dg)recoverMedia(id,"解码失败 "+ex);}, previous);
                     } catch (Exception ex) {
                         if (previous != null) previous.close();
                         if (session == id && decodeGen.get() == dg && !surfaceNeedsRefresh && foreground) {
@@ -3986,6 +4050,7 @@ public final class Main extends Activity {
             switchingViewport="";
             appOpened=appInteractive=appFocusRecovery=appTextInput=desktopTextInput=false;
             appViewportUpdates=framePresented=hasFrame=ready=paused=autoRead=false;
+            audioPlayback=appLiveMode=false;
             blocked=singleApp;
             parkingApp=singleApp;
             screens=new JSONArray();
@@ -4086,7 +4151,10 @@ public final class Main extends Activity {
             appFocusRecovery=appInteractive && info.optBoolean("focus_recovery");
             appOpened=true;
             if(!appInteractive) toast("当前仅可观看，请在被控端「诊断」检查辅助功能和输入权限");
-            appViewportUpdates=info.optBoolean("viewport_updates");
+            appViewportUpdates=info.optBoolean("viewport_updates");appLiveMode=info.optBoolean("live_mode");
+            audioPlayback=info.optBoolean("audio_playback");
+            if(listening && foreground && audioPlayback)sendAudio(true);
+            updateControls();
             stage.post(updateViewportMode);
             setWatch(!appInteractive || returnWatch);
             waiting.setText("正在接收应用画面…");
@@ -4100,6 +4168,7 @@ public final class Main extends Activity {
             Object info = new JSONTokener(s.substring(8)).nextValue();
             JSONObject header=info instanceof JSONObject?(JSONObject)info:null;
             reconcileAccess(header!=null && header.optBoolean("android_host"),header==null?"view":header.optString("android_access","view"));
+            audioPlayback=header!=null && header.optBoolean("audio_playback");
             if (header!=null) {
                 JSONObject obj = header;
                 hotSwitch=ownerDesktop && obj.optBoolean("hot_switch");
@@ -4115,7 +4184,7 @@ public final class Main extends Activity {
             tools.setVisibility(View.VISIBLE);
             updateControls();
             if (color!=0 && androidPeer.desktop()) sendColor();
-            if(listening && foreground) command(session,"{\"Sound\":true}");
+            if(listening && foreground) sendAudio(true);
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));

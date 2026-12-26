@@ -38,6 +38,7 @@ pub struct Profile {
     pub watch: bool,
     pub stats: bool,
     pub sound: bool,
+    pub sound_both: bool,
     pub zoom: bool,
     pub arrow: bool,
     pub privacy_screen: bool,
@@ -50,7 +51,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default()->Self {
         Self { mode:None, match_remote_display:true, match_remote_window:false, display_density:0, clipboard_flags:0,
-            clipboard_files_on_paste:false, watch:false, stats:true, sound:true,
+            clipboard_files_on_paste:false, watch:false, stats:true, sound:true, sound_both:false,
             zoom:true, arrow:true, privacy_screen:false, lock_on_disconnect:false,
             color:Default::default(),mouse:Default::default(),gain:None }
     }
@@ -122,6 +123,7 @@ profile_overrides! {
     watch: bool,
     stats: bool,
     sound: bool,
+    sound_both: bool,
     zoom: bool,
     arrow: bool,
     privacy_screen: bool,

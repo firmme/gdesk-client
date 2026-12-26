@@ -196,10 +196,7 @@ async fn connect_round(
                 IpAddr::V6(ip) if ip.segments()[0] >> 13 == 1 => {
                     port6.map(|p| SocketAddr::new(ip.into(), p))
                 }
-                IpAddr::V4(ip)
-                    if !ip.is_loopback()
-                        && !ip.is_link_local()
-                        && !(ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])) =>
+                IpAddr::V4(ip) if punch::usable_ipv4(ip) =>
                 {
                     Some(SocketAddr::new(ip.into(), port))
                 }
@@ -346,11 +343,7 @@ async fn connect_round(
                 dests.push((a, "IPv6", 0));
             }
             if let IpAddr::V4(ip) = a.ip()
-                && !ip.is_loopback()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-                && !ip.is_unspecified()
-                && !ip.is_link_local()
+                && punch::usable_ipv4(ip)
                 && a.port() != 0
                 && !(r.route == "public" && ip.is_private())
             {

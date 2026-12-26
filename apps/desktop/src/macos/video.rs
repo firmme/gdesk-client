@@ -331,7 +331,7 @@ pub(super) async fn capture(
             loop {
                 tokio::select! {
                     res = encode(c, mode, rate, &encoders, rx.clone(), delay) => return res,
-                    next = adapt(c, rate, max) => rate = next,
+                    next = adapt(c, rate, max, delay) => rate = next,
                 }
             }
         }=>result

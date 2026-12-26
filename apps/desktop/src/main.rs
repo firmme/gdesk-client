@@ -290,6 +290,14 @@ fn hardware_form_factor_uses_chassis_not_hostname() {
 
 fn main() -> Result<()> {
     #[cfg(windows)]
+    if audio::restore_helper() { return Ok(()); }
+    #[cfg(windows)]
+    if std::env::args().any(|a|a=="--test-audio-output") { return audio::test_loopback(); }
+    #[cfg(windows)]
+    if std::env::args().any(|a|a=="--test-audio-crash") { return audio::test_crash_restore(); }
+    #[cfg(windows)]
+    if std::env::args().any(|a|a=="--test-audio-crash-child") { return audio::test_crash_child(); }
+    #[cfg(windows)]
     virtual_driver::helper();
     #[cfg(windows)]
     service::maintenance_helper();

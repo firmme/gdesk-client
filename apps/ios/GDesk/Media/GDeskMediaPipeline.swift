@@ -10,7 +10,7 @@ struct GDeskMediaSnapshot {
     var rasterMagnification:Double?
     var firstDecodedMS: Double?, firstPresentedMS: Double?, switchPresentedMS: Double?
     var firstDisplayReadyMS:Double?, readyGeneration:UInt64?
-    var decodeFPS = 0.0, presentedFPS = 0.0, presentedIntervalP95MS = 0.0
+    var decodeFPS = 0.0, presentedFPS = 0.0, presentedIntervalP95MS = 0.0, videoMbps = 0.0
     var audioError: String?
     #if targetEnvironment(simulator)
     let presentationMetricLabel = "GPU 完成（模拟器）"
@@ -60,6 +60,7 @@ final class GDeskMediaPipeline: @unchecked Sendable {
     private var audioPending = 0, audioEpoch: UInt64 = 0, audioEnabled = true
     private var drawPending = false, observer: (UUID, @MainActor () -> Void)?
     private var decodeTimes = [UInt64](), presentTimes = [UInt64]()
+    private var videoBytes: [(UInt64,Int)] = []
     private static var now: UInt64 { DispatchTime.now().uptimeNanoseconds }
     private func ms(_ start: UInt64, _ end: UInt64) -> Double { end >= start ? Double(end-start)/1e6 : 0 }
     private func locked<T>(_ fn: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return fn() }
@@ -118,6 +119,7 @@ final class GDeskMediaPipeline: @unchecked Sendable {
         ready=nil; stats.readyGeneration=nil
         newest = nil; stats.displaySize = .zero; stats.decodedPixelSize = .zero; stats.renderedPixelSize = .zero; stats.rasterMagnification=nil; lastPresented = 0
         decodeTimes.removeAll(keepingCapacity: true); presentTimes.removeAll(keepingCapacity: true)
+        videoBytes.removeAll(keepingCapacity: true)
         signalDrawLocked()
     }
     private func resetAudioLocked() {
@@ -170,6 +172,8 @@ final class GDeskMediaPipeline: @unchecked Sendable {
                 report = "视频队列或数据超出上限，请重新连接"; return
             }
             stats.received += 1
+            if videoBytes.count >= 240 { videoBytes.removeFirst() }
+            videoBytes.append((receivedAt,payload.count))
             videoJobs.append(.frame(handle,gen,payload,receivedAt))
             stats.videoQueueHighWater = max(stats.videoQueueHighWater,videoJobs.count)
             pumpVideoLocked()
@@ -347,6 +351,7 @@ final class GDeskMediaPipeline: @unchecked Sendable {
                 return Double(last.count-1)*1e9/Double(b-a)
             }
             s.decodeFPS = fps(decodeTimes); s.presentedFPS = fps(presentTimes)
+            s.videoMbps = Double(videoBytes.lazy.filter { now >= $0.0 && now-$0.0 <= 1_000_000_000 }.reduce(0) { $0+$1.1 }) * 8e-6
             let intervals = zip(presentTimes,presentTimes.dropFirst()).map { ms($0.0,$0.1) }.sorted()
             if !intervals.isEmpty { s.presentedIntervalP95MS = intervals[Int(ceil(Double(intervals.count)*0.95))-1] }
             return s

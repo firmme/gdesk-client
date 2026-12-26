@@ -338,10 +338,11 @@ pub(super) async fn inbound(
     name: String,
     bridge: Bridge,
     event: &Event<'_>,
+    observed:crate::Shared,
 ) -> Result<()> {
     let link = timeout(
         Duration::from_secs(17),
-        net::connect(&req, &mut routes, &()),
+        net::connect(&req, &mut routes, &observed),
     )
     .await??;
     req.out.send(Msg::Ready(req.sid.clone())).await?;

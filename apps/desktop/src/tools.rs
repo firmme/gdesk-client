@@ -74,6 +74,7 @@ pub enum Action {
     Refresh,
     Color(ColorMode),
     Sound(bool),
+    SoundMode { enabled: bool, both: bool },
     PrivacyScreen(bool),
     LockOnDisconnect(bool),
     WatchClipboardCopy(u64),
@@ -111,6 +112,8 @@ impl Panel {
         self.app_window_title = None;
         self.app_window_interactive = false;
         self.app_focus_recovery = false;
+        self.audio_playback = false;
+        self.live_app_mode = false;
         self.app_text_input = false;
         self.app_presented_epoch = None;
         self.app_min_epoch = 0;
@@ -156,6 +159,8 @@ pub struct Panel {
     pub app_window_interactive: bool,
     pub app_text_input: bool,
     pub app_focus_recovery: bool,
+    pub audio_playback: bool,
+    pub live_app_mode: bool,
     pub app_presented_epoch: Option<u64>,
     pub app_motion: Option<tokio::sync::watch::Sender<(u64, Position)>>,
     pub profile: preferences::Profile,

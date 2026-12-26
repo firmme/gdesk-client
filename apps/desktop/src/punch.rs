@@ -6,7 +6,7 @@ use quinn::{
 };
 use std::{
     io::{self, IoSliceMut},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     pin::Pin,
     task::{Context, Poll},
 };
@@ -85,9 +85,20 @@ fn decode<'a>(b: &'a [u8], sid: &str, peer: &str) -> Option<(u8, &'a str)> {
     .ok()?;
     Some((b[4], nonce))
 }
+/// Exclude synthetic VPN/benchmark addresses (198.18/15), shared
+/// carrier/Tailscale space and non-routable special ranges from peer
+/// candidates. Apply on both advertised and received candidates, not to
+/// coordinator DNS: a user-controlled VPN may legitimately resolve a domain
+/// to a synthetic address for its own routing.
+pub fn usable_ipv4(ip: Ipv4Addr) -> bool {
+    let [a,b,_,_]=ip.octets();
+    !ip.is_loopback() && !ip.is_multicast() && !ip.is_unspecified() &&
+    !ip.is_link_local() && !ip.is_broadcast() && !ip.is_documentation() &&
+    a != 0 && a < 240 && !(a==100 && (64..128).contains(&b)) &&
+    !(a==198 && (18..=19).contains(&b))
+}
 pub fn public(a: SocketAddr) -> bool {
-    matches!(a.ip(),IpAddr::V4(ip) if !ip.is_private()&&!ip.is_loopback()&&!ip.is_multicast()&&!ip.is_unspecified()&&!ip.is_link_local()&&!ip.is_broadcast()&&!(ip.octets()[0]==100&&(64..128).contains(&ip.octets()[1])))
-        && a.port() != 0
+    matches!(a.ip(),IpAddr::V4(ip) if usable_ipv4(ip)&&!ip.is_private()) && a.port()!=0
 }
 pub fn varying(list: &[SocketAddr]) -> bool {
     let mut it = list.iter().copied().filter(|a| public(*a));
@@ -286,6 +297,20 @@ mod tests {
             SocketAddr::from(([1, 2, 3, 5], 8000))
         ]));
         assert!(!split_mapping(&[a(3000), a(4000), a(5000)]));
+    }
+
+    #[test]
+    fn candidates_exclude_vpn_synthetic_addresses_but_keep_lan() {
+        for ip in ["198.18.0.1","198.19.255.254","100.64.0.1","127.0.0.1","169.254.1.1"] {
+            let ip:Ipv4Addr=ip.parse().unwrap();
+            assert!(!usable_ipv4(ip));
+            assert!(!public(SocketAddr::new(ip.into(),12345)));
+        }
+        let lan:Ipv4Addr="192.168.11.142".parse().unwrap();
+        assert!(usable_ipv4(lan));
+        assert!(!public(SocketAddr::new(lan.into(),12345)));
+        assert!(public("8.8.8.8:12345".parse().unwrap()));
+        assert!(!varying(&["198.18.0.1:12345".parse().unwrap(),"198.18.0.1:12346".parse().unwrap()]));
     }
 
     #[test]

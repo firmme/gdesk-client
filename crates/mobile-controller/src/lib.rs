@@ -41,10 +41,24 @@ use protocol::endpoints::{COORDINATOR as URL, HOST};
 const URL:&str="ws://127.0.0.1:19867";
 #[cfg(test)]
 const HOST:&str="127.0.0.1";
-type Shared = ();
+// The coordinator's authenticated roster is the authority for the peer's
+// independently observed address. A client Route hint alone must never
+// enable the bounded rendezvous. Keep only current online peers and clear
+// the state on account changes, just as on desktop.
+type Shared = Arc<Mutex<std::collections::HashMap<String,std::net::IpAddr>>>;
 fn note(_: &Shared, _: impl Into<String>) {}
-pub(crate) fn observed_peer_ip(_: &Shared, _: &str) -> Option<std::net::IpAddr> {
-    None
+fn update_observed_peers(state:&Shared, peers:&[Device]) {
+    let next=peers.iter().filter(|d|d.online).filter_map(|d| {
+        let ip=d.last_ip.as_ref()?.parse().ok()?;
+        punch::public(std::net::SocketAddr::new(ip,1)).then(||(d.id.clone(),ip))
+    }).collect();
+    *state.lock().unwrap_or_else(|e|e.into_inner())=next;
+}
+fn clear_observed_peers(state:&Shared) {
+    state.lock().unwrap_or_else(|e|e.into_inner()).clear();
+}
+pub(crate) fn observed_peer_ip(state: &Shared, peer: &str) -> Option<std::net::IpAddr> {
+    state.lock().unwrap_or_else(|e|e.into_inner()).get(peer).copied()
 }
 
 /// Common outbound runtime used by JNI and the iOS static library.
@@ -236,6 +250,7 @@ async fn coordinate(
     let mut route:Option<mpsc::Sender<Msg>>=None;
     let mut incoming:Option<(String,bool)>=None;
     let mut online=std::collections::HashMap::<String,String>::new();
+    let observed=Shared::default();
     let (input, actions) = mpsc::channel(256);
     let mut actions = Some((actions, decoded));
     let mut tick = tokio::time::interval(Duration::from_secs(3));
@@ -283,7 +298,7 @@ async fn coordinate(
                     Msg::GetConnectionAudit
                 } else if cmd=="logout" {
                     if let Some(h)=host.as_ref(){h.revoke();}
-                    session=None; incoming=None; route=None; sid.clear(); online.clear(); android_hosts.clear(); app_account=None;
+                    session=None; incoming=None; route=None; sid.clear(); online.clear(); android_hosts.clear(); app_account=None; clear_observed_peers(&observed);
                     Msg::Logout
                 }
                 else if let Some(peer)=cmd.strip_prefix("remove ") {Msg::RemoveDevice(peer.into())}
@@ -388,7 +403,7 @@ async fn coordinate(
                     }
                     Msg::Account{user,providers}=>{
                         if app_account != user && (app_account.is_some() || user.is_none()) {
-                            own_hosts.clear(); android_hosts.clear(); online.clear();
+                            own_hosts.clear(); android_hosts.clear(); online.clear(); clear_observed_peers(&observed);
                             if let Some(h)=host.as_ref(){h.revoke();}
                             if incoming.take().is_some(){
                                 session=None;route=None;
@@ -407,6 +422,7 @@ async fn coordinate(
                     Msg::AuthError(error)=>{event(&format!("authError {error}"),&[])?;continue}
                     Msg::Revoked=>{event("revoked",&[])?;return Ok(())},
                     Msg::Peers(p)=>{
+                        update_observed_peers(&observed,&p);
                         online=p.iter().filter(|d|d.online).map(|d|(d.id.clone(),d.name.chars().filter(|c|!c.is_control()).take(80).collect())).collect();
                         if incoming.as_ref().is_some_and(|(peer,same)|*same&&!online.contains_key(peer)){
                             if let Some(h)=host.as_ref(){h.revoke();}
@@ -444,7 +460,7 @@ async fn coordinate(
                         sid=id.clone();
                         let request=net::Request{sid:id,peer,ticket,kind,caller:true,key:key.clone(),out:out.clone(),route:route_mode.clone()};
                         let (sender,receiver)=mpsc::channel(16); route=Some(sender);
-                        session=Some(Box::pin(outbound(request,receiver,actions.take().unwrap(),mode.take(),event,confirm_only,cancel_bulk.clone())));
+                        session=Some(Box::pin(outbound(request,receiver,actions.take().unwrap(),mode.take(),event,confirm_only,cancel_bulk.clone(),observed.clone())));
                         continue
                     }
                     Msg::Prepare{sid:id,peer,ticket,kind,caller:false,confirm_only}
@@ -456,7 +472,7 @@ async fn coordinate(
                         incoming=Some((peer.clone(),kind==Kind::Desktop));
                         #[allow(unused_mut)] let mut request=net::Request{sid:id,peer,ticket,kind,caller:false,key:key.clone(),out:out.clone(),route:"auto".into()};
                         #[cfg(test)] if url==format!("{URL}/v1/ws"){request.route="ws".into();}
-                        session=Some(Box::pin(android_host::inbound(request,receiver,label,host.as_ref().unwrap().clone(),event)));
+                        session=Some(Box::pin(android_host::inbound(request,receiver,label,host.as_ref().unwrap().clone(),event,observed.clone())));
                         continue
                     }
                     Msg::Prepare{sid,..}=>Msg::Closed(sid),
@@ -504,9 +520,10 @@ async fn outbound(
     event: &Event<'_>,
     confirm_only: bool,
     cancel_bulk:tokio::sync::watch::Sender<u64>,
+    observed:Shared,
 ) -> Result<()> {
     ensure!(r.caller);
-    let link = timeout(Duration::from_secs(12), net::connect(&r, &mut routes, &())).await??;
+    let link = timeout(Duration::from_secs(12), net::connect(&r, &mut routes, &observed)).await??;
     r.out.send(Msg::Ready(r.sid.clone())).await?;
     ensure!(
         matches!(timeout(Duration::from_secs(8),routes.recv()).await?, Some(Msg::Start(id)) if id==r.sid),
@@ -824,7 +841,7 @@ async fn control_phase(
     requested.request(serde_json::from_value(hello["android_access"].clone()).unwrap_or_default());
     grant.set(requested);
     ensure!(!single_app || owner_desktop, "远程协助不支持单应用模式");
-    let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates, hot, catalog_switch) = if single_app {
+    let (screens, interactive, app_size, text_input, focus_recovery, viewport_updates, hot, catalog_switch, live_mode, audio_playback) = if single_app {
         use protocol::app_window::{Catalog, Hello, MAX_SCAN_APPS, MAX_ICON_BYTES, VERSION, valid_catalog_id};
         let options = hello
             .as_object_mut()
@@ -849,7 +866,7 @@ async fn control_phase(
             return Ok(Phase::Done);
         }
         let switching = parked && (hello.get("selection").is_some() || hello.get("app_launch").is_some());
-        let (size, interactive, text_input, focus_recovery, viewport_updates, hot, catalog_switch) =
+        let (size, interactive, text_input, focus_recovery, viewport_updates, hot, catalog_switch, live_mode, audio_playback) =
             match negotiate_app(c, &mut tx, &mut rx, actions, hello, event, !parked).await {
                 Err(error) if switching && !error.is::<AppLocked>() && c.close_reason().is_none() => {
                     // The authenticated desktop is parked, so its host can
@@ -860,7 +877,7 @@ async fn control_phase(
                 }
                 result => result?,
             };
-        (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates, hot, catalog_switch)
+        (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates, hot, catalog_switch, live_mode, audio_playback)
     } else {
         if unlock {
             hello["desktop_state"] = json!(true);
@@ -885,7 +902,7 @@ async fn control_phase(
         ensure!(!unlock || screens["app_handoff"] == true, "远端不支持解锁后切换应用，请更新被控端");
         event(&format!("screens {screens}"), &[])?;
         let hot = screens["android_host"] != true && owner_desktop && screens["hot_switch"] == true;
-        (screens, true, None, false, false, false, hot, false)
+        {let playback=screens["audio_playback"]==true;(screens, true, None, false, false, false, hot, false, false, playback)}
     };
     let android = screens["android_host"] == true;
     let media_enabled = !android && screens["clip_files"] == true;
@@ -1003,7 +1020,7 @@ async fn control_phase(
                 continue;
             }
             if single_app {
-                if s=="\"Refresh\"" || (interactive && app_input(&s, text_input, app_epoch.get())) {
+                if s=="\"Refresh\"" || (live_mode && s.starts_with("{\"Mode\":")) || (audio_playback && s.starts_with("{\"SoundMode\":")) || (interactive && app_input(&s, text_input, app_epoch.get())) {
                     write(&mut tx, &s).await?;
                 }
                 continue;
@@ -1033,6 +1050,7 @@ async fn control_phase(
                 // queued UI actions too (e.g. an old dialog after reconnect).
                 // The authenticated host checks independently of this UI filter.
                 if !owner_desktop && owner_only_desktop_action(&s) { continue; }
+                if s.starts_with("{\"SoundMode\":") && (!audio_playback || unlock || android) {continue;}
                 if (s.starts_with("{\"DisplayOptions\":") || s.starts_with("{\"SetDisplayMode\":"))
                     && let Ok(value)=serde_json::from_str::<Value>(&s) {
                     if value.get("DisplayOptions").is_some() || value.get("SetDisplayMode").is_some() {
@@ -1192,7 +1210,7 @@ async fn control_phase(
         res=replies=>res,
         res=controls=>res.map(|_| Phase::Done),
         res=video=>res.map(|_| Phase::Done),
-        res=audio, if !single_app && !unlock =>res.map(|_| Phase::Done),
+        res=audio, if !android && !unlock =>res.map(|_| Phase::Done),
         res=picker, if hot =>res.map(|_| Phase::Done),
         _=clipboard, if !android && !single_app && !unlock =>unreachable!(),
         _=bulk, if !android && !single_app && !unlock =>unreachable!()
@@ -1302,7 +1320,7 @@ async fn negotiate_app(
     mut settings: Value,
     event: &Event<'_>,
     allow_unlock: bool,
-) -> Result<(Option<[u32; 2]>, bool, bool, bool, bool, bool, bool)> {
+) -> Result<(Option<[u32; 2]>, bool, bool, bool, bool, bool, bool, bool, bool)> {
     use protocol::app_window::{Hello, MAX_WINDOWS, Offer, Ready, Selection, VERSION, Viewport, valid_catalog_id};
     let options = settings.as_object_mut().ok_or_else(|| anyhow::anyhow!("应用参数无效"))?;
     let viewport = options.remove("viewport")
@@ -1354,7 +1372,7 @@ async fn negotiate_app(
     if opening && let Ok(ready) = serde_json::from_value::<Ready>(packet.clone()) {
         ensure!(ready.single_app == VERSION, "远端未确认单应用模式");
         event(&format!("app-ready {}", serde_json::to_string(&ready)?), &[])?;
-        return Ok((None, ready.interactive, ready.text_input, ready.focus_recovery, ready.viewport_updates, ready.hot_switch, ready.catalog_switch));
+        return Ok((None, ready.interactive, ready.text_input, ready.focus_recovery, ready.viewport_updates, ready.hot_switch, ready.catalog_switch, ready.live_mode, ready.audio_playback));
     }
     let offer = serde_json::from_value::<Offer>(packet).ok()
         .filter(|offer| offer.single_app == VERSION)
@@ -1419,7 +1437,7 @@ async fn negotiate_app(
         &[],
     )?;
     Ok((Some([window.width, window.height]), ready.interactive, ready.text_input,
-        ready.focus_recovery, ready.viewport_updates, ready.hot_switch, ready.catalog_switch))
+        ready.focus_recovery, ready.viewport_updates, ready.hot_switch, ready.catalog_switch, ready.live_mode, ready.audio_playback))
 }
 
 #[cfg(test)]

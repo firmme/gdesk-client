@@ -241,6 +241,8 @@ enum Screens {
         hot_switch: bool,
         #[serde(default)]
         display_options: bool,
+        #[serde(default)]
+        audio_playback: bool,
     },
 }
 
@@ -550,6 +552,7 @@ struct RateControl {
     bad: u32,
     good: u32,
     saw_loss: bool,
+    media_floor: Option<u64>,
 }
 
 impl RateControl {
@@ -562,10 +565,16 @@ impl RateControl {
             bad: 0,
             good: 0,
             saw_loss: false,
+            media_floor: None,
         }
     }
 
+    #[cfg(test)]
     fn observe(&mut self, sent: u64, lost: u64, rtt: Duration) -> Option<u32> {
+        self.observe_media(sent, lost, rtt, None)
+    }
+
+    fn observe_media(&mut self, sent: u64, lost: u64, rtt: Duration, media_ms: Option<u64>) -> Option<u32> {
         if sent > 0 && rtt > Duration::ZERO {
             self.baseline = self.baseline.min(rtt);
         }
@@ -577,14 +586,24 @@ impl RateControl {
         let rtt_margin = if self.lan {
             Duration::from_millis(85)
         } else {
-            Duration::from_millis(65)
+            Duration::from_millis(30)
         };
         let rtt_congestion = active_traffic && rtt > self.baseline + rtt_margin;
+        // The capture-to-decode ACK includes the actual end-to-end media path,
+        // even when QUIC itself terminates at a localhost relay bridge. Ignore
+        // stale samples from idle desktops; sustained media queue inflation is
+        // congestion even if the transport reports little packet loss.
+        let media_congestion = media_ms.is_some_and(|ms| {
+            let floor = self.media_floor.map_or(ms, |old| old.min(ms));
+            self.media_floor = Some(floor);
+            let absolute = (self.baseline.as_millis() as u64 / 2 + 100).max(100);
+            ms > absolute && (ms > floor.saturating_add(40) || ms > absolute.saturating_add(80))
+        });
 
-        if loss_congestion || rtt_congestion {
+        if loss_congestion || rtt_congestion || media_congestion {
             self.bad += if severe_loss { 2 } else { 1 };
             self.good = 0;
-            self.saw_loss |= loss_congestion;
+            self.saw_loss |= loss_congestion || media_congestion;
         } else {
             self.bad = 0;
             self.good += 1;
@@ -593,7 +612,7 @@ impl RateControl {
             }
         }
 
-        let bad_limit = if self.lan { 8 } else { 6 };
+        let bad_limit = if self.lan && !media_congestion { 8 } else { 5 };
         if self.bad >= bad_limit && self.rate > 1 {
             let target = if !self.saw_loss && self.lan {
                 // Transient LAN Wi-Fi jitter without packet loss steps down gently
@@ -610,6 +629,9 @@ impl RateControl {
         }
 
         let (threshold, target) = recovered_rate(self.rate, self.max, self.baseline);
+        // A low QUIC RTT through a relay is not a healthy LAN. Recover slowly
+        // on non-LAN paths to avoid repeated IDR/decoder restarts.
+        let threshold = if self.lan { threshold } else { threshold.max(50) };
         if self.good >= threshold && self.rate < self.max {
             return Some(target);
         }
@@ -662,8 +684,25 @@ fn rate_control_ignores_idle_stale_rtt_and_brief_lan_jitter_but_reacts_to_real_l
     assert_eq!(raised, Some(9));
 }
 
-async fn adapt(c: &Connection, rate: u32, max: u32) -> u32 {
+#[test]
+fn media_backlog_reduces_bitrate_even_on_relay_without_transport_loss() {
+    let mut control = RateControl::new(8, 8, Duration::from_millis(1), false);
+    assert_eq!(control.observe_media(40, 0, Duration::from_millis(1), Some(35)), None);
+    for _ in 0..4 {
+        assert_eq!(control.observe_media(40, 0, Duration::from_millis(1), Some(150)), None);
+    }
+    assert_eq!(control.observe_media(40, 0, Duration::from_millis(1), Some(150)), Some(5));
+    let mut idle = RateControl::new(8, 8, Duration::from_millis(1), false);
+    for _ in 0..20 { assert_eq!(idle.observe_media(0,0,Duration::from_millis(80),None),None); }
+    let mut direct = RateControl::new(8,8,Duration::from_millis(14),false);
+    for _ in 0..4 { assert_eq!(direct.observe_media(40,0,Duration::from_millis(60),None),None); }
+    assert_eq!(direct.observe_media(40,0,Duration::from_millis(60),None),Some(5));
+}
+
+async fn adapt(c: &Connection, rate: u32, max: u32, delay:&watch::Sender<u64>) -> u32 {
     let mut previous = c.stats().path;
+    let mut media = delay.subscribe();
+    let started = Instant::now();
     let mut control = RateControl::new(rate, max, c.rtt(), is_lan_ip(c.remote_address().ip()));
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -671,7 +710,12 @@ async fn adapt(c: &Connection, rate: u32, max: u32) -> u32 {
         let sent = now.sent_packets.saturating_sub(previous.sent_packets);
         let lost = now.lost_packets.saturating_sub(previous.lost_packets);
         previous = now;
-        if let Some(next) = control.observe(sent, lost, c.rtt()) {
+        let sample = if media.has_changed().unwrap_or(false) {
+            let ms = *media.borrow_and_update();
+            // Encoder startup and first IDR can be unusually expensive.
+            (started.elapsed() >= Duration::from_secs(1)).then_some(ms)
+        } else { None };
+        if let Some(next) = control.observe_media(sent, lost, c.rtt(), sample) {
             return next;
         }
     }
@@ -1619,7 +1663,7 @@ async fn capture(
         loop {
             tokio::select! {
                 res=encode(c,mode,rate,&encoders,rx.clone(),delay)=>return res,
-                next=adapt(c,rate,max)=>rate=next,
+                next=adapt(c,rate,max,delay)=>rate=next,
             }
         }
     };
@@ -2777,7 +2821,9 @@ async fn viewer_phases(
                     desktop_text_input: _,
                     hot_switch,
                     display_options: _,
+                    audio_playback,
                 } => {
+                    panel.audio_playback = !android && audio_playback;
                     panel.app_handoff = !android && owner_desktop && app_handoff;
                     panel.hot_switch = panel.app_handoff && hot_switch;
                     panel.clip_files = !android && clip_files;
@@ -2863,8 +2909,8 @@ async fn viewer_phases(
                 {
                     continue;
                 }
-                if let Action::Sound(enable) = a {
-                    sound = enable.then(|| crate::audio::Audio::start(c.clone(), true));
+                if let Action::Sound(enable) | Action::SoundMode {enabled: enable, ..} = a {
+                    if enable != sound.is_some() { sound = enable.then(|| crate::audio::Audio::start(c.clone(), true)); }
                 }
                 write(&mut tx, &a).await?;
             }
@@ -3049,8 +3095,7 @@ async fn viewer_phases(
 async fn host_phases(
     c: &Connection, p: &PanelRef, state: &Shared, owner_desktop: bool,
 ) -> Result<()> {
-    #[cfg(windows)]
-    let mut sound = None;
+    let mut sound = crate::audio::HostAudio::default();
     struct DisconnectLockGuard {
         state: Shared,
         requested: Arc<std::sync::atomic::AtomicBool>,
@@ -3168,6 +3213,7 @@ async fn host_phases(
                     desktop_text_input: !hello.desktop_state,
                     hot_switch: handoff,
                     display_options: owner_desktop,
+                    audio_playback: crate::audio::playback_modes_supported(),
                 },
             )
             .await?;
@@ -3449,7 +3495,7 @@ async fn host_phases(
                                 | Action::PointerMode { .. }
                                 | Action::Mode(_)
                                 | Action::Color(_)
-                                | Action::Sound(_)
+                                | Action::Sound(_) | Action::SoundMode { .. }
                                 | Action::PrivacyScreen(_)
                                 | Action::LockOnDisconnect(_)
                                 | Action::ParkForApp { .. }
@@ -3511,18 +3557,13 @@ async fn host_phases(
                             }
                         }
                         Action::Sound(enable) => {
-                            #[cfg(windows)]
-                            {
-                                sound =
-                                    enable.then(|| crate::audio::Audio::start(c.clone(), false));
-                            }
-                            #[cfg(target_os = "macos")]
-                            audio_tx.send_replace(if enable {
-                                Some(Arc::new(Mutex::new(crate::audio::Sender::new(c.clone())?)))
-                            } else {
-                                None
-                            });
-                        }
+                            #[cfg(windows)] sound.set(c,enable,true);
+                            #[cfg(target_os="macos")] audio_tx.send_replace(if enable {Some(Arc::new(Mutex::new(crate::audio::Sender::new(c.clone())?)))}else{None});
+                        },
+                        Action::SoundMode { enabled, both } => {
+                            #[cfg(target_os="macos")] audio_tx.send_replace(None);
+                            sound.set(c,enabled,both)
+                        },
                         Action::LockOnDisconnect(enable) => {
                             if owner_desktop {
                                 lock_requested.store(enable, std::sync::atomic::Ordering::Relaxed);
@@ -3729,15 +3770,13 @@ async fn host_phases(
         let writes = p.lock().unwrap().clipboard_writes.clone();
         writes.close().await?;
         drop(worker);
-        #[cfg(windows)]
-        drop(sound.take());
+        sound.set(c,false,false);
+        #[cfg(target_os="macos")] audio_tx.send_replace(None);
         let restored = display_match.update(screen.index, None);
         drop(display_match);
         if restored.is_some() {
             settle_display(screen.index, screen, restored).await;
         }
-        #[cfg(target_os = "macos")]
-        audio_tx.send_replace(None);
         {
             let mut panel = p.lock().unwrap();
             panel.clipboard = 0;
@@ -3919,7 +3958,7 @@ mod tests {
                 screens: vec![(0, "test".into())], mac: true, clip_files: true,
                 clipboard_bulk: true, clipboard_copy_gesture: true, clipboard_changes: true,
                 privacy_screen_allowed: true, privacy_screen_supported: true,
-                lock_on_disconnect_supported: true, app_handoff: true, hot_switch: true, desktop_text_input: true, display_options:false,
+                lock_on_disconnect_supported: true, app_handoff: true, hot_switch: true, desktop_text_input: true, display_options:false, audio_playback:false,
             }).await?;
             let p = {state.lock().unwrap().panels["assist-test"].clone()};
             while p.lock().unwrap().video.started.is_none() { tokio::time::sleep(Duration::from_millis(4)).await; }

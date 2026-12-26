@@ -273,6 +273,10 @@ pub struct Ready {
     pub focus_recovery: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub viewport_updates: bool,
+    #[serde(default)]
+    pub live_mode: bool,
+    #[serde(default)]
+    pub audio_playback: bool,
     /// The selected document was placed on an extended virtual display.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub virtual_display: bool,

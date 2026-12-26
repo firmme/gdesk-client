@@ -678,6 +678,7 @@ fn desktop_and_app_window_never_reuse_each_others_session() {
 fn connection_profile_controls(ui: &mut egui::Ui, p: &mut preferences::Profile) {
     toggle(ui, &mut p.watch, "仅观看");
     toggle(ui, &mut p.sound, "接收远程声音");
+    toggle(ui, &mut p.sound_both, "被控端同时播放");
     toggle(ui, &mut p.stats, "显示帧率、延迟与码率");
     toggle(ui, &mut p.zoom, "触控板捏合缩放");
     toggle(ui, &mut p.match_remote_display, "让远端显示器匹配本机");
