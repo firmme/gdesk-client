@@ -10,11 +10,14 @@ check(d.count==3,"controller + service grouped by machine")
 check(d.first(where:{$0.id=="gui"})?.host?.id=="02","only service can receive incoming Win remote")
 check(d.first(where:\.local)?.id=="pad","local controller grouped separately")
 check(d.first(where:{$0.id=="04"})?.host==nil,"offline cannot be connected")
-let classifications=[("macbook","laptopcomputer"),("macmini","macmini"),("iphone","iphone"),("ipad","ipad"),("win_laptop","laptopcomputer"),("win_desktop","desktopcomputer"),("android_phone","iphone"),("android_tablet","ipad")]
+let classifications=[("macbook","laptopcomputer"),("macmini","macmini"),("iphone","iphone"),("ipad","ipad"),("win_laptop","laptopcomputer"),("win_desktop","desktopcomputer"),("android_phone","rectangle.portrait"),("android_tablet","rectangle.landscape")]
 for (hardware,icon) in classifications {
     let data=try! JSONSerialization.data(withJSONObject:[["id":"generic","name":"arbitrary-identifier","role":"ctrl","online":true,"form_factor":hardware]])
     let peers=try! JSONDecoder().decode([DeskPeer].self,from:data)
-    check(DeskDevice.group(peers,localID:"").first?.systemIcon==icon,"form factor uses hardware for "+hardware)
+    let device=DeskDevice.group(peers,localID:"").first!
+    check(device.systemIcon==icon,"form factor uses hardware for "+hardware)
+    let platform=hardware.hasPrefix("win_") ? "windows":hardware.hasPrefix("android_") ? "android":"apple"
+    check(device.iconPlatform==platform,"distinct platform badge for "+hardware)
 }
 
 let q=DeskViewport(pointsW:393,pointsH:810,scale:3)!
@@ -139,6 +142,12 @@ check(legacyUnset.filling(.standard).quality == .adaptive,"older unrelated prefe
 let legacyFixed=DeskWire.parse(DeskPreference.self,#"{"quality":"standard"}"#)!
 let fixedMode=legacyFixed.filling(.standard).mode(viewport:q,allowDisplayMatch:false)
 check(fixedMode["rate"] as? Int==3 && fixedMode["size"] as? Int==2,"explicit former 720p selection remains 720p/3Mbps")
+let autoDensity=DeskViewport(pointsW:402,pointsH:874,scale:3,density:.automatic)!
+let denseDensity=DeskViewport(pointsW:402,pointsH:874,scale:3,density:.p125)!
+check(autoDensity.monitor == [1206,2622,200] && denseDensity.monitor == [1206,2622,125],"density changes logical workspace not the physical frame")
+check(denseDensity.width>autoDensity.width && denseDensity.height>=autoDensity.height,"compact DPI increases visible workspace")
+check(DeskViewport(pointsW:874,pointsH:402,scale:3,density:.p150)?.monitor == [2622,1206,150],"rotation keeps selected DPI")
+check((DeskPreference(displayDensity:.p125).filling(.standard).displayDensity == .p125),"per-device density override persists")
 let phone=DeskViewport(pointsW:402,pointsH:804,scale:3)!
 let rotatedPhone=DeskViewport(pointsW:804,pointsH:381,scale:3)!
 for v in [phone,rotatedPhone] {

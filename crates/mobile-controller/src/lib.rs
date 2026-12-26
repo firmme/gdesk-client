@@ -1044,7 +1044,7 @@ async fn control_phase(
             }
             if v.is_object()
                 && (!single_app
-                    || ["Delay", "Blocked", "Paused", "CaptureIssue", "AppKeyboard"]
+                    || ["Delay", "Blocked", "Paused", "CaptureIssue", "AppKeyboard", "Cursor"]
                         .iter()
                         .any(|key| v.get(*key).is_some()))
             {
@@ -1118,6 +1118,8 @@ async fn control_phase(
                             }
                         }
                         event(&ready, &d.config)?;
+                        let native_cursor = u8::from(header["target_cursor"].as_bool().unwrap_or(false));
+                        event(&format!("cursor-media {generation} {native_cursor}"), &[])?;
                         first = false;
                     }
                     event("frame", &data)?;

@@ -491,9 +491,13 @@ impl PlacementRecord {
     }
 }
 
-pub(crate) fn recover_layouts() {
-    crate::layout_journal::recover("window", |record: PlacementRecord| record.restore());
-    monitor::recover_output();
+pub(crate) fn recover_layouts() -> bool {
+    let windows = crate::layout_journal::recover("window", |record: PlacementRecord| record.restore());
+    // Try to restore windows first. Even if an application refuses to move,
+    // removing its orphaned output lets Windows relocate it to a real display.
+    // Keep the failed placement journal for a later retry.
+    let output = monitor::recover_output();
+    windows && output
 }
 
 struct SavedPlacement {

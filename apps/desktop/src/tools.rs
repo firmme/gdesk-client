@@ -369,7 +369,7 @@ pub async fn run(
                 &r.peer,
                 c.remote_address().ip().is_loopback(),
             ));
-            panel.monitor_target = model.connecting_viewport.filter(|_| panel.profile.match_remote_display);
+            panel.monitor_target = model.connecting_viewport.filter(|_| panel.profile.match_remote_display).map(|target|preferences::display_density_target(target,panel.profile.display_density));
             panel.view_only = panel.app_window || panel.profile.watch;
         }
     }

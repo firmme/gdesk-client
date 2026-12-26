@@ -105,9 +105,9 @@ struct GDeskInputWire {
 /// Local presentation only. The remote desktop/application viewport always uses
 /// the stable session stage size independently of zoom, pan and keyboard overlays.
 enum GDeskCanvasLayout:String,CaseIterable,Identifiable {
-    case fillHeight,fit
+    case adaptive,fillHeight,fit
     var id:Self{self}
-    var title:String{self == .fillHeight ? "铺满区域（跟随指针）":"完整显示"}
+    var title:String{switch self{case .adaptive:"自动（竖屏铺满）";case .fillHeight:"铺满区域（跟随指针）";case .fit:"完整显示"}}
 }
 
 /// Publish all three coordinates together. Metal can draw directly into its
@@ -131,7 +131,7 @@ struct GDeskCamera {
         return min(stage.width/source.width,stage.height/source.height)
     }
     private var preferredZoom:CGFloat{
-        guard layout == .fillHeight,fitScale>0 else{return 1}
+        guard (layout == .fillHeight || (layout == .adaptive && stage.height>stage.width && source.width>=source.height)),fitScale>0 else{return 1}
         // Aspect cover: fill height for a wide desktop on a portrait phone,
         // and fill width too when a narrow source meets a wide landscape stage.
         // Uniform scaling only; crop/scroll whichever axis overflows.
@@ -163,7 +163,7 @@ struct GDeskCamera {
         if layout != value{layout=value;reset()}
     }
     // Keyboard avoidance and relative-cursor movement are not manual zoom.
-    var needsDefaultFit:Bool{layout != .fit || (userAdjustedZoom && abs(zoom-1)>0.005)}
+    var needsDefaultFit:Bool{layout == .fillHeight || (userAdjustedZoom && abs(zoom-1)>0.005)}
     mutating func restoreDefaultFit(){layout = .fit;reset()}
     private mutating func reset(){
         zoom=preferredZoom;pan = .zero;userAdjustedZoom=false;constrain()
@@ -220,7 +220,8 @@ struct GDeskCamera {
         // Default height fill is not an intentional pinch. Keep ordinary
         // two-finger remote scrolling in trackpad mode; a direct-touch user
         // needs two-finger pan to reach the cropped portion without clicking it.
-        return overflow && (userAdjustedZoom || (mode == .direct && layout == .fillHeight))
+        if mode == .direct && userAdjustedZoom && abs(zoom-preferredZoom)>0.005 { return true }
+        return overflow && (userAdjustedZoom || (mode == .direct && layout != .fit))
     }
     mutating func pinch(first: CGPoint, now: CGPoint, ratio: CGFloat) {
         guard ratio.isFinite,ratio>0,first.x.isFinite,first.y.isFinite,now.x.isFinite,now.y.isFinite else{return}

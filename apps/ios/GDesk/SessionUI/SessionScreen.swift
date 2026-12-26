@@ -30,16 +30,24 @@ struct SessionScreen:View {
     init(input:GDeskInteractionController?=nil){
         _input=StateObject(wrappedValue:input ?? GDeskInteractionController())
     }
+    private var defaultCanvasLayout:GDeskCanvasLayout{
+        guard let s=store.session else{return .fit}
+        let pref=store.preferences.effective(s.preferencesKey)
+        return pref.coverCanvas == true ? .fillHeight:((s.app || pref.matchDisplay == true) && s.android == nil ? .adaptive:.fit)
+    }
     var body:some View{
         GeometryReader{outer in
             let logical=orientation.localRotation ? CGSize(width:outer.size.height,height:outer.size.width):outer.size
+            let canvas=orientation.canvas
+            let insets=canvas.flatMap { $0.matches(logical) ? $0.chromeInsets : nil } ?? .zero
+            let chrome=EdgeInsets(top:insets.top,leading:insets.left,bottom:insets.bottom,trailing:insets.right)
             ZStack{
-            Color.black.ignoresSafeArea()
+            Color.black
             if let s=store.session{
                 GeometryReader{geo in
-                    // Remote canvas remains the full scene safe area. The camera
-                    // independently fits inside the space above a docked keyboard.
-                    let stage=orientation.canvas?.size ?? geo.size
+                    // Use the laid-out full scene, never a stale UIWindow size.
+                    // A docked keyboard only moves the local camera.
+                    let stage=geo.size
                     let camera=input.cameraPresentation
                     // A scene may report its new direction before all UIView
                     // subviews finish laying out. Don't accept input against
@@ -51,7 +59,7 @@ struct SessionScreen:View {
                             videoPixels:s.presented == s.video?.gen && s.displayPixels != .zero ? s.displayPixels : CGSize(width:s.video?.width ?? 0,height:s.video?.height ?? 0),
                             hostIsMac:s.mac,enabled:store.inputEnabled && panel==nil && !store.pickerShown && !orientation.isRotating && orientation.activeScene && currentCamera,
                             singleApp:s.app,epoch:s.video?.epoch ?? 0,textInput:s.text && !s.lockedDesktop,
-                            send:{store.input($0)})
+                            remoteCursor:s.remoteCursor,nativeCursor:s.nativeCursor,send:{store.input($0)})
                         if s.presented==nil || s.parking {
                             VStack(spacing:10){ProgressView().tint(.white);Text(s.status).font(.footnote).foregroundStyle(.white)}
                             .padding(16).background(.black.opacity(0.75),in:RoundedRectangle(cornerRadius:15))
@@ -67,19 +75,22 @@ struct SessionScreen:View {
                                 .padding(.horizontal,14).padding(.vertical,9)
                                 .background(.regularMaterial,in:Capsule())
                                 .accessibilityIdentifier("session.reset.fit")
-                                .padding(.bottom,max(12,input.engine.camera.bottomOcclusion+12))
+                                .padding(.bottom,max(insets.bottom+12,input.engine.camera.bottomOcclusion+12))
                         }
-                        GDeskInteractionAccessories(controller:input)
+                        GDeskInteractionAccessories(controller:input,safeInsets:insets)
                     }.frame(width:stage.width,height:stage.height).clipped()
                     .onAppear {
-                        if let canvas=orientation.canvas{store.setViewport(canvas.size,scale:canvas.scale)}
+                        store.setViewport(stage,scale:scale)
                         input.pointerMode=s.direct ? .direct:.trackpad
                     }
-                    .onChange(of:orientation.canvas){_,canvas in
-                        if let canvas{store.setViewport(canvas.size,scale:canvas.scale)}
+                    .onChange(of:geo.size){_,size in
+                        orientation.refresh()
+                        store.setViewport(size,scale:scale)
                     }
-                    .onChange(of:geo.size){_,_ in orientation.refresh()}
-                    .onChange(of:scale){_,_ in orientation.refresh()}
+                    .onChange(of:scale){_,value in
+                        orientation.refresh()
+                        store.setViewport(stage,scale:value)
+                    }
                     .onChange(of:s.direct){_,value in input.pointerMode=value ? .direct:.trackpad}
                     .onChange(of:s.lockedDesktop){_,locked in
                         if locked && store.inputEnabled {input.floating=false;input.choose(.computer)}
@@ -95,7 +106,7 @@ struct SessionScreen:View {
                 DeskFloatingToolbar(model:toolbar,
                     suspended:panel != nil || store.pickerShown || store.prompt != nil || store.notice != nil ||
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
-                    visibleHeight:input.engine.camera.bottomOcclusion>0 ? input.engine.camera.visibleBottom:nil){width in
+                    visibleHeight:input.engine.camera.bottomOcclusion>0 ? max(0,input.engine.camera.visibleBottom-insets.top):nil){width in
                     let showDisplays=s.android==nil && !s.app
                     let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(orientation.manualRotationAvailable ? 9:8)*38+8
                     let count=6+(showDock ? 1:0)+(showDisplays ? 1:0)+(orientation.manualRotationAvailable ? 1:0)
@@ -169,7 +180,7 @@ struct SessionScreen:View {
                             .frame(width:slot,height:44)
                         DeskToolbarButton(role:.fold,action:toolbar.fold).frame(width:slot,height:44)
                     }.frame(width:barWidth,height:44).clipped().buttonStyle(.plain).modifier(DeskGlass())
-                }
+                }.padding(chrome)
             }
             }.frame(width:logical.width,height:logical.height)
             .rotationEffect(.degrees(orientation.rotationDegrees))
@@ -177,7 +188,13 @@ struct SessionScreen:View {
             .clipped()
         }
         .background{DeskOrientationAnchor(orientation:orientation).allowsHitTesting(false).accessibilityHidden(true)}
+        .ignoresSafeArea(.container,edges:.all)
         .ignoresSafeArea(.keyboard)
+        .background(Color.black.ignoresSafeArea())
+        .presentationBackground(.black)
+        .onChange(of:defaultCanvasLayout){old,next in
+            if input.canvasLayout == old{input.setCanvasLayout(next)}
+        }
         .onChange(of:orientation.failure){_,failure in
             if let failure{store.show(failure);orientation.clearFailure()}
         }
@@ -185,7 +202,7 @@ struct SessionScreen:View {
             oldIdle=UIApplication.shared.isIdleTimerDisabled;UIApplication.shared.isIdleTimerDisabled=true
             if let s=store.session{
                 let pref=store.preferences.effective(s.preferencesKey)
-                input.setCanvasLayout(pref.coverCanvas == true ? .fillHeight:.fit)
+                input.setCanvasLayout(pref.coverCanvas == true ? .fillHeight : ((s.app || pref.matchDisplay == true) && s.android == nil ? .adaptive : .fit))
                 input.kind=GDeskInteractionController.KeyboardKind(rawValue:(pref.keyboard ?? .system).rawValue) ?? .system
                 input.floating=pref.floatingKeyboard ?? false
             }
@@ -287,6 +304,13 @@ private struct SessionControls:View {
                 }
                 Text(s.android != nil ? "按安卓屏幕方向显示；旋转本机只会改变本机布局。" : orientation.manualRotationAvailable ? "可主动切换横竖屏，也可正常自动旋转。远程应用按实际可视区域适配；整桌面仅在启用远端分辨率匹配时调整被控显示器。" : "iPad 跟随系统自动旋转；远程应用按实际可视区域适配。整桌面仅在启用远端分辨率匹配时调整被控显示器。")
                     .font(.caption).foregroundStyle(.secondary)
+                if s.android == nil && !s.parking && !s.waitingUnlock && (s.app || store.preferences.effective(s.preferencesKey).matchDisplay == true) {
+                    Picker(s.app && !s.viewportUpdates ? "远端显示缩放（下次连接）":"远端显示缩放",selection:Binding(
+                        get:{store.preferences.effective(s.preferencesKey).displayDensity ?? .automatic},set:store.setDisplayDensity)){
+                        ForEach(DeskDisplayDensity.allCases){d in Text(d.title).tag(d)}
+                    }.accessibilityIdentifier("session.displayDensity")
+                    Text("缩放越低，一屏显示的内容越多；传输像素不变。系统仅应用实际支持的档位。").font(.caption).foregroundStyle(.secondary)
+                }
                 Picker("画面布局",selection:Binding(get:{input.canvasLayout},set:input.setCanvasLayout)){
                     ForEach(GDeskCanvasLayout.allCases){mode in Text(mode.title).tag(mode)}
                 }.accessibilityIdentifier("session.canvas.layout")

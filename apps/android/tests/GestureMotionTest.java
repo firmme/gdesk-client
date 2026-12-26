@@ -2,6 +2,12 @@ package fun.gblg.udphole;
 
 public final class GestureMotionTest {
     public static void main(String[] args) {
+        assert GestureMotion.remoteDensityDpi(480,0)==320;
+        assert GestureMotion.remoteDensityDpi(480,2)==200;
+        assert GestureMotion.viewportJson(1206,2622,1.25f,200).contains("\"width_px\":1206,\"height_px\":2622,\"density_dpi\":200");
+        assert GestureMotion.portraitCoverZoom(1920,1080,1206,2622)>3f;
+        assert GestureMotion.portraitCoverZoom(1206,2622,1206,2622)==1f;
+        assert GestureMotion.portraitCoverZoom(1920,1080,2622,1206)==1f;
         assert GestureMotion.logicalSize(1080,3,160)==360;
         assert GestureMotion.viewportJson(1080,2148,3,480).equals(
                 "{\"width\":360,\"height\":716,\"width_px\":1080,\"height_px\":2148,\"density_dpi\":480}");
@@ -55,6 +61,8 @@ public final class GestureMotionTest {
         assert GestureMotion.translation(30,4,true,false,true)==GestureMotion.Translation.PAN;
         assert GestureMotion.translation(4,30,false,true,true)==GestureMotion.Translation.PAN;
         assert GestureMotion.translation(30,4,false,false,false)==GestureMotion.Translation.PAN;
+        assert GestureMotion.translation(30,4,false,false,true,true)==GestureMotion.Translation.PAN;
+        assert GestureMotion.translation(4,30,true,false,true,true)==GestureMotion.Translation.PAN;
         assert GestureMotion.edgeVelocity(100,200,40,500)==0;
         assert GestureMotion.edgeVelocity(20,200,40,500)==125;
         assert GestureMotion.edgeVelocity(180,200,40,500)==-125;

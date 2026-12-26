@@ -31,6 +31,8 @@ pub struct Profile {
     pub mode: Option<video::Settings>,
     #[serde(alias = "fit_viewport")]
     pub match_remote_display: bool,
+    pub match_remote_window: bool,
+    pub display_density: u16,
     pub clipboard_flags: u8,
     pub clipboard_files_on_paste: bool,
     pub watch: bool,
@@ -47,11 +49,31 @@ pub struct Profile {
 
 impl Default for Profile {
     fn default()->Self {
-        Self { mode:None, match_remote_display:true, clipboard_flags:0,
+        Self { mode:None, match_remote_display:true, match_remote_window:false, display_density:0, clipboard_flags:0,
             clipboard_files_on_paste:false, watch:false, stats:true, sound:true,
             zoom:true, arrow:true, privacy_screen:false, lock_on_disconnect:false,
             color:Default::default(),mouse:Default::default(),gain:None }
     }
+}
+
+
+#[test]
+fn display_density_keeps_native_pixels() {
+    assert_eq!(display_density_target([1206,2622,300],125),[1206,2622,125]);
+    assert_eq!(display_density_target([2622,1206,200],0),[2622,1206,200]);
+    assert_eq!(display_density_target([2622,1206,200],99),[2622,1206,200]);
+}
+pub const DISPLAY_DENSITIES: [u16; 8] = [0,100,125,150,175,200,250,300];
+pub fn display_density_percent(setting:u16,native:u32)->u32 {
+    if setting != 0 && DISPLAY_DENSITIES.contains(&setting) { u32::from(setting) }
+    else { native.clamp(100,500) }
+}
+pub fn display_density_target(mut target:[u32;3],setting:u16)->[u32;3]{
+    target[2]=display_density_percent(setting,target[2]);
+    target
+}
+pub fn display_density_label(setting:u16)->String {
+    if setting==0 { "自动".into() } else { format!("{setting}%") }
 }
 
 macro_rules! profile_overrides {
@@ -93,6 +115,8 @@ macro_rules! profile_overrides {
 
 profile_overrides! {
     match_remote_display: bool,
+    match_remote_window: bool,
+    display_density: u16,
     clipboard_flags: u8,
     clipboard_files_on_paste: bool,
     watch: bool,

@@ -3089,9 +3089,7 @@ async fn host_phases(
                             }
                             Ok(())=cursor_rx.changed(),if !paused && mode.cursor_updates=>{
                                 let shape=*cursor_rx.borrow_and_update();
-                                if mode.relative_input || shape!=CursorShape::Hidden {
-                                    write(&mut tx,&Reply::Cursor(shape)).await?;
-                                }
+                                write(&mut tx,&Reply::Cursor(shape)).await?;
                                 continue;
                             }
                             Ok(())=blocked_rx.changed()=>{

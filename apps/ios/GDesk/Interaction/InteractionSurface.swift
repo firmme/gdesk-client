@@ -176,6 +176,8 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     let singleApp: Bool
     let epoch: UInt64
     let textInput: Bool
+    var remoteCursor:DeskRemoteCursor = .arrow
+    var nativeCursor:Bool = false
     let send: (String)->Void
     func makeUIView(context:Context) -> GDeskInputView {
         let view = GDeskInputView(controller:controller)
@@ -184,6 +186,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     }
     func updateUIView(_ v:GDeskInputView, context:Context) {
         v.route(source:videoPixels,mac:hostIsMac,enabled:enabled,singleApp:singleApp,epoch:epoch,text:textInput,send:send)
+        v.setRemoteCursor(remoteCursor,native:nativeCursor)
     }
     static func dismantleUIView(_ v:GDeskInputView, coordinator:()) { v.teardown() }
 }
@@ -193,6 +196,12 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     private var engine:GDeskInputEngine? { controller?.engine }
     private let ime = GDeskIMEView()
     private var framePixels = CGSize.zero
+    private var remoteCursor:DeskRemoteCursor = .arrow
+    private var nativeCursor=false
+    func setRemoteCursor(_ shape:DeskRemoteCursor,native:Bool){
+        guard remoteCursor != shape || nativeCursor != native else{return}
+        remoteCursor=shape;nativeCursor=native;setNeedsDisplay()
+    }
     private var link:CADisplayLink?
     private var registered = [ObjectIdentifier:Int](), nextID = 1
     private var mouseMask:UInt = 0
@@ -371,11 +380,22 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         if !engine.needsTick { display.isPaused=true }
     }
     override func draw(_ rect:CGRect) {
-        guard let e = engine, e.enabled, controller?.pointerMode == .trackpad, let ctx = UIGraphicsGetCurrentContext() else { return }
+        guard let e = engine,e.enabled,controller?.pointerMode == .trackpad,!nativeCursor,remoteCursor != .hidden,let ctx = UIGraphicsGetCurrentContext() else { return }
         let r = e.camera.rect; guard r.width>0 else { return }
         let point=e.camera.projected(e.cursor),x=point.x,y=point.y
         ctx.saveGState(); defer { ctx.restoreGState() }
         ctx.translateBy(x:x,y:y)
+        if remoteCursor == .text || remoteCursor == .crosshair {
+            let path=UIBezierPath()
+            if remoteCursor == .text {path.move(to:CGPoint(x:0,y:-9));path.addLine(to:CGPoint(x:0,y:9));for yy in [-9.0,9.0] {path.move(to:CGPoint(x:-4,y:yy));path.addLine(to:CGPoint(x:4,y:yy))}}
+            else {path.move(to:CGPoint(x:-9,y:0));path.addLine(to:CGPoint(x:9,y:0));path.move(to:CGPoint(x:0,y:-9));path.addLine(to:CGPoint(x:0,y:9))}
+            UIColor.black.setStroke();path.lineWidth=3;path.stroke();UIColor.white.setStroke();path.lineWidth=1.3;path.stroke();return
+        }
+        if let name=remoteCursor.symbol,let image=UIImage(systemName:name,withConfiguration:UIImage.SymbolConfiguration(pointSize:19,weight:.semibold))?.withTintColor(.white,renderingMode:.alwaysOriginal){
+            ctx.setShadow(offset:.zero,blur:2,color:UIColor.black.cgColor)
+            let origin=remoteCursor == .hand ? CGPoint(x:-5,y:-2):CGPoint(x:-10,y:-10)
+            image.draw(in:CGRect(origin:origin,size:CGSize(width:20,height:20)));return
+        }
         ctx.scaleBy(x:x+15>bounds.maxX ? -1:1,y:y+20>e.camera.visibleBottom ? -1:1)
         ctx.move(to:.zero); ctx.addLine(to:CGPoint(x:1,y:18)); ctx.addLine(to:CGPoint(x:5,y:14))
         ctx.addLine(to:CGPoint(x:9,y:21)); ctx.addLine(to:CGPoint(x:12,y:19))

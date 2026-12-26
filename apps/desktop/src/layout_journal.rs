@@ -26,17 +26,24 @@ impl Lease {
         Ok(Self { path, file })
     }
 
-    pub fn clear(self) {
-        let _ = std::fs::remove_file(&self.path);
+    pub fn clear(self) -> bool {
+        match std::fs::remove_file(&self.path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 }
 
-pub(crate) fn recover<T: serde::de::DeserializeOwned>(kind: &str, apply: impl FnMut(T) -> bool) {
-    recover_in(&directory(), kind, apply);
+pub(crate) fn recover<T: serde::de::DeserializeOwned>(kind: &str, apply: impl FnMut(T) -> bool) -> bool {
+    recover_in(&directory(), kind, apply)
 }
 
-fn recover_in<T: serde::de::DeserializeOwned>(dir: &Path, kind: &str, mut apply: impl FnMut(T) -> bool) {
-    let Ok(entries) = dir.read_dir() else { return };
+fn recover_in<T: serde::de::DeserializeOwned>(dir: &Path, kind: &str, mut apply: impl FnMut(T) -> bool) -> bool {
+    let entries = match dir.read_dir() {
+        Ok(entries) => entries,
+        Err(error) => return error.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut complete = true;
     let prefix = format!("{kind}-");
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -44,23 +51,29 @@ fn recover_in<T: serde::de::DeserializeOwned>(dir: &Path, kind: &str, mut apply:
         if !name.starts_with(&prefix) || !name.ends_with(".json")
             || !entry.file_type().is_ok_and(|ty| ty.is_file()) { continue; }
         let path = entry.path();
-        let Ok(file) = File::options().read(true).write(true).open(&path) else { continue };
-        if file.try_lock().is_err() || !file.metadata().is_ok_and(|m| m.len() <= 16384) { continue; }
+        let Ok(file) = File::options().read(true).write(true).open(&path) else {
+            if path.exists() { complete = false; }
+            continue;
+        };
+        // A live lease belongs to an active session. Never replay it.
+        if file.try_lock().is_err() { continue; }
+        if !file.metadata().is_ok_and(|m| m.len() <= 16384) { continue; }
         let lease = Lease { path, file };
         if let Ok(record) = serde_json::from_reader(&lease.file)
-            && apply(record) { lease.clear(); }
+            && apply(record) { complete &= lease.clear(); } else { complete = false; }
     }
+    complete
 }
 
 #[test]
 fn only_orphaned_records_are_replayed_and_failures_retry() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let lease = Lease::save_in(dir.path(), "window", &42u32)?;
-    recover_in(dir.path(), "window", |_: u32| panic!("live session"));
+    assert!(recover_in(dir.path(), "window", |_: u32| panic!("live session")));
     drop(lease);
     let mut seen = vec![];
     for success in [false, true, true] {
-        recover_in(dir.path(), "window", |n: u32| { seen.push(n); success });
+        assert_eq!(recover_in(dir.path(), "window", |n: u32| { seen.push(n); success }), success);
     }
     assert_eq!(seen, [42, 42]);
     Ok(())

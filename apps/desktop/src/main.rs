@@ -303,7 +303,7 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Runtime::new()?;
     let _guard = rt.enter();
     if !diag && !service::is_host() {
-        std::thread::spawn(|| {
+        std::thread::spawn(|| loop {
             while video::app::app_desktop_state() != protocol::app_window::DesktopState::Ready {
                 std::thread::sleep(Duration::from_secs(2));
             }
@@ -311,6 +311,8 @@ fn main() -> Result<()> {
             app_window_windows::recover_layouts();
             #[cfg(target_os = "macos")]
             video::recover_layouts();
+            // Cheap journal scan; active sessions hold their leases.
+            std::thread::sleep(Duration::from_secs(30));
         });
     }
     #[cfg(target_os="macos")]

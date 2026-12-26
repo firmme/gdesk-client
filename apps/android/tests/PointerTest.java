@@ -139,6 +139,24 @@ public final class PointerTest {
         p.wheel(81,50,true,true);
         p.up();
         assert events.size()==1 && events.get(0).contains("\"Scroll\":[40,0,");
+        events.clear();
+        p.down(80,50,80,50,100,100,1000,300,24);
+        p.move(20,50,20,50,100,100,true,true,1);
+        p.up();
+        assert events.size()==2 && events.get(0).contains("Move") && events.get(1).contains("\"Scroll\":[-60,0,");
+        assert events.stream().noneMatch(x->x.contains("Button"));
+        events.clear();
+        p.down(20,50,20,50,100,100,2000,300,24);
+        p.move(80,20,80,20,100,100,true,false,1);p.up();
+        assert events.get(1).contains("\"Scroll\":[-240,-120,");
+        events.clear();
+        p.down(20,50,20,50,100,100,3000,300,24);p.hold();
+        p.move(85,50,85,50,100,100,true,true,1);p.up();
+        assert events.get(0).contains("[0,true,") && events.get(2).contains("[0,false,");
+        assert events.stream().noneMatch(x->x.contains("Scroll"));
+        events.clear();
+        p.down(20,50,100,100);p.move(85,50,85,50,100,100,false,false,1);p.up();
+        assert events.get(0).contains("[0,true,") && events.get(2).contains("[0,false,"); // Android-host touch unchanged
         System.out.println("Pointer tests passed");
     }
 }

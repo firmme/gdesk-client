@@ -1200,7 +1200,7 @@ bool gd_virtual_contains(CGDirectDisplayID display, CGWindowID wid, pid_t pid) {
 }
 
 void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, size_t height, int fps,
-                      CGDirectDisplayID display) {
+                      CGDirectDisplayID display, bool cursor) {
     @autoreleasepool {
         UHOutput *output = [UHOutput new];
         output.context = context;
@@ -1253,7 +1253,7 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                 cfg.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
                 cfg.minimumFrameInterval = CMTimeMake(1, fps);
                 cfg.queueDepth = 3;
-                cfg.showsCursor = NO; // Application viewers already draw the pointer.
+                cfg.showsCursor = cursor; // Include the real pointer only for a negotiated native-cursor stream.
                 cfg.capturesAudio = NO;
                 SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:output];
                 dispatch_queue_t queue = dispatch_queue_create("fun.gblg.gdesk.capture.window", DISPATCH_QUEUE_SERIAL);

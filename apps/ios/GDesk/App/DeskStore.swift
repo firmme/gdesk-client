@@ -52,6 +52,8 @@ final class DeskStore: ObservableObject {
     private var current:UInt64=0
     private var tearingDown=false, reconnectWhenReady=false, failed=false, foreground=true
     private var viewport:DeskViewport?, lastViewport:DeskViewport?, viewportTask:Task<Void,Never>?
+    private var viewportMetrics:(size:CGSize,scale:CGFloat)?
+    private var activeDisplayDensity:DeskDisplayDensity = .automatic
     private var pickerEpoch:UInt64=0, pendingSwitch:UUID?
     private var authTimeout:Task<Void,Never>?, pendingClipboard:UUID?, incomingRoot:URL?, outgoingRoot:URL?, pasteStamp=0
     private var clipboardCancelled=false
@@ -345,7 +347,7 @@ final class DeskStore: ObservableObject {
         }
         pendingSwitch=nil; cancelLocalClipboard(); session=nil; pickerShown=false; prompt=nil
         pickerLoading=false; windows=[];art=[:]; peers=[];account=nil;crossAssist=false; localID=""
-        viewport=nil; lastViewport=nil
+        viewport=nil; lastViewport=nil;viewportMetrics=nil
         // A callback from the old handle cannot update the new session; the Rust mobile
         // engine owns one coordinator at a time, so only restart after destroy returns.
         guard h != 0 else {return}
@@ -470,7 +472,8 @@ final class DeskStore: ObservableObject {
         // A later desktop Screens response provides the negotiated platform.
         s.mac=peers.first(where:{$0.id==target})?.role == "mac"
         if s.initialApp{s.app=true;s.status="正在获取应用显示区域…"}
-        sharedFiles=[];viewport=nil;lastViewport=nil;lastSentMode=nil
+        sharedFiles=[];viewport=nil;lastViewport=nil;viewportMetrics=nil;lastSentMode=nil
+        activeDisplayDensity=p.displayDensity ?? .automatic
         pendingOpen=true
         pendingOpenCode=code
         session=s
@@ -492,7 +495,10 @@ final class DeskStore: ObservableObject {
     }
     var currentViewport:DeskViewport?{viewport}
     func setViewport(_ size:CGSize,scale:CGFloat){
-        guard let v=DeskViewport(pointsW:Double(size.width),pointsH:Double(size.height),scale:Double(scale)),v != viewport else{return}
+        guard session != nil else{return}
+        guard let v=DeskViewport(pointsW:Double(size.width),pointsH:Double(size.height),scale:Double(scale),density:activeDisplayDensity) else{return}
+        viewportMetrics=(size,scale)
+        guard v != viewport else{return}
         viewport=v;viewportTask?.cancel()
         let h=current
         let initial=pendingOpen
@@ -542,6 +548,16 @@ final class DeskStore: ObservableObject {
     func setQuality(_ q:DeskQuality){changeMode(forNextApp:true){$0.quality=q}}
     func setResolution(_ r:DeskResolution){changeMode(forNextApp:true){$0.resolution=r}}
     func setMatchDisplay(_ match:Bool){changeMode{$0.matchDisplay=match}}
+    func setDisplayDensity(_ density:DeskDisplayDensity){
+        guard let s=session,s.android==nil,!s.parking,!s.waitingUnlock else{return}
+        var p=preferences.overrides[s.preferencesKey] ?? .init()
+        p.displayDensity=density;persist(p,device:s.preferencesKey)
+        // A legacy app host cannot acknowledge live viewport changes. Save
+        // for its next connection instead of invalidating the active frame.
+        guard !s.app || s.viewportUpdates else{return}
+        activeDisplayDensity=density
+        if let metrics=viewportMetrics{setViewport(metrics.size,scale:metrics.scale)}
+    }
     func setColor(_ color:DeskColor){
         guard let s=session,s.android==nil,!s.app,!s.parking,s.controlReady else{return}
         guard sendJSON(["Color":color.rawValue]) else{show("色彩请求未送出。");return}
@@ -806,6 +822,7 @@ final class DeskStore: ObservableObject {
         case "app-unlock-desktop":prompt=nil;session?.app=false;session?.waitingUnlock=true
             session?.video=nil;session?.presented=nil;session?.controlReady=false;session?.status="请通过系统界面解锁。"
         case "hot-app","hot-desktop","app-parked":
+            session?.remoteCursor = .arrow;session?.nativeCursor=false
             // On switching streams reject further input until the correct new frame actually displays.
             cancelClipboard();session?.video=nil;session?.presented=nil;session?.parking=true
             lastSentMode=nil
@@ -902,11 +919,15 @@ final class DeskStore: ObservableObject {
             // before this header, the matching pipeline stamp is retained.
             // Duplicates of the current header leave readiness intact.
             reconcileDisplayReady(handle:h,generation:v.gen)
+        case "cursor-media":
+            let parts=arg.split(separator:" ")
+            if parts.count==2,let g=UInt64(parts[0]),g==session?.video?.gen {session?.nativeCursor=parts[1]=="1"}
         case "status":
             guard let status=(try? JSONSerialization.jsonObject(with:Data(arg.utf8))) as? [String:Any] else{return}
             if status["AndroidAccess"] != nil,session?.android != nil{
                 session?.android?.receive(status["AndroidAccess"] as? String)
             }
+            if let raw=status["Cursor"] as? String,let shape=DeskRemoteCursor(rawValue:raw){session?.remoteCursor=shape}
             if let b=status["Blocked"] as? Bool{session?.blocked=b}
             if let b=status["Paused"] as? Bool{session?.paused=b}
             if let ms=status["Delay"] as? Int{session?.ping=ms}

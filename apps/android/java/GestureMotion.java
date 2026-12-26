@@ -32,8 +32,12 @@ final class GestureMotion {
     enum Translation { UNDECIDED, PAN, SCROLL_X, SCROLL_Y }
 
     static Translation translation(float dx, float dy, boolean canPanX, boolean canPanY, boolean remoteInput) {
+        return translation(dx,dy,canPanX,canPanY,remoteInput,false);
+    }
+
+    static Translation translation(float dx,float dy,boolean canPanX,boolean canPanY,boolean remoteInput,boolean forcePan) {
         boolean horizontal=Math.abs(dx)>Math.abs(dy);
-        if(!remoteInput || (horizontal ? canPanX : canPanY)) return Translation.PAN;
+        if(forcePan || !remoteInput || (horizontal ? canPanX : canPanY)) return Translation.PAN;
         return horizontal ? Translation.SCROLL_X : Translation.SCROLL_Y;
     }
 
@@ -43,6 +47,17 @@ final class GestureMotion {
 
     static int logicalSize(int pixels,float density,int minimum) {
         return Math.min(2048,Math.max(minimum,Math.round(pixels/Math.max(.5f,density))));
+    }
+
+    static final int[] DISPLAY_DENSITY_PERCENT = {0,100,125,150,175,200,250,300};
+    static int remoteDensityDpi(int nativeDpi,int choice) {
+        int percent=choice>=0 && choice<DISPLAY_DENSITY_PERCENT.length?DISPLAY_DENSITY_PERCENT[choice]:0;
+        return percent==0?Math.max(160,Math.min(320,nativeDpi)):(percent*160+50)/100;
+    }
+
+    static float portraitCoverZoom(int w,int h,int sw,int sh) {
+        float fit=fitScale(w,h,sw,sh);
+        return fit>0 && sh>sw && w>=h ? Math.min(maxZoom(w,h,sw,sh),Math.max(1,sh/(float)h/fit)):1;
     }
 
     static String viewportJson(int w,int h,float density,int densityDpi) {

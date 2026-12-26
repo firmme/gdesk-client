@@ -16,17 +16,27 @@ enum DeskInterfaceDirection:Equatable {
     var mask:UIInterfaceOrientationMask{self == .portrait ? .portrait:.landscape}
 }
 
-/// The keyboard is a local overlay, not a different remote screen. Measure
-/// the real scene window's safe-area canvas rather than SwiftUI's keyboard
-/// avoidance geometry. The visible crop is handled separately by pointer/IME.
+/// Video and input use the full physical scene. Safe-area insets belong
+/// only to interactive local chrome; they must never shrink the remote mode.
 struct DeskSceneCanvas:Equatable {
     let size:CGSize
     let scale:CGFloat
+    let chromeInsets:UIEdgeInsets
     init?(bounds:CGRect,insets:UIEdgeInsets,scale:CGFloat){
-        let area=bounds.inset(by:insets)
-        guard area.width.isFinite,area.height.isFinite,area.width>0,area.height>0,
+        guard bounds.width.isFinite,bounds.height.isFinite,bounds.width>0,bounds.height>0,
               scale.isFinite,scale>0 else{return nil}
-        size=area.size;self.scale=scale
+        size=bounds.size;self.scale=scale;chromeInsets=insets
+    }
+    func rotated(clockwise:Bool)->Self?{
+        let i=chromeInsets
+        let logicalInsets=clockwise
+            ? UIEdgeInsets(top:i.right,left:i.top,bottom:i.left,right:i.bottom)
+            : UIEdgeInsets(top:i.left,left:i.bottom,bottom:i.right,right:i.top)
+        return Self(bounds:CGRect(origin:.zero,size:CGSize(width:size.height,height:size.width)),
+                    insets:logicalInsets,scale:scale)
+    }
+    func matches(_ stage:CGSize)->Bool{
+        abs(stage.width-size.width)<1 && abs(stage.height-size.height)<1
     }
 }
 @MainActor final class DeskSessionOrientation:ObservableObject {
@@ -72,7 +82,7 @@ struct DeskSceneCanvas:Equatable {
         physicalDirection=actual
         let scale=window.traitCollection.displayScale>0 ? window.traitCollection.displayScale:scene.screen.scale
         if let physical=DeskSceneCanvas(bounds:window.bounds,insets:window.safeAreaInsets,scale:scale){
-            let logical=localRotation ? DeskSceneCanvas(bounds:CGRect(origin:.zero,size:CGSize(width:physical.size.height,height:physical.size.width)),insets:.zero,scale:physical.scale) : physical
+            let logical=localRotation ? physical.rotated(clockwise:actual == .portrait) : physical
             if logical != canvas{canvas=logical}
         }
         let effective=localRotation ? actual?.opposite:actual

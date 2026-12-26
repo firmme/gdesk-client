@@ -139,8 +139,23 @@ struct DeviceListPage:View{
 }
 
 private func deviceIcon(_ d:DeskDevice)->some View{
-    Image(systemName:d.systemIcon).font(.title2).foregroundStyle(d.online ? Color.teal:.secondary)
-        .frame(width:48,height:48).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+    let tint:Color=d.iconPlatform == "windows" ? .blue:d.iconPlatform == "android" ? .green:.primary
+    return ZStack(alignment:.bottomTrailing){
+        Image(systemName:d.systemIcon).font(.title2).foregroundStyle(d.online ? tint:.secondary)
+            .frame(width:48,height:48).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
+        if d.iconPlatform != "unknown" {
+            Group{
+                if d.iconPlatform == "android"{
+                    Canvas{ctx,size in
+                        let w=size.width,h=size.height;let color=Color.green
+                        var head=Path();head.addRoundedRect(in:CGRect(x:w*0.14,y:h*0.38,width:w*0.72,height:h*0.45),cornerSize:CGSize(width:w*0.18,height:w*0.18));ctx.fill(head,with:.color(color))
+                        var antenna=Path();antenna.move(to:CGPoint(x:w*0.29,y:h*0.4));antenna.addLine(to:CGPoint(x:w*0.18,y:h*0.17));antenna.move(to:CGPoint(x:w*0.71,y:h*0.4));antenna.addLine(to:CGPoint(x:w*0.82,y:h*0.17));ctx.stroke(antenna,with:.color(color),lineWidth:1.1)
+                        for x in [0.36,0.64]{ctx.fill(Path(ellipseIn:CGRect(x:w*x-w*0.045,y:h*0.55,width:w*0.09,height:w*0.09)),with:.color(.white))}
+                    }.frame(width:13,height:13)
+                }else{Image(systemName:d.iconPlatform == "windows" ? "square.grid.2x2.fill":"apple.logo").font(.system(size:10,weight:.semibold)).foregroundStyle(tint)}
+            }.padding(3).background(.regularMaterial,in:Circle()).overlay(Circle().strokeBorder(.secondary.opacity(0.25),lineWidth:0.5))
+        }
+    }
 }
 @MainActor @ViewBuilder private func androidOpenButtons(_ device:DeskDevice,_ store:DeskStore)->some View{
     Button{store.start(device,androidMode:.view)}label:{Label("仅查看屏幕",systemImage:"eye")}
@@ -345,6 +360,9 @@ struct PreferencesPage:View{
                     ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
                 }.accessibilityIdentifier("preference.resolution")
                 flag("远端分辨率匹配本机",\.matchDisplay,true).accessibilityIdentifier("preference.matchDisplay")
+                Picker("远端显示缩放",selection:pick(\.displayDensity,.automatic)){
+                    ForEach(DeskDisplayDensity.allCases){Text($0.title).tag($0)}
+                }.accessibilityIdentifier("preference.displayDensity")
                 Picker("色彩",selection:pick(\.color,.trueColor)){
                     ForEach(DeskColor.allCases){color in Text(color.title).tag(color)}
                 }.accessibilityIdentifier("preference.color")

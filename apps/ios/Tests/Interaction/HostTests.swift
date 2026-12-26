@@ -290,6 +290,28 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             r.e.touchDown(a,at:2);r.e.touchMove(b,at:2.1);r.e.touchUp(b,at:2.12)
             assertThat(r.e.camera.pan.width>0 && r.arrays("Scroll").isEmpty)
         }
+        test("direct touch manual zoom never leaks two-finger motion into remote scrolling at the clamped axis") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:402,height:874),source:CGSize(width:1920,height:1080))
+            assertThat(!camera.canPan(horizontal:false,mode:.direct))
+            camera.pinch(first:pt(200,400),now:pt(200,400),ratio:1.2)
+            assertThat(camera.canPan(horizontal:true,mode:.direct) && camera.canPan(horizontal:false,mode:.direct))
+            assertThat(!camera.canPan(horizontal:false,mode:.trackpad))
+            camera.pinch(first:pt(200,400),now:pt(200,400),ratio:0.5)
+            assertThat(!camera.canPan(horizontal:false,mode:.direct))
+        }
+        test("adaptive portrait cover fills wide host, rotates back to fit and retains direct pan") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:402,height:874),source:CGSize(width:1920,height:1080))
+            camera.setLayout(.adaptive)
+            assertThat(close(camera.rect.height,874) && camera.rect.width>402)
+            assertThat(camera.canPan(horizontal:true,mode:.direct))
+            assertThat(!camera.needsDefaultFit)
+            camera.configure(stage:CGSize(width:874,height:402),source:CGSize(width:1920,height:1080))
+            assertThat(camera.zoom==1)
+            camera.configure(stage:CGSize(width:402,height:874),source:CGSize(width:1206,height:2622))
+            assertThat(camera.zoom==1 && close(camera.rect.width,402) && close(camera.rect.height,874))
+        }
         test("default fit shows the entire desktop; docked keyboard raises it at original scale") {
             let r=Trace()
             let stage=r.e.camera.stage,before=r.e.camera.rect

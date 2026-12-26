@@ -91,27 +91,37 @@ struct DeskDevice: Identifiable, Hashable {
     }
     var representative: DeskPeer { host ?? peers.first(where: \.online) ?? peers[0] }
     var name: String { representative.name.components(separatedBy: "|").first?.trimmingCharacters(in: .whitespacesAndNewlines).nonEmpty ?? "未命名设备" }
-    var systemIcon: String {
-        switch peers.compactMap(\.form_factor).first{
-        case "ipad","android_tablet":return "ipad"
-        case "iphone","android_phone":return "iphone"
-        case "macbook","win_laptop":return "laptopcomputer"
-        case "macmini":return "macmini"
-        case "mac_desktop","win_desktop":return "desktopcomputer"
-        default:break
-        }
+    var hardwareForm:String {
+        if let form=peers.compactMap(\.form_factor).first, !form.isEmpty{return form}
         let s=(name+" "+(representative.role ?? "")).lowercased()
         if s.contains("ipad"){return "ipad"}
         if s.contains("iphone"){return "iphone"}
-        if s.contains("macbook"){return "laptopcomputer"}
+        if s.contains("macbook"){return "macbook"}
         if s.contains("macmini") || s.contains("mac mini"){return "macmini"}
-        if s.contains("android"){return s.contains("tablet") ? "ipad":"iphone"}
-        if s.contains("laptop") || s.contains("notebook"){return "laptopcomputer"}
-        if s.contains("mac"){return "desktopcomputer"}
-        if local{return "iphone.and.ipad"}
-        if peers.contains(where:{["svc","win","ctrl","host","ui"].contains($0.role ?? "")}){return "pc"}
-        return "display"
+        if s.contains("android"){return s.contains("tablet") ? "android_tablet":"android_phone"}
+        if s.contains("laptop") || s.contains("notebook"){return "win_laptop"}
+        if s.contains("mac"){return "mac_desktop"}
+        if peers.contains(where:{["svc","win","ctrl","host","ui"].contains($0.role ?? "")}){return "win_desktop"}
+        if local{return "ios_unknown"}
+        return "unknown"
     }
+    var iconPlatform:String {
+        if hardwareForm.hasPrefix("win_"){return "windows"}
+        if hardwareForm.hasPrefix("android_"){return "android"}
+        if hardwareForm.hasPrefix("mac") || ["iphone","ipad","ios_unknown"].contains(hardwareForm){return "apple"}
+        return "unknown"
+    }
+    var systemIcon: String {switch hardwareForm {
+        case "ipad":return "ipad"
+        case "iphone":return "iphone"
+        case "android_tablet":return "rectangle.landscape"
+        case "android_phone":return "rectangle.portrait"
+        case "macbook","win_laptop":return "laptopcomputer"
+        case "macmini":return "macmini"
+        case "mac_desktop","win_desktop":return "desktopcomputer"
+        case "ios_unknown":return "iphone.and.ipad"
+        default:return "display"
+    }}
     static func group(_ peers: [DeskPeer], localID: String) -> [DeskDevice] {
         let groups = Dictionary(grouping: peers) { $0.machine?.nonEmpty ?? $0.id }
         return groups.map { key, members in
@@ -162,6 +172,16 @@ enum DeskKeyboardPreference:String,Codable,CaseIterable,Identifiable{
     var id:String{rawValue}
     var title:String{switch self{case .system:"系统输入法";case .computer:"电脑键盘";case .external:"外接键盘直通"}}
 }
+enum DeskDisplayDensity:Int,Codable,CaseIterable,Identifiable {
+    case automatic=0,p100=100,p125=125,p150=150,p175=175,p200=200,p250=250,p300=300
+    var id:Self{self}
+    var title:String{self == .automatic ? "自动（适合本机）":"\(rawValue)%"}
+    // PC desktops cannot reliably scale below 100%. Auto caps a phone's
+    // 3x backing factor at 2x to leave a usable logical workspace.
+    func dpi(scale:Double)->Int{
+        self == .automatic ? min(320,max(160,Int((scale*160).rounded()))) : (rawValue*160+50)/100
+    }
+}
 struct DeskPreference: Codable, Equatable {
     var quality: DeskQuality?
     var route: DeskRoute?
@@ -171,6 +191,7 @@ struct DeskPreference: Codable, Equatable {
     var viewOnly: Bool?
     var resolution:DeskResolution?
     var matchDisplay:Bool?
+    var displayDensity:DeskDisplayDensity?
     var color:DeskColor?
     var coverCanvas:Bool?
     var keyboard:DeskKeyboardPreference?
@@ -179,12 +200,12 @@ struct DeskPreference: Codable, Equatable {
     var lockAfter:Bool?
     // Missing new fields in older persisted profiles decode as nil: inherit, don't pin them.
     static let standard = Self(quality: .adaptive, route: .auto, audio: true, direct: true, clipboard: true, viewOnly: false,
-        resolution:.quality,matchDisplay:true,color:.trueColor,coverCanvas:false,keyboard:.system,
+        resolution:.quality,matchDisplay:true,displayDensity:.automatic,color:.trueColor,coverCanvas:false,keyboard:.system,
         floatingKeyboard:false,privacyScreen:false,lockAfter:false)
     func filling(_ base: Self) -> Self {
         Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio,
              direct: direct ?? base.direct, clipboard: clipboard ?? base.clipboard, viewOnly: viewOnly ?? base.viewOnly,
-             resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,color:color ?? base.color,
+             resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,displayDensity:displayDensity ?? base.displayDensity,color:color ?? base.color,
              coverCanvas:coverCanvas ?? base.coverCanvas,keyboard:keyboard ?? base.keyboard,
              floatingKeyboard:floatingKeyboard ?? base.floatingKeyboard,privacyScreen:privacyScreen ?? base.privacyScreen,
              lockAfter:lockAfter ?? base.lockAfter)
@@ -199,7 +220,7 @@ struct DeskPreference: Codable, Equatable {
         // 1080p fallback bitrate. Fixed quality presets stay exactly as chosen.
         let rate = selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.rate(width:width,height:height) : fixedRate
         var settings:[String:Any]=["size":index,"fps":fps,"rate":rate,"hevc":false,
-            "fit":["width":width,"height":height,"follow_source":true] as [String:Any]]
+            "fit":["width":width,"height":height,"follow_source":true] as [String:Any],"cursor_updates":true,"relative_input":false]
         if allowDisplayMatch,matchDisplay==true,let viewport {settings["monitor"]=viewport.monitor}
         return settings
     }
@@ -248,10 +269,10 @@ struct DeskPreferences: Codable, Equatable {
 // protocol's ratio and clamp rules; UIKit points retain their meaning on Retina displays.
 struct DeskViewport: Equatable {
     let width, height, widthPX, heightPX, densityDPI: Int
-    init?(pointsW: Double, pointsH: Double, scale: Double) {
+    init?(pointsW: Double, pointsH: Double, scale: Double, density:DeskDisplayDensity?=nil) {
         guard pointsW.isFinite, pointsH.isFinite, scale.isFinite, (0.45...6).contains(scale),
               pointsW > 0, pointsH > 0, pointsW * scale <= 8192, pointsH * scale <= 8192 else { return nil }
-        let w = Int((pointsW*scale).rounded()), h = Int((pointsH*scale).rounded()), dpi = Int((scale*160).rounded())
+        let w = Int((pointsW*scale).rounded()), h = Int((pointsH*scale).rounded()), dpi = density?.dpi(scale:scale) ?? Int((scale*160).rounded())
         guard w >= 160, h >= 120 else { return nil }
         widthPX=w; heightPX=h; densityDPI=dpi
         width=min(2048,max(160,(w*160+dpi/2)/dpi)); height=min(2048,max(120,(h*160+dpi/2)/dpi))
@@ -285,6 +306,22 @@ struct DeskAppInfo: Decodable {
     var interactive: Bool
     var hot_switch, text_input, viewport_updates, focus_recovery, virtual_display, catalog_switch: Bool?
 }
+enum DeskRemoteCursor: String, Equatable {
+    case arrow="Default", hidden="Hidden", hand="PointingHand", text="Text", wait="Wait", crosshair="Crosshair", progress="Progress", help="Help", forbidden="NotAllowed", move="Move", vertical="ResizeVertical", horizontal="ResizeHorizontal", nwse="ResizeNwSe", nesw="ResizeNeSw"
+    var symbol:String? {switch self {
+        case .arrow,.hidden,.text,.crosshair:return nil
+        case .hand:return "hand.point.up.left.fill"
+        case .wait,.progress:return "clock.fill"
+        case .help:return "questionmark.circle.fill"
+        case .forbidden:return "nosign"
+        case .move:return "arrow.up.and.down.and.arrow.left.and.right"
+        case .vertical:return "arrow.up.and.down"
+        case .horizontal:return "arrow.left.and.right"
+        case .nwse:return "arrow.up.left.and.arrow.down.right"
+        case .nesw:return "arrow.up.right.and.arrow.down.left"
+    }}
+}
+
 struct DeskVideoInfo: Equatable {
     let gen: UInt64, epoch: UInt64
     let codedW, codedH, width, height: Int
@@ -440,6 +477,8 @@ struct DeskSession: Identifiable {
     var highestVideoGeneration:UInt64=0
     var displayPixels = CGSize.zero
     var displays: [DeskDisplay] = []
+    var remoteCursor:DeskRemoteCursor = .arrow
+    var nativeCursor=false
     var mac = false, hotSwitch = false, catalogSwitch = false, initialSecurityApplied=false, app = false, blocked = false, paused = false, parking = false
     var lockedDesktop=false
     var appInteractive = false, text = false, viewportUpdates = false, recover = false
@@ -451,7 +490,7 @@ struct DeskSession: Identifiable {
     var ownerDesktop: Bool { kind == .desktop && !app && android==nil }
     mutating func acceptVideo(_ info:DeskVideoInfo)->Bool{
         guard info.gen>max(highestVideoGeneration,video?.gen ?? 0) else{return false}
-        highestVideoGeneration=info.gen;video=info;presented=nil;displayPixels = .zero
+        highestVideoGeneration=info.gen;video=info;presented=nil;displayPixels = .zero;nativeCursor=false
         return true
     }
     func canControl(viewport: DeskViewport?) -> Bool {

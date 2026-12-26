@@ -1276,6 +1276,7 @@ impl eframe::App for App {
             };
             let window_title = title.clone();
             let framed = view.lock().unwrap().framed_window;
+            let initial = if desktop { initial_viewer_size(ctx).unwrap_or(egui::vec2(1280.,720.)) } else {egui::vec2(1100.,720.)};
             let builder = if desktop {
                 session_chrome::viewer_builder(egui::ViewportBuilder::default(), framed)
             } else {
@@ -1288,7 +1289,7 @@ impl eframe::App for App {
                     .with_has_shadow(true)
                     .with_min_inner_size(window_min)
                     .with_drag_and_drop(true)
-                    .with_inner_size([1100., 720.]),
+                    .with_inner_size([initial.x,initial.y]),
                 move |ctx, _| {
                     if ctx.input(|i| i.viewport().close_requested()) {
                         close_session_viewport(ctx, &state, &sid, &view);
@@ -1299,7 +1300,7 @@ impl eframe::App for App {
                     }
                     // Release the frame slot before the viewport draws and swaps.
                     let mut view = view.lock().unwrap();
-                    recover_window(ctx, window_min, [1100., 720.]);
+                    recover_window(ctx, window_min, [initial.x,initial.y]);
                     if let Some(restore) = &mut view.focus_after_restore {
                         let step = ctx.input(|i| {
                             restore.next(
@@ -1564,6 +1565,8 @@ impl View {
         preferences::Profile {
             mode: p.profile.mode,
             match_remote_display: p.profile.match_remote_display,
+            match_remote_window: p.profile.match_remote_window,
+            display_density: p.profile.display_density,
             clipboard_flags: p.profile.clipboard_flags,
             clipboard_files_on_paste: p.profile.clipboard_files_on_paste,
             watch: self.view_only,
@@ -1583,7 +1586,7 @@ impl View {
             self.viewport_candidate = None;
             return;
         }
-        let Some(bounds) = monitor_pixels(ui.ctx()) else {
+        let Some(bounds) = desired_monitor_target(ui,p.profile) else {
             self.viewport_candidate = None;
             return;
         };
@@ -1594,7 +1597,7 @@ impl View {
         }
         match self.viewport_candidate {
             Some((candidate, first)) if candidate == bounds => {
-                if first.elapsed() >= Duration::from_millis(220) {
+                if first.elapsed() >= Duration::from_millis(450) {
                     p.video.mode = wanted;
                     send(p, Action::Mode(wanted));
                     self.viewport_candidate = None;
@@ -1602,7 +1605,7 @@ impl View {
             }
             _ => {
                 self.viewport_candidate = Some((bounds, Instant::now()));
-                ui.ctx().request_repaint_after(Duration::from_millis(220));
+                ui.ctx().request_repaint_after(Duration::from_millis(450));
             }
         }
     }
@@ -1624,9 +1627,20 @@ impl View {
             .on_hover_text("临时改变被控设备的系统分辨率和缩放，断开后尝试还原。")
             .changed()
         {
-            mode = mode.with_monitor(
-                monitor_pixels(ui.ctx()).filter(|_| p.profile.match_remote_display),
-            );
+            if !p.profile.match_remote_display {mode=mode.with_monitor(None);}
+            else if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}
+        }
+        if !p.android_host && p.profile.match_remote_display {
+            if ui.checkbox(&mut p.profile.match_remote_window,"匹配远控窗口大小")
+                .on_hover_text("拖动窗口停止后调整被控显示器；太小或系统不支持的尺寸保持最近可用模式。").changed() {
+                // follow_viewport debounces this change using the actual canvas, not the popup.
+                self.viewport_candidate=None;
+            }
+            let old=p.profile.display_density;
+            density_menu(ui,&mut p.profile.display_density);
+            if old!=p.profile.display_density {
+                if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}
+            }
         }
         ui.separator();
         ui.menu_button(
@@ -2373,9 +2387,13 @@ impl View {
             ui.label(egui::RichText::new("隐私屏已开").small().strong());
         }
         if p.app_window {
-            if ui.button("适合窗口").on_hover_text("取消本地放大，显示完整窗口").clicked() {
-                self.surface.crop = Default::default();
-            }
+            ui.menu_button("显示",|ui|{
+                density_menu(ui,&mut p.profile.display_density);
+                if ui.button("适合窗口").on_hover_text("取消本地放大，显示完整窗口").clicked() {
+                    self.surface.crop = Default::default();
+                    ui.close();
+                }
+            });
         } else {
             ui.menu_button("显示", |ui| self.display_menu(ui, p));
         }
@@ -2546,7 +2564,7 @@ impl View {
     fn track_app_viewport(&mut self, ui: &egui::Ui, p: &mut Panel) {
         use protocol::app_window::Viewport;
         let scale = ui.ctx().pixels_per_point();
-        let dpi = (160. * scale).round().clamp(72., 960.) as u16;
+        let dpi = (preferences::display_density_percent(p.profile.display_density,(scale*100.).round() as u32)*160/100).clamp(72,960) as u16;
         let pixels = ui.max_rect().size() * scale;
         let (w, h) = (pixels.x.round() as u16, pixels.y.round() as u16);
         let logical = |n: u16, min| ((u32::from(n) * 160 + u32::from(dpi) / 2) / u32::from(dpi)).clamp(min, 2048) as u16;
@@ -2806,6 +2824,9 @@ impl View {
             .app_window_title
             .clone()
             .unwrap_or_else(|| name.to_owned());
+        let density_before=p.profile.display_density;
+        let match_before=p.profile.match_remote_display;
+        let match_window_before=p.profile.match_remote_window;
         let shell = self.session_toolbar(ui, p, &label);
         if self.disconnect {
             self.release_input(ui, p);
@@ -2819,6 +2840,11 @@ impl View {
         }
         if p.app_window {
             self.app_window(ui, gpu, p, shell);
+            if p.profile.display_density!=density_before {
+                let mut before=p.profile;
+                before.display_density=density_before;
+                record(before,p.profile,p.video.mode,p.video.mode);
+            }
             return;
         }
         if p.app_park_requested || p.app_parked {
@@ -2837,7 +2863,10 @@ impl View {
                 )));
         }
         self.follow_viewport(ui, p);
-        let before = self.profile(p);
+        let mut before = self.profile(p);
+        before.display_density=density_before;
+        before.match_remote_display=match_before;
+        before.match_remote_window=match_window_before;
         let mode = p.video.mode;
         let initialized = self.initialized;
         self.video(ui, gpu, p, shell);
@@ -3202,11 +3231,13 @@ impl View {
             && !p.app_window && !self.fitted_window
             && let Some(monitor) = monitor
         {
-            if let Some(size) = window_size((w, h), ctx.pixels_per_point(), monitor) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                    size
-                ));
-                self.fitted_window = true;
+            if p.profile.match_remote_display && p.profile.match_remote_window {
+                // Do not resize the local window in response to a host mode
+                // chosen from that window; this would create a feedback loop.
+                self.fitted_window=true;
+            } else if let Some(size) = window_size(p.video.actual.source_size.map(|[w,h]|(w as usize,h as usize)).unwrap_or((w,h)), ctx.pixels_per_point(), monitor) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                self.fitted_window=true;
             }
         }
         let rect = resp.rect;
@@ -3329,7 +3360,7 @@ impl View {
             }
         } else if allow_pointer && (resp.hovered() || self.buttons.contains(&true)) {
             let icon =
-                if p.video.actual.target_cursor && !p.app_window {
+                if p.video.actual.target_cursor {
                     egui::CursorIcon::None
                 } else if self.local_arrow || p.video.cursor == video::CursorShape::Hidden {
                     egui::CursorIcon::Default
@@ -3757,30 +3788,48 @@ fn available_window_size(monitor: egui::Vec2) -> Option<egui::Vec2> {
         .then_some(egui::vec2(monitor.x * 0.94, monitor.y * 0.88))
 }
 
-fn window_size(
-    (w, h): (usize, usize),
-    pixels_per_point: f32,
-    monitor: egui::Vec2,
-) -> Option<egui::Vec2> {
-    let limit = available_window_size(monitor)?;
-    let [min_w, min_h] = DESKTOP_WINDOW_MIN;
-    if w == 0
-        || h == 0
-        || !pixels_per_point.is_finite()
-        || pixels_per_point <= 0.
-        || limit.x < min_w
-        || limit.y < min_h
-    {
-        return None;
-    }
-    let content = egui::vec2(w as f32, h as f32) / pixels_per_point;
-    if !content.x.is_finite() || !content.y.is_finite() {
-        return None;
-    }
-    let scale = 1.0_f32.min(limit.x / content.x).min(limit.y / content.y);
-    let content = content * scale;
-    // The renderer already preserves the remote aspect ratio with black bars.
-    Some(egui::vec2(content.x.max(min_w), content.y.max(min_h)))
+fn default_viewer_bounds(ppp:f32)->egui::Vec2 {
+    if ppp>=1.5 {egui::vec2(1280.,720.)} else {egui::vec2(1920.,1080.)}
+}
+fn initial_viewer_size(ctx:&egui::Context)->Option<egui::Vec2>{
+    let monitor=ctx.input(|i|i.viewport().monitor_size)?;
+    let limit=available_window_size(monitor)?;
+    let desired=default_viewer_bounds(ctx.pixels_per_point());
+    Some(desired*(1.0_f32.min(limit.x/desired.x).min(limit.y/desired.y)))
+}
+fn window_size((w,h):(usize,usize),pixels_per_point:f32,monitor:egui::Vec2)->Option<egui::Vec2>{
+    let limit=available_window_size(monitor)?;
+    let [min_w,min_h]=DESKTOP_WINDOW_MIN;
+    if w==0 || h==0 || !pixels_per_point.is_finite() || pixels_per_point<=0. || limit.x<min_w || limit.y<min_h{return None;}
+    // Use points rather than the decoder's backing pixels divided by Retina
+    // scale. Cap a high-resolution remote desktop at a useful initial size,
+    // while smaller source desktops are not artificially enlarged.
+    let frame=egui::vec2(w as f32,h as f32);
+    let cap=default_viewer_bounds(pixels_per_point).min(limit);
+    let factor=1.0_f32.min(cap.x/frame.x).min(cap.y/frame.y);
+    let size=frame*factor;
+    Some(egui::vec2(size.x.max(min_w),size.y.max(min_h)))
+}
+
+fn window_target(points:egui::Vec2,ppp:f32,native_scale:f32)->Option<[u32;3]>{
+    if !ppp.is_finite() || ppp<=0. || !native_scale.is_finite() || native_scale<=0. {return None;}
+    let pixels=points*ppp;
+    if !pixels.x.is_finite() || !pixels.y.is_finite() || pixels.x<640. || pixels.y<360. || pixels.x>8192. || pixels.y>8192. {return None;}
+    let even=|v:f32|((v/2.).round() as u32)*2;
+    Some([even(pixels.x),even(pixels.y),(native_scale*100.).round() as u32])
+}
+fn initial_window_monitor(ctx:&egui::Context)->Option<[u32;3]>{
+    let scale=ctx.input(|i|i.viewport().native_pixels_per_point)?;
+    window_target(initial_viewer_size(ctx)?,ctx.pixels_per_point(),scale)
+}
+fn desired_monitor_target(ui:&egui::Ui,p:preferences::Profile)->Option<[u32;3]>{
+    let ctx=ui.ctx();
+    let target=if p.match_remote_window {
+        let (rect,scale,minimized)=ctx.input(|i|(i.viewport().inner_rect,i.viewport().native_pixels_per_point,i.viewport().minimized==Some(true)));
+        if minimized{return None;}
+        window_target(rect?.size(),ctx.pixels_per_point(),scale?)
+    } else {monitor_pixels(ctx)};
+    target.map(|t|preferences::display_density_target(t,p.display_density))
 }
 
 #[test]
@@ -3788,13 +3837,16 @@ fn window_fits_decoded_frame_on_scaled_and_portrait_displays() {
     let monitor = egui::vec2(1920., 1080.);
     assert_eq!(
         window_size((1920, 1080), 2., monitor),
-        Some(egui::vec2(960., 540.))
+        Some(egui::vec2(1280., 720.))
     );
     for (w, h) in [(2160, 3840), (3840, 2160), (3440, 1440)] {
         let size = window_size((w, h), 1., monitor).unwrap();
         assert!(size.x <= monitor.x && size.y <= monitor.y);
         assert!((size.x / size.y - w as f32 / h as f32).abs() < 0.001);
     }
+    assert_eq!(window_target(egui::vec2(1280.,720.),2.,2.),Some([2560,1440,200]));
+    assert_eq!(window_target(egui::vec2(960.,540.),1.,1.),Some([960,540,100]));
+    assert_eq!(window_target(egui::vec2(300.,200.),1.,1.),None);
     let small = egui::vec2(1366., 768.) / 1.5;
     let size = window_size((4096, 240), 1.5, small).unwrap();
     assert_eq!(size.y, DESKTOP_WINDOW_MIN[1]);
@@ -3859,6 +3911,15 @@ fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {
             (scale * 100.).round() as u32,
         ])
     })
+}
+
+pub(super) fn density_menu(ui:&mut egui::Ui,setting:&mut u16) {
+    ui.menu_button(format!("显示缩放 {}",preferences::display_density_label(*setting)),|ui|{
+        ui.weak("独立于传输分辨率；数值越低内容越多。");
+        for percent in preferences::DISPLAY_DENSITIES {
+            if ui.selectable_value(setting,percent,preferences::display_density_label(percent)).clicked(){ui.close();}
+        }
+    });
 }
 
 fn resolution_choice(mode: video::Settings) -> &'static str {

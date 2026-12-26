@@ -7,7 +7,7 @@ import android.view.View;
 
 // Vector artwork only. Never cache remote pixels on the phone.
 final class Artwork extends View {
-    enum Icon { WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID, LAPTOP, MINI, PHONE, TABLET }
+    enum Icon { WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID, LAPTOP, MINI, PHONE, TABLET, MACBOOK, WIN_LAPTOP, WIN_DESKTOP, MAC_DESKTOP, IPHONE, IPAD, ANDROID_PHONE, ANDROID_TABLET }
     enum Platform {
         WINDOWS, MAC, ANDROID, GENERIC;
 
@@ -25,6 +25,7 @@ final class Artwork extends View {
     private final Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path shape=new Path();
     private Platform platform=Platform.GENERIC;
+    private String hardware="";
     private int accent, light, shade, signature;
     private Shader backdrop;
 
@@ -68,7 +69,11 @@ final class Artwork extends View {
         p.setStyle(Paint.Style.STROKE);
     }
     Artwork(Context ctx,Platform platform,String deviceKey) {
+        this(ctx,platform,deviceKey,"");
+    }
+    Artwork(Context ctx,Platform platform,String deviceKey,String hardware) {
         this(ctx,Icon.COVER,Color.WHITE);
+        this.hardware=hardware==null?"":hardware;
         this.platform=platform==null?Platform.GENERIC:platform;
         int seed=deviceKey==null?0:mixKey(deviceKey.hashCode());
         int[][] palette=COLORS[this.platform.ordinal()];
@@ -129,8 +134,10 @@ final class Artwork extends View {
                 c.drawLine(5,20,12,20,p);
                 c.drawRoundRect(15,9,22,21,1.5f,1.5f,p);
                 break;
-            case LAPTOP:
+            case MACBOOK:case WIN_LAPTOP:case LAPTOP:
                 c.drawRoundRect(3,3,21,16,1.5f,1.5f,p);
+                if(icon==Icon.MACBOOK)c.drawLine(10,4,14,4,p);
+                if(icon==Icon.WIN_LAPTOP)windowsMini(c,9,7,6);
                 c.drawLine(1,20,23,20,p);
                 c.drawLine(1,20,3,16,p);c.drawLine(21,16,23,20,p);
                 break;
@@ -138,14 +145,16 @@ final class Artwork extends View {
                 c.drawRoundRect(2,7,22,17,3,3,p);
                 c.drawCircle(18,13,0.8f,p);
                 break;
-            case PHONE:
-                c.drawRoundRect(6,2,18,22,2.5f,2.5f,p);
-                c.drawLine(10,19,14,19,p);
-                break;
-            case TABLET:
-                c.drawRoundRect(3,2,21,22,2.5f,2.5f,p);
-                c.drawLine(10,19,14,19,p);
-                break;
+            case IPHONE:case PHONE:
+                c.drawRoundRect(6,2,18,22,2.5f,2.5f,p);c.drawLine(10,5,14,5,p);c.drawLine(10,19,14,19,p);break;
+            case IPAD:case TABLET:
+                c.drawRoundRect(3,2,21,22,2.5f,2.5f,p);c.drawCircle(12,4.5f,.5f,p);c.drawLine(10,19,14,19,p);break;
+            case ANDROID_PHONE:case ANDROID_TABLET:
+                if(icon==Icon.ANDROID_PHONE)c.drawRoundRect(6,2,18,22,2,2,p);else c.drawRoundRect(2,4,22,20,2,2,p);
+                c.drawLine(9,9,7.5f,7,p);c.drawLine(15,9,16.5f,7,p);c.drawRoundRect(8,9,16,15,2,2,p);c.drawCircle(10.5f,11.5f,.4f,p);c.drawCircle(13.5f,11.5f,.4f,p);break;
+            case WIN_DESKTOP:case MAC_DESKTOP:
+                c.drawRoundRect(2,3,icon==Icon.WIN_DESKTOP?17:22,17,1.5f,1.5f,p);c.drawLine(9,17,9,21,p);c.drawLine(5,21,13,21,p);
+                if(icon==Icon.WIN_DESKTOP){c.drawRoundRect(19,5,23,21,1,1,p);windowsMini(c,7,7,6);}else{c.drawLine(10,4,14,4,p);c.drawLine(4,14,20,14,p);}break;
             case WINDOWS:
                 p.setStyle(Paint.Style.FILL);
                 c.drawRect(2,2,11,11,p);
@@ -225,15 +234,23 @@ final class Artwork extends View {
         c.drawPath(shape,p);
     }
 
+    private void windowsMini(Canvas c,float x,float y,float size){
+        Paint.Style old=p.getStyle();p.setStyle(Paint.Style.FILL);float a=size*.44f;
+        for(int i=0;i<2;i++)for(int j=0;j<2;j++)c.drawRect(x+i*size*.56f,y+j*size*.56f,x+i*size*.56f+a,y+j*size*.56f+a,p);
+        p.setStyle(old);
+    }
     private void cover(Canvas c) {
         p.setStyle(Paint.Style.FILL);
         p.setShader(backdrop);
         c.drawRect(0,0,160,104,p);
         p.setShader(null);
         switch(platform) {
-            case WINDOWS: windows(c); break;
-            case MAC: mac(c); break;
-            case ANDROID: android(c); break;
+            case WINDOWS: windows(c); if("win_laptop".equals(hardware)) laptopCover(c,false); break;
+            case MAC:
+                if("iphone".equals(hardware)||"ipad".equals(hardware)) handheldCover(c,"ipad".equals(hardware),true);
+                else if("macmini".equals(hardware)) miniCover(c);
+                else if("macbook".equals(hardware)) laptopCover(c,true);else mac(c);break;
+            case ANDROID: if("android_tablet".equals(hardware))handheldCover(c,true,false);else android(c);break;
             case GENERIC: generic(c); break;
         }
     }
@@ -325,6 +342,18 @@ final class Artwork extends View {
         round(c,x+18,88,x+31,89.5f,.75f,opacity(light,187));
     }
 
+    private void laptopCover(Canvas c,boolean apple){
+        round(c,56,28,145,79,5,light);round(c,60,32,141,75,3,shade);
+        if(apple){round(c,95,32,107,35,1.5f,light);round(c,67,43,133,64,4,accent);}else{p.setColor(accent);windowsMini(c,90,43,25);}
+        round(c,50,80,151,85,2,light);round(c,90,80,111,82,1,shade);
+    }
+    private void miniCover(Canvas c){round(c,58,43,146,75,9,light);round(c,61,63,143,80,5,shade);dot(c,134,71,2,light);}
+    private void handheldCover(Canvas c,boolean tablet,boolean apple){
+        float l=tablet?62:86,r=tablet?145:136;round(c,l,13,r,97,10,light);round(c,l+3,16,r-3,94,8,shade);
+        float mid=(l+r)/2;
+        if(apple){round(c,mid-8,19,mid+8,22,1.5f,light);round(c,l+8,35,r-8,76,6,accent);round(c,mid-9,88,mid+9,89.7f,1,light);}
+        else{round(c,mid-16,40,mid+16,64,7,accent);p.setColor(accent);p.setStrokeWidth(2);c.drawLine(mid-10,44,mid-15,36,p);c.drawLine(mid+10,44,mid+15,36,p);dot(c,mid-6,49,2,shade);dot(c,mid+6,49,2,shade);}
+    }
     private void generic(Canvas c) {
         dot(c,134,67,40,opacity(accent,34));
         round(c,66,33,142,81,9,opacity(light,220));

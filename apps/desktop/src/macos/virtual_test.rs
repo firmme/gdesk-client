@@ -138,6 +138,7 @@ int main(void) {
             height as _,
             30,
             display,
+            false,
         )
     });
     tokio::select! {
@@ -276,7 +277,7 @@ async fn native_real_chrome_acceptance() -> Result<()> {
         let (frames,mut rx)=watch::channel((Instant::now(),Arc::new(Vec::new())));
         let (failed,mut error)=watch::channel(None);
         let output=Box::new(Output{probe:None,size:(cap_w,cap_h),color:ColorMode::True,frames,failed,verified:Default::default(),audio:None,scratch:Mutex::new(Vec::new())});
-        let stream=Stream(unsafe{uh_start_window(Box::into_raw(output).cast(),w.id as _,pid as _,cap_w as _,cap_h as _,30,display)});
+        let stream=Stream(unsafe{uh_start_window(Box::into_raw(output).cast(),w.id as _,pid as _,cap_w as _,cap_h as _,30,display,false)});
         tokio::select! {
             _=error.changed()=>anyhow::bail!("real Chrome capture failed"),
             res=timeout(Duration::from_secs(6),rx.changed())=>res??,

@@ -18,6 +18,21 @@ final class RotationTests:XCTestCase {
         XCTAssertNil(control.direction)
     }
 
+    @MainActor func testFullSceneCanvasKeepsChromeInsetsSeparate(){
+        let portrait=CGRect(x:0,y:0,width:402,height:874)
+        let safe=UIEdgeInsets(top:62,left:0,bottom:34,right:0)
+        let canvas=DeskSceneCanvas(bounds:portrait,insets:safe,scale:3)!
+        XCTAssertEqual(canvas.size,portrait.size)
+        XCTAssertEqual(canvas.chromeInsets,safe)
+        let rotated=canvas.rotated(clockwise:true)!
+        XCTAssertEqual(rotated.size,CGSize(width:874,height:402))
+        XCTAssertEqual(rotated.chromeInsets,UIEdgeInsets(top:0,left:62,bottom:0,right:34))
+        XCTAssertEqual(rotated.rotated(clockwise:false),canvas)
+        XCTAssertFalse(rotated.matches(portrait.size))
+        let viewport=DeskViewport(pointsW:Double(rotated.size.width),pointsH:Double(rotated.size.height),scale:Double(rotated.scale))!
+        XCTAssertEqual(viewport.monitor,[2622,1206,300])
+    }
+
     /// An actual UIKit window/scene in the disposable simulator, not a mock
     /// orientation. The fixture mounts the exact shipping button and anchor.
     /// No GDesk account, remote host or transport.start is involved.
@@ -44,7 +59,7 @@ final class RotationTests:XCTestCase {
             XCTAssertNotNil(measurement.viewport)
             return
         }
-        await waitFor(2.5){control.canRotate && self.rotationButton(in:window) != nil}
+        await waitFor(2.5){control.canRotate && self.rotationButton(in:window)?.accessibilityLabel == control.actionTitle}
         let button=try XCTUnwrap(rotationButton(in:window))
         XCTAssertTrue(control.canRotate,"Shipping scene anchor must bind the real hosting window.")
         XCTAssertEqual(control.direction,initial)
@@ -60,7 +75,7 @@ final class RotationTests:XCTestCase {
         if actual==wanted {
             XCTAssertEqual(control.direction,wanted)
             XCTAssertNil(control.failure)
-            await waitFor(2.5){measurement.viewport != initialViewport && button.isEnabled}
+            await waitFor(2.5){measurement.viewport.map{($0.widthPX>$0.heightPX)==(wanted == .landscape)} == true && measurement.viewport != initialViewport && button.isEnabled && button.accessibilityLabel==control.actionTitle}
             let updated=try XCTUnwrap(measurement.viewport)
             XCTAssertNotEqual(updated,initialViewport,"Actual stage layout must propagate its changed viewport.")
             if UIDevice.current.userInterfaceIdiom == .phone{
@@ -73,7 +88,7 @@ final class RotationTests:XCTestCase {
             await waitFor(4){control.refresh();return !control.isRotating}
             XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial,
                 "Tapping the exact same native rotation button again must return to the original direction.")
-            await waitFor(2.5){measurement.viewport != updated && button.isEnabled}
+            await waitFor(2.5){measurement.viewport.map{($0.widthPX>$0.heightPX)==(initial == .landscape)} == true && measurement.viewport != updated && button.isEnabled && button.accessibilityLabel==control.actionTitle}
             let reverted=try XCTUnwrap(measurement.viewport)
             XCTAssertNotEqual(reverted,updated,"Second actual orientation change updates the visible stage too.")
             if UIDevice.current.userInterfaceIdiom == .phone{
@@ -173,11 +188,14 @@ final class RotationTests:XCTestCase {
         XCTAssertTrue(input.engine.enabled)
         let stageView=try XCTUnwrap(views(host.view).first{$0 is GDeskInputView})
         let stage=bounds(stageView)
+        XCTAssertEqual(stage.width,window.bounds.width,accuracy:1)
+        XCTAssertEqual(stage.height,window.bounds.height,accuracy:1)
+        let safeStage=window.bounds.inset(by:window.safeAreaInsets)
         let before=try XCTUnwrap(store.currentViewport)
         let fold=try XCTUnwrap(button("session.toolbar.collapse"))
         let disconnect=try XCTUnwrap(button("session.disconnect"))
         XCTAssertTrue(hit(fold));XCTAssertTrue(hit(disconnect))
-        XCTAssertLessThan(bounds(fold).maxX-stage.minX,min(stage.width,386),"Expanded toolbar must fit its content")
+        XCTAssertLessThanOrEqual(bounds(fold).maxX,safeStage.maxX+1,"Expanded toolbar must stay within the usable chrome area")
         XCTAssertTrue(hit(stageView,at:CGPoint(x:stage.maxX-6,y:stage.midY)),"Outside chrome must still route to remote input")
         capture("Expanded")
         // Real 5s shipping timeout. Use a short grace period for the UI animation.
@@ -186,7 +204,7 @@ final class RotationTests:XCTestCase {
         XCTAssertGreaterThanOrEqual(Date().timeIntervalSince(start),4.7)
         XCTAssertNil(button("session.disconnect"));XCTAssertTrue(hit(handle))
         XCTAssertLessThanOrEqual(bounds(handle).width,37)
-        XCTAssertLessThan(abs(bounds(handle).minX-stage.minX),2)
+        XCTAssertLessThan(abs(bounds(handle).minX-safeStage.minX),2)
         XCTAssertTrue(hit(stageView,at:CGPoint(x:stage.midX,y:stage.midY)),"Collapsed chrome must not intercept the screen")
         print("TOOLBAR_AUTO_FOLD elapsed=\(Date().timeIntervalSince(start)) frame=\(bounds(handle))")
         capture("Collapsed-Left")
@@ -199,9 +217,9 @@ final class RotationTests:XCTestCase {
         handle.sendActions(for:.touchUpInside)
         XCTAssertTrue(handle.dragging)
         handle.applyPan(translation,phase:.ended)
-        await waitFor(2){button("session.toolbar.expand").map{abs(bounds($0).maxX-stage.maxX)<2 && bounds($0).minY>stage.midY}==true}
+        await waitFor(2){button("session.toolbar.expand").map{abs(bounds($0).maxX-safeStage.maxX)<2 && bounds($0).minY>stage.midY}==true}
         let right=try XCTUnwrap(button("session.toolbar.expand"))
-        XCTAssertLessThan(abs(bounds(right).maxX-stage.maxX),2)
+        XCTAssertLessThan(abs(bounds(right).maxX-safeStage.maxX),2)
         XCTAssertGreaterThan(bounds(right).minY,stage.midY)
         XCTAssertTrue(hit(right));XCTAssertNil(button("session.disconnect"),"Drag completion must not activate the tap action")
         print("TOOLBAR_DRAG snapped right frame=\(bounds(right))")
@@ -245,11 +263,17 @@ final class RotationTests:XCTestCase {
             let rotated=DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite
             if rotated{
                 let rotatedStage=bounds(stageView)
+                let rotatedSafeStage=window.bounds.inset(by:window.safeAreaInsets)
+                XCTAssertEqual(rotatedStage.width,window.bounds.width,accuracy:1)
+                XCTAssertEqual(rotatedStage.height,window.bounds.height,accuracy:1)
+                let viewport=try XCTUnwrap(store.currentViewport)
+                XCTAssertEqual(viewport.widthPX,Int((window.bounds.width*scene.screen.scale).rounded()))
+                XCTAssertEqual(viewport.heightPX,Int((window.bounds.height*scene.screen.scale).rounded()))
                 let currentFold=try XCTUnwrap(button("session.toolbar.collapse"))
                 currentFold.sendActions(for:.touchUpInside)
                 await waitFor(2){button("session.toolbar.expand").map{hit($0)}==true}
                 let currentHandle=try XCTUnwrap(button("session.toolbar.expand"))
-                XCTAssertLessThan(abs(bounds(currentHandle).maxX-rotatedStage.maxX),2)
+                XCTAssertLessThan(abs(bounds(currentHandle).maxX-rotatedSafeStage.maxX),2)
                 XCTAssertTrue(rotatedStage.insetBy(dx:-2,dy:-2).contains(bounds(currentHandle)))
                 currentHandle.sendActions(for:.touchUpInside)
                 await waitFor(2){self.rotationButton(in:window)?.isEnabled==true}
@@ -318,8 +342,9 @@ private struct RotationSurfaceFixture:View{
             VStack{if control.manualRotationAvailable{DeskRotateButton(orientation:control,beforeRotation:{measurement.activations+=1})};Spacer()}
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
                 .background{DeskOrientationAnchor(orientation:control).allowsHitTesting(false)}
-                .onAppear{measurement.record(geo.size,scale:scale)}
-                .onChange(of:geo.size){_,size in measurement.record(size,scale:scale);control.refresh()}
+                .onAppear{if let canvas=control.canvas{measurement.record(canvas.size,scale:canvas.scale)}}
+                .onChange(of:control.canvas){_,canvas in if let canvas{measurement.record(canvas.size,scale:canvas.scale)}}
+                .onChange(of:geo.size){_,_ in control.refresh()}
         }.ignoresSafeArea(.keyboard)
     }
 }

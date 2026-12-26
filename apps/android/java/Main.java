@@ -126,6 +126,7 @@ public final class Main extends Activity {
             "高清 · 1080p / 30 FPS / 6 Mbps", "高帧率 · 1080p / 60 FPS / 12 Mbps",
             "超清 · 2K / 30 FPS / 16 Mbps"};
     private static final String[] RESOLUTIONS = {"自动清晰", "768p", "1080p", "2K（1440p）", "4K（2160p）"};
+    private static final String[] DISPLAY_DENSITIES = {"自动（适合本机）","100%","125%","150%","175%","200%","250%","300%"};
     private static final String[] DISPLAY_MATCH = {"不改变远端显示器", "让远端显示器匹配本机"};
     private static final String[] ROUTES = {"自动选择", "仅直连", "UDP 中继", "WebSocket 中继"};
     private static final String[] PATHS = {"auto", "direct", "udp", "ws"};
@@ -158,6 +159,8 @@ public final class Main extends Activity {
     private boolean remoteInsets;
     private int frameAreaWidth, frameAreaHeight, frameDensity;
     private boolean framePresented;
+    private String remoteCursor="Default";
+    private boolean nativeCursor;
     private int appDpi=96;
     private final Runnable handoffTimeout=()->{
         if(switchingApp==null)return;
@@ -188,7 +191,8 @@ public final class Main extends Activity {
     private String delay = "", issue = "";
     private float zoom = 1, offsetX, offsetY, centerX=.5f, centerY=.5f;
     private TextView restoreFitHint;
-    private boolean manuallyZoomed;
+    private boolean manuallyZoomed,portraitAutoCover=true,autoCoverApplied;
+    private int activeDensityChoice=-1;
 
     private int connectionChoice(String key,String field,String[] choices,int fallback) {
         int value=prefs.getInt(CONNECTION_DEFAULTS+field,fallback);
@@ -201,6 +205,13 @@ public final class Main extends Activity {
     private boolean connectionToggle(String key,String field,boolean fallback) {
         boolean value=prefs.getBoolean(CONNECTION_DEFAULTS+field,fallback);
         return key==null ? value : prefs.getBoolean(field+key,value);
+    }
+
+    private int displayDensityChoice(String key) {
+        return connectionChoice(key,"displayDensity",DISPLAY_DENSITIES,0);
+    }
+    private int effectiveRemoteDpi() {
+        return GestureMotion.remoteDensityDpi(getResources().getDisplayMetrics().densityDpi,activeDensityChoice>=0 && peer!=null?activeDensityChoice:displayDensityChoice(peer));
     }
 
     private int savedResolution(String key) {
@@ -222,7 +233,7 @@ public final class Main extends Activity {
 
     private void useGlobalConnectionDefaults(String key) {
         SharedPreferences.Editor edit=prefs.edit();
-        for(String field:new String[]{"quality","resolution","matchRemoteDisplay","direct","color","route","syncClipboard"})
+        for(String field:new String[]{"quality","resolution","matchRemoteDisplay","displayDensity","direct","color","route","syncClipboard"})
             edit.remove(field+key);
         edit.apply();
     }
@@ -259,10 +270,10 @@ public final class Main extends Activity {
             android.util.DisplayMetrics metrics=new android.util.DisplayMetrics();
             getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
             monitor=",\"monitor\":["+metrics.widthPixels+","+metrics.heightPixels+","+
-                Math.round(metrics.density*100)+"]";
+                Math.round(effectiveRemoteDpi()*100f/160)+"]";
         }
         String fit=",\"fit\":{\"width\":"+w+",\"height\":"+h+",\"follow_source\":true}";
-        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false"+fit+monitor+"}";
+        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"cursor_updates\":true,\"relative_input\":false"+fit+monitor+"}";
     }
 
     private void applyVideoMode() {
@@ -782,6 +793,7 @@ public final class Main extends Activity {
         defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
         defaultChoice(picture,Symbol.Kind.DISPLAY,"传输分辨率","resolution",RESOLUTIONS,0);
         defaultToggle(picture,Symbol.Kind.DISPLAY,"远端系统分辨率","matchRemoteDisplay",DISPLAY_MATCH,true);
+        defaultChoice(picture,Symbol.Kind.DISPLAY,"远端显示缩放","displayDensity",DISPLAY_DENSITIES,0);
         defaultChoice(picture,Symbol.Kind.COLOR,"色彩","color",COLORS,0);
         LinearLayout behavior=lightCard(guidePanel);
         label(behavior,"连接与操作",13,SUB);
@@ -917,7 +929,7 @@ public final class Main extends Activity {
                 hardware.startsWith("android_")?Artwork.Platform.ANDROID:
                 hardware.startsWith("mac")||"iphone".equals(hardware)||"ipad".equals(hardware)?Artwork.Platform.MAC:
                 Artwork.Platform.from(role,mobile && d.isNull("machine"),service || (mobile && !d.isNull("machine")));
-        cover.addView(new Artwork(this,devicePlatform,machine));
+        cover.addView(new Artwork(this,devicePlatform,machine,hardware));
         TextView badge=new TextView(this);
         badge.setText(local?"本机":online?"在线":"离线");
         badge.setTextSize(10);
@@ -951,11 +963,12 @@ public final class Main extends Activity {
         }
         String form=d.optString("form_factor").toLowerCase(java.util.Locale.ROOT);
         if(form.isEmpty())form=name.toLowerCase(java.util.Locale.ROOT);
-        if(form.contains("ipad")||form.contains("tablet"))deviceIcon=Artwork.Icon.TABLET;
-        else if(form.contains("iphone")||form.contains("android"))deviceIcon=Artwork.Icon.PHONE;
+        if(form.contains("ipad"))deviceIcon=Artwork.Icon.IPAD;
+        else if(form.contains("iphone"))deviceIcon=Artwork.Icon.IPHONE;
+        else if(devicePlatform==Artwork.Platform.ANDROID)deviceIcon=form.contains("tablet")?Artwork.Icon.ANDROID_TABLET:Artwork.Icon.ANDROID_PHONE;
         else if(form.contains("mac mini")||form.contains("macmini"))deviceIcon=Artwork.Icon.MINI;
-        else if(form.contains("macbook")||form.contains("notebook")||form.contains("laptop"))deviceIcon=Artwork.Icon.LAPTOP;
-        else if("win_desktop".equals(hardware))deviceIcon=Artwork.Icon.DEVICES;
+        else if(devicePlatform==Artwork.Platform.MAC)deviceIcon=form.contains("macbook")?Artwork.Icon.MACBOOK:Artwork.Icon.MAC_DESKTOP;
+        else if(devicePlatform==Artwork.Platform.WINDOWS)deviceIcon=form.contains("notebook")||form.contains("laptop")?Artwork.Icon.WIN_LAPTOP:Artwork.Icon.WIN_DESKTOP;
         detail.addView(new Artwork(this,deviceIcon,iconColor),dp(18),dp(18));
         String meta=platform+(mobile?" · 仅主控":AndroidHostController.hostRole(role)?" · 协助需确认":service?" · 服务":"");
         if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
@@ -1131,6 +1144,10 @@ public final class Main extends Activity {
         });
         if(!androidTarget) externalDeviceChoice(body,Symbol.Kind.DISPLAY,"远端系统分辨率",DISPLAY_MATCH,savedDisplayMatch(key)?1:0,n->{
             prefs.edit().putBoolean("matchRemoteDisplay"+key,n==1).apply();
+            refresh.run();
+        });
+        if(!androidTarget) externalDeviceChoice(body,Symbol.Kind.DISPLAY,"远端显示缩放",DISPLAY_DENSITIES,displayDensityChoice(key),n->{
+            prefs.edit().putInt("displayDensity"+key,n).apply();
             refresh.run();
         });
         profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","清除这台设备的连接参数覆盖",()->{
@@ -1719,6 +1736,7 @@ public final class Main extends Activity {
         getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
         clearRetry();
         peer = key;
+        activeDensityChoice=displayDensityChoice(key);
         metrics = new SessionMetrics();
         route = delay = issue = "";
         mediaEnabled = mediaBulk = mediaBusy = mediaDiscard = mediaPreparing = paused = blocked = hasFrame = mac = waitingCopy = false;
@@ -1751,7 +1769,7 @@ public final class Main extends Activity {
         setWatch(only);
         if(singleApp) foldRail();
         coverVideo();
-        resetZoom();
+        portraitAutoCover=true;autoCoverApplied=false;resetZoom();
         path.setText("正在连接…");
         waiting.setText(singleApp?"正在获取远端窗口…":androidTarget?"等待安卓设备允许本次共享…":"正在连接远程桌面…");
         waiting.setVisibility(View.VISIBLE);
@@ -1775,7 +1793,8 @@ public final class Main extends Activity {
         int width=remote.getWidth(), height=remote.getHeight();
         if(stage.getWidth()<=0 || stage.getHeight()<=0 || width<=0 || height<=0) return null;
         android.util.DisplayMetrics m=getResources().getDisplayMetrics();
-        return GestureMotion.viewportJson(width,height,m.density,m.densityDpi);
+        int dpi=effectiveRemoteDpi();
+        return GestureMotion.viewportJson(width,height,dpi/160f,dpi);
     }
 
     private void clearAppViewportLayout() {
@@ -1886,7 +1905,7 @@ public final class Main extends Activity {
         if(!singleApp || !framePresented || frameAreaWidth==0) return;
         boolean matches=appViewportLayoutReady && remote.getWidth()==frameAreaWidth
                 && remote.getHeight()==frameAreaHeight
-                && getResources().getDisplayMetrics().densityDpi==frameDensity;
+                && effectiveRemoteDpi()==frameDensity;
         if(!matches && hasFrame) {
             pad.release();
             keyboard.stopRepeat();
@@ -1924,7 +1943,7 @@ public final class Main extends Activity {
     private TextView handle;
     private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail;
     private Button sessionWatch, sessionSound;
-    private Button sessionDisplays, sessionQuality, sessionResolution, sessionRemoteDisplay, sessionColor;
+    private Button sessionDisplays, sessionQuality, sessionResolution, sessionRemoteDisplay, sessionDensity, sessionColor;
     private View appReading, refreshScreen, blackScreenHelp;
     private LinearLayout appActions;
     private View recoverControl, openFullDesktop;
@@ -2032,6 +2051,8 @@ public final class Main extends Activity {
                 sessionColor,refreshScreen,blackScreenHelp})
             option.setVisibility(singleApp?View.GONE:View.VISIBLE);
         sessionRemoteDisplay.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
+        sessionDensity.setVisibility(androidPeer.desktop() && (singleApp || matchRemoteDisplay)?View.VISIBLE:View.GONE);
+        sessionDensity.setText("远端显示缩放 · "+DISPLAY_DENSITIES[displayDensityChoice(peer)]);
         if(android) {
             sessionColor.setVisibility(View.GONE);
             blackScreenHelp.setVisibility(View.GONE);
@@ -2306,7 +2327,8 @@ public final class Main extends Activity {
             fit();
         });
         appReading.setVisibility(View.GONE);
-        sessionRow(bar,"显示完整画面",Symbol.Kind.FIT,()->{autoRead=false;resetZoom();});
+        sessionRow(bar,"自动铺满竖屏",Symbol.Kind.FIT,()->{portraitAutoCover=true;autoRead=false;resetZoom();});
+        sessionRow(bar,"显示完整画面",Symbol.Kind.FIT,()->{portraitAutoCover=false;autoCoverApplied=false;autoRead=false;resetZoom();});
         sessionQuality=sessionRow(bar,"画质",Symbol.Kind.IMAGE,()->choose("画质",QUALITY,n->{
             quality=n;
             prefs.edit().putInt("quality"+peer,n).apply();
@@ -2325,6 +2347,17 @@ public final class Main extends Activity {
             matchRemoteDisplay=n==1;
             prefs.edit().putBoolean("matchRemoteDisplay"+peer,matchRemoteDisplay).apply();
             applyVideoMode();
+            updateControls();
+        }));
+        sessionDensity=sessionRow(bar,"远端显示缩放",Symbol.Kind.DISPLAY,()->choose(
+                "远端显示缩放（数值越低内容越多）",DISPLAY_DENSITIES,n->{
+            if(peer==null)return;
+            prefs.edit().putInt("displayDensity"+peer,n).apply();
+            if(!singleApp || appViewportUpdates) {
+                activeDensityChoice=n;
+                if(singleApp && appViewportLayoutReady) updateViewportMode.run();
+                else if(!singleApp) applyVideoMode();
+            } else toast("显示缩放将在下次连接生效");
             updateControls();
         }));
         sessionColor=sessionRow(bar,"色彩",Symbol.Kind.COLOR,()->choose("色彩",COLORS,n->{
@@ -2878,7 +2911,7 @@ public final class Main extends Activity {
         restoreFitHint.setBackground(shape(0xe6202b3c,20));
         restoreFitHint.setElevation(dp(3));
         restoreFitHint.setVisibility(View.GONE);
-        restoreFitHint.setOnClickListener(v->{pad.release();autoRead=false;resetZoom();});
+        restoreFitHint.setOnClickListener(v->{pad.release();autoRead=false;portraitAutoCover=false;autoCoverApplied=false;resetZoom();});
         FrameLayout.LayoutParams resetParams=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.CENTER_HORIZONTAL);
         resetParams.bottomMargin=dp(14);
         stage.addView(restoreFitHint,resetParams);
@@ -2959,10 +2992,21 @@ public final class Main extends Activity {
         return visible+remote.getPaddingBottom()+dock;
     }
 
+    private float defaultTouchZoom() {
+        return portraitAutoCover && androidPeer.desktop() && (singleApp || matchRemoteDisplay)
+                ? GestureMotion.portraitCoverZoom(displayWidth,displayHeight,stage.getWidth(),canvasHeight(stage.getHeight())):1;
+    }
+
     private void fitVideo(int sw,int sh,boolean measuring) {
         int canvas=canvasHeight(sh);
         float scale=GestureMotion.fitScale(displayWidth,displayHeight,sw,canvas);
         if (scale <= 0) return;
+        if(!manuallyZoomed && !autoRead && portraitAutoCover && androidPeer.desktop() && (singleApp || matchRemoteDisplay)) {
+            zoom=GestureMotion.portraitCoverZoom(displayWidth,displayHeight,sw,canvas);
+            autoCoverApplied=zoom>1.005f;
+        } else if(autoCoverApplied && !manuallyZoomed) {
+            zoom=1;autoCoverApplied=false;
+        }
         if(singleApp) zoom=autoRead
                 ?GestureMotion.readableZoom(displayWidth,displayHeight,sw,canvas,getResources().getDisplayMetrics().density,appDpi)
                 :Math.min(zoom,GestureMotion.maxZoom(displayWidth,displayHeight,sw,canvas));
@@ -2983,7 +3027,7 @@ public final class Main extends Activity {
     }
 
     private void positionViewport(float x,float y,float nextZoom,boolean changeX,boolean changeY) {
-        if(Math.abs(zoom-nextZoom)>.001f){autoRead=false;manuallyZoomed=true;}
+        if(Math.abs(zoom-nextZoom)>.001f){autoRead=false;autoCoverApplied=false;manuallyZoomed=true;}
         zoom=nextZoom;
         float scale=GestureMotion.fitScale(displayWidth,displayHeight,stage.getWidth(),canvasHeight(stage.getHeight()));
         if(scale<=0) return;
@@ -3138,6 +3182,7 @@ public final class Main extends Activity {
         pad.release();
         coverVideo();
         framePresented=hasFrame=false;
+        remoteCursor="Default";nativeCursor=false;
         frameAreaWidth=frameAreaHeight=frameDensity=0;
         if (dialog!=null) {dialog.dismiss(); dialog=null;}
         listening=false;
@@ -3377,6 +3422,7 @@ public final class Main extends Activity {
                     frameDensity=parts.length>=11?Integer.parseInt(parts[10]):0;
                     appFrameEpoch=0;
                     videoGeneration=generation;
+                    nativeCursor=false;
                     keyboard.stopRepeat();
                     width = w;
                     height = h;
@@ -3460,6 +3506,11 @@ public final class Main extends Activity {
     }
 
     private void update(long id, String s) throws JSONException {
+        if(s.startsWith("cursor-media ")){
+            String[] p=s.split(" ");
+            if(p.length==3 && Long.parseLong(p[1])==videoGeneration){nativeCursor="1".equals(p[2]);pad.invalidate();}
+            return;
+        }
         if(s.startsWith("host ")) {HostSession.handle(this,id,new JSONObject(s.substring(5)));return;}
         if(s.equals("auditSupported") || s.equals("auditUnsupported")){
             auditSupported=s.equals("auditSupported");
@@ -3657,6 +3708,7 @@ public final class Main extends Activity {
             keyboard.close();
             cancelClipboard();
             singleApp=s.equals("hot-app");
+            remoteCursor="Default";nativeCursor=false;
             appAccount=singleApp?user:0;
             ownerDesktop=!singleApp;
             desktopApp=null;
@@ -3676,7 +3728,7 @@ public final class Main extends Activity {
             keyboardPassthrough=false;
             pad.pointer.direct=singleApp?prefs.getBoolean("appDirect"+peer,true):connectionToggle(peer,"direct",false);
             matchRemoteDisplay=!singleApp && savedDisplayMatch(peer);
-            setRequestedOrientation(singleApp?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            // Hot-switch stays in the current user-selected orientation.
             if(singleApp)awaitAppViewportLayout();
             else clearAppViewportLayout();
             resetZoom();
@@ -3841,6 +3893,7 @@ public final class Main extends Activity {
                     default: issue="采集异常，正在重试";
                 }
             }
+            if(v.has("Cursor")){remoteCursor=v.optString("Cursor","Default");pad.invalidate();}
             if (v.has("Blocked")) {
                 blocked=v.getBoolean("Blocked");
                 if(blocked) pad.release();
@@ -3953,12 +4006,13 @@ public final class Main extends Activity {
             if(oldW>0 && !twoFingers) release();
         }
         @Override protected void onDraw(Canvas c) {
-            if (!ready || viewOnly || pointer.direct) return;
+            if (!ready || viewOnly || pointer.direct || nativeCursor || "Hidden".equals(remoteCursor)) return;
             float x = pointer.x*video.getWidth(), y = pointer.y*video.getHeight();
             // Keep the tip at the actual click coordinate, including at the edges.
             float unit=getResources().getDisplayMetrics().density;
             c.save();
             c.translate(videoLeft()+x,videoTop()+y);
+            if(!"Default".equals(remoteCursor) && drawCursorShape(c,unit)){c.restore();return;}
             c.scale(x+22*unit>video.getWidth()?-unit:unit,y+28*unit>video.getHeight()?-unit:unit);
             paint.setStyle(Paint.Style.STROKE);
             paint.setStrokeWidth(3.5f);
@@ -3971,6 +4025,37 @@ public final class Main extends Activity {
             paint.setColor(Color.WHITE);
             c.drawPath(arrow,paint);
             c.restore();
+        }
+        private final Path cursorPath=new Path();
+        private void cursorLine(float x,float y,float a,float b){cursorPath.moveTo(x,y);cursorPath.lineTo(a,b);}
+        private void cursorAxis(float x,float y){
+            cursorLine(-x,-y,x,y);
+            float k=(float)Math.hypot(x,y);if(k==0)return;
+            float dx=x/k,dy=y/k;
+            for(int sign:new int[]{-1,1}){float ex=sign*x,ey=sign*y;
+                cursorLine(ex,ey,ex-sign*dx*5-dy*3,ey-sign*dy*5+dx*3);
+                cursorLine(ex,ey,ex-sign*dx*5+dy*3,ey-sign*dy*5-dx*3);
+            }
+        }
+        private boolean drawCursorShape(Canvas c,float unit){
+            cursorPath.rewind();boolean filled=false;
+            switch(remoteCursor){
+                case "Text":cursorLine(0,-10,0,10);cursorLine(-4,-10,4,-10);cursorLine(-4,10,4,10);break;
+                case "Crosshair":cursorLine(-10,0,10,0);cursorLine(0,-10,0,10);break;
+                case "ResizeHorizontal":cursorAxis(10,0);break;
+                case "ResizeVertical":cursorAxis(0,10);break;
+                case "ResizeNwSe":cursorAxis(8,8);break;
+                case "ResizeNeSw":cursorAxis(8,-8);break;
+                case "Move":cursorAxis(10,0);cursorAxis(0,10);break;
+                case "PointingHand":
+                    cursorPath.moveTo(-3,5);cursorPath.lineTo(-3,-7);cursorPath.quadTo(-3,-10,0,-10);cursorPath.quadTo(3,-10,3,-7);cursorPath.lineTo(3,0);cursorPath.lineTo(6,-2);cursorPath.quadTo(11,-2,11,4);cursorPath.lineTo(10,11);cursorPath.quadTo(4,15,-1,11);cursorPath.lineTo(-7,5);cursorPath.quadTo(-9,0,-5,2);cursorPath.close();filled=true;break;
+                case "Wait":case "Progress":cursorPath.addCircle(0,0,9,Path.Direction.CW);cursorLine(0,0,0,-6);cursorLine(0,0,4,3);break;
+                case "NotAllowed":cursorPath.addCircle(0,0,9,Path.Direction.CW);cursorLine(-6,-6,6,6);break;
+                case "Help":cursorPath.addCircle(0,0,9,Path.Direction.CW);cursorPath.moveTo(-3,-3);cursorPath.quadTo(-3,-7,1,-6);cursorPath.quadTo(6,-5,0,1);cursorLine(0,4,0,5);break;
+                default:return false;
+            }
+            c.scale(unit,unit);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(3.5f);paint.setColor(0xff101723);c.drawPath(cursorPath,paint);
+            paint.setStyle(filled?Paint.Style.FILL:Paint.Style.STROKE);paint.setStrokeWidth(1.5f);paint.setColor(Color.WHITE);c.drawPath(cursorPath,paint);return true;
         }
         @Override public boolean onTouchEvent(MotionEvent e) {
             int action=e.getActionMasked();
@@ -4027,7 +4112,8 @@ public final class Main extends Activity {
                                 if(translation==GestureMotion.Translation.UNDECIDED) {
                                     translation=GestureMotion.translation(cx-midX,cy-midY,
                                             zoom>1 && video.getWidth()>stage.getWidth(),
-                                            zoom>1 && video.getHeight()>stage.getHeight(),remoteInput);
+                                            zoom>1 && video.getHeight()>stage.getHeight(),remoteInput,
+                                            pointer.direct && (manuallyZoomed || autoRead) && Math.abs(zoom-defaultTouchZoom())>.005f);
                                 }
                                 if(translation==GestureMotion.Translation.PAN) {
                                     positionViewport(offsetX+cx-midX,offsetY+cy-midY,zoom,cx!=midX,cy!=midY);
@@ -4057,7 +4143,7 @@ public final class Main extends Activity {
                     } else if(e.getPointerCount()==1 && remoteInput) {
                         shortcuts.observeRemaining(px,py);
                         float previousX=pointer.x, previousY=pointer.y;
-                        pointer.move(px,py,x,y,video.getWidth(),video.getHeight());
+                        pointer.move(px,py,x,y,video.getWidth(),video.getHeight(),androidPeer.desktop(),mac,getResources().getDisplayMetrics().density);
                         revealRelativePointer(previousX,previousY);
                         startPan();
                     }

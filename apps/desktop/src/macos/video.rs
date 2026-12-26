@@ -105,6 +105,7 @@ unsafe extern "C" {
         h: usize,
         fps: i32,
         display: u32,
+        cursor: bool,
     ) -> *mut std::ffi::c_void;
     fn uh_stop(handle: *mut std::ffi::c_void);
 }
@@ -288,6 +289,9 @@ pub(super) async fn capture(
     delay: &watch::Sender<u64>,
     audio: Option<Arc<Mutex<crate::audio::Sender>>>,
 ) -> Result<()> {
+    // ScreenCaptureKit composites the real system cursor (links, text, resize, custom shapes).
+    let mut mode = mode;
+    mode.target_cursor |= mode.cursor_updates && !mode.relative_input;
     let _live = LiveIntent::new();
     let _lane = STREAM_LANE.read().await;
     let (w, h, fps, max) = profile(mode);
@@ -431,8 +435,8 @@ impl Placement {
     }
 }
 
-pub(crate) fn recover_layouts() {
-    crate::layout_journal::recover("mac-window", Placement::restore);
+pub(crate) fn recover_layouts() -> bool {
+    crate::layout_journal::recover("mac-window", Placement::restore)
 }
 
 pub(super) struct AppLayout {
@@ -463,8 +467,8 @@ fn phone_size(v: protocol::app_window::Viewport, minimum_width: u32) -> (u32, u3
     // Desktop controllers also report 160 dpi at 1x. Halving a 720p
     // desktop would ask WindowServer for an unsupported 640x360 mode.
     let [w, h] = v.physical().map(|p| {
-        if v.density_dpi.is_some_and(|dpi| dpi <= 160) { p }
-        else { p.map(|n| n.div_ceil(2)) }
+        let dpi = u32::from(v.density_dpi.unwrap_or(160)).clamp(160, 960);
+        p.map(|n| ((n * 160 + dpi / 2) / dpi).max(1))
     }).unwrap_or([v.width.into(), v.height.into()]);
     let scale = (2304.0 / w.max(h).max(1) as f64).min(1.0);
     let min_landscape = if w > h && h < 480 && v.physical().is_some() {
@@ -750,7 +754,7 @@ pub(super) async fn capture_window(
         scratch: Mutex::new(Vec::with_capacity(w * h * 3 / 2)),
     });
     let _stream =
-        Stream(unsafe { uh_start_window(Box::into_raw(ctx).cast(), id, pid, w, h, fps as _, display) });
+        Stream(unsafe { uh_start_window(Box::into_raw(ctx).cast(), id, pid, w, h, fps as _, display, mode.target_cursor) });
     tokio::select! {
         biased;
         _ = errors.changed() => Err(capture_error(*errors.borrow(), "Selected window is no longer available; select it again")),
@@ -1011,6 +1015,38 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "uses an actual temporary extended display and kills only its own helper"]
+    fn virtual_screen_process_loss() {
+        if std::env::var_os("GDESK_DISPLAY_CRASH_FIXTURE").is_some() {
+            let (mut id, mut reason) = (0, 0);
+            let handle = unsafe { gd_virtual_create(390, 800, 440, &mut id, &mut reason) };
+            assert!(!handle.is_null(), "creation failed: {reason}");
+            let _screen = VirtualDisplay { handle, id };
+            assert!(CGDisplay::active_displays().unwrap().contains(&id));
+            // Bypass Drop to model a hard termination.
+            std::process::exit(77);
+        }
+        let mut before = CGDisplay::active_displays().unwrap();
+        before.sort();
+        let main = CGDisplay::main().id;
+        let test = format!("{}::virtual_screen_process_loss", module_path!().split_once("::").unwrap().1);
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--ignored", "--nocapture"])
+            .env("GDESK_DISPLAY_CRASH_FIXTURE", "1").status().unwrap();
+        assert_eq!(result.code(), Some(77));
+        for _ in 0..100 {
+            let mut active = CGDisplay::active_displays().unwrap();
+            active.sort();
+            if active == before && CGDisplay::main().id == main {
+                println!("Real macOS virtual display removed after abrupt helper exit; topology unchanged");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("orphaned display remains after helper exit");
+    }
+
+    #[test]
     fn virtual_mode_tracks_rotation_and_density_without_unbounded_modes() {
         let phone = protocol::app_window::Viewport {
             width_px: Some(1260), height_px: Some(2698), density_dpi: Some(525),
@@ -1020,7 +1056,9 @@ mod tests {
             width: 1280, height: 720, width_px: Some(1280), height_px: Some(720), density_dpi: Some(160),
         };
         assert_eq!(phone_size(desktop, 0), (1280, 720));
-        assert_eq!(phone_size(phone, 0), (630, 1349));
+        assert_eq!(phone_size(phone, 0), (384, 822));
+        let compact = protocol::app_window::Viewport { density_dpi: Some(240), width: 840, height: 1799, ..phone };
+        assert_eq!(phone_size(compact, 0), (840, 1799));
         assert_eq!(phone_size(phone, 1001), (1001, 2143));
         assert_eq!(virtual_mode(390, 800, Some(220)), (390, 800, 220));
         assert_eq!(virtual_mode(800, 390, Some(220)), (800, 390, 220));

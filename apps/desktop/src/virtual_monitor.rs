@@ -638,14 +638,14 @@ impl SessionOutput {
     }
 }
 
-pub(super) fn recover_output() {
+pub(super) fn recover_output() -> bool {
     crate::layout_journal::recover("output", |key: Target| {
         let Some(slot) = SessionSlot::acquire() else { return false };
         let mut session = SessionOutput {
             target: key, last_viewport: None, old_scale: None, _slot: slot, lease: None,
         };
         session.close().is_some()
-    });
+    })
 }
 
 impl Drop for SessionOutput {

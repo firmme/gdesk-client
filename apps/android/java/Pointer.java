@@ -9,7 +9,7 @@ final class Pointer {
     private final float slop, step;
     float x = .5f, y = .5f;
     boolean direct;
-    private float startX, startY, lastX, lastY, scroll;
+    private float startX, startY, lastX, lastY, scroll, scrollX, scrollY;
     private boolean active, moved, dragging, multi, held, secondTap;
     private long lastTap=-1;
     private float tapX,tapY;
@@ -46,6 +46,7 @@ final class Pointer {
         moved=dragging=multi=held=false;
         lastX=startX=px;
         lastY=startY=py;
+        scrollX=scrollY=0;
         secondTap=!direct && lastTap>=0 && time>=lastTap && time-lastTap<=doubleTapTimeout
                 && Math.hypot(px-tapX,py-tapY)<=doubleTapSlop;
         lastTap=-1;
@@ -64,11 +65,30 @@ final class Pointer {
     }
 
     void move(float px,float py,float localX,float localY,int w,int h) {
+        move(px,py,localX,localY,w,h,false,false,1);
+    }
+
+    void move(float px,float py,float localX,float localY,int w,int h,boolean desktop,boolean mac,float density) {
         if (!active || multi || w <= 0 || h <= 0) return;
         if (!moved && Math.hypot(px - startX, py - startY) < slop) return;
-        if (!moved && (held || direct || secondTap)) {
+        if (!moved && (held || (direct && !desktop) || secondTap)) {
             button(0, true);
             dragging = true;
+        }
+        if(direct && desktop && !dragging) {
+            if(!moved) send.accept("{\"Move\":"+position()+"}");
+            moved=true;
+            float scale=Math.max(1,density);
+            scrollX+=(mac?px-lastX:lastX-px)/scale;
+            scrollY+=(py-lastY)/scale;
+            lastX=px;lastY=py;
+            float unit=mac?1:30;int tickX=(int)(scrollX/unit),tickY=(int)(scrollY/unit);
+            scrollX-=tickX*unit;scrollY-=tickY*unit;
+            if(tickX!=0 || tickY!=0) {
+                int factor=mac?1:120;
+                send.accept("{\"Scroll\":["+tickX*factor+","+tickY*factor+","+position()+"]}");
+            }
+            return;
         }
         moved = true;
         x = clamp(direct ? localX / w : x + (px - lastX) / w);

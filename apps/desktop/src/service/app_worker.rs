@@ -31,6 +31,7 @@ const PREFIX: &str = r"\\.\pipe\GDesk-Scoped-";
 const SERVER_NAME: &str = "app-worker.local";
 const STARTUP: Duration = Duration::from_secs(7);
 static WORKERS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(12);
+static RECOVER_LAYOUTS: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 struct Handle(HANDLE);
 impl Drop for Handle {
@@ -284,18 +285,22 @@ pub(crate) fn mode() -> Option<String> {
 struct Child {
     handle: usize,
     id: u32,
+    recover_layout: bool,
 }
 impl Drop for Child {
     fn drop(&mut self) {
         let handle = self.handle;
+        let recover_layout = self.recover_layout;
         // Allow an in-flight mode change, asynchronous placement restore and
         // output removal to complete on cancellation, including during startup.
         std::thread::spawn(move || unsafe {
             let handle = handle as HANDLE;
             if WaitForSingleObject(handle, 10000) == WAIT_TIMEOUT {
                 let _ = TerminateProcess(handle, 1);
+                let _ = WaitForSingleObject(handle, 5000);
             }
             CloseHandle(handle);
+            if recover_layout { RECOVER_LAYOUTS.notify_one(); }
         });
     }
 }
@@ -346,6 +351,7 @@ fn spawn(token: &Handle, executable: &Path, pipe: &str) -> Result<Child> {
     Ok(Child {
         handle: process.hProcess as usize,
         id: process.dwProcessId,
+        recover_layout: false,
     })
 }
 
@@ -502,13 +508,26 @@ async fn start(worker: &Worker, task: Task) -> Result<(SendStream, RecvStream)> 
 // user's placement journal itself. Wait for that user's interactive worker.
 pub(crate) async fn recover_on_startup() {
     if !configured() { return; }
-    while !unlocked_owner() { sleep(Duration::from_secs(3)).await; }
-    let recover = async {
-        let worker = connect().await?;
-        let (_tx, mut rx) = start(&worker, Task::Recover).await?;
-        read::<bool>(&mut rx).await
-    };
-    let _ = timeout(Duration::from_secs(20), recover).await;
+    let mut failures = 0u32;
+    loop {
+        while !unlocked_owner() { sleep(Duration::from_secs(3)).await; }
+        let recover = async {
+            let worker = connect().await?;
+            let (_tx, mut rx) = start(&worker, Task::Recover).await?;
+            read::<bool>(&mut rx).await
+        };
+        if matches!(timeout(Duration::from_secs(20), recover).await, Ok(Ok(true))) {
+            failures = 0;
+            RECOVER_LAYOUTS.notified().await;
+        } else {
+            failures = failures.saturating_add(1);
+            let delay = if failures <= 3 { 5 } else { 120 };
+            tokio::select! {
+                _ = sleep(Duration::from_secs(delay)) => {},
+                _ = RECOVER_LAYOUTS.notified() => {},
+            }
+        }
+    }
 }
 
 pub(crate) async fn picker(remote: &mut SendStream,catalog:bool) -> Result<()> {
@@ -626,6 +645,9 @@ impl Worker {
     ) -> Result<()> {
         let (mut out, mut incoming) = self.connection.open_bi().await.context("远程应用：打开本地应用进程连接失败")?;
         out.write_all(&self.proof).await.context("远程应用：本地应用进程握手发送失败")?;
+        // Recover after the actual helper exits, even if the remote stream
+        // is cancelled or the helper crashes.
+        if let Some(child) = self._child.as_mut() { child.recover_layout = true; }
         write(&mut out, &Task::Application).await?;
         write(&mut out, request).await.context("远程应用：向本地应用进程转交请求失败")?;
         // Preserve the host's original notification timing: opening a session
@@ -776,9 +798,9 @@ pub(crate) fn run(name: &str) -> Result<()> {
             let keep_on_lock = task.runs_without_input_desktop();
             let run = async { match task {
                 Task::Recover => {
-                    tokio::task::block_in_place(crate::app_window_windows::recover_layouts);
+                    let complete = tokio::task::block_in_place(crate::app_window_windows::recover_layouts);
                     let mut tx = tx;
-                    write(&mut tx, &true).await?;
+                    write(&mut tx, &complete).await?;
                     tx.finish()?;
                     let _ = timeout(Duration::from_secs(2), tx.stopped()).await;
                     Ok(())
@@ -881,6 +903,7 @@ mod tests {
         let child = Child {
             handle: child.into_raw_handle() as usize,
             id,
+            recover_layout: false,
         };
         let (connection, endpoint, proof) = authorize_worker(&mut pipe, id).await?;
         Ok(Worker {

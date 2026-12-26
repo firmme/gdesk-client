@@ -489,8 +489,8 @@ fn mode_for_window(mode: Settings, target: &AppWindow) -> Settings {
         source_size: Some(size),
         monitor: None,
         relative_input: false,
-        cursor_updates: false,
-        target_cursor: false,
+        cursor_updates: mode.cursor_updates,
+        target_cursor: cfg!(target_os = "macos") && (mode.target_cursor || (mode.cursor_updates && !mode.relative_input)),
         app_epoch: None,
         app_dpi: None,
         app_viewport: None,
@@ -1526,6 +1526,8 @@ async fn stream_target(
     }
     let mut had_focus = scoped.as_ref().is_some_and(|window| windows::allows_scoped_input(&root, &window.target, None));
     let mut last_recovery = None::<Instant>;
+    let mut cursor_handle = None;
+    let mut cursor_scrolling = false;
     let mut focus = tokio::time::interval(Duration::from_millis(55));
     focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut report = tokio::time::interval(Duration::from_millis(300));
@@ -1618,6 +1620,11 @@ async fn stream_target(
             return Ok(None);
         }
         let mut foreground = windows::scoped_foreground(&root);
+        if original.cursor_updates && !blocked {
+            if let Some(shape) = CursorShape::current(&mut cursor_handle, &mut cursor_scrolling) {
+                write(tx,&Reply::Cursor(shape)).await?;
+            }
+        } else { cursor_handle=None; }
         let work_changed = sizes.applied.is_some() && layout.work_area_changed();
         let resizable = (sizes.pending.is_some() || work_changed) && foreground.as_ref().map_or_else(
             || windows::refresh_root(&root).is_some(), |w| w.id == root.id);

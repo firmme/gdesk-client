@@ -198,55 +198,33 @@ fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(BLUE)
 }
 fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
-    let p = ui.painter();
-    let at = |x, y| center + vec2(x, y) * size;
-    let line = Stroke::new((size / 16.).clamp(1.5, 2.5), accent(ui));
-    let rect = |x, y, w, h| egui::Rect::from_min_size(at(x, y), vec2(w, h) * size);
+    let p=ui.painter();let at=|x,y|center+vec2(x,y)*size;
+    let rect=|x,y,w,h|egui::Rect::from_min_size(at(x,y),vec2(w,h)*size);
     let name=group[0].name.to_lowercase();
     let known=group.iter().find_map(|d|d.form_factor.as_deref());
-    let tablet=matches!(known,Some("ipad"|"android_tablet")) || known.is_none() && (name.contains("ipad") || name.contains("tablet"));
-    let phone=matches!(known,Some("iphone"|"android_phone")) || known.is_none() && (group[0].is_android_host() || name.contains("iphone") || name.contains("android"));
-    if tablet || phone || group[0].controller_only() && group[0].machine.is_none() {
-        p.rect_stroke(
-            if tablet {rect(-0.40,-0.49,0.80,0.98)}else{rect(-0.29,-0.49,0.58,0.98)},
-            3.,
-            line,
-            egui::StrokeKind::Inside,
-        );
-        p.line_segment([at(-0.09, 0.34), at(0.09, 0.34)], line);
-    } else if known==Some("macmini") || known.is_none() && (name.contains("mac mini") || name.contains("macmini")) {
-        p.rect_stroke(rect(-0.46,-0.23,0.92,0.46),size*0.10,line,egui::StrokeKind::Inside);
-        p.circle_filled(at(0.31,0.08),size*0.028,accent(ui));
-    } else if matches!(known,Some("macbook"|"win_laptop")) || known.is_none() && (name.contains("macbook") || name.contains("notebook") || name.contains("laptop")) {
-        p.rect_stroke(rect(-0.45,-0.39,0.9,0.64),size*0.06,line,egui::StrokeKind::Inside);
-        p.line_segment([at(-0.52,0.30),at(0.52,0.30)],line);
-    } else if group
-        .iter()
-        .any(|d| matches!(d.role.as_deref(), Some("win" | "svc" | "ctrl" | "ui" | "host")))
-    {
-        for x in [-0.42, 0.04] {
-            for y in [-0.42, 0.04] {
-                p.rect_filled(rect(x, y, 0.38, 0.38), 1., accent(ui));
-            }
+    let form=known.unwrap_or_else(||if name.contains("ipad"){"ipad"}else if name.contains("iphone"){"iphone"}
+        else if name.contains("macbook"){"macbook"}else if name.contains("mac mini")||name.contains("macmini"){"macmini"}
+        else if group[0].is_android_host()||name.contains("android"){if name.contains("tablet"){"android_tablet"}else{"android_phone"}}
+        else if name.contains("notebook")||name.contains("laptop"){"win_laptop"}
+        else if group[0].role.as_deref()==Some("mac"){"mac_desktop"}
+        else if group.iter().any(|d|matches!(d.role.as_deref(),Some("win"|"svc"|"ctrl"|"ui"|"host"))){"win_desktop"}else{"unknown"});
+    let android=form.starts_with("android_");let windows=form.starts_with("win_");
+    let color=if android{Color32::from_rgb(35,160,104)}else if windows{BLUE}else{accent(ui)};
+    let line=Stroke::new((size/16.).clamp(1.5,2.5),color);
+    let seg=|x,y,a,b|p.line_segment([at(x,y),at(a,b)],line);
+    let panes=|x:f32,y:f32,s:f32|{for i in [0.,s*0.56]{for j in [0.,s*0.56]{p.rect_filled(rect(x+i,y+j,s*0.44,s*0.44),0.5,color);}}};
+    match form {
+        "iphone"|"ipad"|"android_phone"|"android_tablet"=>{
+            let tablet=form.ends_with("tablet")||form=="ipad";
+            let bounds=if tablet{rect(-0.45,-0.34,0.90,0.68)}else{rect(-0.28,-0.48,0.56,0.96)};
+            p.rect_stroke(bounds,3.,line,egui::StrokeKind::Inside);
+            if android{seg(-0.13,-0.13,-0.20,-0.25);seg(0.13,-0.13,0.20,-0.25);p.rect_stroke(rect(-0.20,-0.10,0.4,0.25),size*0.09,line,egui::StrokeKind::Inside);for x in [-0.07,0.07]{p.circle_filled(at(x,0.01),size*0.025,color);}}
+            else if form=="iphone"{seg(-0.09,-0.36,0.09,-0.36);seg(-0.09,0.34,0.09,0.34);}else{p.circle_filled(at(0.,-0.25),size*0.025,color);seg(-0.10,0.25,0.10,0.25);}
         }
-    } else {
-        let mac = group[0].role.as_deref() == Some("mac");
-        p.rect_stroke(
-            rect(-0.46, -0.37, 0.92, 0.63),
-            size * 0.09,
-            line,
-            egui::StrokeKind::Inside,
-        );
-        if mac {
-            p.line_segment([at(-0.55, 0.34), at(0.55, 0.34)], line);
-            for x in [-0.14, 0.14] {
-                p.circle_filled(at(x, -0.12), size * 0.04, accent(ui));
-            }
-            p.line_segment([at(-0.12, 0.04), at(0.12, 0.04)], line);
-        } else {
-            p.line_segment([at(0., 0.26), at(0., 0.4)], line);
-            p.line_segment([at(-0.24, 0.4), at(0.24, 0.4)], line);
-        }
+        "macmini"=>{p.rect_stroke(rect(-0.46,-0.23,0.92,0.46),size*0.10,line,egui::StrokeKind::Inside);p.circle_filled(at(0.31,0.08),size*0.03,color);}
+        "macbook"|"win_laptop"=>{p.rect_stroke(rect(-0.45,-0.39,0.90,0.64),size*0.06,line,egui::StrokeKind::Inside);seg(-0.52,0.30,0.52,0.30);if windows{panes(-0.16,-0.24,0.32);}else{seg(-0.08,-0.30,0.08,-0.30);}}
+        "win_desktop"=>{p.rect_stroke(rect(-0.49,-0.38,0.70,0.58),2.,line,egui::StrokeKind::Inside);seg(-0.14,0.20,-0.14,0.35);seg(-0.35,0.35,0.07,0.35);panes(-0.29,-0.24,0.3);p.rect_stroke(rect(0.30,-0.31,0.21,0.69),2.,line,egui::StrokeKind::Inside);p.circle_filled(at(0.405,0.22),size*0.025,color);}
+        _=>{p.rect_stroke(rect(-0.46,-0.37,0.92,0.63),size*0.09,line,egui::StrokeKind::Inside);if form=="mac_desktop"{seg(-0.35,0.10,0.35,0.10);seg(-0.24,0.39,0.24,0.39);}else{seg(0.,0.26,0.,0.40);seg(-0.24,0.40,0.24,0.40);}}
     }
 }
 fn cover(ui: &mut egui::Ui, d: &Device) {
@@ -675,6 +653,8 @@ fn connection_profile_controls(ui: &mut egui::Ui, p: &mut preferences::Profile) 
     toggle(ui, &mut p.stats, "显示帧率、延迟与码率");
     toggle(ui, &mut p.zoom, "触控板捏合缩放");
     toggle(ui, &mut p.match_remote_display, "让远端显示器匹配本机");
+    if p.match_remote_display {toggle(ui,&mut p.match_remote_window,"匹配远控窗口大小");}
+    super::density_menu(ui,&mut p.display_density);
     toggle(ui, &mut p.privacy_screen, "连接时默认开启隐私屏");
     toggle(ui, &mut p.lock_on_disconnect, "连接结束自动锁屏");
     ui.horizontal_wrapped(|ui| {
@@ -1776,7 +1756,7 @@ impl App {
                     if self.tx.try_send(Msg::OpenAssist { machine: input }).is_ok() {
                         if self.home.assist_android_access == protocol::AndroidAccess::Control { m.pending_android_control.insert(key.clone()); }
                         else { m.pending_android_control.remove(&key); }
-                        m.connecting_viewport = monitor_pixels(ui.ctx());
+                        m.connecting_viewport = if m.preferences.profile(&key).match_remote_window {initial_window_monitor(ui.ctx())}else{monitor_pixels(ui.ctx())};
                         m.pending.insert(key.clone(), Instant::now());
                         m.pending_kind.insert(key, Kind::Assist);
                         m.failure = None;
@@ -2028,7 +2008,7 @@ impl App {
         }
         m.failure = None;
         if kind.is_desktop() && !app_window {
-            m.connecting_viewport = monitor_pixels(ctx);
+            m.connecting_viewport = if m.preferences.profile(peer).match_remote_window {initial_window_monitor(ctx)}else{monitor_pixels(ctx)};
         }
         if kind == Kind::Desktop && !app_window {
             m.desktop_request_pending.insert(peer.to_owned());

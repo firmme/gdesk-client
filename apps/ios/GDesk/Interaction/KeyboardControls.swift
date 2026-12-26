@@ -34,6 +34,7 @@ private struct GDeskDockedKeyboardHeight:PreferenceKey{
 }
 struct GDeskInteractionAccessories: View {
     @ObservedObject var controller:GDeskInteractionController
+    var safeInsets:UIEdgeInsets = .zero
     @State private var offset = CGSize.zero
     @GestureState private var drag = CGSize.zero
     var body:some View {
@@ -100,13 +101,14 @@ struct GDeskInteractionAccessories: View {
                 // Actual docked accessory coverage, not window or host viewport.
                 .background{
                     GeometryReader{reader in
-                        Color.clear.preference(key:GDeskDockedKeyboardHeight.self,value:controller.floating ? 0:reader.size.height)
+                        Color.clear.preference(key:GDeskDockedKeyboardHeight.self,value:controller.floating ? 0:reader.size.height+safeInsets.bottom)
                             .allowsHitTesting(false)
                     }
                 }
                 .position(x:g.size.width/2+x,y:g.size.height-height/2+y)
             }
-        }.onPreferenceChange(GDeskDockedKeyboardHeight.self){controller.setComputerKeyboardOcclusion($0)}
+        }.padding(EdgeInsets(top:safeInsets.top,leading:safeInsets.left,bottom:safeInsets.bottom,trailing:safeInsets.right))
+        .onPreferenceChange(GDeskDockedKeyboardHeight.self){controller.setComputerKeyboardOcclusion($0)}
         .onDisappear{controller.setComputerKeyboardOcclusion(0)}
     }
     private var rows:[[Int]] {
