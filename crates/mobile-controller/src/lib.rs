@@ -523,6 +523,7 @@ async fn outbound(
     }
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = c.close_reason() {
         match close.reason.as_ref() {
+            protocol::UPDATE_RESTART_REASON => bail!("{}",protocol::UPDATE_RESTART_STATUS),
             b"user-session" => bail!("请确认被控端已由绑定的 Windows 用户登录并解锁"),
             b"consent" => bail!("对端未授权或协助验证码无效"),
             b"screen" => bail!("对端 Mac 未授权录屏"),
@@ -964,7 +965,7 @@ async fn control_phase(
             if single_app {
                 if s.starts_with("ack ") {
                     let _ = acks.try_send(s);
-                } else if interactive && app_input(&s, text_input, app_epoch.get()) {
+                } else if s=="\"Refresh\"" || (interactive && app_input(&s, text_input, app_epoch.get())) {
                     write(&mut tx, &s).await?;
                 }
                 continue;

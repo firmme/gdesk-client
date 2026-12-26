@@ -514,6 +514,49 @@ fn obsolete_service_build_cleanup_preserves_current_previous_and_unknown() -> Re
     Ok(())
 }
 
+const RESTART_NOTICE: &str = "gdesk-update-restart";
+fn restart_timestamp() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+}
+fn publish_update_restart(command:&str)->Option<PathBuf>{
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    let root=program_files_service_root().ok()?;
+    let exe=protected_existing_service(command,&root,VERSION)?;
+    let dir=exe.parent()?;
+    for path in [root.as_path(),dir,exe.as_path()] {
+        if std::fs::symlink_metadata(path).ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {return None;}
+    }
+    let path=dir.join(RESTART_NOTICE);
+    // Never follow/overwrite an existing path. The notice is not confidential.
+    use std::io::Write;
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+    if write!(file,"{}",restart_timestamp()).and_then(|_|file.sync_all()).is_err(){
+        drop(file);let _=std::fs::remove_file(&path);return None;
+    }
+    drop(file);
+    // The old host observes the notice and informs peers before SCM stops it.
+    std::thread::sleep(Duration::from_millis(1800));
+    Some(path)
+}
+pub(crate) async fn watch_update_restart(state:crate::Shared){
+    let Ok(exe)=std::env::current_exe() else{return;};
+    let Some(dir)=exe.parent() else{return;};
+    let path=dir.join(RESTART_NOTICE);
+    let mut seen=None;
+    loop {
+        let stamp=std::fs::read_to_string(&path).ok().and_then(|s|s.parse::<u128>().ok())
+            .filter(|stamp|restart_timestamp().saturating_sub(*stamp)<10000);
+        if let Some(stamp)=stamp {
+            if seen!=Some(stamp){seen=Some(stamp);crate::updates::announce_restart(&state);}
+        }else if seen.take().is_some(){
+            // If SCM declined to stop the service, return to normal operation.
+            state.lock().unwrap().updating_host=false;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
+
 fn update_service(svc: SC_HANDLE, bin: &[u16], preserve_state: bool) -> Result<()> {
     let (old, start_type) = service_config(svc)?;
     let running = match service_state(svc)? {
@@ -523,7 +566,12 @@ fn update_service(svc: SC_HANDLE, bin: &[u16], preserve_state: bool) -> Result<(
     };
     let (target_start_type, target_running) = update_target(start_type, running, preserve_state)?;
     if running {
-        stop_for_update(svc).context("无法停止旧服务")?;
+        // Only an actual administrator-authorized service upgrade can create the
+        // notice in the old protected installation. Ordinary service Stop does not.
+        let marker=publish_update_restart(&old);
+        let stopped=stop_for_update(svc).context("无法停止旧服务");
+        if let Some(marker)=marker {let _=std::fs::remove_file(marker);}
+        stopped?;
     }
     let change = configure(svc, bin, target_start_type).context("更新服务配置失败");
     let changed = change.is_ok();

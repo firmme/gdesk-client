@@ -60,12 +60,52 @@ public final class Main extends Activity {
     private RemoteKeyboard keyboard;
     private byte[] seed;
     private String peer, route;
-    private boolean foreground, ready;
-    private static final long BACKGROUND_GRACE_MS = 12_000;
-    private static final long RETRY_WINDOW_MS = 12_000;
+    private volatile boolean foreground;
+    private boolean ready;
+    private static final long BACKGROUND_GRACE_MS = 60_000;
+    private static final long RETRY_WINDOW_MS = 120_000;
     private static final long RETRY_COOLDOWN_MS = 45_000;
     private final android.os.Handler sessionTimer = new android.os.Handler(android.os.Looper.getMainLooper());
-    private final Runnable backgroundExpiry = () -> { if (!foreground) restart(); };
+    private final Runnable backgroundExpiry = () -> {
+        if (!foreground) {
+            if(canResumeDesktop()) queueDesktopRetry("已暂停后台画面，返回时恢复",false);
+            else restart();
+        }
+    };
+    private boolean assistanceConnection;
+    private volatile boolean surfaceNeedsRefresh;
+    private int mediaRecoveryAttempts=0;
+    private final Runnable mediaRecoveryTimeout=()->{
+        if(peer!=null && foreground && this.requested && !this.hasFrame && !surfaceNeedsRefresh){
+            recoverMedia(session,"画面恢复超时");
+        }
+    };
+    private void recoverMedia(long id,String message){
+        runOnUiThread(()->{
+            if(session!=id || peer==null)return;
+            if(!foreground || surface==null || !surface.isValid()){surfaceNeedsRefresh=true;return;}
+            if(mediaRecoveryAttempts>=2){
+                waiting.setText("画面暂未恢复，可尝试刷新或断开："+message);
+                return;
+            }
+            mediaRecoveryAttempts++;
+            framePresented=hasFrame=false;pad.release();releaseHardwareKeys();
+            coverVideo();closeDecoderAsync();command(id,"\"Refresh\"");
+            waiting.setText("正在恢复画面…");
+            sessionTimer.removeCallbacks(mediaRecoveryTimeout);
+            sessionTimer.postDelayed(mediaRecoveryTimeout,5000);
+        });
+    }
+    private String retryApplication;
+    private boolean retrySingleApp;
+    private long retryNotBefore;
+    private final Runnable retryPoll=new Runnable(){
+        @Override public void run(){
+            if(retryPeer==null)return;
+            resumeRetriedDesktop();
+            if(retryPeer!=null)sessionTimer.postDelayed(this,1000);
+        }
+    };
     private boolean backgroundSound;
     private String retryPeer;
     private long retryAccount, retryUntil, nextRetryAllowed;
@@ -219,7 +259,7 @@ public final class Main extends Activity {
     }
 
     private boolean savedDisplayMatch(String key) {
-        boolean value=connectionToggle(null,"matchRemoteDisplay",true);
+        boolean value=connectionToggle(null,"matchRemoteDisplay",false);
         if(key==null) return value;
         return prefs.getBoolean("matchRemoteDisplay"+key,prefs.getInt("resolution"+key,0)==5 || value);
     }
@@ -369,7 +409,7 @@ public final class Main extends Activity {
         statusTitle.setPadding(0,0,0,dp(2));
         statusDetail=label(statusBox,"",13,SUB);
         statusDetail.setPadding(0,0,0,dp(8));
-        statusRetry=button(statusBox,"重新连接",this::restart);
+        statusRetry=button(statusBox,"重新连接",()->{if(retryPeer!=null){clearRetry();updateConnBanner();toast("已取消自动重连");}else restart();});
         style(statusRetry,BLUE,12);
         statusRetry.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams srlp=new LinearLayout.LayoutParams(-2,dp(40));
@@ -453,6 +493,15 @@ public final class Main extends Activity {
     }
     private void updateConnBanner() {
         if (statusBox == null) return;
+        if(retryPeer!=null && tab==0 && !inDetail){
+            statusBox.setVisibility(View.VISIBLE);
+            statusTitle.setText(retryFailure==null?"正在等待远端重新上线":retryFailure);
+            statusTitle.setTextColor(BLUE);
+            statusDetail.setVisibility(View.GONE);
+            statusRetry.setText("取消重连");statusRetry.setVisibility(View.VISIBLE);
+            return;
+        }
+        statusRetry.setText("重新连接");
         if (inDetail || connState == 1) {
             statusBox.setVisibility(View.GONE);
             return;
@@ -792,7 +841,7 @@ public final class Main extends Activity {
         label(picture,"画面",13,SUB);
         defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
         defaultChoice(picture,Symbol.Kind.DISPLAY,"传输分辨率","resolution",RESOLUTIONS,0);
-        defaultToggle(picture,Symbol.Kind.DISPLAY,"远端系统分辨率","matchRemoteDisplay",DISPLAY_MATCH,true);
+        defaultToggle(picture,Symbol.Kind.DISPLAY,"远端系统分辨率","matchRemoteDisplay",DISPLAY_MATCH,false);
         defaultChoice(picture,Symbol.Kind.DISPLAY,"远端显示缩放","displayDensity",DISPLAY_DENSITIES,0);
         defaultChoice(picture,Symbol.Kind.COLOR,"色彩","color",COLORS,0);
         LinearLayout behavior=lightCard(guidePanel);
@@ -1101,7 +1150,7 @@ public final class Main extends Activity {
         showOfflinePresence(body,device);
         Runnable refresh=()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,advanced);
 
-        if(online){
+        if(appHost!=null){
             LinearLayout launch=row(body);
             if(androidTarget) {
                 externalDeviceTile(launch,null,"仅查看",true,true,()->{sheet.dismiss();connect(key,true);});
@@ -1111,14 +1160,15 @@ public final class Main extends Activity {
                 externalDeviceTile(launch,null,"仅观看",false,true,()->{sheet.dismiss();connect(key,true);});
             }
         }
-        if(online && !androidTarget){
-
+        if(appHost!=null && !androidTarget){
+            JSONObject permissions=device.optJSONObject("permissions");
+            if(permissions==null || permissions.optBoolean("files",true) || permissions.optBoolean("terminal",true) || permissions.optBoolean("tcp",true)){
             label(body,"远程工具",13,SUB);
             LinearLayout actions=row(body);
-            JSONObject permissions=device.optJSONObject("permissions");
             externalDeviceTool(actions,sheet,permissions,"files",Symbol.Kind.FOLDER,"文件管理","Files",key,name);
             externalDeviceTool(actions,sheet,permissions,"terminal",Symbol.Kind.TERMINAL,"终端","Terminal",key,name);
             externalDeviceTool(actions,sheet,permissions,"tcp",Symbol.Kind.ROUTE,"端口映射","Tcp",key,name);
+            }
 
             if(appHost!=null){
                 label(body,"远程应用",13,SUB);
@@ -1221,7 +1271,7 @@ public final class Main extends Activity {
     private void externalDeviceTool(LinearLayout row,android.app.Dialog sheet,JSONObject permissions,
             String permission,Symbol.Kind icon,String title,String action,String key,String name) {
         boolean allowed=permissions==null || permissions.optBoolean(permission,true);
-        externalDeviceTile(row,icon,title,false,allowed,()->{sheet.dismiss();openTool(key,action,name);});
+        if(allowed)externalDeviceTile(row,icon,title,false,true,()->{sheet.dismiss();openTool(key,action,name);});
     }
 
     private void externalDeviceChoice(LinearLayout body,Symbol.Kind icon,String title,String[] choices,
@@ -1439,8 +1489,8 @@ public final class Main extends Activity {
         if(work!=null) work.picked(request,result,data);
     }
 
-    private static final int ONLINE_DEVICES=0, LOCAL_DEVICE=1, OFFLINE_DEVICES=2;
-    private static final String[] DEVICE_SECTIONS={"在线设备","本机","离线设备"};
+    private static final int ONLINE_DEVICES=0, LOCAL_DEVICE=1, OFFLINE_DEVICES=2, CONTROLLER_ONLY=3;
+    private static final String[] DEVICE_SECTIONS={"可远程连接","本机","离线设备","仅主控设备"};
 
     void renderPeers() {
         devices.removeAllViews();
@@ -1469,7 +1519,7 @@ public final class Main extends Activity {
         for(int section=0;section<DEVICE_SECTIONS.length;section++) {
             int count=0;
             TextView heading=null;
-            for(int priority=0;priority<2;priority++) {
+            for(int priority=0;priority<4;priority++) {
                 for(java.util.Map.Entry<String,java.util.List<JSONObject>> entry:groups.entrySet()) {
                     String machine=entry.getKey();
                     java.util.List<JSONObject> members=entry.getValue();
@@ -1480,14 +1530,15 @@ public final class Main extends Activity {
                         String id=d.optString("id");
                         pinned|=prefs.getBoolean("pin"+id,false);
                         matches|=(id.equals(localId) && "本机".contains(query)) || (d.optString("name")+" "+id+" "+machine).toLowerCase(java.util.Locale.ROOT).contains(query);
-                        int score=("svc".equals(d.optString("role"))?8:0)+(d.optBoolean("online")?4:0);
+                        int score=(d.optBoolean("online")?16:0)+(!d.optBoolean("controllerOnly")?8:0)+("svc".equals(d.optString("role"))?4:0);
                         if(score>best) {best=score;selected=d;}
                     }
                     int group=selected==null?OFFLINE_DEVICES:
                             selected.optString("id").equals(localId)?LOCAL_DEVICE:
+                            selected.optBoolean("controllerOnly")?CONTROLLER_ONLY:
                             selected.optBoolean("online")?ONLINE_DEVICES:OFFLINE_DEVICES;
-                    if(!matches || (pinned?0:1)!=priority || group!=section) continue;
-                    if((scope==1 && group!=ONLINE_DEVICES) || (scope==2 && !pinned)) continue;
+                    if(!matches || ((selected!=null && selected.optBoolean("controllerOnly")?2:0)+(pinned?0:1))!=priority || group!=section) continue;
+                    if((scope==1 && (group==LOCAL_DEVICE || !selected.optBoolean("online"))) || (scope==2 && !pinned)) continue;
                     if(heading==null) {
                         LinearLayout divider=row(devices);
                         divider.setPadding(dp(2),dp(total==0?6:10),dp(2),dp(10));
@@ -1730,6 +1781,7 @@ public final class Main extends Activity {
         appDpi=96;
         appTitle="";
         crossAssistRequest=byAssistId;
+        assistanceConnection=byAssistId || assistCode!=null;
         ownerDesktop=!oneApp && !byAssistId && assistCode==null;
         privacyAllowed=privacyActive=privacyPending=lockSupported=lockActive=lockPending=false;
         if(inDetail) showTab(0);
@@ -1764,12 +1816,12 @@ public final class Main extends Activity {
         listening = androidPeer.desktop() && !singleApp && desktopApp==null && connectionToggle(null,"sound",true);
         pad.pointer.x = pad.pointer.y = .5f;
         expandRail();
-        setRequestedOrientation(!androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        setRequestedOrientation(getResources().getConfiguration().smallestScreenWidthDp>=600 || !androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
+                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
         setWatch(only);
         if(singleApp) foldRail();
         coverVideo();
-        portraitAutoCover=true;autoCoverApplied=false;resetZoom();
+        portraitAutoCover=singleApp;autoCoverApplied=false;resetZoom();
         path.setText("正在连接…");
         waiting.setText(singleApp?"正在获取远端窗口…":androidTarget?"等待安卓设备允许本次共享…":"正在连接远程桌面…");
         waiting.setVisibility(View.VISIBLE);
@@ -1882,7 +1934,7 @@ public final class Main extends Activity {
             ownerDesktop=hotSwitch=listening=matchRemoteDisplay=false;
             if(unknown) pad.pointer.direct=connectionToggle(peer,"direct",true);
         } else if(unknown) {
-            setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            if(getResources().getConfiguration().smallestScreenWidthDp<600)setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
             listening=connectionToggle(null,"sound",true);
         }
         setWatch(!androidPeer.wantsControl() || !androidPeer.inputsAllowed());
@@ -2885,6 +2937,8 @@ public final class Main extends Activity {
         stage.setBackgroundColor(Color.BLACK);
         remote.addView(stage, new LinearLayout.LayoutParams(-1,0,1));
         video = new SurfaceView(this);
+        if(android.os.Build.VERSION.SDK_INT>=34)
+            video.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             video.setSurfaceLifecycle(SurfaceView.SURFACE_LIFECYCLE_FOLLOWS_ATTACHMENT);
         }
@@ -2943,13 +2997,21 @@ public final class Main extends Activity {
         video.getHolder().addCallback(new SurfaceHolder.Callback() {
             public void surfaceCreated(SurfaceHolder h) {
                 surface = h.getSurface();
-                requestDesktop();
+                if(surfaceNeedsRefresh && foreground && requested && peer!=null){
+                    surfaceNeedsRefresh=false;
+                    command(session,"\"Refresh\"");
+                } else requestDesktop();
             }
             public void surfaceChanged(SurfaceHolder h, int f, int w, int y) {}
             public void surfaceDestroyed(SurfaceHolder h) {
                 surface = null;
                 closeDecoderAsync();
-                if (peer != null && !work.active()) restart();
+                // Surface recreation (background, rotation, system overlay) is
+                // video rendering loss, not a deliberate disconnect.
+                if (peer!=null && requested && !work.active()) {
+                    surfaceNeedsRefresh=true;framePresented=hasFrame=false;
+                    videoCurtain.setVisibility(View.VISIBLE);
+                }
             }
         });
         setContentView(root);
@@ -2993,7 +3055,7 @@ public final class Main extends Activity {
     }
 
     private float defaultTouchZoom() {
-        return portraitAutoCover && androidPeer.desktop() && (singleApp || matchRemoteDisplay)
+        return portraitAutoCover && androidPeer.desktop()
                 ? GestureMotion.portraitCoverZoom(displayWidth,displayHeight,stage.getWidth(),canvasHeight(stage.getHeight())):1;
     }
 
@@ -3001,7 +3063,7 @@ public final class Main extends Activity {
         int canvas=canvasHeight(sh);
         float scale=GestureMotion.fitScale(displayWidth,displayHeight,sw,canvas);
         if (scale <= 0) return;
-        if(!manuallyZoomed && !autoRead && portraitAutoCover && androidPeer.desktop() && (singleApp || matchRemoteDisplay)) {
+        if(!manuallyZoomed && !autoRead && portraitAutoCover && androidPeer.desktop()) {
             zoom=GestureMotion.portraitCoverZoom(displayWidth,displayHeight,sw,canvas);
             autoCoverApplied=zoom>1.005f;
         } else if(autoCoverApplied && !manuallyZoomed) {
@@ -3044,7 +3106,14 @@ public final class Main extends Activity {
         super.onStart();
         foreground = true;
         sessionTimer.removeCallbacks(backgroundExpiry);
-        if (session==0) restart(pendingSessionNotice!=null);
+        if (session==0) {
+            if(retryPeer!=null) restartPreservingRetry();
+            else restart(pendingSessionNotice!=null);
+        }
+        if(surfaceNeedsRefresh && requested && peer!=null && surface!=null && surface.isValid()){
+            surfaceNeedsRefresh=false;command(session,"\"Refresh\"");
+        }
+        if(retryPeer!=null){sessionTimer.removeCallbacks(retryPoll);retryPoll.run();}
         else if (peer!=null && backgroundSound) {
             backgroundSound=false;
             listening=true;
@@ -3094,15 +3163,13 @@ public final class Main extends Activity {
     @Override protected void onStop() {
         foreground = false;
         sessionTimer.removeCallbacks(refreshStats);
-        endDesktopRetry();
         android.os.PowerManager power=getSystemService(android.os.PowerManager.class);
         android.app.KeyguardManager keyguard=getSystemService(android.app.KeyguardManager.class);
-        boolean canKeep = android.os.Build.VERSION.SDK_INT>=34
-                && !isFinishing() && !isChangingConfigurations()
+        boolean canKeep = !isFinishing() && !isChangingConfigurations()
                 && power!=null && power.isInteractive() && keyguard!=null && !keyguard.isKeyguardLocked()
                 // Keep only the already accepted connection. Expiry or network loss still requires fresh assistance consent.
-                && !mediaBusy && !singleApp && desktopApp==null && hasFrame && peer!=null && !protectedDesktop()
-                && surface!=null && surface.isValid();
+                && !mediaBusy && desktopApp==null && requested && peer!=null && !protectedDesktop()
+                && !appCatalogScan;
         if (!isFinishing() && HostSession.retain(this)) {
             // Preserve the authenticated incoming offer while the local system consent UI is open,
             // and the current socket while the projection foreground service shares other apps.
@@ -3113,6 +3180,8 @@ public final class Main extends Activity {
             listening=false;
             if (backgroundSound) command(session,"{\"Sound\":false}");
             sessionTimer.postDelayed(backgroundExpiry,BACKGROUND_GRACE_MS);
+        } else if(!isFinishing() && retryPeer!=null){
+            // A planned reconnection waits for foreground, without copying stale input.
         } else if (!work.keepAliveInBackground() || isFinishing()) restart();
         super.onStop();
     }
@@ -3147,7 +3216,7 @@ public final class Main extends Activity {
         if (keyboard.isShown()) {keyboard.close(); return;}
         if (work.active() && work.up()) return;
         if (peer != null && remote.isShown()) disconnectByUser();
-        else if (peer != null) restart();
+        else if (peer != null) disconnectByUser();
         else if(inDetail) showTab(tab);
         else if(tab!=0) showTab(0);
         else super.onBackPressed();
@@ -3171,7 +3240,7 @@ public final class Main extends Activity {
         sessionTimer.removeCallbacks(backgroundExpiry);
         sessionTimer.removeCallbacks(hideRailWhenIdle);
         sessionTimer.removeCallbacks(refreshStats);
-        backgroundSound=false;
+        backgroundSound=false;surfaceNeedsRefresh=false;assistanceConnection=false;mediaRecoveryAttempts=0;sessionTimer.removeCallbacks(mediaRecoveryTimeout);
         clearAppHandoff();
         clearRetry();
         clearAppViewportLayout();
@@ -3255,13 +3324,14 @@ public final class Main extends Activity {
     }
     private void clearRetry() {
         retryPeer=null;
-        retryFailure=null;
-        sessionTimer.removeCallbacks(retryExpiry);
+        retryFailure=null;retryApplication=null;retrySingleApp=false;retryNotBefore=0;
+        sessionTimer.removeCallbacks(retryExpiry);sessionTimer.removeCallbacks(retryPoll);
     }
 
     private void endDesktopRetry() {
         String reason=retryFailure;
         clearRetry();
+        updateConnBanner();
         if(reason!=null) notifySessionEnded(reason);
     }
 
@@ -3272,6 +3342,14 @@ public final class Main extends Activity {
 
     private void disconnectByUser() {
         if(peer==null)return;
+        if(assistanceConnection){
+            long id=session;
+            new android.app.AlertDialog.Builder(this).setTitle("结束远程协助？")
+                .setMessage("断开后再次控制需要对方重新授权。")
+                .setNegativeButton("继续协助",null)
+                .setPositiveButton("断开连接",(d,n)->{if(session==id){restart(true);toast("远程协助已断开");}}).show();
+            return;
+        }
         restart(true);
         toast("远程连接已断开");
     }
@@ -3283,22 +3361,51 @@ public final class Main extends Activity {
         toast("连接已断开".equals(reason)?"远程连接已断开":"远程连接已断开："+reason);
     }
 
+    private boolean canResumeDesktop(){
+        return peer!=null && user!=0 && androidPeer.desktop() && !assistanceConnection
+            && desktopApp==null && !appCatalogScan && !protectedDesktop() && !mediaBusy
+            && (ownerDesktop || (singleApp && appAccount==user && appOpened))
+            && requested && (ready || hasFrame || framePresented || videoGeneration>0);
+    }
+
+    private void queueDesktopRetry(String message,boolean updating){
+        String dest=peer,application=appLaunch;long account=user,now=android.os.SystemClock.elapsedRealtime();
+        boolean only=viewOnly,app=singleApp && !application.isEmpty();
+        restart(true);
+        retryPeer=dest;retryAccount=account;retryFailure=message;retryViewOnly=only;
+        retryApplication=application;retrySingleApp=app;
+        retryNotBefore=now+(updating?10_000:1000);retryUntil=now+RETRY_WINDOW_MS;
+        sessionTimer.postDelayed(retryExpiry,RETRY_WINDOW_MS);
+        sessionTimer.postDelayed(retryPoll,1000);
+        updateConnBanner();
+    }
+
+    private void restartPreservingRetry(){
+        String dest=retryPeer,reason=retryFailure,app=retryApplication;
+        long account=retryAccount,until=retryUntil,earliest=retryNotBefore;
+        boolean watch=retryViewOnly,one=retrySingleApp;
+        restart(true);
+        retryPeer=dest;retryFailure=reason;retryApplication=app;retrySingleApp=one;
+        retryAccount=account;retryUntil=until;retryNotBefore=earliest;retryViewOnly=watch;
+        sessionTimer.postDelayed(retryExpiry,Math.max(0,until-android.os.SystemClock.elapsedRealtime()));
+    }
+
     private void resumeRetriedDesktop() {
         if (retryPeer==null) return;
         long now=android.os.SystemClock.elapsedRealtime();
-        if (!foreground || now>=retryUntil || (accountReady && user!=retryAccount)) {
+        if (now>=retryUntil || (accountReady && user!=retryAccount)) {
             endDesktopRetry();
             return;
         }
-        if (!accountReady || connState!=1) return;
+        if (!foreground || now<retryNotBefore || !accountReady || connState!=1) return;
         for (int i=0;i<peers.length();i++) {
             JSONObject d=peers.optJSONObject(i);
             if (d==null || !retryPeer.equals(d.optString("id")) || !d.optBoolean("online")
                     || d.optBoolean("controllerOnly")) continue;
-            String key=retryPeer;
-            clearRetry();
-            connect(key,retryViewOnly);
-            toast("网络恢复，正在重连");
+            String key=retryPeer,app=retryApplication;boolean one=retrySingleApp,only=retryViewOnly;
+            clearRetry();updateConnBanner();
+            if(one){connectApp(key,app);returnWatch=only;}else connect(key,only);
+            toast("远端已上线，正在重连");
             return;
         }
     }
@@ -3313,21 +3420,12 @@ public final class Main extends Activity {
             long now=android.os.SystemClock.elapsedRealtime();
             boolean transientNetwork="网络中断，远程连接超时".equals(reason)
                     || "当前网络不可用，请检查 Wi-Fi 或移动数据".equals(reason)
-                    || "与服务器的连接已中断".equals(reason);
-            if (!revoked && transientNetwork && foreground && androidPeer.desktop() && ownerDesktop && desktopApp==null && hasFrame && !protectedDesktop()
-                    && peer!=null && user!=0 && now>=nextRetryAllowed) {
-                String destination=peer;
-                long account=user;
-                boolean only=viewOnly;
+                    || "与服务器的连接已中断".equals(reason)
+                    || "协调连接已关闭".equals(reason) || "协调服务超时".equals(reason);
+            boolean updating="被控端正在更新，等待重新连接".equals(message);
+            if(!revoked && canResumeDesktop() && (updating || (!foreground && transientNetwork) || (transientNetwork && now>=nextRetryAllowed))){
                 nextRetryAllowed=now+RETRY_COOLDOWN_MS;
-                restart(true);
-                retryPeer=destination;
-                retryFailure=message;
-                retryAccount=account;
-                retryViewOnly=only;
-                retryUntil=now+RETRY_WINDOW_MS;
-                sessionTimer.postDelayed(retryExpiry,RETRY_WINDOW_MS);
-                toast("网络中断，正在尝试恢复");
+                queueDesktopRetry(updating?message:"网络中断，等待重新连接",updating);
                 return;
             }
             if (!revoked && peer!=null) {
@@ -3461,15 +3559,14 @@ public final class Main extends Activity {
                                 syncAppFrame();
                                 return;
                             }
-                            hasFrame=true;
+                            hasFrame=true;mediaRecoveryAttempts=0;sessionTimer.removeCallbacks(mediaRecoveryTimeout);
                             videoCurtain.setVisibility(View.GONE);
                             showStatus();
-                        }, ex -> fail(id, "解码失败 " + ex), previous);
+                        }, ex -> {if(decodeGen.get()==dg)recoverMedia(id,"解码失败 "+ex);}, previous);
                     } catch (Exception ex) {
                         if (previous != null) previous.close();
-                        if (session == id && decodeGen.get() == dg) {
-                            command(id, "stop");
-                            fail(id, "视频错误 " + ex);
+                        if (session == id && decodeGen.get() == dg && !surfaceNeedsRefresh && foreground) {
+                            recoverMedia(id,"视频错误 "+ex);
                         }
                     }
                 });
@@ -3482,9 +3579,8 @@ public final class Main extends Activity {
                     try {
                         decoder.push(frameData);
                     } catch (Exception ex) {
-                        if (session == id && decodeGen.get() == dg) {
-                            command(id, "stop");
-                            fail(id, "视频错误 " + ex);
+                        if (session == id && decodeGen.get() == dg && !surfaceNeedsRefresh && foreground) {
+                            recoverMedia(id,"视频错误 "+ex);
                         }
                     }
                 });

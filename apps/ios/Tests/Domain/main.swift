@@ -20,6 +20,13 @@ for (hardware,icon) in classifications {
     check(device.iconPlatform==platform,"distinct platform badge for "+hardware)
 }
 
+let rosterData=try! JSONSerialization.data(withJSONObject:[
+    ["id":"ctrl","name":"AAA 仅主控","role":"ios","online":true],
+    ["id":"old","name":"BBB 离线","role":"mac","online":false],
+    ["id":"host","name":"ZZZ 可远程","role":"mac","online":true]
+])
+let ordered=DeskDevice.group(try! JSONDecoder().decode([DeskPeer].self,from:rosterData),localID:"")
+check(ordered.map(\.id)==["host","old","ctrl"],"remote-capable online devices rank before offline and controller-only")
 let q=DeskViewport(pointsW:393,pointsH:810,scale:3)!
 let r=DeskViewport(pointsW:810,pointsH:393,scale:3)!
 check(q.widthPX==1179 && q.heightPX==2430 && q.width==393 && q.densityDPI==480,"Retina logical points == wire width")
@@ -167,11 +174,13 @@ let launchAdaptive=object(DeskOpenRequest.desktop(target:"peer",kind:.desktop,pr
 let adaptiveWire=launchAdaptive[3] as! [String:Any]
 check((adaptiveWire["fit"] as! [String:Any])["height"] as? Int ?? 0>=1206 && adaptiveWire["viewport"] != nil,"real single-app opening wire includes Retina budget and physical viewport")
 
-check(fresh.matchDisplay==true,"new default matches controller display")
+check(fresh.matchDisplay==false,"ordinary mobile desktop defaults to keeping host resolution")
 let defaultMonitor=fresh.mode(viewport:phone,allowDisplayMatch:true)["monitor"] as? [Int]
-check(defaultMonitor != nil && defaultMonitor!.count==3,"new default sends physical monitor and DPI")
+check(defaultMonitor==nil,"default does not change the remote physical monitor")
+var explicitMatch=fresh;explicitMatch.matchDisplay=true
+check(explicitMatch.mode(viewport:phone,allowDisplayMatch:true)["monitor"] as? [Int] == phone.monitor,"explicit match still sends physical monitor and DPI")
 var noMatch=fresh
-noMatch.matchDisplay=false
+noMatch.matchDisplay=false;noMatch.coverCanvas=true
 let coverBudget=noMatch.mode(viewport:phone,allowDisplayMatch:true)
 let coverFit=coverBudget["fit"] as! [String:Any]
 check((coverFit["height"] as! Int)==1800 && (coverFit["width"] as! Int)==3200 && (coverBudget["rate"] as! Int)<=18,"portrait desktop cover reserves detail but does not force 4K")

@@ -356,6 +356,7 @@ pub(super) async fn view(
         loop {
             tokio::select! {
                 action = rx.recv() => match action {
+                    Some(a @ Action::Refresh) => write(&mut tx,&a).await?,
                     Some(Action::ListWindows(id)) if ready.hot_switch => window_picker::request(c, id).await?,
                     Some(a @ Action::SwitchWindow(_)) if ready.hot_switch => write(&mut tx, &a).await?,
                     Some(a @ Action::AppViewport(_)) if ready.hot_switch || ready.viewport_updates => write(&mut tx, &a).await?,
@@ -1334,6 +1335,7 @@ async fn stream_target(
                                 }
                             }
                         }
+                        Action::Refresh => {break (false,None);}
                         Action::AppViewport(size) => sizes.update(size, session.hot_switch),
                         Action::AppRecoverFocus if last_recovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
                             last_recovery = Some(Instant::now());
@@ -1567,6 +1569,10 @@ async fn stream_target(
                             recover=true;
                         }
                     }
+                }
+                Action::Refresh => {
+                    if let Some(current)=scoped.as_mut(){current.release();}
+                    drop(video.take());decoded.store(0,Ordering::Release);retry_at=Some(Instant::now());
                 }
                 Action::AppViewport(size) => {
                     sizes.update(size, session.hot_switch);

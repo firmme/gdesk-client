@@ -85,6 +85,42 @@ enum AppCatalogState {
     Error(String),
 }
 
+#[derive(Clone)]
+struct RestartWait {
+    peer: String,
+    account: i64,
+    until: Instant,
+    earliest: Instant,
+    original_version: Option<String>,
+    saw_offline: bool,
+    view_only:bool,
+    app:Option<AppIntent>,
+}
+impl RestartWait {
+    fn new(peer: String, account: i64, original_version: Option<String>,view_only:bool,app:Option<AppIntent>) -> Self {
+        let now=Instant::now();
+        Self { peer, account, until:now+Duration::from_secs(120),
+            earliest:now+Duration::from_secs(5), original_version, saw_offline:false,view_only,app }
+    }
+    fn ready(&mut self, peer: Option<&Device>, now: Instant) -> bool {
+        let Some(peer)=peer.filter(|p|p.online && !p.controller_only() && !p.is_android_host()) else {
+            self.saw_offline=true;return false;
+        };
+        now>=self.earliest && (self.saw_offline || peer.app_version!=self.original_version
+            || now>=self.earliest+Duration::from_secs(10))
+    }
+}
+#[test]
+fn update_reconnect_waits_for_restart_and_rejects_controller_only() {
+    let mut w=RestartWait::new("peer".into(),1,Some("0.6.11".into()),false,None);
+    let mut p=Device {id:"peer".into(),name:"PC".into(),online:true,role:Some("mac".into()),machine:None,
+        last_seen:None,last_ip:None,app_version:Some("0.6.11".into()),form_factor:None,permissions:None};
+    assert!(!w.ready(Some(&p),w.earliest));
+    assert!(!w.ready(None,w.earliest));
+    p.role=Some("ios".into());assert!(!w.ready(Some(&p),w.earliest));
+    p.role=Some("mac".into());p.app_version=Some("0.6.12".into());
+    assert!(w.ready(Some(&p),w.earliest));
+}
 #[derive(Default)]
 struct Model {
     clipboard_staged: clipboard::PublishedFiles,
@@ -128,6 +164,10 @@ struct Model {
     session_peers: HashMap<String, String>,
     sessions: HashMap<String, String>,
     cancellations: HashMap<String, tokio::sync::oneshot::Sender<()>>,
+    live_links: HashMap<String, (quinn::Connection, Kind, bool)>,
+    updating_host: bool,
+    restart_wait: HashMap<String, RestartWait>,
+    reconnect_watch: std::collections::HashSet<String>,
     log: Vec<String>,
     online: bool,
     revoked: bool,
@@ -358,6 +398,9 @@ fn main() -> Result<()> {
     if service::is_host() {
         #[cfg(windows)]
         rt.spawn(service::app_worker::recover_on_startup());
+        #[cfg(windows)]
+        rt.spawn(service::watch_update_restart(state.clone()));
+
         let guard = power::Awake::request(false);
         if guard.is_none() {
             note(&state, "无法阻止系统自动睡眠");
@@ -385,6 +428,8 @@ fn main() -> Result<()> {
                 v.audit = audit::Model::default();
                 v.peers.clear();
                 v.cancellations.clear();
+                v.live_links.clear();v.reconnect_watch.clear();
+                if res.is_ok() { v.restart_wait.clear(); }
                 v.sessions.clear();
                 v.controller = None;
                 v.pending.clear();
@@ -546,6 +591,7 @@ fn remove_session(state: &Shared, sid: &str) -> Option<String> {
     if v.controller.as_ref().is_some_and(|(id, _)| id == sid) {
         v.controller = None;
     }
+    v.live_links.remove(sid);
     v.panels.remove(sid);
     v.outbound_sessions.remove(sid);
     v.app_window_sessions.remove(sid);
@@ -766,14 +812,15 @@ async fn run(
                 m.user.is_some() && (!caller || m.pending.contains_key(&assist_pending_key(&assist::machine(&peer))))
             });
         // Reject before creating session state, NAT probes or UI prompts.
+        let updating=state.lock().unwrap().updating_host;
         #[cfg(windows)]
-        let reject = !cross_valid || if caller {
+        let reject = !cross_valid || updating || if caller {
             interactive_admin()
         } else {
             !windows_inbound(&state.lock().unwrap(), service::is_host(), &peer, kind, confirm_only)
         };
         #[cfg(target_os="macos")]
-        let reject = !cross_valid || (!caller && ((kind == Kind::Assist && !state.lock().unwrap().assist.enabled())
+        let reject = !cross_valid || updating || (!caller && ((kind == Kind::Assist && !state.lock().unwrap().assist.enabled())
             || (diag && kind != Kind::Benchmark)));
         if reject{Msg::Closed(sid)}else{
         let code=if caller && kind==Kind::Assist {state.lock().unwrap().codes.remove(&peer)}else{None};
@@ -910,6 +957,7 @@ async fn run(
         }
         Msg::Error(e)=>{
             let mut v=state.lock().unwrap();
+            v.reconnect_watch.clear();
             v.pending.clear();
             v.pending_kind.clear();
             v.pending_android_control.clear();
@@ -1128,7 +1176,12 @@ async fn session(
         drop(consent_guard.take());
     }
     let c = &link.conn;
-    match r.kind {
+    {
+        let mut m=v.lock().unwrap();
+        anyhow::ensure!(!m.updating_host, "被控端正在更新");
+        m.live_links.insert(r.sid.clone(), (c.clone(), r.kind, r.caller));
+    }
+    let result = match r.kind {
         Kind::Benchmark => {
             if r.caller {
                 let start = Instant::now();
@@ -1172,7 +1225,38 @@ async fn session(
             }
         },
         _ => tools::run(&r, c, v, audit_supported).await,
+    };
+    let planned=matches!(c.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(close)) if close.reason.as_ref()==protocol::UPDATE_RESTART_REASON);
+    if planned && r.caller && r.kind==Kind::Desktop && !confirm_only {
+        let eligible={
+            let m=v.lock().unwrap();
+            // Never auto-reconnect an assistance session, Android host, privacy
+            // or lock-on-disconnect session, or an explicitly stopped session.
+            let peer=m.peers.iter().find(|d|d.id==r.peer && !d.is_android_host());
+            let panel=m.panels.get(&r.sid).cloned();
+            (m.user,peer.cloned(),panel,m.cancellations.contains_key(&r.sid))
+        };
+        if let (Some(account),Some(peer),Some(panel),true)=eligible {
+            let p=panel.lock().unwrap();
+            let only=p.view_only;
+            let app=if p.app_window{p.app_intent.clone().filter(|a|matches!(a,AppIntent::Open(_)))}else{None};
+            let safe=p.owner_desktop && !p.privacy_screen_active && !p.privacy_screen_pending && !p.lock_on_disconnect
+                && !p.clip_bulk_busy && p.decoded>0;
+            drop(p);
+            if safe {
+                let mut m=v.lock().unwrap();
+                if m.user==Some(account) && m.cancellations.contains_key(&r.sid) && !m.revoked {
+                    m.restart_wait.insert(r.peer.clone(), RestartWait::new(r.peer.clone(),account,peer.app_version,only,app));
+                    return Ok(());
+                }
+            }
+        }
     }
+    // Allow the encrypted close marker to reach the caller before the
+    // coordinator's generic Stop arrives.
+    let updating=v.lock().unwrap().updating_host;
+    if !r.caller && updating {tokio::time::sleep(Duration::from_millis(900)).await;}
+    result
 }
 
 #[cfg(test)]

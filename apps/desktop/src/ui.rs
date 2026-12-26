@@ -653,6 +653,7 @@ struct View {
     minimize_after_fullscreen: bool,
     frame_owns_pointer: bool,
     disconnect: bool,
+    confirm_assist_end: bool,
     remote_zoom: bool,
     pinch: f32,
     local_arrow: bool,
@@ -1068,7 +1069,9 @@ impl eframe::App for App {
                 .get(&id)
                 .is_some_and(|v| v.close_requested())
             {
-                close_inactive_session(&self.state, sid);
+                if !assistance_view(&self.state,sid) {
+                    close_inactive_session(&self.state, sid);
+                }
             }
         }
     }
@@ -1292,8 +1295,13 @@ impl eframe::App for App {
                     .with_inner_size([initial.x,initial.y]),
                 move |ctx, _| {
                     if ctx.input(|i| i.viewport().close_requested()) {
-                        close_session_viewport(ctx, &state, &sid, &view);
-                        return;
+                        if assistance_view(&state,&sid) {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                            view.lock().unwrap().confirm_assist_end=true;
+                        } else {
+                            close_session_viewport(ctx, &state, &sid, &view);
+                            return;
+                        }
                     }
                     if view.lock().unwrap().ports_hidden {
                         return;
@@ -1388,6 +1396,20 @@ impl eframe::App for App {
                         _ => {}
                     });
                     paint_window_edge(ctx);
+                    if view.disconnect && p.requested_kind==Some(Kind::Assist) {
+                        view.disconnect=false;view.confirm_assist_end=true;
+                    }
+                    if view.confirm_assist_end {
+                        let response=egui::Modal::new("assist-disconnect".into()).show(ctx,|ui|{
+                            ui.heading("结束远程协助？");
+                            ui.label("断开后若需要再次控制，必须再次获得对方授权。");
+                            ui.horizontal(|ui|{
+                                if ui.button("继续协助").clicked(){view.confirm_assist_end=false;ui.close();}
+                                if ui.button("断开连接").clicked(){view.confirm_assist_end=false;view.disconnect=true;ui.close();}
+                            });
+                        });
+                        if response.should_close(){view.confirm_assist_end=false;}
+                    }
                     if view.disconnect {
                         // Publish the end locally without waiting for a peer/decoder ack.
                         drop(p);
@@ -1403,6 +1425,10 @@ impl eframe::App for App {
             }
         }
     }
+}
+fn assistance_view(state:&Shared,sid:&str)->bool {
+    let panel=state.lock().unwrap().panels.get(sid).cloned();
+    panel.is_some_and(|p|p.lock().unwrap().requested_kind==Some(Kind::Assist))
 }
 fn finish_viewer(ctx:&egui::Context, state:&Shared, sid:&str) {
     remove_session(state,sid);

@@ -2034,6 +2034,39 @@ impl App {
         running_ports: &std::collections::HashSet<String>,
     ) {
         self.refresh_app_switch(ctx);
+        let waiting={
+            let mut m=self.state.lock().unwrap();
+            let now=Instant::now();
+            let owner=m.user;let account_ready=m.account_ready;let revoked=m.revoked;
+            m.restart_wait.retain(|_,r|now<r.until && !revoked && (!account_ready || owner==Some(r.account)));
+            let roster=m.peers.clone();
+            let can_request=m.online && m.account_ready && !m.updating_host;
+            let mut ready=Vec::new();
+            if can_request {
+                for (id,w) in &mut m.restart_wait {
+                    if owner==Some(w.account) && w.ready(roster.iter().find(|p|p.id==*id),now) {ready.push(w.clone());}
+                }
+            }
+            for r in &ready {m.restart_wait.remove(&r.peer);}
+            (ready,m.restart_wait.values().cloned().collect::<Vec<_>>())
+        };
+        for r in waiting.0 {
+            if r.view_only{self.state.lock().unwrap().reconnect_watch.insert(r.peer.clone());}
+            if !self.connect_mode(ctx,&r.peer,Kind::Desktop,vec![],r.app) {
+                self.state.lock().unwrap().reconnect_watch.remove(&r.peer);
+            }
+        }
+        if !waiting.1.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(400));
+            egui::Window::new("等待远端更新").id("update-reconnect".into()).collapsible(false).resizable(false).show(ctx,|ui|{
+                for r in &waiting.1 {
+                    let name=peers.iter().find(|p|p.id==r.peer).map(|p|p.name.as_str()).unwrap_or("远程电脑");
+                    ui.horizontal(|ui|{ui.spinner();ui.label(format!("{name} 正在更新，等待重新上线"));
+                        if ui.button("取消重连").clicked(){self.state.lock().unwrap().restart_wait.remove(&r.peer);}
+                    });
+                }
+            });
+        }
         let mut install_update = false;
         let (login, update_prompt) = {
             let mut m = self.state.lock().unwrap();
@@ -2050,7 +2083,7 @@ impl App {
                 ui.heading(&status);
                 #[cfg(target_os = "macos")]
                 ui.label("更新后若钥匙串询问访问权限，请选择“始终允许”，以保留当前设备身份。");
-                ui.label("将在应用内下载并验证更新，完成后自动重启。");
+                ui.label("后台下载并验证更新，完成后自动重启。普通被控桌面会等待重连；文件、终端、端口等其他会话结束后再重启。");
                 ui.horizontal(|ui| {
                     if ui.add(primary("更新并重启")).clicked() {
                         install_update = true;
@@ -2079,6 +2112,7 @@ impl App {
             if !expired.is_empty() {
                 for peer in &expired {
                     m.pending.remove(peer);
+                    m.reconnect_watch.remove(peer);
                     m.pending_kind.remove(peer);
                     m.desktop_request_pending.remove(peer);
                     if let Some(intent) = m.app_window_pending.remove(peer)

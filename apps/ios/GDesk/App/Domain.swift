@@ -127,6 +127,10 @@ struct DeskDevice: Identifiable, Hashable {
         return groups.map { key, members in
             DeskDevice(id: key, peers: members.sorted { $0.id < $1.id }, local: members.contains { $0.id == localID })
         }.sorted {
+            let a=$0.host != nil,b=$1.host != nil
+            if a != b{return a}
+            let aHost=$0.peers.contains{!$0.isController},bHost=$1.peers.contains{!$0.isController}
+            if aHost != bHost{return aHost}
             let n = $0.name.localizedStandardCompare($1.name)
             return n == .orderedSame ? $0.id < $1.id : n == .orderedAscending
         }
@@ -200,7 +204,7 @@ struct DeskPreference: Codable, Equatable {
     var lockAfter:Bool?
     // Missing new fields in older persisted profiles decode as nil: inherit, don't pin them.
     static let standard = Self(quality: .adaptive, route: .auto, audio: true, direct: true, clipboard: true, viewOnly: false,
-        resolution:.quality,matchDisplay:true,displayDensity:.automatic,color:.trueColor,coverCanvas:false,keyboard:.system,
+        resolution:.quality,matchDisplay:false,displayDensity:.automatic,color:.trueColor,coverCanvas:false,keyboard:.system,
         floatingKeyboard:false,privacyScreen:false,lockAfter:false)
     func filling(_ base: Self) -> Self {
         Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio,
@@ -215,7 +219,7 @@ struct DeskPreference: Codable, Equatable {
         let selectedQuality = quality ?? .adaptive
         let (size,fps,fixedRate,w,h)=selectedQuality.parameters
         let explicitResolution=(resolution ?? .quality).parameters
-        let (index,width,height)=explicitResolution ?? (selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.fit(viewport,coverDesktop:allowDisplayMatch): (size,w,h))
+        let (index,width,height)=explicitResolution ?? (selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.fit(viewport,coverDesktop:allowDisplayMatch && coverCanvas==true): (size,w,h))
         // A larger manual resolution must not silently inherit the adaptive
         // 1080p fallback bitrate. Fixed quality presets stay exactly as chosen.
         let rate = selectedQuality == .adaptive ? DeskAdaptiveVideoBudget.rate(width:width,height:height) : fixedRate

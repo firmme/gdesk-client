@@ -21,6 +21,17 @@ final class DeskStore: ObservableObject {
     private var auditTimeout:Task<Void,Never>?,notificationTimeout:Task<Void,Never>?,removalTimeout:Task<Void,Never>?
     @Published private(set) var preferences:DeskPreferences
     @Published var session:DeskSession?
+    @Published private(set) var retryStatus:String?
+    @Published var disconnectConfirmation=false
+    private struct RetryPlan {
+        let target:String,name:String,preferenceKey:String,account:UInt64
+        let app:String?,viewOnly:Bool,earliest:Date,until:Date
+    }
+    private var retryPlan:RetryPlan?,retryTask:Task<Void,Never>?
+    private var backgroundTask:UIBackgroundTaskIdentifier = .invalid
+    private var backgroundAudio=false
+    private var mediaRecoveryAttempts=0,mediaRecoveryNeeded=false
+    private var mediaRecoveryTimer:Task<Void,Never>?
     @Published private(set) var toolSession:DeskToolSession?
     @Published var toolVisible=false
     @Published var catalog:DeskCatalogState?
@@ -72,7 +83,8 @@ final class DeskStore: ObservableObject {
                 // A queued failure from a superseded healthy generation
                 // must not tear down the successor on the same coordinator.
                 guard let self,self.current==h,self.pipeline.hasCurrentFailure(handle:h) else{return}
-                self.endSession("媒体播放失败：\(msg)")
+                self.recoverMedia("媒体播放失败：\(msg)")
+
             }})
     }()
     // The collector must be initialized before start(). Receivers are thread-safe; no
@@ -144,6 +156,7 @@ final class DeskStore: ObservableObject {
     private var busy:Bool {session != nil || toolSession != nil || scanning}
     var accountCanManage:Bool{connected && isLoggedIn && !busy && !authBusy && !waitingForPin && current != 0}
     func reconnectCoordinator(){
+        cancelRetry()
         guard !busy else{show("请先断开当前远程会话。");return}
         if deletionOwner != nil{cancelPin()}
         if current != 0{teardown(reconnect:true);connection = .idle}else{connect()}
@@ -240,6 +253,7 @@ final class DeskStore: ObservableObject {
         persistShortcuts();catalog=nil
     }
     private func permitNewOperation()->Bool{
+        if retryPlan != nil {cancelRetry()}
         guard !busy else{show("已有远程会话，请先返回或断开当前连接。");return false}
         guard deletionOwner==nil else{show("请先完成或取消账号注销授权。");return false}
         guard connected,isLoggedIn,current != 0 else{show("请先登录 GDesk。");return false}
@@ -335,6 +349,7 @@ final class DeskStore: ObservableObject {
     #endif
     private func teardown(reconnect:Bool){
         pendingOpen=false;pendingOpenCode=nil;lastSentMode=nil
+        mediaRecoveryTimer?.cancel();mediaRecoveryAttempts=0;mediaRecoveryNeeded=false
         scanTimeout?.cancel();scanning=false
         auditTimeout?.cancel();notificationTimeout?.cancel();removalTimeout?.cancel()
         accountOps=DeskAccountOperations();removing=nil
@@ -359,20 +374,96 @@ final class DeskStore: ObservableObject {
             if again && self.foreground {self.connect()}
         }}
     }
+    func recoverMedia(_ reason:String="正在恢复画面…"){
+        guard session != nil,current != 0,!failed else{return}
+        session?.presented=nil
+        if !foreground{mediaRecoveryNeeded=true;return}
+        session?.status=reason
+        guard mediaRecoveryAttempts<2 else{session?.status="画面暂未恢复，可在会话工具刷新或断开。";return}
+        mediaRecoveryAttempts+=1;mediaRecoveryNeeded=false
+        _=cmd("\"Refresh\"")
+        let h=current
+        mediaRecoveryTimer?.cancel()
+        mediaRecoveryTimer=Task{[weak self] in
+            try? await Task.sleep(nanoseconds:5_000_000_000)
+            guard !Task.isCancelled,let self,self.current==h,self.session?.presented==nil else{return}
+            self.recoverMedia("正在再次尝试恢复画面…")
+        }
+    }
+    func refreshMedia(){
+        mediaRecoveryAttempts=0;recoverMedia()
+    }
+    func cancelRetry(){
+        retryTask?.cancel();retryTask=nil;retryPlan=nil;retryStatus=nil
+    }
+    @discardableResult private func queueRetry(_ status:String,updating:Bool)->Bool{
+        guard retryPlan==nil,let s=session,s.kind == .desktop,s.android==nil,
+              (s.presented != nil || (s.highestVideoGeneration>0 && s.controlReady)),!s.privacy,!s.pendingPrivacy,!s.lock,!s.pendingLock,!clipBusy,
+              let owner=account?.user,owner>0 else{return false}
+        let now=Date()
+        retryPlan=RetryPlan(target:s.target,name:s.name,preferenceKey:s.preferencesKey,account:owner,
+                            app:s.app ? s.appLaunch:nil,viewOnly:s.viewOnly,
+                            earliest:now.addingTimeInterval(updating ? 10:1),until:now.addingTimeInterval(120))
+        retryStatus=status
+        retryTask?.cancel()
+        retryTask=Task{[weak self] in
+            while !Task.isCancelled {
+                guard let self,self.retryPlan != nil else{return}
+                self.resumeRetry()
+                try? await Task.sleep(nanoseconds:1_000_000_000)
+            }
+        }
+        return true
+    }
+    private func resumeRetry(){
+        guard let plan=retryPlan else{return}
+        guard Date()<plan.until else{cancelRetry();show("等待重连超时，请重新连接。");return}
+        if let owner=account?.user,owner != plan.account {cancelRetry();return}
+        guard foreground,session==nil,toolSession==nil,Date()>=plan.earliest else{return}
+        if current==0 && !tearingDown {connect();return}
+        guard connected,account?.user==plan.account,peers.contains(where:{$0.id==plan.target && $0.online && !$0.isController && !$0.isAndroidHost}) else{return}
+        cancelRetry()
+        // Restore only the same-account destination through the usual authenticated open.
+        // A hot-switched arbitrary window ID is not reusable after host restart;
+        // if no saved application ID exists, reopen its desktop.
+        open(target:plan.target,name:plan.name,preferenceKey:plan.preferenceKey,kind:.desktop,appLaunch:plan.app)
+        session?.viewOnly=plan.viewOnly
+    }
+    private func endBackgroundTask(){
+        if backgroundTask != .invalid {
+            let task=backgroundTask;backgroundTask = .invalid
+            UIApplication.shared.endBackgroundTask(task)
+        }
+    }
+    private func backgroundExpired(){
+        if !foreground {
+            if session != nil {
+                if queueRetry("后台已暂停，返回后等待恢复",updating:false){
+                    teardown(reconnect:false);connection = .idle
+                }else{endSession("后台停留超时，远程会话已结束。",reconnect:false)}
+            }else if let tool=toolSession{
+                closeTool(tool.kind == .ports ? "后台执行时间已到，端口映射已停止。" : "后台执行时间已到，远程工具已断开。")
+            }else if current != 0{teardown(reconnect:false);connection = .idle}
+        }
+        endBackgroundTask()
+    }
     func scene(_ phase:ScenePhase) {
         switch phase {
         case .background:
             foreground=false
             if deletionOwner != nil{cancelPin()}
-            if let tool=toolSession {
-                // iOS suspension can kill listening sockets. Never claim a hidden
-                // TCP mapping continues to run while GDesk is in the background.
-                closeTool(tool.kind == .ports ? "GDesk 进入后台，端口映射已断开。" : "GDesk 进入后台，远程工具已断开。")
-            }else if scanning {
-                catalog?.loading=false;catalog?.error="应用扫描已取消。"
-                teardown(reconnect:false);connection = .idle
-            }else if session != nil {endSession("已离开 GDesk，远程会话已断开。",reconnect:false)}
-            else if current != 0 {teardown(reconnect:false);connection = .idle}
+            if session != nil || toolSession != nil || scanning {
+                // Retain the existing approved session for the OS-granted
+                // background interval, never acquire video/control silently.
+                if backgroundTask == .invalid {
+                    backgroundTask=UIApplication.shared.beginBackgroundTask(withName:"GDesk connection continuity"){[weak self] in
+                        Task{@MainActor in self?.backgroundExpired()}
+                    }
+                }
+                if let s=session,s.audio && !s.app && s.android==nil{
+                    backgroundAudio=true;_=sendJSON(["Sound":false]);pipeline.setAudioEnabled(false)
+                }
+            }else if current != 0 && retryPlan==nil{teardown(reconnect:false);connection = .idle}
         case .inactive:
             if let s=session, s.video != nil {
                 if s.app,let epoch=s.video?.epoch,epoch != 0 {_=sendJSON(["AppScoped":["epoch":epoch,"action":"Release"] as [String:Any]])}
@@ -380,8 +471,14 @@ final class DeskStore: ObservableObject {
             }
             foreground=false
         case .active:
-            foreground=true
+            foreground=true;endBackgroundTask()
+            if backgroundAudio {
+                backgroundAudio=false
+                if session?.audio==true{_=sendJSON(["Sound":true]);pipeline.setAudioEnabled(true)}
+            }
             if current==0 && defaults.bool(forKey:"desk.auto.connect"){connect()}
+            if mediaRecoveryNeeded{recoverMedia()}
+            resumeRetry()
         default: break
         }
     }
@@ -423,7 +520,7 @@ final class DeskStore: ObservableObject {
         authTimeout?.cancel()
         authTimeout=Task {try? await Task.sleep(nanoseconds:20_000_000_000);guard !Task.isCancelled,authBusy else{return};authBusy=false;show("账号服务没有响应，请重新连接后确认状态。")}
     }
-    func logout(){guard !busy,deletionOwner==nil else{show("请先断开当前会话或取消注销授权。");return};guard connected,cmd("logout") else{return};authBusy=true;timeoutAuth()}
+    func logout(){cancelRetry();guard !busy,deletionOwner==nil else{show("请先断开当前会话或取消注销授权。");return};guard connected,cmd("logout") else{return};authBusy=true;timeoutAuth()}
     func cancelPin(){
         waitingForPin=false;authBusy=false;deletionOwner=nil;deletionSubmitted=false
         defaults.removeObject(forKey:"desk.auth.until");browser=nil
@@ -480,7 +577,7 @@ final class DeskStore: ObservableObject {
     }
     private func openIfReady(_ v:DeskViewport){
         guard let s=session,pendingOpen else{return}
-        let p=preferences.effective(s.preferencesKey)
+        var p=preferences.effective(s.preferencesKey);p.viewOnly=s.viewOnly
         let app=s.initialApp ? s.appLaunch:nil
         if app != nil{lastViewport=v}
         let request=DeskOpenRequest.desktop(target:s.target,kind:s.kind,profile:p,viewport:v,app:app,code:pendingOpenCode,androidMode:s.requestedAndroid,androidHost:s.android != nil)
@@ -489,8 +586,13 @@ final class DeskStore: ObservableObject {
         guard let request,cmd(request) else{endSession("未能发起连接，请重试。");return}
         lastSentMode=DeskWire.json(p.mode(viewport:v,allowDisplayMatch:!s.initialApp))
     }
+    func requestDisconnect(){
+        guard let s=session else{return}
+        if s.kind == .assist{disconnectConfirmation=true}else{endSession()}
+    }
     func endSession(_ reason:String="会话已断开。",reconnect:Bool=true){
         guard session != nil else{return}
+        cancelRetry();disconnectConfirmation=false
         show(reason);teardown(reconnect:reconnect);connection = .idle
     }
     var currentViewport:DeskViewport?{viewport}
@@ -677,6 +779,7 @@ final class DeskStore: ObservableObject {
         guard (g==nil || g==v.gen),let ready=pipeline.displayReady(handle:h,generation:v.gen) else{return}
         if s.presented != v.gen {
             session?.displayPixels=ready.displaySize;session?.presented=v.gen
+            mediaRecoveryAttempts=0;mediaRecoveryNeeded=false;mediaRecoveryTimer?.cancel()
         }
         if !s.parking && !s.waitingUnlock {
             session?.status=s.controlReady ? "已连接":"已收到画面，等待控制状态…"
@@ -758,7 +861,7 @@ final class DeskStore: ObservableObject {
         case "id": localID=arg
         case "peers":
             if let rows=DeskWire.parse([DeskPeer].self,arg){
-                peers=rows;connection = .online;errorMessage=""
+                peers=rows;connection = .online;errorMessage="";resumeRetry()
                 if let request=removing,request.owner==account?.user,!rows.contains(where:{$0.id==request.id}){
                     removing=nil;removalTimeout?.cancel();show("设备授权已移除。")
                 }
@@ -766,7 +869,7 @@ final class DeskStore: ObservableObject {
         case "account":
             guard let a=DeskWire.parse(DeskAccount.self,arg) else{return}
             let wasConfirming=authBusy,oldUser=account?.user
-            account=a;accountOps.accountChanged(a.user);connection = .online
+            account=a;accountOps.accountChanged(a.user);connection = .online;resumeRetry()
             if oldUser != a.user{removing=nil;removalTimeout?.cancel()}
             if let owner=toolOwner,owner != a.user{closeTool("账号已变化，远程工具已关闭。");return}
             if let c=catalog,c.user != a.user{cancelCatalog()}
@@ -796,6 +899,10 @@ final class DeskStore: ObservableObject {
             if deletionOwner != nil{deletionSubmitted=false;show("注销授权尚未完成，请重新授权。")}
             else{show(arg)}
         case "error","revoked":failed=true;authBusy=false
+            if key=="revoked"{cancelRetry()}
+            let planned=key=="error" && arg=="被控端正在更新，等待重新连接"
+            let network=key=="error" && ["网络中断，远程连接超时","协调连接已关闭","协调服务超时","与服务器的连接已中断","当前网络不可用，请检查 Wi-Fi 或移动数据"].contains(arg)
+            let waiting=(planned || network) && queueRetry(planned ? arg:"网络中断，等待恢复",updating:planned)
             let secretRequest=accountOps.notificationBusy
             errorMessage=key=="revoked" ? "本机授权已撤销。":secretRequest ? "通知设置请求失败。":arg
             if secretRequest {
@@ -807,12 +914,12 @@ final class DeskStore: ObservableObject {
                 // discard pending render callbacks immediately in that gap.
                 session?.controlReady=false;session?.blocked=true;session?.presented=nil
                 session?.status=errorMessage;pipeline.end(handle:h)
-                show(errorMessage)
+                if !waiting{show(errorMessage)}
             };connection = .offline
         case "closed":
             let hadSession=session != nil,msg=errorMessage
-            if hadSession && !failed{show("对端已断开。")}
-            teardown(reconnect:hadSession && foreground);connection = .offline;errorMessage=msg.nonEmpty ?? "连接已结束。"
+            if hadSession && !failed && retryPlan==nil{show("对端已断开。")}
+            teardown(reconnect:(hadSession || retryPlan != nil) && foreground);connection = .offline;errorMessage=msg.nonEmpty ?? "连接已结束。"
         case "path":session?.route=arg;if session?.presented==nil{session?.status="已建立连接，等待画面…"}
         case "conflict":if session?.kind == .desktop {prompt = .replace}
         case "app-wait-unlock","app-locked":if session?.kind == .desktop {

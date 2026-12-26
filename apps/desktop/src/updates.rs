@@ -240,12 +240,34 @@ async fn download(
     Ok(())
 }
 
-fn active(m: &Model) -> bool {
-    !m.sessions.is_empty()
-        || !m.panels.is_empty()
-        || m.controller.is_some()
-        || !m.pending.is_empty()
+fn ready_to_restart(m: &Model) -> bool {
+    m.pending.is_empty() && m.cancellations.keys().all(|sid|m.live_links.contains_key(sid)) && m.sessions.keys().all(|sid|
+        m.live_links.get(sid).is_some_and(|(_,kind,caller)| *kind==Kind::Desktop && !caller))
+        && m.panels.keys().all(|sid|m.live_links.get(sid).is_some_and(|(_,kind,caller)| *kind==Kind::Desktop && !caller))
 }
+/// QUIC application close is authenticated by the existing session. It never
+/// grants control on the next connection; all normal authorization runs again.
+pub(crate) fn announce_restart(state: &Shared) {
+    let links={
+        let mut m=state.lock().unwrap();
+        m.updating_host=true;
+        m.live_links.values().filter(|(_,kind,caller)| *kind==Kind::Desktop && !caller)
+            .map(|(c,_,_)|c.clone()).collect::<Vec<_>>()
+    };
+    for link in links {link.close(42u32.into(),protocol::UPDATE_RESTART_REASON);}
+}
+
+#[test]
+fn updater_waits_for_tools_and_outgoing_sessions_but_not_inbound_desktop() {
+    let mut m=Model::default();
+    assert!(ready_to_restart(&m));
+    m.pending.insert("request".into(),Instant::now());
+    assert!(!ready_to_restart(&m));
+    m.pending.clear();
+    m.sessions.insert("preparing".into(),"initializing".into());
+    assert!(!ready_to_restart(&m));
+}
+
 
 pub fn start(state: &Shared) {
     let (a, route) = {
@@ -254,10 +276,6 @@ pub fn start(state: &Shared) {
             return;
         }
         m.updates.prompt = false;
-        if active(&m) {
-            m.updates.status = "请先结束当前远程会话，再安装更新".into();
-            return;
-        }
         let Some(a) = m.updates.available.clone() else {
             return;
         };
@@ -272,22 +290,49 @@ pub fn start(state: &Shared) {
             download(&a, stage.dir.path(), &state, route).await?;
             state.lock().unwrap().updates.status = "正在验证更新包…".into();
             let stage = tokio::task::spawn_blocking(move || stage.unpack(a)).await??;
-            anyhow::ensure!(
-                !active(&state.lock().unwrap()),
-                "期间建立了远程会话，请结束后重试"
-            );
+            let deadline=Instant::now()+Duration::from_secs(600);
+            loop {
+                {
+                    let mut m=state.lock().unwrap();
+                    if ready_to_restart(&m) {m.updating_host=true;break;}
+                    m.updates.status="更新已下载，等待文件、工具或主控会话结束后重启…".into();
+                }
+                anyhow::ensure!(Instant::now()<deadline,"更新等待超时，请稍后重试");
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            // Launch and validate the installer first. A failed launch never
+            // disconnects a working remote session.
             tokio::task::spawn_blocking(move || stage.launch()).await??;
+            announce_restart(&state);
+            state.lock().unwrap().updates.status="更新已验证，正在自动重启，主控端将等待重连…".into();
+            tokio::time::sleep(Duration::from_millis(1000)).await;
             state.lock().unwrap().updates.restart = true;
             Ok::<_, anyhow::Error>(())
         }
         .await;
         let mut m = state.lock().unwrap();
         m.updates.installing = false;
+        if result.is_err() {m.updating_host=false;}
         m.updates.status = match result {
             Ok(()) => "正在重启以完成更新…".into(),
             Err(e) => format!("更新未安装 · {e}"),
         };
     });
+}
+
+#[tokio::test]
+async fn authenticated_update_close_reaches_only_inbound_desktop_caller() -> Result<()> {
+    let (_a,_b,host,caller)=crate::tests::pair().await?;
+    let state=Shared::default();
+    state.lock().unwrap().live_links.insert("ordinary".into(),(host,Kind::Desktop,false));
+    let (_c,_d,assistance,helper)=crate::tests::pair().await?;
+    state.lock().unwrap().live_links.insert("assist".into(),(assistance,Kind::Assist,false));
+    announce_restart(&state);
+    let closed=timeout(Duration::from_secs(2),caller.closed()).await?;
+    assert!(matches!(closed,quinn::ConnectionError::ApplicationClosed(close) if close.reason.as_ref()==protocol::UPDATE_RESTART_REASON));
+    assert!(helper.close_reason().is_none());
+    assert!(state.lock().unwrap().updating_host);
+    Ok(())
 }
 
 pub use install::{helper_mode, started, take_failure};

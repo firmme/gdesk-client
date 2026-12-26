@@ -51,6 +51,10 @@ struct RootView:View{
             }
         }
         .safeAreaInset(edge:.top,spacing:0){
+            if let retry=store.retryStatus{
+                HStack{ProgressView();Text(retry).font(.footnote);Spacer();Button("取消",action:store.cancelRetry)}
+                    .padding().background(.thinMaterial)
+            }
             if let tool=store.toolSession,!store.toolVisible,tool.kind == .ports{
                 HiddenPortsBanner(session:tool).environmentObject(store)
             }
@@ -107,11 +111,12 @@ struct DeviceListPage:View{
                 }
             }
             if store.isLoggedIn || !store.localID.isEmpty {
-                group("在线",rows.filter{!$0.local && $0.online})
+                group("可远程连接",rows.filter{!$0.local && $0.host != nil})
             }
             group("本设备",rows.filter(\.local))
             if store.isLoggedIn || !store.localID.isEmpty {
-                group("离线",rows.filter{!$0.local && !$0.online})
+                group("离线或服务未上线",rows.filter{!$0.local && $0.host==nil && $0.peers.contains{!$0.isController}})
+                group("仅主控设备",rows.filter{!$0.local && !$0.peers.contains{!$0.isController}})
             }
             if rows.isEmpty && !search.isEmpty{Text("没有匹配的设备。").foregroundStyle(.secondary)}
         }.navigationTitle("设备").searchable(text:$search,prompt:"搜索设备")
@@ -169,13 +174,13 @@ struct DeviceDetails:View{
     var body:some View{
         if let d=store.devices.first(where:{$0.id==deviceID}){
             List{
-                if !d.local,d.representative.isAndroidHost{
+                if !d.local,d.host != nil,store.isLoggedIn,d.representative.isAndroidHost{
                     Section{androidOpenButtons(d,store).disabled(d.host==nil || !store.isLoggedIn)}
                     header:{Text("安卓屏幕共享")}
                     footer:{Text("每次连接由对方在手机上同意。仅查看不会发送触控或文字。")}
-                }else if !d.local{Section("远程工具"){
+                }else if !d.local,d.host != nil,store.isLoggedIn{Section("远程工具"){
                     Button{store.start(d)}label:{Label("远程桌面",systemImage:"display")}
-                    ForEach(DeskToolKind.allCases.filter{$0 != .benchmark}){kind in
+                    ForEach(DeskToolKind.allCases.filter{$0 != .benchmark && d.host?.allows($0)==true}){kind in
                         let permitted=d.host?.allows(kind)==true
                         Button{store.startTool(d,kind:kind)}label:{
                             if kind == .ports,let active=store.toolSession,active.machine==d.id,active.kind == .ports {
@@ -187,7 +192,7 @@ struct DeviceDetails:View{
                         }.accessibilityIdentifier("tool."+kind.rawValue.lowercased()).disabled(!permitted)
                     }
                 }.disabled(d.host==nil || !store.isLoggedIn)}
-                if !d.local,!d.representative.isAndroidHost{
+                if !d.local,d.host != nil,store.isLoggedIn,!d.representative.isAndroidHost{
                     Section("应用"){
                         ShortcutGrid(device:d).disabled(d.host==nil || !store.isLoggedIn)
                     }
@@ -210,8 +215,8 @@ struct DeviceDetails:View{
                         }.padding(.vertical,3)
                     }
                 }
-                if !d.local{Section{NavigationLink("此设备的连接设置"){PreferencesPage(device:d.id,name:d.name)}}}
-                if !d.local,!d.representative.isAndroidHost{
+                if !d.local,d.host != nil,store.isLoggedIn{Section{NavigationLink("此设备的连接设置"){PreferencesPage(device:d.id,name:d.name)}}}
+                if !d.local,d.host != nil,store.isLoggedIn,!d.representative.isAndroidHost{
                     Section{
                         NavigationLink{BenchmarkEntry(device:d)}label:{Label("上传测速",systemImage:"speedometer")}
                             .disabled(d.host==nil || !store.isLoggedIn)

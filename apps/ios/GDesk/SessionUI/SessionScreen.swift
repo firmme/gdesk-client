@@ -33,7 +33,7 @@ struct SessionScreen:View {
     private var defaultCanvasLayout:GDeskCanvasLayout{
         guard let s=store.session else{return .fit}
         let pref=store.preferences.effective(s.preferencesKey)
-        return pref.coverCanvas == true ? .fillHeight:((s.app || pref.matchDisplay == true) && s.android == nil ? .adaptive:.fit)
+        return pref.coverCanvas == true ? .fillHeight:(s.app && s.android == nil ? .adaptive:.fit)
     }
     var body:some View{
         GeometryReader{outer in
@@ -176,7 +176,7 @@ struct SessionScreen:View {
                         if orientation.manualRotationAvailable {
                             DeskRotateButton(orientation:orientation){toolbar.interact();input.closeKeyboard()}.frame(width:slot,height:44)
                         }
-                        DeskToolbarButton(role:.disconnect,action:{input.releaseAll();store.endSession()})
+                        DeskToolbarButton(role:.disconnect,action:{input.releaseAll();store.requestDisconnect()})
                             .frame(width:slot,height:44)
                         DeskToolbarButton(role:.fold,action:toolbar.fold).frame(width:slot,height:44)
                     }.frame(width:barWidth,height:44).clipped().buttonStyle(.plain).modifier(DeskGlass())
@@ -202,7 +202,7 @@ struct SessionScreen:View {
             oldIdle=UIApplication.shared.isIdleTimerDisabled;UIApplication.shared.isIdleTimerDisabled=true
             if let s=store.session{
                 let pref=store.preferences.effective(s.preferencesKey)
-                input.setCanvasLayout(pref.coverCanvas == true ? .fillHeight : ((s.app || pref.matchDisplay == true) && s.android == nil ? .adaptive : .fit))
+                input.setCanvasLayout(pref.coverCanvas == true ? .fillHeight : (s.app && s.android == nil ? .adaptive : .fit))
                 input.kind=GDeskInteractionController.KeyboardKind(rawValue:(pref.keyboard ?? .system).rawValue) ?? .system
                 input.floating=pref.floatingKeyboard ?? false
             }
@@ -228,6 +228,10 @@ struct SessionScreen:View {
         .sheet(isPresented:$store.pickerShown,onDismiss:{if !store.windows.isEmpty || store.pickerLoading{store.closePicker()}}){
             WindowPicker().presentationDragIndicator(.visible).presentationDetents([.large])
         }
+        .confirmationDialog("结束远程协助？",isPresented:$store.disconnectConfirmation,titleVisibility:.visible){
+            Button("断开连接",role:.destructive){input.releaseAll();store.endSession()}
+            Button("继续协助",role:.cancel){}
+        }message:{Text("断开后再次控制需要对方重新授权。")}
         .confirmationDialog(store.prompt == .replace ? "被控端已有桌面连接" : "被控电脑已锁屏",
             isPresented:Binding(get:{store.prompt != nil},set:{_ in}),titleVisibility:.visible){
                 Button(store.prompt == .replace ? "断开原连接并继续":"进入系统解锁界面"){store.answerPrompt(true)}
@@ -249,6 +253,7 @@ private struct SessionControls:View {
     var body:some View{
         List{if let s=store.session{
             Section("常用"){
+                Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}
                 if s.ownerDesktop && s.privacyAllowed{
                     Button{store.security(privacy:true)}label:{
                         Label(s.privacy ? "关闭隐私屏":"开启隐私屏",systemImage:s.privacy ? "eye":"eye.slash")
@@ -329,7 +334,7 @@ private struct SessionControls:View {
                         ForEach(DeskColor.allCases){color in Text(color.title).tag(color)}
                     }
                     if s.displays.count>1{Menu("切换显示器"){ForEach(s.displays){d in Button(d.title){store.screen(d.id)}}}}
-                    Button("重新请求画面"){_=store.cmd("\"Refresh\"")}
+                    Button("重新请求画面"){store.refreshMedia()}
                 }else if s.app && !s.parking && !s.waitingUnlock {
                     Picker("画质（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).quality ?? .adaptive},set:store.setQuality)){
                         ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}
@@ -355,7 +360,7 @@ private struct SessionControls:View {
                     if s.lockAllowed{Button(s.pendingLock ? "等待对端确认…" : s.lock ? "关闭断开时锁屏":"开启断开时锁屏"){store.security(privacy:false)}.disabled(s.pendingLock || !store.inputEnabled)}
                 }
             }
-            Section{Button("断开连接",role:.destructive){input.releaseAll();store.endSession()}}
+            Section{Button("断开连接",role:.destructive){input.releaseAll();store.requestDisconnect();dismiss()}}
         }}.navigationTitle("会话工具").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
     }
 }

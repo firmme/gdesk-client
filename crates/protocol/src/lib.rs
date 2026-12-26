@@ -396,6 +396,9 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Sent only by the authenticated peer before a verified desktop binary update.
+pub const UPDATE_RESTART_REASON: &[u8] = b"gdesk-update-restart-v1";
+pub const UPDATE_RESTART_STATUS: &str = "被控端正在更新，等待重新连接";
 pub fn proof(sid: &str, cert: &str, addresses: &[std::net::SocketAddr]) -> String {
     format!("udphole/1/{sid}/{cert}/{addresses:?}")
 }
