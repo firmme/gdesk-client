@@ -211,7 +211,8 @@ pub(super) fn options(index:u32) -> super::DisplayOptions {
     let pct=scale.as_ref().and_then(Scale::percent).unwrap_or(100);
     // Available DPI levels may change after resizing: report the actual
     // result after applying, without writing unsupported global DPI settings.
-    let scales=scale.as_ref().map(Scale::available_steps).unwrap_or(&[pct]);
+    let default_scale=[pct];
+    let scales=scale.as_ref().map(Scale::available_steps).unwrap_or(&default_scale);
     let mut resolutions:Vec<_>=supported_modes(&device,bpp,hz).into_iter().map(|(size,_)|size)
         .filter(|[w,h]|*w<=16384 && *h<=16384).collect();
     resolutions.push(current);resolutions.sort_unstable();resolutions.dedup();
