@@ -5,6 +5,9 @@ use std::{
     process::Stdio,
 };
 use tokio::sync::watch;
+#[cfg(windows)]
+#[path = "gpu_native.rs"]
+mod gpu_native;
 #[cfg(all(test, windows))]
 #[path = "gpu_direct.rs"]
 mod gpu_direct;
@@ -1693,6 +1696,23 @@ async fn capture_start<T>(
 }
 
 #[cfg(windows)]
+fn native_gpu_eligible(opt_in:bool,owner:bool,privacy_or_deferred:bool,ready:bool,lan:bool,mode:Settings,color:ColorMode)->bool{
+    opt_in && owner && !privacy_or_deferred && ready && lan && !mode.hevc && !mode.target_cursor && !mode.app_media && color==ColorMode::True
+}
+#[cfg(all(windows,test))]
+#[test]
+fn native_gpu_is_opt_in_and_preserves_privacy_and_compatibility(){
+    let m=Settings::default();
+    assert!(native_gpu_eligible(true,true,false,true,true,m,ColorMode::True));
+    assert!(!native_gpu_eligible(false,true,false,true,true,m,ColorMode::True));
+    assert!(!native_gpu_eligible(true,true,true,true,true,m,ColorMode::True));
+    assert!(!native_gpu_eligible(true,true,false,false,true,m,ColorMode::True));
+    assert!(!native_gpu_eligible(true,true,false,true,false,m,ColorMode::True));
+    assert!(!native_gpu_eligible(true,false,false,true,true,m,ColorMode::True));
+    assert!(!native_gpu_eligible(true,true,false,true,true,Settings{hevc:true,..m},ColorMode::True));
+    assert!(!native_gpu_eligible(true,true,false,true,true,m,ColorMode::Gray));
+}
+#[cfg(windows)]
 async fn capture(
     c: &Connection,
     mode: Settings,
@@ -1701,12 +1721,29 @@ async fn capture(
     delay: &watch::Sender<u64>,
     follows_desktop: &std::sync::atomic::AtomicBool,
     frame_tap: &watch::Sender<Option<crate::privacy_screen::FrameOcclusionStats>>,
+    allow_native: bool,
 ) -> Result<bool> {
     let (w, h, fps, max) = profile(mode);
+    let mut initial_rate=max;
+    if allow_native {
+        // The opt-in native candidate only runs on an authorized ordinary
+        // desktop. Any encoder, packetization, transport or GPU failure
+        // retires the generation and falls back to the established pipeline.
+        // No privacy state is inferred from the encoded stream.
+        let result=tokio::select! {
+            res=gpu_native::stream(c, mode, screen, delay)=>Some(res),
+            next=adapt(c,max,max,delay)=>{initial_rate=next;None},
+        };
+        match result {
+            Some(Ok(true))=>return Ok(true),
+            Some(Ok(false)) if c.close_reason().is_some()=>return Ok(false),
+            _=>crate::trace("native-gpu-fallback",1),
+        }
+    }
     // Keep DXGI duplication (or the fallback grabber) alive across bitrate
     // changes. The new encoder seeds its IDR from the latest complete frame.
     let stream = |encoders: Vec<String>, rx: watch::Receiver<Captured>| async move {
-        let mut rate = max;
+        let mut rate = initial_rate;
         loop {
             tokio::select! {
                 res=encode(c,mode,rate,&encoders,rx.clone(),delay)=>return res,
@@ -3347,6 +3384,8 @@ async fn host_phases(
         // enable and its eventual acknowledgement across those restarts.
         let mut enabling = None;
         let mut privacy_deferred = false;
+        #[cfg(windows)]
+        let mut native_disabled_for_privacy=false;
         loop {
             // The mode APIs cannot reliably modify a locked user desktop.
             // Do not mark a matching request applied before that desktop exists.
@@ -3379,6 +3418,12 @@ async fn host_phases(
                 screen = *main;
             }
             let mut issue = CaptureIssue::Video;
+            #[cfg(windows)]
+            let native_candidate = native_gpu_eligible(
+                std::env::var("GDESK_NATIVE_GPU").as_deref()==Ok("1"),
+                owner_desktop, native_disabled_for_privacy || privacy_deferred || privacy.guard.is_some() || enabling.is_some(),
+                app_desktop_state()==DesktopState::Ready,is_lan_ip(c.remote_address().ip()),mode,color,
+            );
             let capture = async {
                 if retry > tokio::time::Instant::now() {
                     tokio::time::sleep_until(retry).await;
@@ -3433,7 +3478,7 @@ async fn host_phases(
                 };
                 tokio::pin!(changed);
                 #[cfg(windows)]
-                let video = capture(c, mode, screen, color, &delay, &follows_desktop, &frame_tap_tx);
+                let video = capture(c, mode, screen, color, &delay, &follows_desktop, &frame_tap_tx,native_candidate);
                 #[cfg(target_os = "macos")]
                 let video = async {
                     loop {
@@ -3675,6 +3720,18 @@ async fn host_phases(
                             write(&mut tx, &Reply::AppParked(false)).await?;
                         }
                         Action::PrivacyScreen(enable) => {
+                            #[cfg(windows)]
+                            if enable && owner_desktop && native_candidate {
+                                // The privacy verifier requires the real raw-frame sampler.
+                                // Stop the candidate first; defer the request until the raw
+                                // capture generation exists. Never mark protection enabled here.
+                                native_disabled_for_privacy=true;
+                                privacy_deferred=true;
+                                if hello.privacy_screen && hello.desktop_status {
+                                    write(&mut tx,&Reply::PrivacyScreen(PrivacyScreenReply{allowed:true,active:false,pending:true,error:None})).await?;
+                                }
+                                return Ok(Some((mode,screen,color)));
+                            }
                             // Older viewers may request protection on the login
                             // screen. Keep input live until the session is ready.
                             privacy_deferred = enable && owner_desktop && privacy.guard.is_none()

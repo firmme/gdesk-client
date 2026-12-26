@@ -263,6 +263,13 @@ async fn native_stream(
     tokio::select! {r=tokio::io::copy(&mut raw,&mut input)=>{r?;anyhow::bail!("native capture ended")},r=relay_packets(c,mode,output)=>r}
 }
 
+async fn native_rust_stream(c: &Connection, mode: Settings, screen: Display) -> Result<()> {
+    let (delay, _) = watch::channel(0);
+    super::gpu_native::stream(c, mode, screen, &delay)
+        .await
+        .map(|_| ())
+}
+
 #[test]
 fn direct_gpu_filter_never_downloads_to_cpu() {
     let qsv = Backend::Qsv.filter(1920, 1080);
@@ -456,7 +463,9 @@ async fn real_chrome_gpu_direct_ab() -> Result<()> {
             "{}-{}",
             i + 1,
             if zero {
-                if std::env::var_os("GDESK_GPU_NATIVE_EXE").is_some() {
+                if std::env::var_os("GDESK_GPU_IN_PROCESS").is_some() {
+                    "Rust-Native-GPU"
+                } else if std::env::var_os("GDESK_GPU_NATIVE_EXE").is_some() {
                     "Native-GPU"
                 } else {
                     "FFmpeg-GPU"
@@ -467,7 +476,9 @@ async fn real_chrome_gpu_direct_ab() -> Result<()> {
         );
         let sending = async {
             if zero {
-                if std::env::var_os("GDESK_GPU_NATIVE_EXE").is_some() {
+                if std::env::var_os("GDESK_GPU_IN_PROCESS").is_some() {
+                    native_rust_stream(&host, mode, screen).await
+                } else if std::env::var_os("GDESK_GPU_NATIVE_EXE").is_some() {
                     native_stream(
                         &host,
                         mode,
