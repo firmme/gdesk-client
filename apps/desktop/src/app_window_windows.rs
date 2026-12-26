@@ -1183,6 +1183,8 @@ fn capture_source(
         let interval = Duration::from_secs_f64(1.0 / f64::from(fps.clamp(1, 60)));
         let mut stage = None;
         let mut next = vec![0; width * height * 3 / 2];
+        let [_, _, source_w, source_h] = screen.map_or([0, 0, sw, sh], |s| s.view);
+        let mut scaler = Nv12Scale::new(source_w as usize, source_h as usize, width, height);
         let mut first = false;
         let started = Instant::now();
         while !tx.is_closed() {
@@ -1239,7 +1241,7 @@ fn capture_source(
                                 pitch * sh as usize,
                             );
                             let [x, y, w, h] = screen.map_or([0, 0, sw, sh], |s| s.view);
-                            nv12(
+                            scaler.convert(
                                 &data[y as usize * pitch + x as usize * 4..],
                                 pitch,
                                 w as usize,
@@ -1346,6 +1348,242 @@ fn preview_rgb(data: &[u8], w: usize, h: usize) -> Vec<u8> {
     rgb
 }
 
+// Center-aligned bilinear sampling avoids dropping thin font strokes when the
+// encoder size is a non-integer reduction of the actual DWM window/crop.
+// Build the coordinate tables once per capture generation, not per frame.
+// Keep the original zero-resize conversion fast path for pixel-exact capture.
+#[derive(Clone, Copy)]
+struct ScaleTap {
+    lo: usize,
+    hi: usize,
+    weight: u32,
+}
+
+fn scale_taps(src: usize, dst: usize) -> Vec<ScaleTap> {
+    (0..dst).map(|i| {
+        let coordinate = (((2 * i + 1) as i64 * src as i64 * 128) / dst as i64 - 128)
+            .clamp(0, (src.saturating_sub(1) * 256) as i64) as usize;
+        let lo = coordinate / 256;
+        ScaleTap { lo, hi: (lo + 1).min(src - 1), weight: (coordinate % 256) as u32 }
+    }).collect()
+}
+
+struct Nv12Scale {
+    axes: Option<(Vec<ScaleTap>, Vec<ScaleTap>)>,
+    horizontal: [Vec<u32>; 2],
+    output: [Vec<u32>; 2],
+    #[cfg(target_arch = "x86_64")]
+    simd_cols: Option<(Vec<i32>, Vec<i32>, Vec<u32>)>,
+}
+
+#[inline]
+fn blend_bgr(a: u32, b: u32, t: u32) -> u32 {
+    // Independent packed red/blue lanes and a green lane. Eight-bit weights
+    // avoid floating point and preserve exact colors at pixel centers.
+    let inv = 256 - t;
+    let rb = (((a & 0x00ff00ff) * inv + (b & 0x00ff00ff) * t + 0x00800080) >> 8) & 0x00ff00ff;
+    let g = (((a & 0x0000ff00) * inv + (b & 0x0000ff00) * t + 0x00008000) >> 8) & 0x0000ff00;
+    rb | g
+}
+
+#[inline]
+fn pixel(src: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(src[i..i+4].try_into().unwrap()) & 0x00ffffff
+}
+
+fn horizontal_row(src: &[u8], pitch: usize, row: usize, cols: &[ScaleTap], dst: &mut [u32]) {
+    let base = row*pitch;
+    for (tap, out) in cols.iter().zip(dst) {
+        *out = blend_bgr(pixel(src,base+tap.lo*4),pixel(src,base+tap.hi*4),tap.weight);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx_scale {
+    use super::{ScaleTap, blend_bgr, pixel};
+    use std::arch::x86_64::*;
+
+    #[target_feature(enable = "avx2")]
+    unsafe fn mix(a: __m256i, b: __m256i, t: __m256i) -> __m256i {
+        let inv=_mm256_sub_epi32(_mm256_set1_epi32(256),t);
+        let rbmask=_mm256_set1_epi32(0x00ff00ff);
+        let gmask=_mm256_set1_epi32(0x0000ff00);
+        let lane=|mask,round| {
+            let v=_mm256_add_epi32(
+                _mm256_add_epi32(_mm256_mullo_epi32(_mm256_and_si256(a,mask),inv),
+                    _mm256_mullo_epi32(_mm256_and_si256(b,mask),t)),_mm256_set1_epi32(round));
+            _mm256_and_si256(_mm256_srli_epi32::<8>(v),mask)
+        };
+        _mm256_or_si256(lane(rbmask,0x00800080),lane(gmask,0x00008000))
+    }
+
+    // Indices originate from the bounded scaler taps; the frame mapping was
+    // checked by the capture loop. Only complete eight-pixel groups are read.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn horizontal(src:&[u8],pitch:usize,row:usize,cols:&[ScaleTap],
+        indices:&(Vec<i32>,Vec<i32>,Vec<u32>),out:&mut [u32]) {
+        let base=row*pitch;
+        let (lo,hi,weights)=indices;
+        let n=out.len()/8*8;
+        for x in (0..n).step_by(8) {
+            let a=unsafe {_mm256_loadu_si256(lo.as_ptr().add(x).cast())};
+            let b=unsafe {_mm256_loadu_si256(hi.as_ptr().add(x).cast())};
+            let t=unsafe {_mm256_loadu_si256(weights.as_ptr().add(x).cast())};
+            let ptr=unsafe {src.as_ptr().add(base).cast::<i32>()};
+            let a=unsafe {_mm256_i32gather_epi32::<4>(ptr,a)};
+            let b=unsafe {_mm256_i32gather_epi32::<4>(ptr,b)};
+            let blended=unsafe {mix(a,b,t)};
+            unsafe {_mm256_storeu_si256(out.as_mut_ptr().add(x).cast(),blended)};
+        }
+        for x in n..out.len() {
+            let tap=cols[x];
+            out[x]=blend_bgr(pixel(src,base+tap.lo*4),pixel(src,base+tap.hi*4),tap.weight);
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn vertical(a:&[u32],b:&[u32],t:u32,out:&mut[u32]) {
+        let n=out.len()/8*8;
+        let weights=_mm256_set1_epi32(t as i32);
+        for x in (0..n).step_by(8) {
+            let top=unsafe {_mm256_loadu_si256(a.as_ptr().add(x).cast())};
+            let bottom=unsafe {_mm256_loadu_si256(b.as_ptr().add(x).cast())};
+            let p=unsafe {mix(top,bottom,weights)};
+            unsafe {_mm256_storeu_si256(out.as_mut_ptr().add(x).cast(),p)};
+        }
+        for x in n..out.len(){out[x]=blend_bgr(a[x],b[x],t);}
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn nv12_rows(a:&[u32],b:&[u32],y0:&mut[u8],y1:&mut[u8],uv:&mut[u8]) -> usize {
+        let n=a.len()/8*8;
+        let mask=_mm256_set1_epi32(255);
+        let rgb=|p| (
+            _mm256_and_si256(_mm256_srli_epi32::<16>(p),mask),
+            _mm256_and_si256(_mm256_srli_epi32::<8>(p),mask),
+            _mm256_and_si256(p,mask)
+        );
+        let lin=|r,g,b,cr,cg,cb,round| _mm256_add_epi32(
+            _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(r,_mm256_set1_epi32(cr)),
+                _mm256_mullo_epi32(g,_mm256_set1_epi32(cg))),_mm256_mullo_epi32(b,_mm256_set1_epi32(cb))),
+            _mm256_set1_epi32(round));
+        let luma=|r,g,b| _mm256_min_epi32(_mm256_set1_epi32(235),_mm256_max_epi32(_mm256_set1_epi32(16),
+            _mm256_add_epi32(_mm256_srli_epi32::<8>(lin(r,g,b,47,157,16,128)),_mm256_set1_epi32(16))));
+        let chroma=|r,g,b,cr,cg,cb| _mm256_min_epi32(_mm256_set1_epi32(240),_mm256_max_epi32(_mm256_set1_epi32(16),
+            _mm256_add_epi32(_mm256_srai_epi32::<10>(lin(r,g,b,cr,cg,cb,512)),_mm256_set1_epi32(128))));
+        for x in (0..n).step_by(8) {
+            let (ar,ag,ab)=rgb(unsafe {_mm256_loadu_si256(a.as_ptr().add(x).cast())});
+            let (br,bg,bb)=rgb(unsafe {_mm256_loadu_si256(b.as_ptr().add(x).cast())});
+            for (v,dst) in [(luma(ar,ag,ab),&mut y0[x..x+8]),(luma(br,bg,bb),&mut y1[x..x+8])] {
+                let lo=_mm256_castsi256_si128(v);
+                let hi=_mm256_extracti128_si256::<1>(v);
+                let packed=_mm_packus_epi16(_mm_packus_epi32(lo,hi),_mm_setzero_si128());
+                unsafe {_mm_storel_epi64(dst.as_mut_ptr().cast(),packed)};
+            }
+            let pair=|a,b| {
+                let s=_mm256_add_epi32(a,b);
+                _mm256_hadd_epi32(s,s)
+            };
+            let (r,g,b)=(pair(ar,br),pair(ag,bg),pair(ab,bb));
+            let u=chroma(r,g,b,-26,-87,113);
+            let v=chroma(r,g,b,112,-102,-10);
+            let packed=|v|_mm_packus_epi16(_mm_packus_epi32(_mm256_castsi256_si128(v),_mm256_extracti128_si256::<1>(v)),_mm_setzero_si128());
+            let both=_mm_unpacklo_epi8(packed(u),packed(v));
+            // hadd duplicates two pairs in each 128-bit half. Select just
+            // U/V for pairs 0,1,2,3, preserving NV12 chroma order.
+            let rearranged=_mm_shuffle_epi8(both,_mm_setr_epi8(0,1,2,3,8,9,10,11,-1,-1,-1,-1,-1,-1,-1,-1));
+            unsafe {_mm_storel_epi64(uv.as_mut_ptr().add(x).cast(),rearranged)};
+        }
+        n
+    }
+}
+impl Nv12Scale {
+    fn new(sw: usize, sh: usize, w: usize, h: usize) -> Self {
+        let resized=sw!=w || sh!=h;
+        let axes=resized.then(|| (scale_taps(sw, w), scale_taps(sh, h)));
+        #[cfg(target_arch = "x86_64")]
+        let simd_cols=axes.as_ref().filter(|_|std::is_x86_feature_detected!("avx2"))
+            .map(|(cols,_)|(cols.iter().map(|c|c.lo as i32).collect(),
+                cols.iter().map(|c|c.hi as i32).collect(),cols.iter().map(|c|c.weight).collect()));
+        Self {
+            axes,
+            #[cfg(target_arch = "x86_64")]
+            simd_cols,
+            horizontal: std::array::from_fn(|_| vec![0; if resized {w}else{0}]),
+            output: std::array::from_fn(|_| vec![0; if resized {w}else{0}]),
+        }
+    }
+
+    fn convert(&mut self, src: &[u8], pitch: usize, sw: usize, sh: usize, dst: &mut [u8], w: usize, h: usize) {
+        let Some((cols, rows)) = &self.axes else {
+            nv12(src, pitch, sw, sh, dst, w, h);
+            return;
+        };
+        let (luma, uv) = dst.split_at_mut(w * h);
+        let mut cached=[usize::MAX;2];
+        let horizontal=|src:&[u8],pitch,row,cols:&[ScaleTap],dst:&mut [u32]|{
+            #[cfg(target_arch = "x86_64")]
+            if let Some(indices)=&self.simd_cols {
+                unsafe {avx_scale::horizontal(src,pitch,row,cols,indices,dst)};return;
+            }
+            horizontal_row(src,pitch,row,cols,dst);
+        };
+        for y in (0..h).step_by(2) {
+            for dy in 0..2 {
+                let tap=rows[y+dy];
+                // Reuse the horizontal samples when neighboring output rows
+                // share a source row. Scratch buffers live for this generation.
+                if cached[1]==tap.lo {
+                    self.horizontal.swap(0,1);cached.swap(0,1);
+                }
+                if cached[0]!=tap.lo {
+                    horizontal(src,pitch,tap.lo,cols,&mut self.horizontal[0]);
+                    cached[0]=tap.lo;
+                }
+                if tap.lo==tap.hi || tap.weight==0 {
+                    self.output[dy].copy_from_slice(&self.horizontal[0]);
+                } else {
+                    if cached[1]!=tap.hi {
+                        horizontal(src,pitch,tap.hi,cols,&mut self.horizontal[1]);
+                        cached[1]=tap.hi;
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if self.simd_cols.is_some() {
+                        unsafe {avx_scale::vertical(&self.horizontal[0],&self.horizontal[1],tap.weight,&mut self.output[dy])}
+                        continue;
+                    }
+                    for ((top,bottom),out) in self.horizontal[0].iter().zip(&self.horizontal[1]).zip(&mut self.output[dy]) {
+                        *out=blend_bgr(*top,*bottom,tap.weight);
+                    }
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            let first=if self.simd_cols.is_some(){
+                let (a,b)=luma[y*w..(y+2)*w].split_at_mut(w);
+                unsafe {avx_scale::nv12_rows(&self.output[0],&self.output[1],a,b,&mut uv[y/2*w..(y/2+1)*w])}
+            }else{0};
+            #[cfg(not(target_arch = "x86_64"))]
+            let first=0;
+            for x in (first..w).step_by(2) {
+                let mut sum = [0; 3];
+                for dy in 0..2 {
+                    for dx in x..x+2 {
+                        let p = self.output[dy][dx];
+                        let (r, g, b) = (((p>>16)&255) as i32, ((p>>8)&255) as i32, (p&255) as i32);
+                        luma[(y+dy)*w+dx] = (((47*r+157*g+16*b+128)>>8)+16).clamp(16,235) as u8;
+                        sum[0] += r;
+                        sum[1] += g;
+                        sum[2] += b;
+                    }
+                }
+                let [r,g,b] = sum;
+                let i = y/2*w+x;
+                uv[i] = (((-26*r-87*g+113*b+512)>>10)+128).clamp(16,240) as u8;
+                uv[i+1] = (((112*r-102*g-10*b+512)>>10)+128).clamp(16,240) as u8;
+            }
+        }
+    }
+}
 /// Downsample to the transport resolution and convert BGRA into limited-range
 /// BT.709 NV12. Chroma averages the four sampled pixels.
 fn nv12(src: &[u8], pitch: usize, sw: usize, sh: usize, dst: &mut [u8], w: usize, h: usize) {
@@ -1415,6 +1653,84 @@ pub(crate) mod tests {
         assert_eq!(out, [235, 235, 235, 235, 128, 128]);
     }
 
+    #[test]
+    fn fractional_app_scaling_retains_thin_text_strokes_and_native_pixels() {
+        // A 1-pixel alternating glyph stem pattern was completely discarded
+        // by floor sampling at 2:1. Center-aligned samples retain its coverage.
+        let src:Vec<u8>=(0..16).flat_map(|i| {
+            let c=if i%2==0 {0}else{255};
+            [c,c,c,255]
+        }).collect();
+        let mut old=[0;6];
+        let mut filtered=[0;6];
+        nv12(&src,16,4,4,&mut old,2,2);
+        Nv12Scale::new(4,4,2,2).convert(&src,16,4,4,&mut filtered,2,2);
+        assert_eq!(&old[..4], &[16;4]);
+        assert!(filtered[..4].iter().all(|&v| (125..=128).contains(&v)));
+        assert_eq!(&filtered[4..], &[128,128]);
+        let mut native=[0;24];
+        let mut expected=[0;24];
+        nv12(&src,16,4,4,&mut expected,4,4);
+        Nv12Scale::new(4,4,4,4).convert(&src,16,4,4,&mut native,4,4);
+        assert_eq!(native,expected);
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn scalar_and_avx_resampling_are_byte_identical() {
+        let (sw,sh,w,h)=(37,27,28,20);
+        let src:Vec<u8>=(0..sw*sh*4).map(|i|((i*7919+i/3*13)%256) as u8).collect();
+        let mut optimized=Nv12Scale::new(sw,sh,w,h);
+        if optimized.simd_cols.is_none(){return}
+        let mut scalar=Nv12Scale::new(sw,sh,w,h);scalar.simd_cols=None;
+        let mut a=vec![0;w*h*3/2];let mut b=a.clone();
+        optimized.convert(&src,sw*4,sw,sh,&mut a,w,h);
+        scalar.convert(&src,sw*4,sw,sh,&mut b,w,h);
+        assert_eq!(a,b);
+    }
+    #[tokio::test]
+    #[ignore = "read-only quality probe on a real, visible Telegram window; no frame saved"]
+    async fn native_real_telegram_text_scaler() -> Result<()> {
+        let target=list()?.into_iter().filter(|w| catalog::process_name(w.pid)
+            .is_some_and(|n|n.to_ascii_lowercase().contains("telegram")))
+            .find_map(|w|refresh_root(&w)).ok_or_else(||anyhow!("No visible Telegram window"))?;
+        let (sw,sh)=(target.width as usize & !1,target.height as usize & !1);
+        ensure!(sw>=640 && sh>=360,"Telegram window too small");
+        let (tx,mut rx)=watch::channel((Instant::now(),Arc::new(Vec::new())));
+        let worker=std::thread::spawn(move || capture(target,sw,sh,30,tx));
+        let changed=tokio::time::timeout(Duration::from_secs(4),rx.changed()).await;
+        let native=rx.borrow().1.clone();
+        drop(rx);
+        worker.join().map_err(|_|anyhow!("capture thread panic"))??;
+        ensure!(changed.is_ok_and(|r|r.is_ok()) && native.len()==sw*sh*3/2,"no native Telegram frame");
+        // For the same real source frame, reconstruct only luminance and compare
+        // both scaling methods against an independent antialiased reference.
+        // No cropped chat messages or frames leave this process.
+        let gray:Vec<u8>=native[..sw*sh].iter().map(|&y| (((i32::from(y)-16)*255+109)/219).clamp(0,255) as u8).collect();
+        let bgra:Vec<u8>=gray.iter().flat_map(|&v|[v,v,v,255]).collect();
+        let reference=image::GrayImage::from_raw(sw as u32,sh as u32,gray).unwrap();
+        for pct in [96,80,50] {
+            let (w,h)=(sw*pct/100 & !3,sh*pct/100 & !1);
+            let mut old=vec![0;w*h*3/2];let mut new=old.clone();
+            let mut scaler=Nv12Scale::new(sw,sh,w,h);
+            let before=Instant::now();
+            for _ in 0..5 {nv12(&bgra,sw*4,sw,sh,&mut old,w,h);}
+            let old_ms=before.elapsed().as_secs_f64()*200.;
+            let before=Instant::now();
+            for _ in 0..5 {scaler.convert(&bgra,sw*4,sw,sh,&mut new,w,h);}
+            let new_ms=before.elapsed().as_secs_f64()*200.;
+            let reference=image::imageops::resize(&reference,w as u32,h as u32,image::imageops::FilterType::Lanczos3);
+            let mae=|data:&[u8]| reference.as_raw().iter().zip(data).map(|(&a,&b)| {
+                let y=((220*i32::from(a)+128)>>8)+16;
+                (i32::from(b)-y.clamp(16,235)).abs() as f64
+            }).sum::<f64>()/(w*h) as f64;
+            let (old_error,new_error)=(mae(&old),mae(&new));
+            println!("REAL Telegram {sw}x{sh} -> {w}x{h}, luma MAE {:.3}->{:.3}, conversion {:.2}->{:.2}ms",old_error,new_error,old_ms,new_ms);
+            ensure!(new_error < old_error,"resampling failed to improve real-window luma fidelity");
+            ensure!(new_ms<16.7,"resampling itself exceeds 60Hz frame budget");
+        }
+        Ok(())
+    }
     pub(crate) fn assert_fills_work_area(window: &Window, viewport: protocol::app_window::Viewport) -> Result<()> {
         use windows_sys::Win32::Graphics::Gdi::{
             GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromWindow,
