@@ -2230,8 +2230,9 @@ public final class Main extends Activity {
     }
 
     private void expandRail() {
-        sessionTimer.removeCallbacks(refreshStats);
         panel.setVisibility(View.GONE);
+        // The HUD is independent of the tools panel. Keep its sampler alive.
+        updatePerformanceHUD();
         handle.setVisibility(View.GONE);
         rail.setVisibility(View.VISIBLE);
         dockRail();
@@ -2970,8 +2971,8 @@ public final class Main extends Activity {
 
     private void foldRail() {
         sessionTimer.removeCallbacks(hideRailWhenIdle);
-        sessionTimer.removeCallbacks(refreshStats);
         panel.setVisibility(View.GONE);
+        updatePerformanceHUD();
         rail.setVisibility(View.GONE);
         handle.setVisibility(View.VISIBLE);
         dockRail();

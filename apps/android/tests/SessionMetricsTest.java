@@ -18,6 +18,12 @@ public final class SessionMetricsTest {
         String next=m.sample(3000);
         assert next.contains("解码 1 / 渲染 1 FPS") : next;
         assert next.contains("流重建 1") : next;
-        System.out.println("PASS media HUD frame rates, bitrate, P95 and stream count");
+        m.streamChanged();m.decoded();m.rendered(500_000_000L);
+        String resetClock=m.sample(4000);
+        assert resetClock.contains("解码 1 / 渲染 1 FPS") : resetClock;
+        m.decoded();
+        String noCallback=m.sample(5000);
+        assert noCallback.contains("解码 1 / 渲染 — FPS") : noCallback;
+        System.out.println("PASS media HUD frame rates, bitrate, P95, stream count and missing render callbacks");
     }
 }

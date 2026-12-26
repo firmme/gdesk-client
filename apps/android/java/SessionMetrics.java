@@ -15,6 +15,9 @@ final class SessionMetrics {
         streams++;
         receivedBeforeReset = received;
         decodedBeforeReset = decoded;
+        // A replacement codec may report a new render clock origin. Only
+        // reject out-of-order timestamps within one stream generation.
+        lastRenderNS = 0;
     }
     synchronized void receive(int size) { received++; bytes += size; }
     synchronized void decoded() { decoded++; }
@@ -45,7 +48,10 @@ final class SessionMetrics {
         java.util.ArrayList<Long> sorted = new java.util.ArrayList<>(intervals);
         java.util.Collections.sort(sorted);
         double p95 = sorted.isEmpty()?0:sorted.get((int)Math.ceil(sorted.size()*.95)-1)/1e6;
-        last = String.format(Locale.ROOT,"解码 %.0f / 渲染 %.0f FPS · %.2f Mbps\n渲染 P95 %.1f ms · 流重建 %d",fps,renderFPS,mbps,p95,Math.max(0,streams-1));
+        // A vendor decoder may omit render callbacks. Don't report these
+        // unavailable samples as a measured zero display FPS.
+        String renderRate = fps>0 && renderFPS==0 ? "—" : String.format(Locale.ROOT,"%.0f",renderFPS);
+        last = String.format(Locale.ROOT,"解码 %.0f / 渲染 %s FPS · %.2f Mbps\n渲染 P95 %.1f ms · 流重建 %d",fps,renderRate,mbps,p95,Math.max(0,streams-1));
         if(skipped>0)last += " · 未解码 "+skipped;
         started = now;
         baseBytes = bytes;
