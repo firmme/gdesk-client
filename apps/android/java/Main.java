@@ -2327,9 +2327,9 @@ public final class Main extends Activity {
             c.drawCircle(edge,cy,radius,ink);
             ink.setStyle(Paint.Style.STROKE);ink.setColor(0x48ffffff);ink.setStrokeWidth(Math.max(1f,dp(1)));
             c.drawCircle(edge,cy,radius-ink.getStrokeWidth()/2f,ink);
-            float cx=edge+direction*radius*.50f, halfW=dp(2.6f), halfH=dp(5);
+            float cx=edge+direction*radius*.50f, halfW=2.6f*getResources().getDisplayMetrics().density, halfH=dp(5);
             arrow.reset();arrow.moveTo(cx-direction*halfW,cy-halfH);arrow.lineTo(cx+direction*halfW,cy);arrow.lineTo(cx-direction*halfW,cy+halfH);
-            ink.setColor(0xf2ffffff);ink.setStrokeWidth(Math.max(1f,dp(1.8f)));ink.setStrokeCap(Paint.Cap.ROUND);ink.setStrokeJoin(Paint.Join.ROUND);
+            ink.setColor(0xf2ffffff);ink.setStrokeWidth(Math.max(1f,1.8f*getResources().getDisplayMetrics().density));ink.setStrokeCap(Paint.Cap.ROUND);ink.setStrokeJoin(Paint.Join.ROUND);
             c.drawPath(arrow,ink);
         }
     }
