@@ -848,10 +848,16 @@ async fn control_phase(
             event(&format!("app-catalog {}", serde_json::to_string(&catalog)?), &[])?;
             return Ok(Phase::Done);
         }
-        let direct = hello.get("selection").is_some();
+        let switching = parked && (hello.get("selection").is_some() || hello.get("app_launch").is_some());
         let (size, interactive, text_input, focus_recovery, viewport_updates, hot, catalog_switch) =
             match negotiate_app(c, &mut tx, &mut rx, actions, hello, event, !parked).await {
-                Err(_) if direct && c.close_reason().is_none() => return Ok(Phase::Desktop),
+                Err(error) if switching && !error.is::<AppLocked>() && c.close_reason().is_none() => {
+                    // The authenticated desktop is parked, so its host can
+                    // resume after a rejected window *or* catalog launch.
+                    // Keep the user informed and input parked until Screens.
+                    event(&format!("switch-failed {error}"), &[])?;
+                    return Ok(Phase::Desktop);
+                }
                 result => result?,
             };
         (Value::Null, interactive, size, text_input, focus_recovery, viewport_updates, hot, catalog_switch)
@@ -1077,6 +1083,9 @@ async fn control_phase(
                     let ready = change.first().ok_or_else(|| anyhow::anyhow!("无效的应用响应"))?;
                     let epoch = change.get(1).and_then(Value::as_u64).unwrap_or(0);
                     app_epoch.set(epoch.max(app_epoch.get()));
+                    let mut ready = ready.clone();
+                    ensure!(ready.is_object(), "无效的应用响应");
+                    ready["epoch"] = json!(epoch);
                     event(&format!("app-ready {ready}"), &[])?;
                     continue;
                 }
@@ -1147,6 +1156,9 @@ async fn control_phase(
                         }
                         Err(e) => return Err(e),
                     };
+                    // A switch on the control stream can supersede this
+                    // capture while the demuxer is still reading its frame.
+                    if single_app && epoch < app_epoch.get() { return Ok(()); }
                     if first {
                         let [sw, sh] = source_size.unwrap_or([d.width as u32, d.height as u32]);
                         let mut ready = format!("video {generation} {} {} {sw} {sh}", d.width, d.height);

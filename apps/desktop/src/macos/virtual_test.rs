@@ -110,6 +110,9 @@ int main(void) {
     let size = Some(Viewport::logical(390, 800));
     let mut layout = AppLayout::new(&root, size);
     let window = layout.prepare(true, size).await?;
+    timeout(Duration::from_secs(2), async {
+        while !layout.activation_ready() { tokio::time::sleep(Duration::from_millis(30)).await; }
+    }).await.map_err(|_| anyhow::anyhow!("Fixture did not acquire input focus"))?;
     let display = layout.display();
     assert_ne!(display, 0);
 
@@ -257,12 +260,19 @@ async fn native_real_chrome_acceptance() -> Result<()> {
     let mut original=[0.;4];let mut original_display=0;let mut minimized=false;
     anyhow::ensure!(unsafe{gd_window_snapshot(root.id as _,pid as _,started,&mut original,&mut original_display,&mut minimized)},"cannot snapshot real Chrome placement");
     println!("REAL Chrome initial size {}x{}; active displays {}",root.width,root.height,before.len());
-    let portrait=Viewport::logical(390,844);
+    // iPhone 17 at the automatic 200% remote display scale.
+    let portrait=Viewport { width:603, height:1311, width_px:Some(1206), height_px:Some(2622), density_dpi:Some(320) };
+    let landscape=Viewport { width:1311, height:603, width_px:Some(2622), height_px:Some(1206), density_dpi:Some(320) };
     let mut layout=AppLayout::new(&root,Some(portrait));
     let display=layout.display();
-    anyhow::ensure!(display!=0,"virtual display unavailable (candidate permission or provider)");
-    for (label,v) in [("portrait",portrait),("landscape",Viewport::logical(844,390))] {
+    anyhow::ensure!(display!=0,"virtual display unavailable (reason {})",layout.creation_error);
+    let safe = Viewport { height:1167, height_px:Some(2334), ..portrait };
+    for (label,v) in [("portrait",portrait),("safe-area",safe),("landscape",landscape),("portrait-again",portrait),
+                      ("logical-portrait",Viewport::logical(390,844)),("logical-landscape",Viewport::logical(844,390))] {
         let w=layout.prepare(true,Some(v)).await?;
+        timeout(Duration::from_secs(2), async {
+            while !layout.activation_ready() { tokio::time::sleep(Duration::from_millis(30)).await; }
+        }).await.map_err(|_| anyhow::anyhow!("Chrome did not acquire input focus"))?;
         let [sw,sh]=layout.screen_size();
         let fit=(w.width as f64/sw as f64)*(w.height as f64/sh as f64);
         println!("REAL Chrome {label}: window={}x{} screen={}x{} coverage={:.1}%",w.width,w.height,sw,sh,fit*100.);

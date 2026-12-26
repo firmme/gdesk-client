@@ -458,6 +458,20 @@ async fn relay(mut source: RecvStream, mut dest: SendStream) -> Result<()> {
     Ok(())
 }
 
+// A worker resets its old video stream on every geometry change. Converting
+// that reset to FIN would queue stale frames and retransmissions ahead of
+// the next IDR on controllers that consume one stream at a time.
+async fn relay_video(mut source: RecvStream, mut dest: SendStream) -> Result<()> {
+    match tokio::io::copy(&mut source, &mut dest).await {
+        Ok(_) => dest.finish()?,
+        Err(error) => {
+            let _ = dest.reset(0u32.into());
+            return Err(error.into());
+        }
+    }
+    Ok(())
+}
+
 fn end_of_app(reply: &serde_json::Value) -> bool {
     reply.get("AppEnded").and_then(serde_json::Value::as_bool) == Some(true)
 }
@@ -698,7 +712,7 @@ impl Worker {
                         video.set_priority(-2)?;
                         active.spawn(async move {
                             tokio::select! {
-                                result = relay(local_video, video) => result,
+                                result = relay_video(local_video, video) => result,
                                 result = relay(ack, local_ack) => result,
                             }
                         });
@@ -1212,6 +1226,29 @@ mod tests {
         };
         timeout(Duration::from_secs(30), async { tokio::try_join!(viewer, broker) }).await??;
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn rotation_propagates_video_reset_instead_of_fin() -> Result<()> {
+        let (_a, _b, controller, host) = crate::tests::pair().await?;
+        let (_c, _d, broker, worker) = crate::tests::pair().await?;
+        let (mut media, _ack) = worker.open_bi().await?;
+        media.write_all(b"old").await?;
+        let (_reply, local) = broker.accept_bi().await?;
+        let (remote, _feedback) = host.open_bi().await?;
+        let viewer = async {
+            let (_ack, mut video) = controller.accept_bi().await?;
+            let mut prefix = [0; 3];
+            video.read_exact(&mut prefix).await?;
+            media.reset(0u32.into())?;
+            assert!(matches!(video.read(&mut prefix).await, Err(quinn::ReadError::Reset(_))));
+            Ok::<_, anyhow::Error>(())
+        };
+        let (sent, received) = timeout(Duration::from_secs(3), async {
+            tokio::join!(relay_video(local, remote), viewer)
+        }).await?;
+        assert!(sent.is_err());
+        received
     }
 
     #[tokio::test]

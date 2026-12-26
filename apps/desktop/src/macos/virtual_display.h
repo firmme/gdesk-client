@@ -47,18 +47,24 @@ static bool gd_virtual_wait(CGDirectDisplayID display, uint32_t width, uint32_t 
 // mode if WindowServer cannot provide a smaller screen.
 static bool gd_virtual_fit(id<GDVirtualScreen> screen, CGDirectDisplayID display,
                            uint32_t width, uint32_t height, bool hidpi) {
-    if (!gd_virtual_wait(display, width, height, hidpi)) return false;
-    if (!hidpi || CGDisplayBounds(display).size.width == width) return true;
+    bool settled = gd_virtual_wait(display, width, height, hidpi);
+    if (settled && (!hidpi || CGDisplayBounds(display).size.width == width)) return true;
+    // WindowServer can leave a different scaled mode selected even after
+    // accepting the settings. Try the exact advertised mode on our own
+    // extended display before abandoning the session.
+    if (!gd_extended(display) || screen.displayID != display) return false;
     // Prefer the 2x backing mode before falling back to a 1x desktop.
     NSDictionary *options = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
     NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(display, (__bridge CFDictionaryRef)options));
     for (id item in modes) {
         CGDisplayModeRef mode = (__bridge CGDisplayModeRef)item;
         if (CGDisplayModeGetWidth(mode) == width && CGDisplayModeGetHeight(mode) == height &&
-            CGDisplayModeGetPixelWidth(mode) == 2 * width &&
+            CGDisplayModeGetPixelWidth(mode) == (hidpi ? 2 : 1) * width &&
+            CGDisplayModeGetPixelHeight(mode) == (hidpi ? 2 : 1) * height &&
             CGDisplaySetDisplayMode(display, mode, NULL) == kCGErrorSuccess &&
             gd_virtual_wait(display, width, height, false)) return true;
     }
+    if (!hidpi) return false;
     id compact = gd_virtual_settings(width, height, false);
     if (compact && [screen applySettings:compact] && gd_virtual_wait(display, width, height, false))
         return true;

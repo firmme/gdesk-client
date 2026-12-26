@@ -1086,6 +1086,10 @@ fn keyboard_probe(clicked: &mut Option<Instant>, denied: bool) -> bool {
 }
 
 struct ViewportChanges {
+    // The controller may have rotated even when the display driver had to
+    // keep the old layout. Tag the *new* stream with its destination area,
+    // and report the real source geometry separately for pointer mapping.
+    controller: Option<Viewport>,
     applied: Option<Viewport>,
     pending: Option<Viewport>,
     next: Instant,
@@ -1093,24 +1097,25 @@ struct ViewportChanges {
 
 impl ViewportChanges {
     fn new(applied: Option<Viewport>) -> Self {
-        Self { applied, pending: None, next: Instant::now() }
+        Self { controller: applied, applied, pending: None, next: Instant::now() }
     }
 
     fn update(&mut self, size: Viewport, hot: bool) {
-        if hot && self.applied.is_none() && size.valid() {
+        if hot && self.controller.is_none() && size.valid() {
             self.pending = Some(size);
         } else { self.queue(size); }
     }
 
     fn queue(&mut self, size: Viewport) {
-        if self.applied.is_some() && size.valid() {
-            self.pending = (Some(size) != self.applied).then_some(size);
+        if self.controller.is_some() && size.valid() {
+            self.pending = (Some(size) != self.controller).then_some(size);
         }
     }
 
     fn take(&mut self) -> Option<Viewport> {
         if Instant::now() < self.next { return None; }
         let size = self.pending.take()?;
+        self.controller = Some(size);
         self.applied = Some(size);
         self.next = Instant::now() + Duration::from_millis(400);
         Some(size)
@@ -1274,19 +1279,19 @@ async fn stream_target(
         let mut blocked = true;
         write(tx, &Reply::Blocked(true)).await?;
         let [width, height] = layout.screen_size();
-        let scale = if sizes.applied.is_some() { 2 } else { 1 };
+        let scale = if sizes.controller.is_some() { 2 } else { 1 };
         let fit = original.fit.unwrap_or_else(|| original.preset(original.size).fit.unwrap());
         let mut mode = Settings {
             app_epoch: Some(epoch),
             fit: Some(fit.for_source(width * scale, height * scale)),
             source_size: Some([width, height]),
-            app_viewport: sizes.applied.and_then(|v| {
+            app_viewport: sizes.controller.and_then(|v| {
                 let [w,h] = v.physical()?;
                 Some([w,h,u32::from(v.density_dpi?)])
             }),
             ..mode_for_window(original, &active)
         };
-        mode = limit_app_viewport(mode, sizes.applied);
+        mode = limit_app_viewport(mode, sizes.controller);
         let (delay, mut samples) = watch::channel(0u64);
         let decoded = AtomicU64::new(0);
         let captured = AtomicBool::new(false);
@@ -1312,7 +1317,7 @@ async fn stream_target(
                     action = actions.next() => match action.unwrap()? {
                         Action::SwitchWindow(choice) if session.hot_switch => {
                             session.epoch = epoch;
-                            session.viewport = sizes.pending.or(sizes.applied);
+                            session.viewport = sizes.pending.or(sizes.controller);
                             let Some(choice) = choice else { return Ok(None) };
                             match resolve_window(choice).await {
                                 Ok(next) => return Ok(Some(next)),
@@ -1324,7 +1329,7 @@ async fn stream_target(
                             match resolve_catalog_window(id).await {
                                 Ok(next) => {
                                     session.epoch=epoch;
-                                    session.viewport=viewport.filter(Viewport::valid).or(sizes.pending).or(sizes.applied);
+                                    session.viewport=viewport.filter(Viewport::valid).or(sizes.pending).or(sizes.controller);
                                     return Ok(Some(next));
                                 }
                                 Err(error) => {
@@ -1370,7 +1375,7 @@ async fn stream_target(
                         if let Some(size) = sizes.take() { break (false, Some(size)); }
                         let presented = decoded.load(Ordering::Acquire) == epoch;
                         if presented { failures = 0; }
-                        let denied = !presented || !tokio::task::block_in_place(|| scoped.foreground());
+                        let denied = !presented || !tokio::task::block_in_place(|| layout.activation_ready() && scoped.foreground());
                         if denied && scoped.held() { scoped.release(); }
                         if keyboard_probe(&mut clicked, denied)
                             && tokio::task::block_in_place(|| scoped.text_focused()) {
@@ -1422,6 +1427,20 @@ impl Drop for CaptureThread {
     }
 }
 
+// Repeated cold AMF/QSV initialization can cost several seconds per mode.
+// Keep NVENC first and retain hardware fallback for the software fast path.
+#[cfg(windows)]
+fn app_encoders(vendors: &[u32], mode: Settings, threads: usize) -> Vec<String> {
+    let mut encoders = windows_encoders(vendors, mode.hevc);
+    let (w, h, fps, _) = profile(mode);
+    if threads >= 8 && w * h <= 1920 * 1080 && fps <= 60
+        && matches!(encoders.first().map(String::as_str), Some("h264_qsv" | "h264_amf"))
+    {
+        encoders.rotate_right(1);
+    }
+    encoders
+}
+
 #[cfg(windows)]
 async fn send_window(
     c: &Connection, initial: crate::app_window_windows::Window,
@@ -1454,13 +1473,8 @@ async fn send_window(
             let _ = done.send(windows::capture_scoped(initial, active, screen, w, h, fps, frames));
         })?));
     // Start the codec and its media header while WGC is preparing the first frame.
-    let mut encoders = windows_encoders(&hardware_adapter_vendors(), mode.hevc);
-    // QSV setup can take longer than an entire window transition. Use
-    // low-delay x264 first for modest surfaces on multicore hosts.
-    if !mode.hevc && w*h <= 1920*1080 && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 8)
-        && encoders.first().is_some_and(|e| e.ends_with("_qsv")) {
-        encoders.rotate_right(1);
-    }
+    let encoders = app_encoders(&hardware_adapter_vendors(), mode,
+        std::thread::available_parallelism().map_or(1, |n| n.get()));
     tokio::select! {
         biased;
         result = &mut worker => result?,
@@ -1548,7 +1562,7 @@ async fn stream_target(
             action = actions.next() => match action.unwrap()? {
                 Action::SwitchWindow(choice) if session.hot_switch => {
                     session.epoch = epoch;
-                    session.viewport = sizes.pending.or(sizes.applied);
+                    session.viewport = sizes.pending.or(sizes.controller);
                     let Some(choice) = choice else { return Ok(None) };
                     match resolve_window(choice).await {
                         Ok(next) => return Ok(Some(next)),
@@ -1560,7 +1574,7 @@ async fn stream_target(
                     match resolve_catalog_window(id).await {
                         Ok(next)=>{
                             session.epoch=epoch;
-                            session.viewport=viewport.filter(Viewport::valid).or(sizes.pending).or(sizes.applied);
+                            session.viewport=viewport.filter(Viewport::valid).or(sizes.pending).or(sizes.controller);
                             return Ok(Some(next));
                         }
                         Err(error)=>{
@@ -1683,7 +1697,7 @@ async fn stream_target(
                 decoded.store(0, Ordering::Release);
                 clicked = None;
                 retry_at = None;
-                video = Some(stream(root.clone(), screen, sizes.applied, epoch));
+                video = Some(stream(root.clone(), screen, sizes.controller, epoch));
             }
             if decoded.load(Ordering::Acquire) == epoch { retries = 0; }
             if let Some(current) = scoped.as_mut()
@@ -1724,7 +1738,7 @@ async fn stream_target(
             epoch = epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
             clicked = None;
             scoped = Some(WindowInput::new(active.clone()));
-            video = Some(stream(active.clone(), None, sizes.applied, epoch));
+            video = Some(stream(active.clone(), None, sizes.controller, epoch));
         }
         let denied = (resizable && sizes.pending.is_some()) || decoded.load(Ordering::Acquire) != epoch
             || scoped.as_ref().zip(foreground.as_ref())
@@ -1873,6 +1887,16 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn app_switch_avoids_serial_hardware_startup_on_multicore_hosts() {
+        let mode = Settings::default().preset(5);
+        assert_eq!(app_encoders(&[0x1002, 0x8086], mode, 8), ["libx264", "h264_amf", "h264_qsv"]);
+        assert_eq!(app_encoders(&[0x10de], mode, 8)[0], "h264_nvenc");
+        assert_eq!(app_encoders(&[0x1002], mode, 4)[0], "h264_amf");
+        assert_eq!(app_encoders(&[0x1002], mode.preset(11), 8)[0], "h264_amf");
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn scoped_actions_cannot_cross_window_frames() {
         let click = Action::Button(1, true, Position { x: 120, y: 220, ..Position::default() });
         assert!(scoped_action(7, 7, false, 7, &click));
@@ -1982,6 +2006,22 @@ mod tests {
         assert_eq!((output.width, output.height), (720, 1440));
         let small = Settings { fit: Some(Fit::viewport([400, 800])), ..mode };
         assert_eq!(limit_app_viewport(small, Some(phone)).fit, small.fit);
+    }
+
+    #[test]
+    fn restored_layout_still_targets_the_rotated_phone() {
+        let portrait = Viewport::logical(360, 740);
+        let landscape = Viewport::logical(740, 360);
+        let mut sizes = ViewportChanges::new(Some(portrait));
+        sizes.queue(landscape);
+        assert_eq!(sizes.take(), Some(landscape));
+        // The driver rejects this orientation and restores its original output.
+        sizes.applied = Some(portrait);
+        assert_eq!(sizes.controller, Some(landscape));
+        sizes.queue(landscape);
+        assert_eq!(sizes.pending, None);
+        sizes.queue(portrait);
+        assert_eq!(sizes.pending, Some(portrait));
     }
 
     #[test]

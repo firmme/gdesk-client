@@ -331,6 +331,7 @@ struct DeskScreenInfo: Decodable {
     var mac, hot_switch, desktop_text_input, clip_files, clipboard_bulk, privacy_screen_supported, privacy_screen_allowed, lock_on_disconnect_supported: Bool?
 }
 struct DeskAppInfo: Decodable {
+    var epoch: UInt64?
     var title: String
     var interactive: Bool
     var hot_switch, text_input, viewport_updates, focus_recovery, virtual_display, catalog_switch: Bool?

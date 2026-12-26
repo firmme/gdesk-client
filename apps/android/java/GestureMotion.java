@@ -60,6 +60,12 @@ final class GestureMotion {
         return fit>0 && sh>sw && w>=h ? Math.min(maxZoom(w,h,sw,sh),Math.max(1,sh/(float)h/fit)):1;
     }
 
+    static boolean matchesViewport(boolean measured,int width,int height,int dpi,
+                                   int frameWidth,int frameHeight,int frameDpi) {
+        return measured && width>0 && height>0 && dpi>0 && width==frameWidth
+                && height==frameHeight && dpi==frameDpi;
+    }
+
     static String viewportJson(int w,int h,float density,int densityDpi) {
         return "{\"width\":"+logicalSize(w,density,160)+",\"height\":"+logicalSize(h,density,120)
                 +",\"width_px\":"+w+",\"height_px\":"+h+",\"density_dpi\":"+densityDpi+"}";

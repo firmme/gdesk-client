@@ -108,6 +108,8 @@ final class DeskStore: ObservableObject {
     private var viewport:DeskViewport?, lastViewport:DeskViewport?, viewportTask:Task<Void,Never>?
     private var viewportMetrics:(size:CGSize,scale:CGFloat)?
     private var activeDisplayDensity:DeskDisplayDensity = .automatic
+    enum PickerChoice { case application(DeskCatalogEntry), window(DeskWindow?) }
+    private var pendingPickerChoice:(session:UUID,epoch:UInt64,choice:PickerChoice)?
     private var pickerEpoch:UInt64=0, pendingSwitch:UUID?
     private var authTimeout:Task<Void,Never>?, pendingClipboard:UUID?, incomingRoot:URL?, outgoingRoot:URL?, pasteStamp=0
     private var clipboardCancelled=false
@@ -403,7 +405,7 @@ final class DeskStore: ObservableObject {
             if pendingClipboard != nil {_=transport.command(h,"clip-cancel")}
             pipeline.end(handle:h)
         }
-        pendingSwitch=nil; cancelLocalClipboard(); session=nil; pickerShown=false; prompt=nil
+        pendingPickerChoice=nil;pendingSwitch=nil; cancelLocalClipboard(); session=nil; pickerShown=false; prompt=nil
         pickerLoading=false; windows=[];art=[:]; peers=[];account=nil;crossAssist=false; localID=""
         viewport=nil; lastViewport=nil;viewportMetrics=nil
         // A callback from the old handle cannot update the new session; the Rust mobile
@@ -583,7 +585,15 @@ final class DeskStore: ObservableObject {
         default: break
         }
     }
-    @discardableResult func cmd(_ value:String)->Bool {current != 0 && transport.command(current,value)}
+    #if DEBUG
+    var offlineCommand:((String)->Bool)?
+    #endif
+    @discardableResult func cmd(_ value:String)->Bool {
+        #if DEBUG
+        if current==0,let offlineCommand{return offlineCommand(value)}
+        #endif
+        return current != 0 && transport.command(current,value)
+    }
     private func sendJSON(_ object:[String:Any])->Bool {DeskWire.json(object).map{cmd($0)} ?? false}
     func input(_ command:String) {
         guard let active=session,foreground else{return}
@@ -842,13 +852,43 @@ final class DeskStore: ObservableObject {
             pickerLoading=false;pickerError="获取 APP 列表超时。请确认被控端为最新版本后重试。"
         }
     }
-    func launchPickerApp(_ entry:DeskCatalogEntry){
+    // A fast reply (including a second window offer) must not present over
+    // the dismissing sheet or be cancelled by that sheet's onDismiss.
+    func chooseFromPicker(_ choice:PickerChoice){
+        guard pickerShown,let s=session,pendingPickerChoice==nil else{return}
+        pendingPickerChoice=(s.id,pickerEpoch,choice)
+        pickerShown=false
+    }
+    // The desktop fills the scene, while the app canvas can exclude the
+    // notch. Negotiate the destination once, before the first host layout.
+    func pickerDismissed(canvas:DeskSceneCanvas?=nil){
+        let pending=pendingPickerChoice
+        pendingPickerChoice=nil
+        guard !pickerShown,let s=session else{return}
+        guard let pending else{
+            if s.firstWindowOffer || pickerLoading || !windows.isEmpty || pickerShowingApps {closePicker()}
+            return
+        }
+        guard pending.session==s.id,pending.epoch==pickerEpoch else{return}
+        var destination=viewport
+        if !s.app,let canvas{
+            let protect=preferences.effective(s.preferencesKey).avoidDisplayObstructions != false
+            let edges=DeskSceneCanvas.contentInsets(canvas.safeChromeInsets(for:canvas.size),stage:canvas.size,protected:protect)
+            destination=DeskViewport(pointsW:canvas.size.width-edges.left-edges.right,
+                pointsH:canvas.size.height-edges.top-edges.bottom,scale:canvas.scale,density:activeDisplayDensity) ?? viewport
+        }
+        switch pending.choice{
+        case .application(let entry):launchPickerApp(entry,viewport:destination)
+        case .window(let window):select(window,viewport:destination)
+        }
+    }
+    private func launchPickerApp(_ entry:DeskCatalogEntry,viewport:DeskViewport?){
         guard let s=session,s.kind == .desktop,s.android==nil,s.hotSwitch,!s.viewOnly,!s.parking,
               let v=viewport,pickerApps.contains(where:{$0.id==entry.id}),
               let data=DeskWire.json(["app_launch":entry.id,"viewport":v.dictionary,"privacy":s.privacy,"lock_after":s.lock]) else{return}
         guard !s.app || s.catalogSwitch else{show("请更新被控端以支持单应用之间直接切换。");return}
         closePicker();_=cmd("\"Release\"");cancelClipboard()
-        guard cmd("switch-app "+data) else{return}
+        guard cmd("switch-app "+data) else{show("应用启动请求未送出。");return}
         pipeline.markSwitchRequested(handle:current)
         session?.initialApp=true;session?.appLaunch=entry.id;session?.parking=true;session?.status=entry.name;lastViewport=v
         let token=UUID();pendingSwitch=token
@@ -861,10 +901,12 @@ final class DeskStore: ObservableObject {
         if session?.firstWindowOffer==true{endSession("已取消窗口选择。");return}
         pickerTimeout?.cancel();pickerEpoch &+= 1;pickerShown=false;pickerLoading=false;pickerApps=[];pickerShowingApps=false;windows=[];art=[:];if session != nil{_=cmd("list-windows 0")}
     }
-    func select(_ window:DeskWindow?){
+    private func select(_ window:DeskWindow?,viewport:DeskViewport?){
         if session?.firstWindowOffer==true{
             guard let window,windows.contains(where:{$0.key==window.key}),
-                  let json=DeskWire.json(window.selection),cmd("app-select "+json) else{show("窗口选择请求未送出。");return}
+                  let json=DeskWire.json(window.selection),cmd("app-select "+json) else{
+                pickerError="窗口选择请求未送出，请重试。";pickerShown=true;return
+            }
             session?.firstWindowOffer=false;pickerShown=false;windows=[];art=[:]
             session?.status="正在打开应用窗口…"
             return
@@ -1066,7 +1108,10 @@ final class DeskStore: ObservableObject {
             // On switching streams reject further input until the correct new frame actually displays.
             cancelClipboard();session?.video=nil;session?.presented=nil;session?.parking=true
             lastSentMode=nil
-            if key=="hot-desktop"{session?.waitingUnlock=false}
+            if key=="hot-desktop"{
+                session?.waitingUnlock=false;session?.initialApp=false;session?.appLaunch=nil
+                session?.firstWindowOffer=false;pendingSwitch=nil
+            }
             session?.controlReady=false
             session?.app=key != "hot-desktop";session?.catalogSwitch=false;session?.status="正在接收新画面…"
             session?.appTitle=nil;session?.blocked=false;session?.paused=false;session?.displays=[];session?.text=false
@@ -1077,7 +1122,7 @@ final class DeskStore: ObservableObject {
                   let rows=DeskWire.parse([DeskWindow].self,arg) else{return}
             let valid=rows.filter{$0.id != 0 && $0.width>0 && $0.height>0}
             guard !valid.isEmpty else{endSession("未找到可用的应用窗口。");return}
-            session?.firstWindowOffer=true;pickerShowingApps=false;pickerApps=[];pickerLoading=false;pickerError="";windows=Array(valid.prefix(128));art=[:]
+            pendingSwitch=nil;session?.firstWindowOffer=true;pickerShowingApps=false;pickerApps=[];pickerLoading=false;pickerError="";windows=Array(valid.prefix(128));art=[:]
             if let inline=DeskWire.parse([DeskArt].self,arg){for image in inline.prefix(128){art[image.key]=image}}
             pickerShown=true
         case "app-art":
@@ -1086,13 +1131,28 @@ final class DeskStore: ObservableObject {
             for item in items.prefix(8) where keys.contains(item.key){art[item.key]=item}
         case "app-ready":
             guard session?.android==nil,session?.kind == .desktop,let info=DeskWire.parse(DeskAppInfo.self,arg) else{return}
-            session?.app=true;session?.blocked=false;session?.waitingUnlock=false;session?.controlReady=true
+            // Control and video use independent streams. A new window can
+            // arrive before its header, or after its first frame is visible.
+            if let epoch=info.epoch,(session?.video?.epoch ?? 0)<epoch {
+                session?.video=nil;session?.presented=nil;session?.displayPixels = .zero
+            }
+            session?.app=true;session?.blocked=info.focus_recovery==true;session?.waitingUnlock=false;session?.controlReady=true
             session?.appTitle=info.title;session?.appInteractive=info.interactive
             DeskQATrace.event("app text=\(info.text_input ?? false) interactive=\(info.interactive)")
             session?.text=(info.text_input ?? false) && info.interactive;session?.hotSwitch=info.hot_switch ?? false;session?.catalogSwitch=info.catalog_switch ?? false
             session?.recover=info.focus_recovery ?? false;session?.viewportUpdates=info.viewport_updates ?? false
             session?.parking=false;pendingSwitch=nil
-            if info.viewport_updates==true,let viewport,lastViewport != viewport,let cmd=DeskWire.json(viewport.dictionary) {if self.cmd("app-viewport "+cmd){lastViewport=viewport}}
+            // Let the safe-area layout settle before sending any correction.
+            // A fast response may still see the previous desktop's full bounds.
+            if info.viewport_updates==true,let v=viewport,lastViewport != v,let id=session?.id {
+                viewportTask?.cancel()
+                viewportTask=Task {
+                    try? await Task.sleep(nanoseconds:250_000_000)
+                    guard !Task.isCancelled,session?.id==id,session?.app==true,session?.parking==false,
+                          viewport==v,lastViewport != v,let json=DeskWire.json(v.dictionary),cmd("app-viewport "+json) else{return}
+                    lastViewport=v
+                }
+            }
             reconcileDisplayReady(handle:h)
         case "screens":
             guard let active=session else{return}
@@ -1126,6 +1186,9 @@ final class DeskStore: ObservableObject {
             }
             if active.audio{setAudio(true)}
             reconcileDisplayReady(handle:h)
+        case "switch-failed":
+            pendingSwitch=nil
+            show("未能切换到单应用，正在返回完整桌面。"+arg)
         case "switch-denied":session?.parking=false;session?.initialApp=false;pendingSwitch=nil;reconcileDisplayReady(handle:h);show("对方无法切到这个窗口，请重新选择。")
         case "picker":
             let pair=arg.split(separator:" ",maxSplits:1)

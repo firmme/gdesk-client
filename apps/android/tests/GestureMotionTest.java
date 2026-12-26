@@ -2,6 +2,10 @@ package fun.gblg.udphole;
 
 public final class GestureMotionTest {
     public static void main(String[] args) {
+        assert !GestureMotion.matchesViewport(false,1080,2148,320,1080,2148,320);
+        assert !GestureMotion.matchesViewport(true,2148,1080,320,1080,2148,320);
+        assert !GestureMotion.matchesViewport(true,2148,1080,320,2148,1080,240);
+        assert GestureMotion.matchesViewport(true,2148,1080,320,2148,1080,320);
         assert GestureMotion.remoteDensityDpi(480,0)==320;
         assert GestureMotion.remoteDensityDpi(480,2)==200;
         assert GestureMotion.viewportJson(1206,2622,1.25f,200).contains("\"width_px\":1206,\"height_px\":2622,\"density_dpi\":200");

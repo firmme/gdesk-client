@@ -362,6 +362,57 @@ fn inject(input: INPUT) -> bool {
     unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) == 1 }
 }
 #[cfg(windows)]
+fn unicode_events(text: &str) -> Vec<INPUT> {
+    let mut events = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        for flag in [0, KEYEVENTF_KEYUP] {
+            events.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE | flag,
+                        dwExtraInfo: crate::privacy_screen::REMOTE_INPUT_TAG,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+    }
+    events
+}
+
+#[cfg(windows)]
+pub(crate) fn send_unicode_text(text: &str, still_focused: impl FnOnce() -> bool) -> bool {
+    if !protocol::app_window::valid_app_text(text) { return false; }
+    let events = unicode_events(text);
+    // Check immediately before submitting one ordered batch. Never replay
+    // a partial write via WM_CHAR or the clipboard.
+    still_focused() && unsafe {
+        SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) == events.len() as u32
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn committed_unicode_input_is_paired_tagged_and_focus_gated() {
+    let text = "A输入🙂";
+    let events = unicode_events(text);
+    assert_eq!(events.len(), 10);
+    for (pair, unit) in events.chunks_exact(2).zip(text.encode_utf16()) {
+        for (event, flag) in pair.iter().zip([0, KEYEVENTF_KEYUP]) {
+            assert_eq!(event.r#type, INPUT_KEYBOARD);
+            let key = unsafe { event.Anonymous.ki };
+            assert_eq!(key.wScan, unit);
+            assert_eq!(key.dwFlags, KEYEVENTF_UNICODE | flag);
+            assert_eq!(key.dwExtraInfo, crate::privacy_screen::REMOTE_INPUT_TAG);
+        }
+    }
+    assert!(!send_unicode_text(text, || false));
+    assert!(!send_unicode_text("bad\n", || panic!("invalid text")));
+}
+
+#[cfg(windows)]
 fn mouse(at: Option<(i32, i32)>, flags: u32, data: u32) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     // Submit movement and button transition atomically in virtual desktop coordinates.
@@ -448,24 +499,7 @@ impl Input {
                 return accepted;
             }
             Action::AppText(text) if protocol::app_window::valid_app_text(&text) => {
-                let mut events = Vec::with_capacity(text.len() * 2);
-                for unit in text.encode_utf16() {
-                    for flag in [0, KEYEVENTF_KEYUP] {
-                        events.push(INPUT {
-                            r#type: INPUT_KEYBOARD,
-                            Anonymous: INPUT_0 {
-                                ki: KEYBDINPUT {
-                                    wScan: unit,
-                                    dwFlags: KEYEVENTF_UNICODE | flag,
-                                    dwExtraInfo: crate::privacy_screen::REMOTE_INPUT_TAG,
-                                    ..Default::default()
-                                },
-                            },
-                        });
-                    }
-                }
-                // Never retry a partially accepted batch: it would duplicate text.
-                return unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) != 0 };
+                return send_unicode_text(&text, || true);
             }
             Action::Release => {
                 for k in self.keys.clone() {

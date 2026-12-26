@@ -1032,12 +1032,19 @@ pub fn post_scoped_text(scope: &Window, target: &Window, text: &str) -> bool {
         return false;
     }
     let root = target.id as usize as HWND;
+    // WinUI Notepad can focus an input site instead of the RichEdit HWND.
+    // A successful PostMessage to that site need not insert any text.
+    let notepad = catalog::process_name(target.pid)
+        .is_some_and(|name| name.eq_ignore_ascii_case("notepad"));
     let focus = || unsafe {
         let mut info = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..std::mem::zeroed()
         };
-        if GetGUIThreadInfo(target.thread, &mut info) == 0 || info.hwndActive != root
+        // WinUI can host the editor on a different GUI thread. Query
+        // the foreground input queue and still require this exact root.
+        let queue = if notepad { 0 } else { target.thread };
+        if GetGUIThreadInfo(queue, &mut info) == 0 || info.hwndActive != root
             || info.hwndFocus.is_null() || GetAncestor(info.hwndFocus, GA_ROOT) != root
             || IsWindowUnicode(info.hwndFocus) == 0
         {
@@ -1045,9 +1052,15 @@ pub fn post_scoped_text(scope: &Window, target: &Window, text: &str) -> bool {
         }
         let mut pid = 0;
         let thread = GetWindowThreadProcessId(info.hwndFocus, &mut pid);
-        (thread == target.thread && pid == target.pid).then_some(info.hwndFocus)
+        (thread != 0 && (notepad || thread == target.thread) && pid == target.pid)
+            .then_some(info.hwndFocus)
     };
     let Some(hwnd) = focus() else { return false; };
+    if notepad {
+        return crate::video::send_unicode_text(text, || {
+            allows_scoped_input(scope, target, None) && focus() == Some(hwnd)
+        });
+    }
     for unit in text.encode_utf16() {
         if !allows_scoped_input(scope, target, None) || focus() != Some(hwnd)
             || unsafe { PostMessageW(hwnd, WM_CHAR, usize::from(unit), 1) } == 0

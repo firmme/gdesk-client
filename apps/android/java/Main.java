@@ -89,11 +89,12 @@ public final class Main extends Activity {
                 return;
             }
             mediaRecoveryAttempts++;
-            framePresented=hasFrame=false;pad.release();releaseHardwareKeys();
-            coverVideo();closeDecoderAsync();command(id,"\"Refresh\"");
+            framePresented=hasFrame=ready=false;pad.release();releaseHardwareKeys();
+            if(!retainAppFrame)coverVideo();
+            closeDecoderAsync();command(id,"\"Refresh\"");
             waiting.setText("正在恢复画面…");
             sessionTimer.removeCallbacks(mediaRecoveryTimeout);
-            sessionTimer.postDelayed(mediaRecoveryTimeout,5000);
+            sessionTimer.postDelayed(mediaRecoveryTimeout,singleApp?2000:5000);
         });
     }
     private String retryApplication;
@@ -194,7 +195,7 @@ public final class Main extends Activity {
     private final java.util.ArrayList<String> recentWindows=new java.util.ArrayList<>();
     private boolean singleApp, appInteractive, appTextInput, appFocusRecovery, appOpened;
     private boolean freshPeers, returnWatch;
-    private long appAccount, selectedWindow, selectedPid, nextRecoveryAt, appFrameEpoch, videoGeneration;
+    private long appAccount, selectedWindow, selectedPid, nextRecoveryAt, appFrameEpoch, minimumAppEpoch, videoGeneration;
     private AppReturn desktopApp, switchingApp;
     private boolean switchingBack, switchingWatch, unlockReady, parkingApp;
     private View unlockCover;
@@ -205,6 +206,9 @@ public final class Main extends Activity {
     private boolean remoteInsets;
     private int frameAreaWidth, frameAreaHeight, frameDensity;
     private boolean framePresented;
+    // A retained SurfaceView image is only a visual placeholder. It must
+    // never authorize input or survive a change of desktop/session.
+    private boolean retainAppFrame;
     private String remoteCursor="Default";
     private boolean nativeCursor;
     private int appDpi=96;
@@ -337,7 +341,11 @@ public final class Main extends Activity {
             if(viewport!=null && !viewport.equals(sentAppViewport)) {
                 pad.release();
                 keyboard.stopRepeat();
+                sessionTimer.removeCallbacks(mediaRecoveryTimeout);
+                mediaRecoveryAttempts=0;
                 sentAppViewport=viewport;
+                // A viewport change already starts a new stream with an IDR.
+                if(foreground && surface!=null && surface.isValid()) surfaceNeedsRefresh=false;
                 command(session,"app-viewport "+viewport);
                 syncAppFrame();
             }
@@ -1770,7 +1778,7 @@ public final class Main extends Activity {
         appLaunch=oneApp?application:"";
         appInteractive=appTextInput=appFocusRecovery=appOpened=false;
         appAccount=oneApp?user:0;
-        selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=videoGeneration=0;
+        selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=minimumAppEpoch=videoGeneration=0;
         returnWatch=false;
         desktopApp=temporaryDesktop;
         parkingApp=unlockReady=appViewportUpdates=false;
@@ -1871,11 +1879,28 @@ public final class Main extends Activity {
             syncAppFrame();
             requestDesktop();
             stage.removeCallbacks(updateViewportMode);
-            stage.postDelayed(updateViewportMode,250);
+            // This is the first measured traversal after a rotation. Avoid a
+            // second quarter-second debounce after the layout has settled.
+            if(surfaceNeedsRefresh) refreshSurfaceIfNeeded();
+            else stage.postOnAnimation(updateViewportMode);
             return true;
         };
         stage.getViewTreeObserver().addOnPreDrawListener(appViewportLayout);
         stage.invalidate();
+    }
+
+    private void refreshSurfaceIfNeeded() {
+        if(!surfaceNeedsRefresh || !foreground || !requested || peer==null
+                || surface==null || !surface.isValid()) return;
+        if(singleApp && appOpened && appViewportUpdates) {
+            // Rotation can recreate the surface before the destination is
+            // measured. Let that traversal request a single matching IDR.
+            if(!appViewportLayoutReady && appViewportLayout!=null) return;
+            updateViewportMode.run();
+            if(!surfaceNeedsRefresh) return;
+        }
+        surfaceNeedsRefresh=false;
+        command(session,"\"Refresh\"");
     }
 
     // A SurfaceView can already have a live surface while its parent is hidden.
@@ -1946,22 +1971,34 @@ public final class Main extends Activity {
     }
 
     private void coverVideo() {
+        retainAppFrame=false;
         videoCurtain.setVisibility(View.VISIBLE);
+    }
+
+    private void revealFrame() {
+        hasFrame=true;
+        retainAppFrame=singleApp && hotSwitch;
+        mediaRecoveryAttempts=0;
+        sessionTimer.removeCallbacks(mediaRecoveryTimeout);
+        videoCurtain.setVisibility(View.GONE);
     }
 
     // A stream can arrive after the next rotation. Its decode ACK only
     // releases encoder backpressure. Keep input and the surface gated together.
     private void syncAppFrame() {
         if(!singleApp || !framePresented || frameAreaWidth==0) return;
-        boolean matches=appViewportLayoutReady && remote.getWidth()==frameAreaWidth
-                && remote.getHeight()==frameAreaHeight
-                && effectiveRemoteDpi()==frameDensity;
+        boolean matches=GestureMotion.matchesViewport(appViewportLayoutReady,
+                remote.getWidth(),remote.getHeight(),effectiveRemoteDpi(),
+                frameAreaWidth,frameAreaHeight,frameDensity);
         if(!matches && hasFrame) {
             pad.release();
             keyboard.stopRepeat();
         }
-        hasFrame=matches;
-        videoCurtain.setVisibility(matches?View.GONE:View.VISIBLE);
+        if(matches) revealFrame();
+        else {
+            hasFrame=false;
+            if(!retainAppFrame)coverVideo();
+        }
         showStatus();
     }
 
@@ -1972,10 +2009,8 @@ public final class Main extends Activity {
         waiting.setVisibility(ready?View.GONE:View.VISIBLE);
         if(ready && singleApp && appOpened) unlockCover.setVisibility(View.GONE);
         if(singleApp && appOpened && !ready){
-            if(blocked && appFocusRecovery && !viewOnly)
-                waiting.setText("输入暂停 · 可在「更多」中恢复窗口控制");
-            else if(paused)waiting.setText(issue.isEmpty()?"画面暂停":issue);
-            else waiting.setText("正在接收应用画面…");
+            if(paused)waiting.setText(issue.isEmpty()?"画面暂停":issue);
+            else waiting.setText(retainAppFrame?"正在调整应用画面…":"正在接收应用画面…");
         } else if (paused) waiting.setText(issue.isEmpty()?"画面暂停":issue);
         String state = paused ? (issue.isEmpty() ? "画面暂停" : issue) :
                 !hasFrame ? "等待画面" : width+"×"+height+delay;
@@ -3121,10 +3156,8 @@ public final class Main extends Activity {
         video.getHolder().addCallback(new SurfaceHolder.Callback() {
             public void surfaceCreated(SurfaceHolder h) {
                 surface = h.getSurface();
-                if(surfaceNeedsRefresh && foreground && requested && peer!=null){
-                    surfaceNeedsRefresh=false;
-                    command(session,"\"Refresh\"");
-                } else requestDesktop();
+                if(surfaceNeedsRefresh) refreshSurfaceIfNeeded();
+                else requestDesktop();
             }
             public void surfaceChanged(SurfaceHolder h, int f, int w, int y) {}
             public void surfaceDestroyed(SurfaceHolder h) {
@@ -3133,8 +3166,9 @@ public final class Main extends Activity {
                 // Surface recreation (background, rotation, system overlay) is
                 // video rendering loss, not a deliberate disconnect.
                 if (peer!=null && requested && !work.active()) {
-                    surfaceNeedsRefresh=true;framePresented=hasFrame=false;
-                    videoCurtain.setVisibility(View.VISIBLE);
+                    surfaceNeedsRefresh=true;framePresented=hasFrame=ready=false;
+                    pad.release();releaseHardwareKeys();
+                    coverVideo();
                 }
             }
         });
@@ -3239,9 +3273,7 @@ public final class Main extends Activity {
             if(retryPeer!=null) restartPreservingRetry();
             else restart(pendingSessionNotice!=null);
         }
-        if(surfaceNeedsRefresh && requested && peer!=null && surface!=null && surface.isValid()){
-            surfaceNeedsRefresh=false;command(session,"\"Refresh\"");
-        }
+        refreshSurfaceIfNeeded();
         if(retryPeer!=null){sessionTimer.removeCallbacks(retryPoll);retryPoll.run();}
         else if (peer!=null && backgroundSound) {
             backgroundSound=false;
@@ -3391,7 +3423,7 @@ public final class Main extends Activity {
         pickerId++;
         recentWindows.clear();
         singleApp=appInteractive=appTextInput=appCatalogScan=appOpened=appFocusRecovery=false;
-        appAccount=selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=videoGeneration=0;
+        appAccount=selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=minimumAppEpoch=videoGeneration=0;
         freshPeers=returnWatch=false;
         switchingViewport="";
         desktopApp=null;
@@ -3640,10 +3672,10 @@ public final class Main extends Activity {
                 long generation=Long.parseLong(parts[1]), epoch=parts.length>=7?Long.parseUnsignedLong(parts[6]):0;
                 long dg = decodeGen.incrementAndGet();
                 runOnUiThread(() -> {
-                    if (session != id) return;
+                    if (session != id || decodeGen.get()!=dg) return;
                     releaseHardwareKeys();
                     pad.release();
-                    if (!hasFrame || singleApp && !hotSwitch) coverVideo();
+                    if (!retainAppFrame && (!hasFrame || singleApp && !hotSwitch)) coverVideo();
                     framePresented = hasFrame = ready = false;
                     frameAreaWidth=parts.length>=11?Integer.parseInt(parts[8]):0;
                     frameAreaHeight=parts.length>=11?Integer.parseInt(parts[9]):0;
@@ -3682,15 +3714,15 @@ public final class Main extends Activity {
                             current.decoded();
                             command(id, "ack " + ackTag);
                         }, () -> {
-                            if (id != session || videoGeneration!=generation) return;
+                            if (id != session || decodeGen.get()!=dg || videoGeneration!=generation) return;
+                            if(singleApp && Long.compareUnsigned(epoch,minimumAppEpoch)<0) return;
                             appFrameEpoch=epoch;
                             framePresented=true;
                             if(singleApp && frameAreaWidth!=0) {
                                 syncAppFrame();
                                 return;
                             }
-                            hasFrame=true;mediaRecoveryAttempts=0;sessionTimer.removeCallbacks(mediaRecoveryTimeout);
-                            videoCurtain.setVisibility(View.GONE);
+                            revealFrame();
                             showStatus();
                         }, ex -> {if(decodeGen.get()==dg)recoverMedia(id,"解码失败 "+ex);}, previous);
                     } catch (Exception ex) {
@@ -3707,7 +3739,7 @@ public final class Main extends Activity {
                 DECODE.execute(() -> {
                     if (session != id || decodeGen.get() != dg || decoder == null) return;
                     try {
-                        decoder.push(frameData);
+                        decoder.push(frameData, () -> session == id && decodeGen.get() == dg);
                     } catch (Exception ex) {
                         if (session == id && decodeGen.get() == dg && !surfaceNeedsRefresh && foreground) {
                             recoverMedia(id,"视频错误 "+ex);
@@ -3919,6 +3951,10 @@ public final class Main extends Activity {
             }else if(data.has("Art"))appLibrary.updateArt(data.getJSONArray("Art"));
             return;
         }
+        if(s.startsWith("switch-failed ")){
+            toast("未能切换到单应用，正在返回完整桌面。"+s.substring("switch-failed ".length()));
+            return;
+        }
         if(s.equals("switch-denied")){
             switchingViewport="";
             parkingApp=false;
@@ -3933,12 +3969,15 @@ public final class Main extends Activity {
             pad.release();
             keyboard.close();
             cancelClipboard();
+            sessionTimer.removeCallbacks(mediaRecoveryTimeout);
+            mediaRecoveryAttempts=0;
+            coverVideo();
             singleApp=s.equals("hot-app");
             remoteCursor="Default";nativeCursor=false;
             appAccount=singleApp?user:0;
             ownerDesktop=!singleApp;
             desktopApp=null;
-            appFrameEpoch=0;
+            appFrameEpoch=minimumAppEpoch=0;
             videoGeneration=-1;
             appLaunch=appTitle="";
             // SwitchWindow already transmitted this viewport. A genuine rotation
@@ -3978,7 +4017,7 @@ public final class Main extends Activity {
             selectedWindow=target.window;
             selectedPid=target.pid;
             if(target.scan)peer=target.origin;
-            appFrameEpoch=0;
+            appFrameEpoch=minimumAppEpoch=0;
             videoGeneration=-1;
             coverVideo();
             framePresented=ownerDesktop=hasFrame=ready=paused=parkingApp=unlockReady=false;
@@ -4031,6 +4070,14 @@ public final class Main extends Activity {
                 keyboard.stopRepeat();
                 resetZoom();
                 blocked=true;
+                // A late app-ready can follow the new video header, so
+                // invalidate only a picture from an older window.
+                long epoch=info.optLong("epoch",0);
+                if(Long.compareUnsigned(epoch,minimumAppEpoch)>0) minimumAppEpoch=epoch;
+                if(Long.compareUnsigned(appFrameEpoch,minimumAppEpoch)<0) {
+                    framePresented=hasFrame=ready=false;
+                    appFrameEpoch=0;
+                }
             }
             appTitle=info.optString("title").replaceAll("[\\p{Cntrl}\\p{Cf}]"," ").trim();
             if(info.optBoolean("virtual_display")) appTitle+=" · 虚拟屏";

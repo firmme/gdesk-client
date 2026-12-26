@@ -36,6 +36,7 @@ struct RootView:View{
     @StateObject private var homeOrientation=DeskSessionOrientation()
     @Environment(\.scenePhase) private var phase
     @State private var pendingHomePortrait=false
+    @State private var sessionCoverActive=false
     var body:some View{
         Group{
             if width == .regular{
@@ -83,9 +84,9 @@ struct RootView:View{
             if value == .active && pendingHomePortrait && !store.remoteScreenVisible {restoreHomePortrait()}
         }
         .fullScreenCover(isPresented:Binding(get:{store.remoteScreenVisible},set:{if !$0{store.cancelRemoteRecovery()}}),onDismiss:{
-            pendingHomePortrait=true;restoreHomePortrait()
+            sessionCoverActive=false;pendingHomePortrait=true;restoreHomePortrait()
         }){
-            SessionScreen().environmentObject(store).interactiveDismissDisabled()
+            SessionScreen().environmentObject(store).interactiveDismissDisabled().onAppear{sessionCoverActive=true}
         }
         .fullScreenCover(isPresented:$store.toolVisible,onDismiss:{
             // Tool views explicitly close or hide; no accidental swipe teardown.
@@ -100,7 +101,7 @@ struct RootView:View{
                 .presentationDragIndicator(.visible)
         }
         .sheet(item:$store.browser){b in BrowserView(url:b.url).ignoresSafeArea()}
-        .alert("GDesk",isPresented:Binding(get:{store.notice != nil && !store.remoteScreenVisible && !store.toolVisible},set:{if !$0{store.notice=nil}})){
+        .alert("GDesk",isPresented:Binding(get:{store.notice != nil && !sessionCoverActive && !store.remoteScreenVisible && !store.toolVisible},set:{if !$0{store.notice=nil}})){
             Button("知道了"){store.notice=nil}
         }message:{Text(store.notice?.message ?? "")}
     }

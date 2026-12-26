@@ -430,6 +430,13 @@ struct Placement {
 }
 
 impl Placement {
+    fn read(id: u32, pid: i32, started: u64) -> Option<Self> {
+        let mut p = Self { id, pid, started, original: [0.;4], display: 0, minimized: false };
+        tokio::task::block_in_place(|| unsafe {
+            gd_window_snapshot(id, pid, started, &mut p.original, &mut p.display, &mut p.minimized)
+        }).then_some(p)
+    }
+
     fn restore(self) -> bool {
         unsafe { gd_window_restore(self.id, self.pid, self.started, &self.original, self.display, self.minimized) }
     }
@@ -440,11 +447,13 @@ pub(crate) fn recover_layouts() -> bool {
 }
 
 pub(super) struct AppLayout {
+    initial_placement: Option<Placement>,
     saved: Option<(Placement, crate::layout_journal::Lease)>,
     screen: Option<VirtualDisplay>,
     creation_error: i32,
     mode: (u32, u32, u32),
     minimum_width: u32,
+    awaiting_focus: bool,
     initial: (u32, u32),
     id: u32,
     pid: i32,
@@ -507,6 +516,9 @@ impl AppLayout {
         let initial = viewport.map_or((target.width.min(1920), target.height.min(1440)),
             |v| phone_size(v, 0));
         let mode = virtual_mode(initial.0, initial.1, viewport.and_then(|v| v.density_dpi));
+        // Connecting a display can move windows and temporarily stall AX.
+        // Snapshot the selected document before changing the topology.
+        let initial_placement = Placement::read(target.id as u32, pid, started);
         let mut id = 0;
         let mut creation_error = 12;
         // Only the real-window integration test can force a missing provider.
@@ -520,11 +532,13 @@ impl AppLayout {
             tokio::task::block_in_place(|| unsafe { gd_virtual_create(mode.0, mode.1, mode.2, &mut id, &mut creation_error) })
         } else { std::ptr::null_mut() };
         Self {
+            initial_placement,
             saved: None,
             screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id }),
             mode,
             creation_error,
             minimum_width: 0,
+            awaiting_focus: true,
             initial,
             id: target.id as u32, pid, started,
             state: LayoutState::default(),
@@ -539,6 +553,20 @@ impl AppLayout {
 
     pub(super) fn display(&self) -> u32 {
         self.screen.as_ref().map_or(0, |s| s.id)
+    }
+
+    // A display can be ready for capture before AX reports the new owner.
+    // Keep input blocked until activation is confirmed. This poll must never
+    // raise a window or steal focus from a local user.
+    pub(super) fn activation_ready(&mut self) -> bool {
+        if self.awaiting_focus && self.display() != 0 && self.started != 0
+            && unsafe { uh_app_process_start(self.pid) == self.started
+                && gd_virtual_focus_owner(self.display()) == self.pid
+                && gd_virtual_contains(self.display(), self.id, self.pid) }
+        {
+            self.awaiting_focus = false;
+        }
+        !self.awaiting_focus
     }
 
     pub(super) fn screen_size(&self) -> [u32; 2] {
@@ -568,16 +596,19 @@ impl AppLayout {
             anyhow::bail!("无法创建专用虚拟屏：{why}");
         }
         if self.saved.is_none() {
-            let mut original = Placement { id: self.id, pid: self.pid, started: self.started,
-                original: [0.;4], display: 0, minimized: false };
-            for attempt in 0..4 {
-                if unsafe { gd_window_snapshot(self.id, self.pid, self.started,
-                    &mut original.original, &mut original.display, &mut original.minimized) } {
-                    break;
+            // WindowServer can list a new document before AX exposes it.
+            let deadline = Instant::now() + Duration::from_millis(1200);
+            let original = loop {
+                if let Some(original) = self.initial_placement.take()
+                    .or_else(|| Placement::read(self.id, self.pid, self.started))
+                {
+                    break original;
                 }
-                anyhow::ensure!(attempt < 3, "无法读取窗口布局，请检查辅助功能权限");
-                tokio::time::sleep(Duration::from_millis(30)).await;
-            }
+                anyhow::ensure!(crate::service::accessibility() && Instant::now() < deadline
+                    && app_desktop_state() == DesktopState::Ready && !self.window_missing(),
+                    "无法读取窗口布局，请检查辅助功能权限");
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            };
             let lease = crate::layout_journal::Lease::save("mac-window", &original)?;
             self.saved = Some((original, lease));
         }
@@ -642,6 +673,10 @@ impl AppLayout {
         // WindowServer and ScreenCaptureKit may lag activation or an unlock
         // animation. Re-read actual dimensions and never substitute another ID.
         let mut layout_retries = 0;
+        // Activation can block the target's main thread on the system
+        // input method. Give an unmodified window time to service AX.
+        // Never keep moving a window once it has detached or been resized.
+        let move_deadline = Instant::now() + Duration::from_secs(3);
         for _ in 0..8 {
             if app_desktop_state() != DesktopState::Ready { break; }
             if let Ok(windows) = matching_windows(self.id).await
@@ -650,9 +685,10 @@ impl AppLayout {
                 && self.started != 0 && unsafe { uh_app_process_start(self.pid) } == self.started
             {
                 if self.screen.is_some() && !unsafe { gd_virtual_contains(display, self.id, self.pid) } {
-                    if !self.state.detached && layout_retries < 2 {
+                    let attempts = if initial && !self.state.changed { 6 } else { 2 };
+                    if !self.state.detached && layout_retries < attempts && Instant::now() < move_deadline {
                         layout_retries += 1;
-                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        tokio::time::sleep(Duration::from_millis(80 * layout_retries)).await;
                         if app_desktop_state() != DesktopState::Ready || self.window_missing() { break; }
                         let initial_screen = self.screen.as_ref().filter(|_| !self.state.changed)
                             .map_or(std::ptr::null_mut(), |screen| screen.handle);
@@ -678,17 +714,15 @@ impl AppLayout {
                     // Re-activate only on an explicit selection/recovery, never
                     // in the steady-state focus loop or after a local user click.
                     if activate && display != 0 {
-                        for attempt in 0..6 {
-                            if tokio::task::block_in_place(|| unsafe { gd_virtual_focus_owner(display) }) == self.pid { break; }
-                            if attempt == 0 || attempt == 3 {
-                                tokio::task::block_in_place(|| unsafe {
-                                    gd_activate_scoped_window(self.id,self.pid,self.started);
-                                });
+                        self.awaiting_focus = true;
+                        tokio::task::block_in_place(|| {
+                            if !self.activation_ready() {
+                                unsafe { gd_activate_scoped_window(self.id, self.pid, self.started); }
                             }
-                            tokio::time::sleep(Duration::from_millis(20)).await;
-                        }
-                        anyhow::ensure!(tokio::task::block_in_place(|| unsafe { gd_virtual_focus_owner(display) }) == self.pid,
-                            "macOS 未将输入焦点切到所选窗口，请从桌面检查其是否有独立对话框");
+                        });
+                        // A slow or denied activation must not expose the full
+                        // desktop. Capture the verified window and let the
+                        // normal Blocked / AppRecoverFocus path handle input.
                     }
                     return Ok(window);
                 }
@@ -705,10 +739,12 @@ impl Drop for AppLayout {
 
 impl AppLayout {
     pub(super) fn retarget(&mut self, window: &protocol::app_window::AppWindow) {
+        self.initial_placement = None;
         self.id = window.id as u32;
         self.pid = window.pid as i32;
         self.started = unsafe { uh_app_process_start(self.pid) };
         self.minimum_width = 0;
+        self.awaiting_focus = true;
     }
 
     pub(super) fn restore(&mut self) {

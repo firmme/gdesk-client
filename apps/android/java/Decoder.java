@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit;
 import android.view.Surface;
 import java.nio.ByteBuffer;
 import java.util.function.Consumer;
+import java.util.function.BooleanSupplier;
 
 // Feed access units on the network thread. Drain independently so even a
 // single frame on an otherwise idle desktop receives its acknowledgement.
@@ -133,10 +134,10 @@ final class Decoder implements AutoCloseable {
 
     // The sender deliberately waits for one real decode ACK before feeding
     // more frames. Some codecs buffer an entire reorder window despite low-latency.
-    void push(byte[] frame) throws Exception {
+    void push(byte[] frame, BooleanSupplier current) throws Exception {
         if (!running || codec == null) return;
         queue(frame);
-        if (pts - firstPts != 33333 || first.await(600, TimeUnit.MILLISECONDS)) return;
+        if (pts - firstPts != 33333 || !firstTimedOut(first, current, 600)) return;
         String currentName = codec != null ? codec.getName() : "";
         for (MediaCodecInfo info : new MediaCodecList(MediaCodecList.REGULAR_CODECS).getCodecInfos()) {
             if (info.isEncoder() || info.getName().equals(currentName)) continue;
@@ -144,6 +145,7 @@ final class Decoder implements AutoCloseable {
                     : info.getName().startsWith("OMX.google.");
             if (!software || !Arrays.asList(info.getSupportedTypes()).contains("video/avc")) continue;
             close();
+            if (!current.getAsBoolean()) return;
             if (android.os.Build.VERSION.SDK_INT >= 29) format.removeKey("low-latency");
             try {
                 start(MediaCodec.createByCodecName(info.getName()), false);
@@ -156,10 +158,24 @@ final class Decoder implements AutoCloseable {
             // the keyframe again to prime the new reference chain without a second ACK.
             replay = first.getCount() == 0;
             queue(frame);
-            if (!first.await(1500, TimeUnit.MILLISECONDS)) throw new IllegalStateException("首帧解码超时");
+            if (firstTimedOut(first, current, 1500)) throw new IllegalStateException("首帧解码超时");
             return;
         }
-        if (!first.await(1000, TimeUnit.MILLISECONDS)) throw new IllegalStateException("首帧解码超时");
+        if (firstTimedOut(first, current, 1000)) throw new IllegalStateException("首帧解码超时");
+    }
+
+    // The decode executor is serial. Do not make a newer stream wait for
+    // obsolete hardware and software decoder timeouts on each rotation.
+    static boolean firstTimedOut(CountDownLatch first, BooleanSupplier current, int millis)
+            throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(millis);
+        while (current.getAsBoolean()) {
+            long remaining = deadline - System.nanoTime();
+            if (remaining <= 0) return first.getCount() != 0;
+            if (first.await(Math.min(remaining, TimeUnit.MILLISECONDS.toNanos(20)),
+                    TimeUnit.NANOSECONDS)) return false;
+        }
+        return false;
     }
 
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());

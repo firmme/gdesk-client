@@ -917,8 +917,9 @@ async fn hot_switch_keeps_android_on_one_connection_and_resumes_desktop() -> Res
     let on_event = |s: &str, _: &[u8]| -> Result<()> {
         if s.starts_with("screens ") && seen.get() == 0 {
             tx.try_send(r#"switch-window {"selection":{"id":55,"pid":7},"viewport":{"width":360,"height":720}}"#.into())?;
-        } else if s.starts_with("app-ready ") {
+        } else if let Some(payload) = s.strip_prefix("app-ready ") {
             seen.set(seen.get()+1);
+            if seen.get()==2 { ensure!(serde_json::from_str::<Value>(payload)?["epoch"]==2); }
             if seen.get()==1 { tx.try_send(r#"switch-window {"selection":{"id":66,"pid":8}}"#.into())?; }
         }
         Ok(())
@@ -1504,4 +1505,44 @@ async fn decode_feedback_survives_a_full_input_queue() {
     assert_eq!(tx.send("ack invalid".into()), Err(SubmitError::Invalid));
     tx.stop();
     assert_eq!(tx.send("ack 8".into()), Err(SubmitError::Closed));
+}
+
+#[tokio::test]
+async fn rejected_hot_launch_reports_reason_before_resuming_desktop() -> Result<()> {
+    for command in [
+        r#"switch-window {"selection":{"id":55,"pid":7}}"#.to_string(),
+        format!(r#"switch-app {{"app_launch":"{}"}}"#, "a".repeat(64)),
+    ] {
+        let (_server, _client, host, viewer) = pair().await?;
+        let (tx, actions) = mpsc::channel(8);
+        let events = RefCell::new(Vec::new());
+        let on_event = |s: &str, _: &[u8]| -> Result<()> {
+            if s.starts_with("screens ") { tx.try_send(command.clone())?; }
+            events.borrow_mut().push(s.to_owned());
+            Ok(())
+        };
+        let driver = async {
+            let (mut tx, mut rx) = host.accept_bi().await?;
+            read(&mut rx).await?;
+            write(&mut tx, r#"{"screens":[],"hot_switch":true}"#).await?;
+            ensure!(read(&mut rx).await? == "Release");
+            ensure!(read(&mut rx).await?["ParkForApp"].is_object());
+            write(&mut tx, r#"{"AppParked":true}"#).await?;
+            let (mut tx, mut rx) = host.accept_bi().await?;
+            ensure!(read(&mut rx).await?["single_app"] == 1);
+            write(&mut tx, r#"{"error":"无法移动窗口"}"#).await?;
+            let (_, mut rx) = host.accept_bi().await?;
+            ensure!(read(&mut rx).await?.get("single_app").is_none());
+            let log = events.borrow();
+            assert_eq!(log[1], "hot-app");
+            assert!(log[2].starts_with("switch-failed ") && log[2].contains("无法移动窗口"));
+            assert_eq!(log[3], "hot-desktop");
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res=control(&viewer, actions, json!({"size":2}), &on_event, true)=>{res?;bail!("unexpected disconnect")},
+            res=timeout(Duration::from_secs(5), driver)=>res??,
+        }
+    }
+    Ok(())
 }

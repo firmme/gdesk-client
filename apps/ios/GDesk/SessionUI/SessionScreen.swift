@@ -76,7 +76,7 @@ struct SessionScreen:View {
                         GDeskVideoSurface(pipeline:store.pipeline,placement:GDeskDrawablePlacement(rect:camera.rect,stage:camera.stage,source:camera.source))
                         GDeskInteractionSurface(controller:input,
                             videoPixels:s.presented == s.video?.gen && s.displayPixels != .zero ? s.displayPixels : CGSize(width:s.video?.width ?? 0,height:s.video?.height ?? 0),
-                            hostIsMac:s.mac,enabled:store.inputEnabled && panel==nil && !store.pickerShown && !orientation.isRotating && orientation.activeScene && currentCamera,
+                            hostIsMac:s.mac,enabled:store.inputEnabled && store.notice==nil && panel==nil && !store.pickerShown && !orientation.isRotating && orientation.activeScene && currentCamera,
                             singleApp:s.app,epoch:s.video?.epoch ?? 0,textInput:s.text && !s.lockedDesktop,
                             keyboardAllowed:s.controlReady && s.text && !s.lockedDesktop && !s.waitingUnlock && !s.parking && !s.viewOnly && s.android?.allowsInput != false,
                             remoteCursor:s.remoteCursor,nativeCursor:s.nativeCursor,send:{store.input($0)})
@@ -268,7 +268,7 @@ struct SessionScreen:View {
                 }
             }.presentationDragIndicator(.visible).presentationDetents([.medium,.large])
         }
-        .sheet(isPresented:$store.pickerShown,onDismiss:{if !store.windows.isEmpty || store.pickerLoading{store.closePicker()}}){
+        .sheet(isPresented:$store.pickerShown,onDismiss:{store.pickerDismissed(canvas:orientation.canvas)}){
             WindowPicker().presentationDragIndicator(.visible).presentationDetents([.large])
         }
         .confirmationDialog("结束远程协助？",isPresented:$store.disconnectConfirmation,titleVisibility:.visible){
@@ -280,9 +280,20 @@ struct SessionScreen:View {
                 Button(store.prompt == .replace ? "断开原连接并继续":"进入系统解锁界面"){store.answerPrompt(true)}
                 Button("取消",role:.cancel){store.answerPrompt(false)}
         }
-        .alert("GDesk",isPresented:Binding(get:{store.notice != nil},set:{if !$0{store.notice=nil}})){
-            Button("知道了"){store.notice=nil}
-        }message:{Text(store.notice?.message ?? "")}
+        // Transport errors can be followed immediately by teardown. Keep
+        // this notice in the view tree, outside UIKit presentation transitions.
+        .overlay {
+            if let notice=store.notice {
+                ZStack {
+                    Color.black.opacity(0.35).ignoresSafeArea()
+                    VStack(spacing:16) {
+                        Text("GDesk").font(.headline)
+                        Text(notice.message).font(.subheadline).multilineTextAlignment(.center)
+                        Button("知道了"){store.notice=nil}.buttonStyle(.borderedProminent)
+                    }.padding(20).frame(maxWidth:320).background(.regularMaterial,in:RoundedRectangle(cornerRadius:20))
+                }.accessibilityAddTraits(.isModal).accessibilityIdentifier("session.notice")
+            }
+        }
     }
 }
 
@@ -501,12 +512,15 @@ private struct WindowPicker:View{
                 }.pickerStyle(.segmented).padding(.horizontal)
             }
             if store.pickerLoading {ProgressView(store.pickerShowingApps ? "正在获取 APP 列表…":"正在获取窗口…").padding(.vertical,40)}
-            else if !store.pickerError.isEmpty {VStack{Text(store.pickerError);Button("重试"){if store.pickerShowingApps{store.openPickerApps()}else{store.openPicker()}}}.padding()}
+            else if !store.pickerError.isEmpty {VStack{Text(store.pickerError);Button("重试"){
+                if store.session?.firstWindowOffer==true{store.pickerError=""}
+                else if store.pickerShowingApps{store.openPickerApps()}else{store.openPicker()}
+            }}.padding()}
             else if store.pickerShowingApps{
                 let rows=store.pickerApps.filter{query.isEmpty || $0.name.localizedCaseInsensitiveContains(query)}
                 if rows.isEmpty{ContentUnavailableView(query.isEmpty ? "没有可用的 APP":"没有匹配的 APP",systemImage:"app.dashed")}
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:120),spacing:12)],spacing:12){
-                    ForEach(rows){entry in Button{store.launchPickerApp(entry)}label:{
+                    ForEach(rows){entry in Button{store.chooseFromPicker(.application(entry))}label:{
                         VStack{ArtPreview(art:entry.icon_png,small:true).frame(width:30,height:30);Text(entry.name).lineLimit(2).font(.subheadline)}
                             .frame(maxWidth:.infinity,minHeight:72)
                             .background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
@@ -516,7 +530,7 @@ private struct WindowPicker:View{
                 let rows=store.windows.filter{query.isEmpty || $0.title.localizedCaseInsensitiveContains(query)}
                 if rows.isEmpty{ContentUnavailableView("没有匹配的窗口",systemImage:"macwindow")}
                 LazyVGrid(columns:[GridItem(.adaptive(minimum:155),spacing:12)],spacing:12){
-                    ForEach(rows,id:\.key){w in Button{store.select(w)}label:{
+                    ForEach(rows,id:\.key){w in Button{store.chooseFromPicker(.window(w))}label:{
                         VStack(alignment:.leading,spacing:6){
                             ArtPreview(art:store.art[w.key]?.preview_png,small:false).frame(maxWidth:.infinity).frame(height:76)
                             HStack{ArtPreview(art:store.art[w.key]?.icon_png,small:true).frame(width:19,height:19)
@@ -529,7 +543,7 @@ private struct WindowPicker:View{
         }.navigationTitle("切换窗口")
         .toolbar{
             ToolbarItem(placement:.cancellationAction){Button("关闭"){store.closePicker()}}
-            if store.session?.app==true,store.session?.firstWindowOffer != true,store.session?.hotSwitch==true{ToolbarItem(placement:.confirmationAction){Button("返回桌面"){store.select(nil)}}}
+            if store.session?.app==true,store.session?.firstWindowOffer != true,store.session?.hotSwitch==true{ToolbarItem(placement:.confirmationAction){Button("返回桌面"){store.chooseFromPicker(.window(nil))}}}
         }}
     }
 }

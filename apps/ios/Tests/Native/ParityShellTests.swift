@@ -5,6 +5,59 @@ import UIKit
 @testable import GDesk
 
 final class ParityShellTests:XCTestCase {
+    #if DEBUG
+    @MainActor func testCatalogSwitchWaitsForDismissalAndAppFrame() throws {
+        let store=DeskStore()
+        let h:UInt64=0
+        var commands=[String]()
+        store.offlineCommand={commands.append($0);return true}
+        defer {store.endSession(reconnect:false)}
+        store.session=DeskSession(target:"mac",name:"Mac",preferencesKey:"mac",kind:.desktop)
+        store.setViewport(CGSize(width:402,height:874),scale:3)
+        store.consumeBridgeEvent(h,#"screens {"screens":[[0,"Mac"]],"mac":true,"hot_switch":true}"#,Data())
+        let chrome=DeskCatalogEntry(id:String(repeating:"a",count:64),name:"Chrome",icon_png:nil)
+        store.pickerShown=true;store.pickerShowingApps=true;store.pickerApps=[chrome]
+        store.chooseFromPicker(.application(chrome))
+        XCTAssertFalse(store.pickerShown)
+        XCTAssertFalse(commands.contains{$0.hasPrefix("switch-app ")})
+        XCTAssertFalse(try XCTUnwrap(store.session).parking)
+        let canvas=DeskSceneCanvas(bounds:CGRect(x:0,y:0,width:402,height:874),
+            insets:UIEdgeInsets(top:62,left:0,bottom:34,right:0),scale:3)
+        store.pickerDismissed(canvas:canvas)
+        XCTAssertTrue(try XCTUnwrap(store.session).parking)
+        let sent=commands.filter{$0.hasPrefix("switch-app ")}
+        XCTAssertEqual(sent.count,1)
+        XCTAssertTrue(try XCTUnwrap(sent.first).contains(#""height_px":2334"#))
+        store.consumeBridgeEvent(h,"hot-app",Data())
+        store.setViewport(CGSize(width:402,height:778),scale:3)
+        store.consumeBridgeEvent(h,#"app-windows [{"id":55,"pid":7,"title":"Chrome","width":920,"height":740}]"#,Data())
+        XCTAssertTrue(store.pickerShown)
+        store.chooseFromPicker(.window(try XCTUnwrap(store.windows.first)))
+        store.pickerDismissed()
+        store.consumeBridgeEvent(h,#"app-ready {"title":"Chrome","interactive":true,"hot_switch":true,"virtual_display":true}"#,Data())
+        XCTAssertTrue(try XCTUnwrap(store.session).app)
+        XCTAssertFalse(store.inputEnabled)
+        store.consumeBridgeEvent(h,"video 2 1204 2332 603 1167 1 96 1206 2334 320",Data())
+        store.session?.presented=2
+        XCTAssertTrue(store.inputEnabled)
+        XCTAssertTrue(store.session?.app==true)
+        XCTAssertNil(store.notice)
+        store.consumeBridgeEvent(h,#"app-ready {"title":"Telegram","interactive":true,"focus_recovery":true,"hot_switch":true,"epoch":2}"#,Data())
+        XCTAssertNil(store.session?.video)
+        XCTAssertFalse(store.inputEnabled)
+        store.consumeBridgeEvent(h,"video 3 1204 2332 603 1167 2 96 1206 2334 320",Data())
+        store.session?.presented=3
+        XCTAssertFalse(store.inputEnabled)
+        store.consumeBridgeEvent(h,#"status {"Blocked":false}"#,Data())
+        XCTAssertTrue(store.inputEnabled)
+        store.consumeBridgeEvent(h,"switch-failed 无法移动窗口",Data())
+        store.consumeBridgeEvent(h,"hot-desktop",Data())
+        XCTAssertTrue(store.notice?.message.contains("无法移动窗口")==true)
+        XCTAssertNil(store.session?.appLaunch)
+        XCTAssertFalse(store.inputEnabled)
+    }
+    #endif
+
     /// Offline frames/host responses through the production reducer. No account or personal phone is used.
     @MainActor func testAndroidHostConsentDowngradeRotationAndPCIsolation()throws{
         let namespace="fun.gblg.gdesk.ios.tests.androidhost."+UUID().uuidString

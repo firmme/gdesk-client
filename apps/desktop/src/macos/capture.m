@@ -601,6 +601,9 @@ static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
         for (NSScreen *screen in NSScreen.screens) {
             if ([screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue] != display) continue;
             NSRect full = screen.frame;
+            // AppKit may still be reporting the previous mode of this
+            // display. Never mix its work area with new CG coordinates.
+            if (!CGSizeEqualToSize(full.size, area.size)) continue;
             NSRect visible = screen.visibleFrame;
             // AppKit uses bottom-left origins; AX and CG use top-left.
             CGRect work = CGRectMake(area.origin.x + NSMinX(visible) - NSMinX(full),
@@ -737,12 +740,15 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
             // Apps enforce both minimum width and minimum height (e.g. Calendar).
             // Budget the menu bar/dock too. A partially overhanging 375×800
             // document is not a valid result on a landscape phone.
-            double sx = (measured.size.width + full.size.width - wanted.size.width) / MAX(1.,full.size.width);
-            double sy = (measured.size.height + full.size.height - wanted.size.height) / MAX(1.,full.size.height);
-            double growth = MAX(sx,sy);
-            if (growth > 1.001 && ceil(full.size.width * growth) <= 2304 && ceil(full.size.height * growth) <= 2304 &&
-                gd_virtual_resize(initialScreen, destination, ceil(full.size.width * growth),
-                                  ceil(full.size.height * growth), density)) {
+            double minWidth = ceil(measured.size.width + full.size.width - wanted.size.width);
+            double minHeight = ceil(measured.size.height + full.size.height - wanted.size.height);
+            double growth = MAX(minWidth / MAX(1.,full.size.width), minHeight / MAX(1.,full.size.height));
+            // Match phone_size rounding on the other axis. Rounding both
+            // axes up can cause a second mode change for the same viewport.
+            double fitWidth = MAX(minWidth, round(full.size.width * growth));
+            double fitHeight = MAX(minHeight, round(full.size.height * growth));
+            if (growth > 1 && fitWidth <= 2304 && fitHeight <= 2304 &&
+                gd_virtual_resize(initialScreen, destination, fitWidth, fitHeight, density)) {
                 wanted = uh_virtual_work_area(destination);
             }
         }
@@ -773,10 +779,22 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
                 if (!uh_layout_rect(wid, pid, &current)) break;
                 if (!CGRectIntersectsRect(CGDisplayBounds(destination), current)) continue;
                 if (fabs(current.size.width-wanted.size.width)<2 &&
-                    fabs(current.size.height-wanted.size.height)<2) break;
+                    fabs(current.size.height-wanted.size.height)<2 &&
+                    CGRectContainsRect(CGDisplayBounds(destination), current)) break;
                 if (i < 3) continue;
                 if (uh_app_process_start(pid) != started || uh_app_desktop_state() != 1) break;
-                AXValueRef finalSize = AXValueCreate(kAXValueCGSizeType, &wanted.size);
+                // A titled window may be clamped below a taller menu bar
+                // than the provisional work area. Fit the actual origin,
+                // avoiding a few pixels of overhang and a needless mode change.
+                CGRect full = CGDisplayBounds(destination);
+                CGSize fit = wanted.size;
+                if (CGRectContainsPoint(full, current.origin) &&
+                    fabs(current.origin.x-wanted.origin.x) <= 96 &&
+                    fabs(current.origin.y-wanted.origin.y) <= 96) {
+                    fit.width = MIN(fit.width, CGRectGetMaxX(full) - current.origin.x);
+                    fit.height = MIN(fit.height, CGRectGetMaxY(full) - current.origin.y);
+                }
+                AXValueRef finalSize = AXValueCreate(kAXValueCGSizeType, &fit);
                 if (finalSize) {
                     AXUIElementSetAttributeValue(window, kAXSizeAttribute, finalSize);
                     CFRelease(finalSize);
