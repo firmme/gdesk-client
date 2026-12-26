@@ -273,6 +273,7 @@ private struct DeskDisplayEditor:View {
     @State private var resolution=""
     @State private var scale=100
     @State private var timedOut=false
+    @State private var retryID=0
     var options:DeskDisplayOptions?{store.session?.displayOptions[id]}
     private func key(_ m:[Int])->String{"\(m[0])×\(m[1])"}
     private var resolutions:[String]{Array(Set((options?.validModes ?? []).map(key))).sorted{
@@ -301,14 +302,14 @@ private struct DeskDisplayEditor:View {
                     }
                 }else{Button("重新查询"){store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
             }else{
-                if timedOut{Button("查询超时 · 重试"){timedOut=false;store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
+                if timedOut{Button("查询超时 · 重试"){timedOut=false;retryID+=1;store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
                 else{ProgressView("正在读取或应用显示模式…")}
             }
         }
         .onAppear{sync()}
         .onChange(of:resolution){_,_ in selectScale()}
         .onChange(of:options){_,_ in timedOut=false;sync()}
-        .task(id:options == nil){if options==nil{try? await Task.sleep(for:.seconds(6));if !Task.isCancelled && options==nil{timedOut=true}}}
+        .task(id:"\(options == nil)-\(retryID)"){if options==nil{try? await Task.sleep(for:.seconds(6));if !Task.isCancelled && options==nil{timedOut=true}}}
     }
 }
 

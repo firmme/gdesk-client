@@ -3137,7 +3137,7 @@ async fn host_phases(
         loop {
             // The mode APIs cannot reliably modify a locked user desktop.
             // Do not mark a matching request applied before that desktop exists.
-            let target=owner_desktop.then(||manual_modes.get(&screen.index).copied().or(mode.monitor)).flatten();
+            let target=manual_modes.get(&screen.index).copied().or(mode.monitor);
             let match_deferred=defer_display_match(owner_desktop,target,app_desktop_state());
             let expected = if match_deferred { None } else {
                 display_match.update(screen.index, target)
