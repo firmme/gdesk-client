@@ -2,7 +2,7 @@ package fun.gblg.udphole;
 
 final class GestureMotion {
     enum Intent { UNDECIDED, TRANSLATE, PINCH }
-    static final float DEFAULT_RAIL_FRACTION=.8f;
+    static final float DEFAULT_RAIL_FRACTION=.2f;
     static float validRailFraction(float fraction){
         return Float.isFinite(fraction)?Math.max(0,Math.min(1,fraction)):DEFAULT_RAIL_FRACTION;
     }

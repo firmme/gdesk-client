@@ -2217,6 +2217,8 @@ public final class Main extends Activity {
     }
 
     private android.animation.Animator reveal;
+    private static final int RAIL_VISUAL_DP=36;
+    private static final int RAIL_BACKGROUND=0x99000000;
     private boolean railLeft;
     private float railFraction=GestureMotion.DEFAULT_RAIL_FRACTION;
     private int controlsWidth, controlsHeight, controlsCount;
@@ -2251,7 +2253,7 @@ public final class Main extends Activity {
         if(width==controlsWidth && height==controlsHeight && count==controlsCount) return;
         controlsWidth=width; controlsHeight=height; controlsCount=count;
         int length=Math.min(dp(42)*Math.max(1,count)+dp(6),Math.max(1,width-dp(8)));
-        int thickness=Math.min(dp(46),height);
+        int thickness=Math.min(dp(RAIL_VISUAL_DP),height);
         rail.setLayoutParams(new FrameLayout.LayoutParams(length,thickness,Gravity.LEFT|Gravity.TOP));
         dockRail();
     }
@@ -2321,12 +2323,11 @@ public final class Main extends Activity {
         void setSide(boolean value){if(leftSide!=value){leftSide=value;invalidate();}}
         @Override protected void onDraw(Canvas c){
             super.onDraw(c);
-            float cy=getHeight()/2f, radius=Math.min(cy,dp(24));
+            float cy=getHeight()/2f, radius=Math.min(cy,dp(RAIL_VISUAL_DP)/2f);
             float edge=leftSide?0:getWidth(), direction=leftSide?1:-1;
-            ink.setStyle(Paint.Style.FILL);ink.setColor(0xb21d2938);
+            ink.setStyle(Paint.Style.FILL);ink.setColor(RAIL_BACKGROUND);
             c.drawCircle(edge,cy,radius,ink);
-            ink.setStyle(Paint.Style.STROKE);ink.setColor(0x48ffffff);ink.setStrokeWidth(Math.max(1f,dp(1)));
-            c.drawCircle(edge,cy,radius-ink.getStrokeWidth()/2f,ink);
+            ink.setStyle(Paint.Style.STROKE);
             float cx=edge+direction*radius*.50f, halfW=2.6f*getResources().getDisplayMetrics().density, halfH=dp(5);
             arrow.reset();arrow.moveTo(cx-direction*halfW,cy-halfH);arrow.lineTo(cx+direction*halfW,cy);arrow.lineTo(cx-direction*halfW,cy+halfH);
             ink.setColor(0xf2ffffff);ink.setStrokeWidth(Math.max(1f,1.8f*getResources().getDisplayMetrics().density));ink.setStrokeCap(Paint.Cap.ROUND);ink.setStrokeJoin(Paint.Join.ROUND);
@@ -2350,14 +2351,10 @@ public final class Main extends Activity {
         rail.setOrientation(LinearLayout.HORIZONTAL);
         rail.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         rail.setClickable(true);
-        android.graphics.drawable.GradientDrawable glass=new android.graphics.drawable.GradientDrawable(
-                android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,new int[]{0xc02a3544,0xa5192433});
-        glass.setCornerRadius(dp(23));
-        glass.setStroke(dp(1),0x42ffffff);
-        rail.setBackground(glass);
-        rail.setElevation(dp(5));
-        rail.setPadding(dp(3),dp(1),dp(3),dp(1));
-        stage.addView(rail,new FrameLayout.LayoutParams(dp(300),dp(46),Gravity.LEFT|Gravity.TOP));
+        rail.setBackground(shape(RAIL_BACKGROUND,RAIL_VISUAL_DP/2));
+        rail.setElevation(0);
+        rail.setPadding(dp(2),0,dp(2),0);
+        stage.addView(rail,new FrameLayout.LayoutParams(dp(300),dp(RAIL_VISUAL_DP),Gravity.LEFT|Gravity.TOP));
         sessionWindows=railButton("应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
         sessionWindows.setContentDescription("选择远程应用窗口");
         sessionKeyboard=railButton("键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
@@ -2402,7 +2399,8 @@ public final class Main extends Activity {
                         java.util.Collections.singletonList(new Rect(0,0,r-l,b-t)));
             });
         }
-        stage.addView(handle,new FrameLayout.LayoutParams(dp(44),dp(48),Gravity.LEFT|Gravity.TOP));
+        // Preserve a comfortable 44dp invisible hit target around the 36dp artwork.
+        stage.addView(handle,new FrameLayout.LayoutParams(dp(44),dp(44),Gravity.LEFT|Gravity.TOP));
         handle.setVisibility(View.GONE);
 
         panel=column();
