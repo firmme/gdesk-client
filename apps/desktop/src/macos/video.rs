@@ -265,20 +265,20 @@ unsafe extern "C" fn uh_frame(
     }
 }
 
-// Hardware VideoToolbox through FFmpeg can withhold isolated frames. The
-// change-only/ACK-driven desktop pipeline needs each input to yield output.
+// HEVC uses the bounded tail drain in encode_observed. Keep software
+// fallbacks for Macs and FFmpeg builds without a hardware HEVC encoder.
 fn mac_interactive_encoders(hevc: bool) -> Vec<String> {
     if hevc {
-        vec!["libx265".into(), "libx264".into()]
+        vec!["hevc_videotoolbox".into(), "libx265".into(), "libx264".into()]
     } else {
         vec!["libx264".into()]
     }
 }
 
 #[test]
-fn mac_defaults_use_single_frame_safe_encoders() {
+fn mac_prefers_hardware_hevc_with_software_fallbacks() {
     assert_eq!(mac_interactive_encoders(false), ["libx264"]);
-    assert_eq!(mac_interactive_encoders(true), ["libx265", "libx264"]);
+    assert_eq!(mac_interactive_encoders(true), ["hevc_videotoolbox", "libx265", "libx264"]);
 }
 
 pub(super) async fn capture(

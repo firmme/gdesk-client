@@ -620,7 +620,7 @@ impl RateControl {
                 let floor = (self.max / 3).max(4).min(self.max);
                 (self.rate * 3 / 4).max(floor)
             } else {
-                (self.rate * 2 / 3).max(1)
+                media_backoff_rate(self.rate)
             };
             if target < self.rate {
                 return Some(target);
@@ -699,23 +699,67 @@ fn media_backlog_reduces_bitrate_even_on_relay_without_transport_loss() {
     assert_eq!(direct.observe_media(40,0,Duration::from_millis(60),None),Some(5));
 }
 
+fn media_backoff_rate(rate: u32) -> u32 {
+    (rate * 2 / 3).max(1)
+}
+
+// On a direct LAN a slow capture can dominate the decode ACK even when
+// there are very few bytes on the wire. A rate change restarts FFmpeg and
+// the decoder. Avoid a media-only restart when even the proposed lower
+// ceiling is above the actual send rate. Loss and RTT remain independent.
+fn media_rate_sample(lan: bool, rate: u32, bytes: u64, elapsed: Duration, ms: u64) -> Option<u64> {
+    let next_mbps = media_backoff_rate(rate);
+    if lan && u128::from(bytes) * 8 < elapsed.as_micros() * u128::from(next_mbps) {
+        return None;
+    }
+    Some(ms)
+}
+
+#[test]
+fn slow_capture_below_the_next_lan_ceiling_does_not_restart_video() {
+    let period = Duration::from_millis(200);
+    let rtt = Duration::from_millis(4);
+    let mut control = RateControl::new(12, 12, rtt, true);
+    for _ in 0..15 {
+        let sample = media_rate_sample(true, 12, 25_000, period, 240);
+        assert_eq!(control.observe_media(25, 0, rtt, sample), None);
+    }
+    assert_eq!(media_rate_sample(false, 12, 25_000, period, 240), Some(240));
+    assert_eq!(media_rate_sample(true, 12, 200_000, period, 240), Some(240));
+    assert_eq!(media_rate_sample(true, 12, 200_000, period * 2, 240), None);
+    for _ in 0..7 {
+        assert_eq!(control.observe_media(25, 2, rtt, None), None);
+    }
+    assert_eq!(control.observe_media(25, 2, rtt, None), Some(8));
+}
+
 async fn adapt(c: &Connection, rate: u32, max: u32, delay:&watch::Sender<u64>) -> u32 {
-    let mut previous = c.stats().path;
+    let mut previous = c.stats();
     let mut media = delay.subscribe();
     let started = Instant::now();
+    let mut last = started;
     let mut control = RateControl::new(rate, max, c.rtt(), is_lan_ip(c.remote_address().ip()));
     loop {
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let now = c.stats().path;
-        let sent = now.sent_packets.saturating_sub(previous.sent_packets);
-        let lost = now.lost_packets.saturating_sub(previous.lost_packets);
+        let now = c.stats();
+        let tick = Instant::now();
+        let elapsed = tick.duration_since(last);
+        last = tick;
+        let sent = now.path.sent_packets.saturating_sub(previous.path.sent_packets);
+        let lost = now.path.lost_packets.saturating_sub(previous.path.lost_packets);
+        let bytes = now.udp_tx.bytes.saturating_sub(previous.udp_tx.bytes);
         previous = now;
         let sample = if media.has_changed().unwrap_or(false) {
             let ms = *media.borrow_and_update();
             // Encoder startup and first IDR can be unusually expensive.
-            (started.elapsed() >= Duration::from_secs(1)).then_some(ms)
+            if tick.duration_since(started) < Duration::from_secs(1) {
+                None
+            } else {
+                media_rate_sample(cfg!(windows) && control.lan, rate, bytes, elapsed, ms)
+            }
         } else { None };
         if let Some(next) = control.observe_media(sent, lost, c.rtt(), sample) {
+            crate::trace("rate-change-mbps", next as u64);
             return next;
         }
     }
@@ -2045,6 +2089,10 @@ async fn encode_observed(
             "-c:v",
             &enc,
         ]);
+        if enc == "hevc_videotoolbox" {
+            // Failure must select the explicit low-latency software fallback.
+            cmd.args(["-realtime", "1", "-allow_sw", "0"]);
+        }
         if enc == "libx265" {
             let max_kbps = rate * 1000;
             cmd.args([
@@ -2128,6 +2176,7 @@ async fn encode_observed(
         ]);
         let mut child = cmd.spawn()?;
         drop(cmd);
+        crate::trace("encoder-start-mbps", rate as u64);
         let mut output = child.stdout.take().unwrap();
         let (stream, mut ack) = c.open_bi().await?;
         let mut stream = ResetOnDrop(stream);
@@ -2154,10 +2203,10 @@ async fn encode_observed(
             if mode.app_media && rx.borrow().1.is_empty() {
                 timeout(first_budget, rx.changed()).await??;
             }
-            // AMF with async_depth=1 can withhold the last packet until the
+            // AMF and FFmpeg VideoToolbox can withhold the last packet until the
             // next input. A single repeat drains an isolated image, including
             // the IDR and the final position of a drag. No periodic idle feed.
-            let amf = enc.ends_with("_amf");
+            let needs_drain = enc.ends_with("_amf") || enc == "hevc_videotoolbox";
             let mut pending = VecDeque::<(Option<Instant>, tokio::time::Instant)>::new();
             let mut drain = None;
             let mut drain_at = tokio::time::Instant::now();
@@ -2170,19 +2219,20 @@ async fn encode_observed(
                 let repeat = if first {
                     false
                 } else {
-                    let room = pending.len() < window.limit(c.rtt(), interval) + usize::from(amf);
+                    let room = pending.len() < window.limit(c.rtt(), interval) + usize::from(needs_drain);
                     tokio::select! {
                         biased;
                         result=ack.read_u8(),if !pending.is_empty()=>{
                             result?;
                             let (stamp, _) = pending.pop_front().unwrap();
                             // Do not extend an older outstanding frame's budget
-                            // merely because another frame (or AMF drain) was
+                            // merely because another frame (or tail drain) was
                             // acknowledged. A static desktop with no pending
                             // actual image remains idle indefinitely.
                             deadline = oldest_media_deadline(&pending, lan, c.rtt());
                             let Some(stamp) = stamp else { continue };
                             let elapsed=stamp.elapsed();
+                            crate::trace("capture-to-ack-us", elapsed.as_micros() as u64);
                             if primed {window.observe(elapsed,interval);}
                             if !primed && let (Some(out), Some(epoch)) = (decoded_epoch, mode.app_epoch) {
                                 out.store(epoch, std::sync::atomic::Ordering::Release);
@@ -2206,7 +2256,7 @@ async fn encode_observed(
                     (None, drain.take().unwrap())
                 } else {
                     let (stamp, frame) = rx.borrow_and_update().clone();
-                    if amf {
+                    if needs_drain {
                         drain = Some(frame.clone());
                         drain_at = tokio::time::Instant::now()
                             + if primed {
@@ -2218,6 +2268,9 @@ async fn encode_observed(
                     (Some(stamp), frame)
                 };
                 let submitted = tokio::time::Instant::now();
+                if let Some(stamp) = stamp {
+                    crate::trace("capture-to-submit-us", stamp.elapsed().as_micros() as u64);
+                }
                 if primed && !pending.iter().any(|(stamp, _)| stamp.is_some()) {
                     // A new burst after idle gets a full budget. Additional
                     // captures must never extend an outstanding frame's wait.
@@ -2238,6 +2291,7 @@ async fn encode_observed(
                     break Err::<(), anyhow::Error>(e.into());
                 }
                 writer = pipe;
+                crate::trace("pipe-write-us", submitted.elapsed().as_micros() as u64);
                 pending.push_back((stamp, submitted));
                 crate::trace("inflight", pending.len() as u64);
                 if let Some((_, oldest)) = pending.iter().find(|(stamp, _)| stamp.is_some()) {
@@ -2439,6 +2493,35 @@ fn retired_media_stream(error: &anyhow::Error) -> bool {
             .is_some_and(|e| matches!(e, quinn::ReadError::Reset(code) if *code == 0u32.into()))
 }
 
+// egui 0.33 schedules a second pass for zero-delay requests. A nonzero
+// delay below predicted_dt still wakes the event loop immediately, once.
+// Video has no frame-delayed layout response. Keep UI invalidations separate.
+fn request_video_repaint(ctx: &eframe::egui::Context, id: eframe::egui::ViewportId) {
+    ctx.request_repaint_after_for(Duration::from_nanos(1), id);
+}
+
+#[test]
+fn decoded_video_wakes_once_without_an_extra_pass() {
+    use eframe::egui::{Context, ViewportId};
+    let ctx = Context::default();
+    let id = ViewportId::ROOT;
+    let pass = || ctx.run(Default::default(), |_| {}).viewport_output[&id].repaint_delay;
+    for _ in 0..4 {
+        pass();
+    }
+    let wakes = Arc::new(Mutex::new(Vec::new()));
+    let out = wakes.clone();
+    ctx.set_request_repaint_callback(move |info| {
+        out.lock().unwrap().push((info.viewport_id, info.delay));
+    });
+    request_video_repaint(&ctx, id);
+    request_video_repaint(&ctx, id);
+    assert_eq!(*wakes.lock().unwrap(), [(id, Duration::ZERO)]);
+    assert_eq!(pass(), Duration::MAX);
+    ctx.request_repaint_of(id);
+    assert_eq!(pass(), Duration::ZERO);
+}
+
 async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
     let mut incoming = c.accept_bi().await?;
     loop {
@@ -2603,7 +2686,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                     (old.or_else(|| panel.spare.take()), panel.repaint.clone())
                 };
                 if let Some((ctx, id)) = repaint {
-                    ctx.request_repaint_of(id);
+                    request_video_repaint(&ctx, id);
                 }
                 bytes = old
                     .filter(|f| f.size == [w, h])
@@ -5006,6 +5089,49 @@ mod tests {
     #[ignore = "requires FFmpeg with libx265"]
     async fn mac_hevc_loopback() -> Result<()> {
         isolated_frames("libx265".into(), true).await
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires FFmpeg and hardware HEVC encoding"]
+    async fn mac_videotoolbox_loopback() -> Result<()> {
+        let (_a, _b, client, host) = crate::tests::pair().await?;
+        let panel = PanelRef::default();
+        let mode = Settings { hevc: true, ..Settings::default() };
+        let (w, h, _, rate) = profile(mode);
+        let frame = |value| {
+            let mut bytes = vec![128; w * h * 3 / 2];
+            bytes[..w * h].fill(value);
+            (Instant::now(), Arc::new(bytes))
+        };
+        let (tx, rx) = watch::channel(frame(16));
+        let (delay, mut samples) = watch::channel(0);
+        let check = async {
+            // A delayed duplicate can decode before the next real image.
+            // Only the real image's ACK may advance the delay channel.
+            for (index, value) in [16, 235, 32, 200, 80].into_iter().enumerate() {
+                if index != 0 {
+                    tx.send_replace(frame(value));
+                }
+                samples.changed().await?;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let p = panel.lock().unwrap();
+                assert!(p.video.actual.hevc);
+                assert!(p.frame.as_ref().unwrap().data[w * h / 2].abs_diff(value) <= 4);
+                assert!(p.decoded <= 2 * (index as u64 + 1));
+                assert!(!samples.has_changed()?);
+            }
+            let count = panel.lock().unwrap().decoded;
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            assert_eq!(panel.lock().unwrap().decoded, count);
+            Ok::<_, anyhow::Error>(())
+        };
+        let encoders = ["hevc_videotoolbox".to_owned()];
+        tokio::select! {
+            res = encode(&host, mode, rate, &encoders, rx, &delay) => res?,
+            res = render(&client, &panel) => res?,
+            res = timeout(Duration::from_secs(15), check) => res??,
+        }
+        Ok(())
     }
     async fn isolated_frames(encoder: String, hevc: bool) -> Result<()> {
         let (_a, _b, client, host) = crate::tests::pair().await?;

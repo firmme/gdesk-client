@@ -184,13 +184,20 @@ impl GpuPipeline {
             );
             self.context.CopyResource(&self.stage, &self.packed);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            // Map waits for GPU completion. Keep that wait separate from
+            // copying the already mapped rows into the encoder input.
+            let wait = Instant::now();
             self.context
                 .Map(&self.stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let mapped_at = Instant::now();
             for (i, row) in next.chunks_exact_mut(self.w).enumerate() {
                 let src = mapped.pData.cast::<u8>().add(i * mapped.RowPitch as usize);
                 std::ptr::copy_nonoverlapping(src, row.as_mut_ptr(), self.w);
             }
             self.context.Unmap(&self.stage, 0);
+            let copied_at = Instant::now();
+            crate::trace("map-us", mapped_at.duration_since(wait).as_micros() as u64);
+            crate::trace("readback-us", copied_at.duration_since(mapped_at).as_micros() as u64);
             Ok(())
         }
     }
@@ -545,6 +552,7 @@ pub fn run(
                         if pipeline.dispatch_and_read(&mut next).is_err() {
                             break;
                         }
+                        crate::trace("capture-us", captured.elapsed().as_micros() as u64);
                         publish(captured, &mut next);
                     }
                 }
