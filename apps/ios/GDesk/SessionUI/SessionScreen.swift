@@ -35,12 +35,31 @@ struct SessionScreen:View {
         let pref=store.preferences.effective(s.preferencesKey)
         return pref.coverCanvas == true ? .fillHeight:(s.app && s.android == nil ? .adaptive:.fit)
     }
+    private var protectAppContent:Bool{
+        guard let s=store.session,s.app,s.android==nil else{return false}
+        return store.preferences.effective(s.preferencesKey).avoidDisplayObstructions != false
+    }
+    private var hideConflictingStatusBar:Bool{
+        let c=input.cameraPresentation
+        guard c.stage.width>0,c.stage.height>0,!c.rect.isEmpty else{return false}
+        if orientation.localRotation{return true}
+        if protectAppContent{return false}
+        // Stable threshold even when hiding the status bar changes safe insets.
+        let top=max(28,orientation.canvas?.chromeInsets.top ?? 0)
+        return c.stage.height>=c.stage.width && c.rect.minY<top && c.rect.maxY>0
+    }
     var body:some View{
         GeometryReader{outer in
-            let logical=orientation.localRotation ? CGSize(width:outer.size.height,height:outer.size.width):outer.size
             let canvas=orientation.canvas
-            let insets=canvas.flatMap { $0.matches(logical) ? $0.chromeInsets : nil } ?? .zero
-            let chrome=EdgeInsets(top:insets.top,leading:insets.left,bottom:insets.bottom,trailing:insets.right)
+            let fallback=orientation.localRotation ? CGSize(width:outer.size.height,height:outer.size.width):outer.size
+            // Physical UIWindow geometry, not SwiftUI's temporarily keyboard-
+            // reduced proposal, controls the stage, input and host resolution.
+            let logical=canvas?.size ?? fallback
+            let physical=orientation.localRotation ? CGSize(width:logical.height,height:logical.width):logical
+            let insets=canvas?.safeChromeInsets(for:logical) ?? UIEdgeInsets(top:outer.safeAreaInsets.top,left:outer.safeAreaInsets.leading,bottom:outer.safeAreaInsets.bottom,right:outer.safeAreaInsets.trailing)
+            let chrome=EdgeInsets(top:insets.top+6,leading:insets.left,bottom:insets.bottom,trailing:insets.right)
+            let content=DeskSceneCanvas.contentInsets(insets,stage:logical,protected:protectAppContent)
+            let remaining=UIEdgeInsets(top:max(0,insets.top-content.top),left:max(0,insets.left-content.left),bottom:max(0,insets.bottom-content.bottom),right:max(0,insets.right-content.right))
             ZStack{
             Color.black
             if let s=store.session{
@@ -59,9 +78,10 @@ struct SessionScreen:View {
                             videoPixels:s.presented == s.video?.gen && s.displayPixels != .zero ? s.displayPixels : CGSize(width:s.video?.width ?? 0,height:s.video?.height ?? 0),
                             hostIsMac:s.mac,enabled:store.inputEnabled && panel==nil && !store.pickerShown && !orientation.isRotating && orientation.activeScene && currentCamera,
                             singleApp:s.app,epoch:s.video?.epoch ?? 0,textInput:s.text && !s.lockedDesktop,
+                            keyboardAllowed:s.controlReady && s.text && !s.lockedDesktop && !s.waitingUnlock && !s.parking && !s.viewOnly && s.android?.allowsInput != false,
                             remoteCursor:s.remoteCursor,nativeCursor:s.nativeCursor,send:{store.input($0)})
                         if s.presented==nil || s.parking {
-                            VStack(spacing:10){ProgressView().tint(.white);Text(s.status).font(.footnote).foregroundStyle(.white)}
+                            VStack(spacing:10){ProgressView().tint(.white);Text(store.retryStatus ?? s.status).font(.footnote).foregroundStyle(.white)}
                             .padding(16).background(.black.opacity(0.75),in:RoundedRectangle(cornerRadius:15))
                             .frame(maxWidth:.infinity,maxHeight:.infinity).allowsHitTesting(false)
                         }else if s.blocked || s.paused{
@@ -75,11 +95,15 @@ struct SessionScreen:View {
                                 .padding(.horizontal,14).padding(.vertical,9)
                                 .background(.regularMaterial,in:Capsule())
                                 .accessibilityIdentifier("session.reset.fit")
-                                .padding(.bottom,max(insets.bottom+12,input.engine.camera.bottomOcclusion+12))
+                                .padding(.bottom,max(remaining.bottom+12,input.engine.camera.bottomOcclusion+12))
                         }
-                        GDeskInteractionAccessories(controller:input,safeInsets:insets)
+                        GDeskInteractionAccessories(controller:input,safeInsets:remaining)
                     }.frame(width:stage.width,height:stage.height).clipped()
                     .onAppear {
+                        store.setViewport(stage,scale:scale)
+                        input.pointerMode=s.direct ? .direct:.trackpad
+                    }
+                    .onChange(of:s.id){_,_ in
                         store.setViewport(stage,scale:scale)
                         input.pointerMode=s.direct ? .direct:.trackpad
                     }
@@ -101,12 +125,13 @@ struct SessionScreen:View {
                     }
                     .onChange(of:s.video?.gen){_,_ in input.releaseAll()}
                 }
+                .padding(EdgeInsets(top:content.top,leading:content.left,bottom:content.bottom,trailing:content.right))
                 // Chrome overlays only its actual buttons. It does not change
                 // the full stage or reserve remote pixels when collapsed.
                 DeskFloatingToolbar(model:toolbar,
                     suspended:panel != nil || store.pickerShown || store.prompt != nil || store.notice != nil ||
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
-                    visibleHeight:input.engine.camera.bottomOcclusion>0 ? max(0,input.engine.camera.visibleBottom-insets.top):nil){width in
+                    visibleHeight:input.engine.camera.bottomOcclusion>0 ? max(0,input.engine.camera.visibleBottom+content.top-insets.top-6):nil){width in
                     let showDisplays=s.android==nil && !s.app
                     let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(orientation.manualRotationAvailable ? 9:8)*38+8
                     let count=6+(showDock ? 1:0)+(showDisplays ? 1:0)+(orientation.manualRotationAvailable ? 1:0)
@@ -181,24 +206,44 @@ struct SessionScreen:View {
                         DeskToolbarButton(role:.fold,action:toolbar.fold).frame(width:slot,height:44)
                     }.frame(width:barWidth,height:44).clipped().buttonStyle(.plain).modifier(DeskGlass())
                 }.padding(chrome)
+                    .opacity(canvas == nil ? 0:1)
+                    .allowsHitTesting(canvas != nil)
+            }else if let retry=store.retryStatus{
+                // Keep the original fullscreen window/orientation and toolbar
+                // state while the transport is being recreated. Do not expose
+                // any stale frame or send control until the new route is ready.
+                VStack(spacing:16){
+                    ProgressView().tint(.white)
+                    Text(retry).foregroundStyle(.white).font(.callout)
+                    Button("断开连接",role:.destructive,action:store.cancelRemoteRecovery)
+                        .buttonStyle(.bordered)
+                }
+                .accessibilityIdentifier("session.reconnecting")
+                .frame(maxWidth:.infinity,maxHeight:.infinity)
             }
             }.frame(width:logical.width,height:logical.height)
             .rotationEffect(.degrees(orientation.rotationDegrees))
-            .frame(width:outer.size.width,height:outer.size.height)
+            .frame(width:physical.width,height:physical.height)
             .clipped()
+            .position(x:physical.width/2,y:physical.height/2)
         }
         .background{DeskOrientationAnchor(orientation:orientation).allowsHitTesting(false).accessibilityHidden(true)}
         .ignoresSafeArea(.container,edges:.all)
         .ignoresSafeArea(.keyboard)
         .background(Color.black.ignoresSafeArea())
         .presentationBackground(.black)
+        .statusBarHidden(hideConflictingStatusBar)
         .onChange(of:defaultCanvasLayout){old,next in
             if input.canvasLayout == old{input.setCanvasLayout(next)}
         }
         .onChange(of:orientation.failure){_,failure in
             if let failure{store.show(failure);orientation.clearFailure()}
         }
+        .onChange(of:store.retryStatus){_,status in
+            DeskQATrace.event("session presentation retry=\(status != nil) logical=\(orientation.direction?.title ?? "unknown") local=\(orientation.localRotation)")
+        }
         .onAppear{
+            DeskQATrace.event("session screen mounted")
             oldIdle=UIApplication.shared.isIdleTimerDisabled;UIApplication.shared.isIdleTimerDisabled=true
             if let s=store.session{
                 let pref=store.preferences.effective(s.preferencesKey)
@@ -207,7 +252,7 @@ struct SessionScreen:View {
                 input.floating=pref.floatingKeyboard ?? false
             }
         }
-        .onDisappear{input.releaseAll();UIApplication.shared.isIdleTimerDisabled=oldIdle}
+        .onDisappear{DeskQATrace.event("session screen unmounted");input.releaseAll();UIApplication.shared.isIdleTimerDisabled=oldIdle}
         .onChange(of:phase){_,p in orientation.refresh();if p != .active{input.releaseAll()}}
         .onChange(of:store.inputEnabled){_,ok in if !ok{
             if store.session?.android != nil{input.closeKeyboard()};input.releaseAll()
@@ -291,6 +336,7 @@ private struct DeskDisplayEditor:View {
         Group{
             if let o=options {
                 if let c=o.current,c.count==3{Text("当前 \(key(c)) · \(c[2])%").font(.footnote).foregroundStyle(.secondary)}
+                if let initial=o.initial,initial.count==3{Text("会话前 \(key(initial)) · \(initial[2])%").font(.footnote).foregroundStyle(.secondary)}
                 if let message=o.message{Text(message).font(.footnote).foregroundStyle(.secondary)}
                 if !resolutions.isEmpty {
                     Picker("分辨率",selection:$resolution){ForEach(resolutions,id:\.self){Text($0).tag($0)}}
@@ -298,7 +344,7 @@ private struct DeskDisplayEditor:View {
                     HStack{
                         Button("应用"){if let mode=o.validModes.first(where:{key($0)==resolution && $0[2]==scale}){store.applyDisplayOptions(id,mode)}}
                             .buttonStyle(.borderedProminent).disabled(o.current==nil)
-                        Button("恢复默认"){store.applyDisplayOptions(id,nil)}.buttonStyle(.bordered).disabled(o.current==nil)
+                        Button("恢复会话前"){store.applyDisplayOptions(id,nil)}.buttonStyle(.bordered).disabled(o.current==nil)
                     }
                 }else{Button("重新查询"){store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
             }else{
@@ -389,7 +435,9 @@ private struct SessionControls:View {
                 Picker("画面布局",selection:Binding(get:{input.canvasLayout},set:input.setCanvasLayout)){
                     ForEach(GDeskCanvasLayout.allCases){mode in Text(mode.title).tag(mode)}
                 }.accessibilityIdentifier("session.canvas.layout")
-                Text("默认完整显示；铺满时等比裁切，鼠标指针自动跟随。贴底键盘自动顶起画面，悬浮键盘保留原布局，两者均不改变远端分辨率。双指可缩放与平移。")
+                Toggle("单应用防遮挡",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).avoidDisplayObstructions != false},set:store.setAvoidDisplayObstructions))
+                    .accessibilityIdentifier("session.avoidDisplayObstructions")
+                Text("防遮挡按设备实际安全区避开刘海和手势条。贴底键盘仅在遮挡画面时上移，悬浮键盘保留原布局；不缩放、不改变远端分辨率。双指可缩放与平移。")
                     .font(.caption).foregroundStyle(.secondary)
                 if s.kind == .desktop && s.hotSwitch{Button(action:windows){Label("切换应用或桌面",systemImage:"macwindow.on.rectangle")}.disabled(s.parking || s.viewOnly)}
                 if s.android==nil && !s.app && s.controlReady && !s.parking && !s.waitingUnlock{

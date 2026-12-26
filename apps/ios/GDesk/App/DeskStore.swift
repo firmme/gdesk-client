@@ -8,6 +8,21 @@ struct AuthBrowser: Identifiable { let id=UUID(); let url:URL }
 enum DeskPrompt: Identifiable { case replace, unlock; var id:Int { self == .replace ? 0:1 } }
 enum DeskConnection { case idle, connecting, online, offline }
 
+// Opt-in QA only. No entered text, host identifiers, account or credentials.
+@MainActor enum DeskQATrace {
+    static func event(_ message:String){
+        guard ProcessInfo.processInfo.arguments.contains("--gdesk-qa-trace"),
+              let url=FileManager.default.urls(for:.cachesDirectory,in:.userDomainMask).first?.appendingPathComponent("gdesk-qa-state.log") else{return}
+        let line=Data("\(Date().timeIntervalSince1970) \(message)\n".utf8)
+        if let size=(try? FileManager.default.attributesOfItem(atPath:url.path)[.size]) as? NSNumber,size.intValue>65536 {
+            try? line.write(to:url,options:.atomic);return
+        }
+        if !FileManager.default.fileExists(atPath:url.path){try? line.write(to:url,options:.atomic);return}
+        guard let h=try? FileHandle(forWritingTo:url) else{return}
+        defer{try? h.close()}
+        try? h.seekToEnd();try? h.write(contentsOf:line)
+    }
+}
 @MainActor
 final class DeskStore: ObservableObject {
     @Published private(set) var connection:DeskConnection = .idle
@@ -22,14 +37,40 @@ final class DeskStore: ObservableObject {
     @Published private(set) var preferences:DeskPreferences
     @Published var session:DeskSession?
     @Published private(set) var retryStatus:String?
+    @Published private(set) var disconnectToast:String?
+    private var disconnectToastTask:Task<Void,Never>?
+    // Presentation lifetime is longer than one authenticated transport.
+    // Keep the existing full-screen Scene through a bounded retry.
+    var remoteScreenVisible:Bool{session != nil || retryStatus != nil}
+    func cancelRemoteRecovery(){
+        if session != nil{endSession()}
+        else{
+            let wasRetrying=retryStatus != nil
+            cancelRetry();interruptionDeadline=nil
+            if wasRetrying{showDisconnectToast()}
+        }
+    }
+    private func showDisconnectToast(){
+        disconnectToastTask?.cancel()
+        disconnectToast="会话已断开"
+        if UIAccessibility.isVoiceOverRunning{UIAccessibility.post(notification:.announcement,argument:disconnectToast)}
+        disconnectToastTask=Task{[weak self] in
+            try? await Task.sleep(for:.seconds(2.5))
+            guard !Task.isCancelled else{return}
+            self?.disconnectToast=nil
+        }
+    }
     @Published var disconnectConfirmation=false
     private struct RetryPlan {
         let target:String,name:String,preferenceKey:String,account:UInt64
         let app:String?,viewOnly:Bool,earliest:Date,until:Date
     }
     private var retryPlan:RetryPlan?,retryTask:Task<Void,Never>?
+    private var retryNextAttempt:Date?
     private var backgroundTask:UIBackgroundTaskIdentifier = .invalid
     private var backgroundAudio=false
+    private var backgroundedAt:Date?
+    private var backgroundDeadlineTask:Task<Void,Never>?
     private var mediaRecoveryAttempts=0,mediaRecoveryNeeded=false
     private var mediaRecoveryTimer:Task<Void,Never>?
     @Published private(set) var toolSession:DeskToolSession?
@@ -61,7 +102,9 @@ final class DeskStore: ObservableObject {
     @Published var sharedFiles=[URL]()
     @Published private(set) var crossAssist=false
     private var current:UInt64=0
-    private var tearingDown=false, reconnectWhenReady=false, failed=false, foreground=true
+    private var tearingDown=false, reconnectWhenReady=false, failed=false
+    @Published private var foreground=true
+    private var interruptionDeadline:Date?
     private var viewport:DeskViewport?, lastViewport:DeskViewport?, viewportTask:Task<Void,Never>?
     private var viewportMetrics:(size:CGSize,scale:CGFloat)?
     private var activeDisplayDensity:DeskDisplayDensity = .automatic
@@ -252,8 +295,8 @@ final class DeskStore: ObservableObject {
         shortcuts.add(c.entries.filter{ids.contains($0.id)},user:c.user,machine:c.machine)
         persistShortcuts();catalog=nil
     }
-    private func permitNewOperation()->Bool{
-        if retryPlan != nil {cancelRetry()}
+    private func permitNewOperation(recovering:Bool=false)->Bool{
+        if retryPlan != nil && !recovering {cancelRetry()}
         guard !busy else{show("已有远程会话，请先返回或断开当前连接。");return false}
         guard deletionOwner==nil else{show("请先完成或取消账号注销授权。");return false}
         guard connected,isLoggedIn,current != 0 else{show("请先登录 GDesk。");return false}
@@ -379,9 +422,20 @@ final class DeskStore: ObservableObject {
         session?.presented=nil
         if !foreground{mediaRecoveryNeeded=true;return}
         session?.status=reason
-        guard mediaRecoveryAttempts<2 else{session?.status="画面暂未恢复，可在会话工具刷新或断开。";return}
+        guard mediaRecoveryAttempts<2 else{
+            if let deadline=interruptionDeadline,Date()<deadline,
+               queueRetry("原连接未恢复，正在重新连接",updating:false){
+                teardown(reconnect:true);connection = .idle
+            }else{session?.status="画面暂未恢复，可在会话工具刷新或断开。"}
+            return
+        }
         mediaRecoveryAttempts+=1;mediaRecoveryNeeded=false
-        _=cmd("\"Refresh\"")
+        let sent=cmd("\"Refresh\"")
+        DeskQATrace.event("refresh sent=\(sent) attempt=\(mediaRecoveryAttempts)")
+        if !sent,let deadline=interruptionDeadline,Date()<deadline,
+           queueRetry("原连接不可用，正在重新连接",updating:false){
+            teardown(reconnect:true);connection = .idle;return
+        }
         let h=current
         mediaRecoveryTimer?.cancel()
         mediaRecoveryTimer=Task{[weak self] in
@@ -394,17 +448,26 @@ final class DeskStore: ObservableObject {
         mediaRecoveryAttempts=0;recoverMedia()
     }
     func cancelRetry(){
-        retryTask?.cancel();retryTask=nil;retryPlan=nil;retryStatus=nil
+        retryTask?.cancel();retryTask=nil;retryPlan=nil;retryStatus=nil;retryNextAttempt=nil
     }
     @discardableResult private func queueRetry(_ status:String,updating:Bool)->Bool{
-        guard retryPlan==nil,let s=session,s.kind == .desktop,s.android==nil,
+        DeskQATrace.event("retry requested existing=\(retryPlan != nil) session=\(session != nil) presented=\(session?.presented != nil) control=\(session?.controlReady ?? false) foreground=\(foreground)")
+        if let plan=retryPlan {
+            guard Date()<plan.until,session?.target==plan.target || session==nil else{return false}
+            retryNextAttempt=Date().addingTimeInterval(1);retryStatus=status
+            return true
+        }
+        guard let s=session,s.kind == .desktop,s.android==nil,
               (s.presented != nil || (s.highestVideoGeneration>0 && s.controlReady)),!s.privacy,!s.pendingPrivacy,!s.lock,!s.pendingLock,!clipBusy,
               let owner=account?.user,owner>0 else{return false}
         let now=Date()
+        let until=min(interruptionDeadline ?? .distantFuture,DeskReconnectWindow.deadline(now:now,backgrounded:backgroundedAt))
+        guard now < until else{return false}
         retryPlan=RetryPlan(target:s.target,name:s.name,preferenceKey:s.preferencesKey,account:owner,
                             app:s.app ? s.appLaunch:nil,viewOnly:s.viewOnly,
-                            earliest:now.addingTimeInterval(updating ? 10:1),until:now.addingTimeInterval(120))
+                            earliest:now.addingTimeInterval(updating ? 10:1),until:until)
         retryStatus=status
+        DeskQATrace.event("retry queued until=\(until.timeIntervalSince1970)")
         retryTask?.cancel()
         retryTask=Task{[weak self] in
             while !Task.isCancelled {
@@ -417,19 +480,28 @@ final class DeskStore: ObservableObject {
     }
     private func resumeRetry(){
         guard let plan=retryPlan else{return}
-        guard Date()<plan.until else{cancelRetry();show("等待重连超时，请重新连接。");return}
+        guard Date()<plan.until else{
+            let opening=session?.target==plan.target
+            cancelRetry()
+            if opening{endSession("等待重连超时，请重新连接。")}
+            else{show("等待重连超时，请重新连接。")}
+            return
+        }
         if let owner=account?.user,owner != plan.account {cancelRetry();return}
-        guard foreground,session==nil,toolSession==nil,Date()>=plan.earliest else{return}
+        guard foreground,session==nil,toolSession==nil,Date()>=plan.earliest,
+              Date()>=(retryNextAttempt ?? .distantPast) else{return}
         if current==0 && !tearingDown {connect();return}
         guard connected,account?.user==plan.account,peers.contains(where:{$0.id==plan.target && $0.online && !$0.isController && !$0.isAndroidHost}) else{return}
-        cancelRetry()
+        DeskQATrace.event("retry opening")
+        retryNextAttempt=Date().addingTimeInterval(1)
         // Restore only the same-account destination through the usual authenticated open.
         // A hot-switched arbitrary window ID is not reusable after host restart;
         // if no saved application ID exists, reopen its desktop.
-        open(target:plan.target,name:plan.name,preferenceKey:plan.preferenceKey,kind:.desktop,appLaunch:plan.app)
+        open(target:plan.target,name:plan.name,preferenceKey:plan.preferenceKey,kind:.desktop,appLaunch:plan.app,recovering:true)
         session?.viewOnly=plan.viewOnly
     }
     private func endBackgroundTask(){
+        backgroundDeadlineTask?.cancel();backgroundDeadlineTask=nil
         if backgroundTask != .invalid {
             let task=backgroundTask;backgroundTask = .invalid
             UIApplication.shared.endBackgroundTask(task)
@@ -437,6 +509,13 @@ final class DeskStore: ObservableObject {
     }
     private func backgroundExpired(){
         if !foreground {
+            if DeskReconnectWindow.expired(now:Date(),backgrounded:backgroundedAt) {
+                cancelRetry()
+                if session != nil {endSession("后台停留超时，远程会话已结束。",reconnect:false)}
+                else if let tool=toolSession {closeTool(tool.kind == .ports ? "后台执行时间已到，端口映射已停止。":"后台执行时间已到，远程工具已断开。")}
+                else if current != 0 {teardown(reconnect:false);connection = .idle}
+                endBackgroundTask();return
+            }
             if session != nil {
                 if queueRetry("后台已暂停，返回后等待恢复",updating:false){
                     teardown(reconnect:false);connection = .idle
@@ -448,9 +527,21 @@ final class DeskStore: ObservableObject {
         endBackgroundTask()
     }
     func scene(_ phase:ScenePhase) {
+        DeskQATrace.event("scene \(phase) session=\(session != nil) retry=\(retryPlan != nil)")
         switch phase {
         case .background:
             foreground=false
+            if backgroundedAt==nil{backgroundedAt=Date()}
+            if let backgroundedAt,session != nil {interruptionDeadline=backgroundedAt.addingTimeInterval(DeskReconnectWindow.seconds)}
+            backgroundDeadlineTask?.cancel()
+            if session != nil || retryPlan != nil {
+                let remaining=max(0,DeskReconnectWindow.deadline(now:Date(),backgrounded:backgroundedAt).timeIntervalSinceNow)
+                backgroundDeadlineTask=Task{[weak self] in
+                    try? await Task.sleep(for:.seconds(remaining))
+                    guard !Task.isCancelled,let self,!self.foreground else{return}
+                    self.backgroundExpired()
+                }
+            }
             if deletionOwner != nil{cancelPin()}
             if session != nil || toolSession != nil || scanning {
                 // Retain the existing approved session for the OS-granted
@@ -471,13 +562,23 @@ final class DeskStore: ObservableObject {
             }
             foreground=false
         case .active:
+            let wasBackgrounded=backgroundedAt != nil
+            if DeskReconnectWindow.expired(now:Date(),backgrounded:backgroundedAt) {
+                cancelRetry()
+                if session != nil {endSession("后台停留超时，远程会话已结束。",reconnect:false)}
+            }
+            backgroundedAt=nil
             foreground=true;endBackgroundTask()
             if backgroundAudio {
                 backgroundAudio=false
                 if session?.audio==true{_=sendJSON(["Sound":true]);pipeline.setAudioEnabled(true)}
             }
             if current==0 && defaults.bool(forKey:"desk.auto.connect"){connect()}
-            if mediaRecoveryNeeded{recoverMedia()}
+            if wasBackgrounded,session != nil,!failed{
+                // The old QUIC socket can still exist while the video drawable
+                // was suspended. Ask once for a fresh frame on the same session.
+                mediaRecoveryAttempts=0;recoverMedia("正在恢复画面…")
+            }else if mediaRecoveryNeeded{recoverMedia()}
             resumeRetry()
         default: break
         }
@@ -554,8 +655,8 @@ final class DeskStore: ObservableObject {
             open(target:n,name:n,preferenceKey:n,kind:.assist,androidMode:androidMode)
         } else {show(matches.isEmpty ? "未找到设备，当前协调服务不支持跨账号协助。":"设备 ID 不唯一，请核对。")}
     }
-    private func open(target:String,name:String,preferenceKey:String,kind:DeskSessionKind,windows:Bool=false,code:String?=nil,appLaunch:String?=nil,androidMode:DeskAndroidMode?=nil) {
-        guard permitNewOperation() else{return}
+    private func open(target:String,name:String,preferenceKey:String,kind:DeskSessionKind,windows:Bool=false,code:String?=nil,appLaunch:String?=nil,androidMode:DeskAndroidMode?=nil,recovering:Bool=false) {
+        guard permitNewOperation(recovering:recovering) else{return}
         let p=preferences.effective(preferenceKey)
         var s=DeskSession(target:target,name:name,preferencesKey:preferenceKey,kind:kind)
         s.viewOnly=p.viewOnly ?? false;s.audio=p.audio ?? false;s.direct=p.direct ?? false
@@ -590,10 +691,14 @@ final class DeskStore: ObservableObject {
         guard let s=session else{return}
         if s.kind == .assist{disconnectConfirmation=true}else{endSession()}
     }
-    func endSession(_ reason:String="会话已断开。",reconnect:Bool=true){
+    func endSession(_ reason:String?=nil,reconnect:Bool=true){
         guard session != nil else{return}
-        cancelRetry();disconnectConfirmation=false
-        show(reason);teardown(reconnect:reconnect);connection = .idle
+        cancelRetry();disconnectConfirmation=false;interruptionDeadline=nil
+        // An intentional disconnect is a successful navigation, not an error.
+        // Do not show a modal over the home screen while restoring portrait.
+        if let reason{show(reason)}
+        teardown(reconnect:reconnect);connection = .idle
+        if reason==nil{showDisconnectToast()}
     }
     var currentViewport:DeskViewport?{viewport}
     func setViewport(_ size:CGSize,scale:CGFloat){
@@ -650,6 +755,11 @@ final class DeskStore: ObservableObject {
     func setQuality(_ q:DeskQuality){changeMode(forNextApp:true){$0.quality=q}}
     func setResolution(_ r:DeskResolution){changeMode(forNextApp:true){$0.resolution=r}}
     func setMatchDisplay(_ match:Bool){changeMode{$0.matchDisplay=match}}
+    func setAvoidDisplayObstructions(_ enabled:Bool){
+        guard let s=session else{return}
+        var p=preferences.overrides[s.preferencesKey] ?? .init()
+        p.avoidDisplayObstructions=enabled;persist(p,device:s.preferencesKey)
+    }
     func setDisplayDensity(_ density:DeskDisplayDensity){
         guard let s=session,s.android==nil,!s.parking,!s.waitingUnlock else{return}
         var p=preferences.overrides[s.preferencesKey] ?? .init()
@@ -790,10 +900,14 @@ final class DeskStore: ObservableObject {
         }
         guard (g==nil || g==v.gen),let ready=pipeline.displayReady(handle:h,generation:v.gen) else{return}
         if s.presented != v.gen {
+            DeskQATrace.event("fresh drawable gen=\(v.gen) foreground=\(foreground)")
+            if foreground{interruptionDeadline=nil}
+            if retryPlan != nil,s.controlReady{cancelRetry()}
             session?.displayPixels=ready.displaySize;session?.presented=v.gen
             mediaRecoveryAttempts=0;mediaRecoveryNeeded=false;mediaRecoveryTimer?.cancel()
         }
         if !s.parking && !s.waitingUnlock {
+            if retryPlan != nil,s.controlReady,session?.presented==v.gen{cancelRetry()}
             session?.status=s.controlReady ? "已连接":"已收到画面，等待控制状态…"
         }
         applyInitialSecurityPreferences()
@@ -913,8 +1027,11 @@ final class DeskStore: ObservableObject {
         case "error","revoked":failed=true;authBusy=false
             if key=="revoked"{cancelRetry()}
             let planned=key=="error" && arg=="被控端正在更新，等待重新连接"
-            let network=key=="error" && ["网络中断，远程连接超时","协调连接已关闭","协调服务超时","与服务器的连接已中断","当前网络不可用，请检查 Wi-Fi 或移动数据"].contains(arg)
-            let waiting=(planned || network) && queueRetry(planned ? arg:"网络中断，等待恢复",updating:planned)
+            let network=key=="error" && ["网络中断，远程连接超时","协调连接已关闭","协调服务超时","与服务器的连接已中断","当前网络不可用，请检查 Wi-Fi 或移动数据","连接服务器超时，请稍后重试"].contains(arg)
+            let interrupted=key=="error" && (interruptionDeadline.map{Date()<$0} ?? false) && ["对端已断开","会话已结束"].contains(arg)
+            DeskQATrace.event("error planned=\(planned) network=\(network) peerClosed=\(arg=="对端已断开" || arg=="会话已结束") timeout=\(arg.contains("超时"))")
+            let waiting=(planned || network || interrupted) && queueRetry(planned ? arg:"网络中断，等待恢复",updating:planned)
+            if !waiting && retryPlan != nil{cancelRetry()}
             let secretRequest=accountOps.notificationBusy
             errorMessage=key=="revoked" ? "本机授权已撤销。":secretRequest ? "通知设置请求失败。":arg
             if secretRequest {
@@ -929,8 +1046,12 @@ final class DeskStore: ObservableObject {
                 if !waiting{show(errorMessage)}
             };connection = .offline
         case "closed":
+            DeskQATrace.event("closed session=\(session != nil) retry=\(retryPlan != nil) foreground=\(foreground)")
             let hadSession=session != nil,msg=errorMessage
-            if hadSession && !failed && retryPlan==nil{show("对端已断开。")}
+            if hadSession && !failed && retryPlan==nil {
+                if interruptionDeadline.map({Date()<$0}) == true{_=queueRetry("网络中断，等待恢复",updating:false)}
+                if retryPlan==nil{show("对端已断开。")}
+            }
             teardown(reconnect:(hadSession || retryPlan != nil) && foreground);connection = .offline;errorMessage=msg.nonEmpty ?? "连接已结束。"
         case "path":session?.route=arg;if session?.presented==nil{session?.status="已建立连接，等待画面…"}
         case "conflict":if session?.kind == .desktop {prompt = .replace}
@@ -967,6 +1088,7 @@ final class DeskStore: ObservableObject {
             guard session?.android==nil,session?.kind == .desktop,let info=DeskWire.parse(DeskAppInfo.self,arg) else{return}
             session?.app=true;session?.blocked=false;session?.waitingUnlock=false;session?.controlReady=true
             session?.appTitle=info.title;session?.appInteractive=info.interactive
+            DeskQATrace.event("app text=\(info.text_input ?? false) interactive=\(info.interactive)")
             session?.text=(info.text_input ?? false) && info.interactive;session?.hotSwitch=info.hot_switch ?? false;session?.catalogSwitch=info.catalog_switch ?? false
             session?.recover=info.focus_recovery ?? false;session?.viewportUpdates=info.viewport_updates ?? false
             session?.parking=false;pendingSwitch=nil
@@ -990,6 +1112,7 @@ final class DeskStore: ObservableObject {
                 break
             }
             session?.mac=info?.mac ?? false;session?.hotSwitch=active.kind == .desktop && (info?.hot_switch ?? false)
+            DeskQATrace.event("screens mac=\(info?.mac ?? false) text=\(info?.desktop_text_input ?? false)")
             session?.text=info?.desktop_text_input ?? false;session?.clipBulk=info?.clipboard_bulk ?? false
             session?.clipLegacy=info?.clip_files ?? false
             session?.privacyAllowed=active.ownerDesktop && info?.privacy_screen_allowed==true && info?.privacy_screen_supported==true

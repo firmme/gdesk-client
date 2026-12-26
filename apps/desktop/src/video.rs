@@ -76,13 +76,15 @@ enum Reply {
 struct DisplayOptions {
     index: u32,
     current: Option<[u32; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial: Option<[u32; 3]>,
     modes: Vec<[u32; 3]>,
     #[serde(default)]
     message: Option<String>,
 }
 impl DisplayOptions {
     fn unavailable(index:u32, message:&str) -> Self {
-        Self { index, current:None, modes:vec![], message:Some(message.into()) }
+        Self { index, current:None, initial:None, modes:vec![], message:Some(message.into()) }
     }
 }
 fn display_options(index:u32) -> DisplayOptions {
@@ -101,7 +103,7 @@ fn display_mode_wire_roundtrip_keeps_display_id_and_explicit_restore() {
     assert!(matches!(action,Action::SetDisplayMode{index:44,target:Some([1920,1080,125])}));
     let restore:Action=serde_json::from_value(serde_json::json!({"SetDisplayMode":{"index":44,"target":null}})).unwrap();
     assert!(matches!(restore,Action::SetDisplayMode{index:44,target:None}));
-    let info=DisplayOptions{index:44,current:Some([1920,1080,125]),modes:vec![[1920,1080,100],[1920,1080,125]],message:None};
+    let info=DisplayOptions{index:44,current:Some([1920,1080,125]),initial:None,modes:vec![[1920,1080,100],[1920,1080,125]],message:None};
     let wire=serde_json::to_value(Reply::DisplayOptions(info)).unwrap();
     assert_eq!(wire["DisplayOptions"]["current"],serde_json::json!([1920,1080,125]));
 }
@@ -125,6 +127,51 @@ fn display_modes_native_roundtrip() {
     eprintln!("native screen={} before={initial:?}, wanted={choice:?}, actual={:?}, restored={:?}",screen.index,after.current,restored.current);
     assert_eq!(after.current,Some(choice));
     assert_eq!(restored.current,Some(initial));
+}
+
+#[cfg(target_os="macos")]
+#[test]
+#[ignore="requires real desktop; changes native physical display modes and restores"]
+fn native_multiple_display_mode_changes_restore_first_mode() {
+    let screen=displays().unwrap()[0];
+    let before=display_mode::options(screen.index);
+    let original=before.current.expect("native current mode");
+    let mut choices:Vec<_>=before.modes.iter().copied()
+        .filter(|m|*m!=original && m[2]==original[2] && m[0]>=1024 && m[1]>=768).collect();
+    choices.sort_by_key(|m|m[0].abs_diff(original[0])+m[1].abs_diff(original[1]));
+    choices.dedup();
+    assert!(choices.len()>=2,"need two real modes");
+    let mut session=display_mode::Session::default();
+    for target in choices.into_iter().take(2) {
+        session.update(screen.index,Some(target));
+        std::thread::sleep(Duration::from_millis(400));
+        let actual=display_mode::options(screen.index).current;
+        eprintln!("native mode original={original:?} requested={target:?} actual={actual:?}");
+        assert_eq!(actual,Some(target));
+        assert_eq!(session.initial(screen.index),Some(original));
+    }
+    session.update(screen.index,None);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(display_mode::options(screen.index).current,Some(original));
+    eprintln!("explicit restore and original mode verified {original:?}");
+    drop(session);
+    assert_eq!(display_mode::options(screen.index).current,Some(original));
+    // Simulate the original in-memory guard disappearing while the process's
+    // display setting remains applied. A new session must use the on-disk
+    // recovery record for the same physical display, then clear that record.
+    let target=before.modes.iter().copied().find(|m|*m!=original && m[2]==original[2] && m[0]>=1024 && m[1]>=768).unwrap();
+    let mut lost=display_mode::Session::default();
+    lost.update(screen.index,Some(target));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(display_mode::options(screen.index).current,Some(target));
+    std::mem::forget(lost);
+    let mut next=display_mode::Session::default();
+    assert_eq!(next.initial(screen.index),Some(original));
+    next.update(screen.index,None);
+    assert_eq!(display_mode::options(screen.index).current,Some(original));
+    assert!(next.initial(screen.index).is_none());
+    eprintln!("persistent recovery from lost session guard verified {original:?}");
+
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -3126,7 +3173,7 @@ async fn host_phases(
         let mut display_match = display_mode::Session::default();
         // Manual settings belong to the selected output, never to another monitor.
         // The existing native session guard restores an output when switching away.
-        let mut manual_modes = std::collections::BTreeMap::<u32,[u32;3]>::new();
+        let mut manual_modes = std::collections::BTreeMap::<u32,Option<[u32;3]>>::new();
         let mut mode_reply:Option<(u32,Option<[u32;3]>)> = None;
         #[cfg(windows)]
         frame_tap_tx.send_replace(None);
@@ -3137,7 +3184,7 @@ async fn host_phases(
         loop {
             // The mode APIs cannot reliably modify a locked user desktop.
             // Do not mark a matching request applied before that desktop exists.
-            let target=manual_modes.get(&screen.index).copied().or(mode.monitor);
+            let target=manual_modes.get(&screen.index).copied().unwrap_or(mode.monitor);
             let match_deferred=defer_display_match(owner_desktop,target,app_desktop_state());
             let expected = if match_deferred { None } else {
                 display_match.update(screen.index, target)
@@ -3147,6 +3194,7 @@ async fn host_phases(
             }
             if let Some((index,requested))=mode_reply.take() {
                 let mut options=display_options(index);
+                options.initial=display_match.initial(index);
                 if let Some(want)=requested {
                     if options.current!=Some(want) && options.message.is_none() {
                         options.message=Some("系统已选择可用模式，显示实际分辨率和缩放".into());
@@ -3524,7 +3572,9 @@ async fn host_phases(
                         Action::Color(new) => return Ok(Some((mode, screen, new))),
                         Action::DisplayOptions(index) => {
                             if owner_desktop {
-                                write(&mut tx,&Reply::DisplayOptions(display_options(index))).await?;
+                                let mut options=display_options(index);
+                                options.initial=display_match.initial(index);
+                                write(&mut tx,&Reply::DisplayOptions(options)).await?;
                             }
                         }
                         Action::SetDisplayMode {index,target} => {
@@ -3537,7 +3587,7 @@ async fn host_phases(
                             }
                             if let Some(next)=displays().ok().and_then(|list|list.into_iter().find(|d|d.index==index)) {
                                 worker.send(InputCmd::Action(Action::Release));
-                                if let Some(target)=target {manual_modes.insert(index,target);} else {manual_modes.remove(&index);}
+                                manual_modes.insert(index,target);
                                 mode_reply=Some((index,target));
                                 return Ok(Some((mode,next,color)));
                             }

@@ -24,6 +24,12 @@ final class RotationTests:XCTestCase {
         let canvas=DeskSceneCanvas(bounds:portrait,insets:safe,scale:3)!
         XCTAssertEqual(canvas.size,portrait.size)
         XCTAssertEqual(canvas.chromeInsets,safe)
+        XCTAssertEqual(DeskSceneCanvas.contentInsets(safe,stage:portrait.size,protected:true),safe)
+        XCTAssertEqual(DeskSceneCanvas.contentInsets(safe,stage:portrait.size,protected:false),.zero)
+        let landscape=UIEdgeInsets(top:0,left:62,bottom:21,right:62)
+        XCTAssertEqual(DeskSceneCanvas.contentInsets(landscape,stage:CGSize(width:874,height:402),protected:true),landscape)
+        XCTAssertEqual(canvas.safeChromeInsets(for:CGSize(width:402,height:700)),safe)
+        XCTAssertEqual(canvas.safeChromeInsets(for:CGSize(width:874,height:402)),UIEdgeInsets(top:0,left:62,bottom:0,right:62))
         let rotated=canvas.rotated(clockwise:true)!
         XCTAssertEqual(rotated.size,CGSize(width:874,height:402))
         XCTAssertEqual(rotated.chromeInsets,UIEdgeInsets(top:0,left:62,bottom:0,right:34))
@@ -127,6 +133,51 @@ final class RotationTests:XCTestCase {
     }
     /// Exercise the shipping SessionScreen in a genuine simulator UIWindow;
     /// no account, coordinator, network or physical device is required.
+    @MainActor func testRootHomeRestoresRealPortraitOnDisconnect()async throws{
+        #if targetEnvironment(simulator)
+        guard UIDevice.current.userInterfaceIdiom != .pad else{return}
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.first{$0.activationState == .foregroundActive})
+        let original=try XCTUnwrap(scene.windows.first{$0.isKeyWindow})
+        let suite="GDesk.HomeReturn."+UUID().uuidString
+        let defaults=try XCTUnwrap(UserDefaults(suiteName:suite))
+        let store=DeskStore(defaults:defaults)
+        let window=UIWindow(windowScene:scene)
+        let host=UIHostingController(rootView:RootView().environmentObject(store))
+        window.rootViewController=host;window.makeKeyAndVisible()
+        defer{window.isHidden=true;window.rootViewController=nil;original.makeKeyAndVisible();defaults.removePersistentDomain(forName:suite)}
+        func views(_ view:UIView)->[UIView]{[view]+view.subviews.flatMap(views)}
+        var session=DeskSession(target:"fixture",name:"Remote",preferencesKey:"fixture",kind:.desktop)
+        session.video=DeskVideoInfo("video 1 1920 1080 1920 1080")
+        session.presented=1;session.controlReady=true;session.text=true
+        store.session=session
+        await waitFor(3){host.presentedViewController != nil && host.presentedViewController?.isBeingPresented==false && self.rotationButton(in:window)?.isEnabled==true}
+        try await Task.sleep(for:.milliseconds(500))
+        let rotate=try XCTUnwrap(rotationButton(in:window))
+        if scene.effectiveGeometry.interfaceOrientation.isPortrait{rotate.sendActions(for:.touchUpInside)}
+        await waitFor(3){scene.effectiveGeometry.interfaceOrientation.isLandscape}
+        if !scene.effectiveGeometry.interfaceOrientation.isLandscape{
+            // The purpose here is to exercise actual scene dismissal from
+            // landscape; UIKit can reject an early toolbar geometry request
+            // during the presentation animation. Wait and request explicitly.
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations:.landscape)){error in print("LANDSCAPE_FIXTURE_REQUEST",error)}
+            await waitFor(3){scene.effectiveGeometry.interfaceOrientation.isLandscape}
+        }
+        guard scene.effectiveGeometry.interfaceOrientation.isLandscape else{XCTFail("Fixture did not enter real landscape");return}
+        await waitFor(2){views(window).contains{($0 as? DeskToolbarNativeButton)?.accessibilityIdentifier=="session.disconnect"}}
+        let button=try XCTUnwrap(views(window).compactMap{$0 as? DeskToolbarNativeButton}.first{$0.accessibilityIdentifier=="session.disconnect"})
+        let start=Date()
+        button.sendActions(for:.touchUpInside)
+        XCTAssertNil(store.session,"Explicit disconnect ends the UI session synchronously")
+        XCTAssertNil(store.notice,"Successful disconnect must not present an unnecessary alert")
+        XCTAssertEqual(store.disconnectToast,"会话已断开")
+        await waitFor(2.5){scene.effectiveGeometry.interfaceOrientation.isPortrait && host.presentedViewController==nil}
+        XCTAssertTrue(scene.effectiveGeometry.interfaceOrientation.isPortrait,"Actual UIWindowScene must return to portrait without device motion")
+        XCTAssertNil(host.presentedViewController)
+        print("HOME_PORTRAIT_AFTER_DISCONNECT ms=\(Date().timeIntervalSince(start)*1000)")
+        await waitFor(3){store.disconnectToast==nil}
+        XCTAssertNil(store.disconnectToast,"The capsule clears automatically")
+        #endif
+    }
     @MainActor func testFloatingSessionToolbarAutoFoldDragKeyboardRotateDisconnect()async throws{
         #if targetEnvironment(simulator)
         let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}
@@ -196,6 +247,7 @@ final class RotationTests:XCTestCase {
         let disconnect=try XCTUnwrap(button("session.disconnect"))
         XCTAssertTrue(hit(fold));XCTAssertTrue(hit(disconnect))
         XCTAssertLessThanOrEqual(bounds(fold).maxX,safeStage.maxX+1,"Expanded toolbar must stay within the usable chrome area")
+        XCTAssertGreaterThanOrEqual(bounds(fold).minY,safeStage.minY+4,"Toolbar top stays below the hardware cutout")
         XCTAssertTrue(hit(stageView,at:CGPoint(x:stage.maxX-6,y:stage.midY)),"Outside chrome must still route to remote input")
         capture("Expanded")
         // Real 5s shipping timeout. Use a short grace period for the UI animation.
@@ -240,6 +292,7 @@ final class RotationTests:XCTestCase {
         let dockedFold=try XCTUnwrap(button("session.toolbar.collapse"))
         XCTAssertNotNil(button("session.disconnect"),"Docked keyboard remains operable after timeout")
         XCTAssertLessThanOrEqual(bounds(dockedFold).maxY,stage.minY+input.engine.camera.visibleBottom+1.5)
+        XCTAssertGreaterThanOrEqual(bounds(dockedFold).minY,window.safeAreaInsets.top+4,"Keyboard must not push toolbar into the notch")
         XCTAssertTrue(input.showing);XCTAssertEqual(store.currentViewport,before)
         dockedFold.sendActions(for:.touchUpInside)
         await waitFor(2){button("session.toolbar.expand").map{hit($0)}==true}

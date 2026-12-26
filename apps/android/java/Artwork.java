@@ -5,7 +5,7 @@ import android.graphics.*;
 import java.util.Locale;
 import android.view.View;
 
-// Vector artwork only. Never cache remote pixels on the phone.
+// Local device illustrations and vector controls. Never cache remote pixels on the phone.
 final class Artwork extends View {
     enum Icon { WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID, LAPTOP, MINI, PHONE, TABLET, MACBOOK, WIN_LAPTOP, WIN_DESKTOP, MAC_DESKTOP, IPHONE, IPAD, ANDROID_PHONE, ANDROID_TABLET }
     enum Platform {
@@ -28,6 +28,53 @@ final class Artwork extends View {
     private String hardware="";
     private int accent, light, shade, signature;
     private Shader backdrop;
+    private static Bitmap deviceAtlas;
+    private static boolean atlasAttempted;
+    private final Paint bitmapPaint=new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    private final Rect sourceTile=new Rect();
+    private final RectF targetTile=new RectF();
+
+    static Icon deviceIcon(Platform platform,String hardware) {
+        String form=hardware==null?"":hardware.toLowerCase(Locale.ROOT);
+        if(form.contains("ipad"))return Icon.IPAD;
+        if(form.contains("iphone"))return Icon.IPHONE;
+        if(form.contains("macbook"))return Icon.MACBOOK;
+        if(form.contains("macmini")||form.contains("mac mini"))return Icon.MINI;
+        if("ios_unknown".equals(form))return Icon.DEVICES;
+        if(platform==Platform.ANDROID)return form.contains("tablet")?Icon.ANDROID_TABLET:Icon.ANDROID_PHONE;
+        if(platform==Platform.MAC)return Icon.MAC_DESKTOP;
+        if(platform==Platform.WINDOWS)return form.contains("laptop")||form.contains("notebook")?Icon.WIN_LAPTOP:Icon.WIN_DESKTOP;
+        return Icon.DEVICES;
+    }
+    static int deviceIndex(Icon icon){
+        switch(icon){
+            case MACBOOK:return 0;case MINI:return 1;case MAC_DESKTOP:return 2;
+            case WIN_LAPTOP:return 3;case WIN_DESKTOP:return 4;case IPHONE:return 5;
+            case IPAD:return 6;case ANDROID_PHONE:return 7;case ANDROID_TABLET:return 8;
+            default:return -1;
+        }
+    }
+    private static synchronized Bitmap atlas(Context context){
+        if(!atlasAttempted){
+            atlasAttempted=true;
+            int id=context.getResources().getIdentifier("gdesk_device_icons","drawable",context.getPackageName());
+            if(id!=0){
+                BitmapFactory.Options options=new BitmapFactory.Options();options.inScaled=false;
+                Bitmap candidate=BitmapFactory.decodeResource(context.getResources(),id,options);
+                if(candidate!=null&&candidate.getWidth()==576&&candidate.getHeight()==576)deviceAtlas=candidate;
+            }
+        }
+        return deviceAtlas;
+    }
+    private boolean drawDevice(Canvas c,int index,float centerX,float centerY,float size){
+        if(index<0||size<=0)return false;
+        Bitmap atlas=atlas(getContext());if(atlas==null)return false;
+        int x=index%3*192,y=index/3*192;
+        sourceTile.set(x,y,x+192,y+192);
+        targetTile.set(centerX-size/2,centerY-size/2,centerX+size/2,centerY+size/2);
+        c.drawBitmap(atlas,sourceTile,targetTile,bitmapPaint);
+        return true;
+    }
 
     // Background, deep background, main accent and light accent, grouped by OS.
     private static final int[][][] COLORS={
@@ -99,10 +146,18 @@ final class Artwork extends View {
         c.save();
         if(icon==Icon.COVER) {
             c.scale(getWidth()/160f,getHeight()/104f);
-            cover(c);
-            c.restore();
+            int i=deviceIndex(deviceIcon(platform,hardware));
+            if(i>=0 && atlas(getContext())!=null){
+                p.setStyle(Paint.Style.FILL);p.setShader(backdrop);
+                c.drawRect(0,0,160,104,p);p.setShader(null);
+                c.restore();
+                drawDevice(c,i,getWidth()/2f,getHeight()*0.59f,Math.min(getWidth()*0.72f,getHeight()*0.76f));
+            }else{cover(c);c.restore();}
             return;
         }
+        int tileIndex=deviceIndex(icon);
+        float size=Math.min(getWidth()-getPaddingLeft()-getPaddingRight(),getHeight()-getPaddingTop()-getPaddingBottom());
+        if(drawDevice(c,tileIndex,getWidth()/2f,getHeight()/2f,size)){c.restore();return;}
         float unit=Math.min(getWidth()-getPaddingLeft()-getPaddingRight(),getHeight()-getPaddingTop()-getPaddingBottom())/24f;
         c.translate(getWidth()/2f-12*unit,getHeight()/2f-12*unit);
         c.scale(unit,unit);

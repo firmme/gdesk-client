@@ -215,14 +215,14 @@ struct DeskFloatingToolbar<Content:View>:View{
             let area=CGSize(width:geo.size.width,height:min(geo.size.height,visibleHeight ?? geo.size.height))
             ZStack(alignment:.topLeading){
                 Color.clear.allowsHitTesting(false)
-                if model.expanded{
+                if model.expanded && area.height>=44{
                     let y=DeskFloatingToolbarState.centerY(fraction:model.heightFraction,height:area.height,controlHeight:44)
                     content(area.width)
                         .fixedSize(horizontal:true,vertical:true)
                         .padding(.horizontal,4)
                         .frame(width:geo.size.width,alignment:model.edge == .leading ? .leading:.trailing)
-                        .offset(y:y-22)
-                }else{
+                        .offset(y:max(0,y-22))
+                }else if !model.expanded && area.height>=20{
                     let frame=model.handleFrame(in:area)
                     let radius=frame.height/2
                     let leading=model.edge == .leading

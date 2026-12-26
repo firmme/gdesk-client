@@ -220,7 +220,7 @@ pub(super) fn options(index:u32) -> super::DisplayOptions {
     for [w,h] in resolutions.into_iter().take(256) {
         for &s in scales { modes.push([w,h,s]); }
     }
-    super::DisplayOptions {index,current:Some([current[0],current[1],pct]),modes,
+    super::DisplayOptions {index,current:Some([current[0],current[1],pct]),modes,initial:None,
         message:scale.is_none().then(||"当前驱动不提供独立缩放档位".into())}
 }
 struct Restore {
@@ -254,6 +254,11 @@ pub(super) struct Session {
     restore: Option<Restore>,
 }
 impl Session {
+    pub(super) fn initial(&self,index:u32)->Option<[u32;3]>{
+        let guard=self.restore.as_ref().filter(|r|name(index)==Some(r.device))?;
+        let pct=guard.dpi.map(|d|d.0).or_else(||scale(&guard.device).and_then(|s|s.percent())).unwrap_or(100);
+        Some([guard.original[0],guard.original[1],pct])
+    }
     /// Returns the expected `[width, height]` when a display resolution change
     /// or restore was issued, so the caller can wait for DXGI/OS topology to settle.
     pub(super) fn update(&mut self, index: u32, target: Option<[u32; 3]>) -> Option<[u32; 2]> {

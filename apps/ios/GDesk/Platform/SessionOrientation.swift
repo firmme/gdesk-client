@@ -35,6 +35,24 @@ struct DeskSceneCanvas:Equatable {
         return Self(bounds:CGRect(origin:.zero,size:CGSize(width:size.height,height:size.width)),
                     insets:logicalInsets,scale:scale)
     }
+    /// Keep known hardware insets during transient scene/keyboard geometry
+    /// changes. A 90-degree mismatch conservatively reserves both sides.
+    func safeChromeInsets(for stage:CGSize)->UIEdgeInsets{
+        let i=chromeInsets
+        if (stage.width>stage.height)==(size.width>size.height){return i}
+        let horizontal=max(i.top,i.bottom),vertical=max(i.left,i.right)
+        return UIEdgeInsets(top:vertical,left:horizontal,bottom:vertical,right:horizontal)
+    }
+    /// Reserve only the measured hardware/system safe edges. Keyboard
+    /// coverage is handled separately by the local camera.
+    static func contentInsets(_ safe:UIEdgeInsets,stage:CGSize,protected:Bool)->UIEdgeInsets{
+        guard protected,stage.width>0,stage.height>0 else{return .zero}
+        let top=min(max(0,safe.top),stage.height/4)
+        let bottom=min(max(0,safe.bottom),stage.height/4)
+        let left=min(max(0,safe.left),stage.width/4)
+        let right=min(max(0,safe.right),stage.width/4)
+        return UIEdgeInsets(top:top,left:left,bottom:bottom,right:right)
+    }
     func matches(_ stage:CGSize)->Bool{
         abs(stage.width-size.width)<1 && abs(stage.height-size.height)<1
     }
@@ -52,6 +70,7 @@ struct DeskSceneCanvas:Equatable {
     private var requestID:UUID?
     private var target:DeskInterfaceDirection?
     private var watch:Task<Void,Never>?
+    private var homeReturnTask:Task<Void,Never>?
     var activeScene:Bool{
         window?.windowScene?.activationState == .foregroundActive && UIApplication.shared.applicationState == .active
     }
@@ -90,6 +109,36 @@ struct DeskSceneCanvas:Equatable {
         if target != nil,actual==target{stopRequest()}
     }
     func clearFailure(){failure=nil}
+
+    /// The fullscreen cover can be dismissed while the scene is still in the
+    /// remote session's landscape orientation. Restore the phone's home page
+    /// through its own UIWindow after dismissal, not via a rotated SwiftUI view.
+    /// A reconnect retains the cover and never calls this path.
+    func restoreHomePortrait(while shouldRestore:@escaping @MainActor ()->Bool,onRestored:@escaping @MainActor ()->Void){
+        guard manualRotationAvailable else{return}
+        homeReturnTask?.cancel()
+        homeReturnTask=Task{[weak self] in
+            for _ in 0..<8{
+                guard !Task.isCancelled,shouldRestore(),let self else{return}
+                if let window=self.window,let scene=window.windowScene,self.activeScene{
+                    if scene.effectiveGeometry.interfaceOrientation.isPortrait{
+                        DeskQATrace.event("home portrait restored")
+                        onRestored();return
+                    }
+                    if let root=window.rootViewController{
+                        root.setNeedsUpdateOfSupportedInterfaceOrientations()
+                        var visible=root
+                        while let next=visible.presentedViewController,!next.isBeingDismissed{visible=next}
+                        visible.setNeedsUpdateOfSupportedInterfaceOrientations()
+                    }
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations:.portrait)){error in
+                        Task{@MainActor in DeskQATrace.event("home portrait request rejected code=\((error as NSError).code)")}
+                    }
+                }
+                try? await Task.sleep(for:.milliseconds(200))
+            }
+        }
+    }
 
     @discardableResult func toggle()->Bool {
         guard manualRotationAvailable else{return false}

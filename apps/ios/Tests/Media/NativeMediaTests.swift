@@ -276,7 +276,7 @@ final class NativeMediaTests: XCTestCase {
         func coherentCanvas()->Bool{
             guard let v=store.currentViewport else{return false}
             let p=input.cameraPresentation.stage
-            let scale=CGFloat(v.densityDPI)/160
+            let scale=scene.screen.scale
             return abs(p.width*scale-CGFloat(v.widthPX))<2 && abs(p.height*scale-CGFloat(v.heightPX))<2 && input.engine.enabled
         }
         let ready=await wait(3){coherentCanvas()}
@@ -298,12 +298,11 @@ final class NativeMediaTests: XCTestCase {
             try await Task.sleep(nanoseconds:400_000_000)
             XCTAssertEqual(store.currentViewport,baseline)
             XCTAssertEqual(input.cameraPresentation.stage,stage)
-            XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY,"Complete image moves toward the top")
+            if rect.maxY<=input.engine.camera.visibleBottom+0.5{XCTAssertEqual(input.cameraPresentation.rect.midY,rect.midY,accuracy:0.5)}
+            else{XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY,"Overlapping full-height and landscape images must really move up")}
             XCTAssertEqual(input.cameraPresentation.rect.width,rect.width,accuracy:0.5)
             XCTAssertEqual(input.cameraPresentation.rect.height,rect.height,accuracy:0.5)
-            if rect.height <= input.engine.camera.visibleBottom+0.5{
-                XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
-            }
+            XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
             let dockedHeight=input.engine.camera.bottomOcclusion
             input.closeKeyboard()
             let retracted=await wait(2){input.engine.camera.bottomOcclusion==0 && input.cameraPresentation.rect==rect}
@@ -323,12 +322,11 @@ final class NativeMediaTests: XCTestCase {
             XCTAssertEqual(input.cameraPresentation.stage,stage)
             let imeHeight=input.engine.camera.bottomOcclusion
             if imeHeight>20 {
-                XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY)
+                if rect.maxY<=input.engine.camera.visibleBottom+0.5{XCTAssertEqual(input.cameraPresentation.rect.midY,rect.midY,accuracy:0.5)}
+                else{XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY)}
                 XCTAssertEqual(input.cameraPresentation.rect.width,rect.width,accuracy:0.5)
             XCTAssertEqual(input.cameraPresentation.rect.height,rect.height,accuracy:0.5)
-            if rect.height <= input.engine.camera.visibleBottom+0.5{
-                XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
-            }
+            XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
             }else{
                 XCTAssertEqual(input.cameraPresentation.rect,rect,"Undocked/hardware IME should not reserve fictitious space")
             }
@@ -339,7 +337,33 @@ final class NativeMediaTests: XCTestCase {
             print("SESSION_KEYBOARD_OCCLUSION \(name) docked=\(dockedHeight) system=\(imeHeight)")
             print("SESSION_KEYBOARD_VIEWPORT \(name) stable \(baseline.widthPX)x\(baseline.heightPX)")
         }
+        func checkApp(_ label:String)async throws{
+            store.session?.app=true;store.session?.appInteractive=true
+            store.session?.video=DeskVideoInfo("video 1 1200 1800 1200 1800 1")
+            store.session?.direct=true
+            let protected=await wait(3){
+                let safe=DeskSceneCanvas.contentInsets(window.safeAreaInsets,stage:window.bounds.size,protected:true)
+                let expected=CGSize(width:window.bounds.width-safe.left-safe.right,height:window.bounds.height-safe.top-safe.bottom)
+                return coherentCanvas() && abs(input.cameraPresentation.stage.width-expected.width)<1 && abs(input.cameraPresentation.stage.height-expected.height)<1
+            }
+            XCTAssertTrue(protected,"Single-app canvas uses the real safe display edges")
+            let stage=input.cameraPresentation.stage
+            let w=max(2,Int(stage.width*2)),h=max(2,Int(stage.height*2))
+            store.session?.video=DeskVideoInfo("video 1 \(w) \(h) \(w) \(h) 1")
+            let newSource=await wait(2){input.cameraPresentation.source==CGSize(width:w,height:h)}
+            XCTAssertTrue(newSource)
+            try await checkKeyboards(label+" 单应用")
+            store.setAvoidDisplayObstructions(false)
+            let full=await wait(2){coherentCanvas() && input.cameraPresentation.stage==window.bounds.size}
+            XCTAssertTrue(full,"Turning prevention off restores full-screen canvas")
+            store.setAvoidDisplayObstructions(true)
+            store.session?.app=false;store.session?.appInteractive=false;store.session?.direct=false
+            store.session?.video=DeskVideoInfo("video 1 1920 1080 1920 1080")
+            let desktop=await wait(2){coherentCanvas() && input.cameraPresentation.source==CGSize(width:1920,height:1080) && input.cameraPresentation.stage==window.bounds.size}
+            XCTAssertTrue(desktop)
+        }
         try await checkKeyboards(initial.title)
+        try await checkApp(initial.title)
         let prior=try XCTUnwrap(store.currentViewport)
         if UIDevice.current.userInterfaceIdiom == .pad {
             XCTAssertNil(rotateCandidate,"iPad follows system rotation only")
@@ -355,6 +379,7 @@ final class NativeMediaTests: XCTestCase {
         }
         if rotated {
             try await checkKeyboards(initial.opposite.title)
+            try await checkApp(initial.opposite.title)
             rotate.sendActions(for:.touchUpInside)
             let returned=await wait(4){DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial && store.currentViewport==prior && coherentCanvas()}
             XCTAssertTrue(returned,"Returning screen restores actual remote viewport")

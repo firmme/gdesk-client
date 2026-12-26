@@ -333,6 +333,29 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             camera.configure(stage:CGSize(width:402,height:874),source:CGSize(width:1206,height:2622))
             assertThat(camera.zoom==1 && close(camera.rect.width,402) && close(camera.rect.height,874))
         }
+        test("keyboard avoidance uses only actual overlap on a 402x874 phone") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:402,height:874),source:CGSize(width:1920,height:1080))
+            let before=camera.rect
+            camera.setBottomOcclusion(300)
+            assertThat(camera.rect==before)
+            camera.setBottomOcclusion(361)
+            assertThat(close(camera.rect.maxY,513) && camera.rect.size==before.size)
+            assertThat(close(before.minY-camera.rect.minY,before.maxY-513))
+            camera.setBottomOcclusion(0)
+            assertThat(camera.rect==before)
+        }
+        test("full-height single app and landscape image move their bottom to the keyboard without shrinking") {
+            for (stage,source) in [(CGSize(width:780,height:402),CGSize(width:1560,height:804)),(CGSize(width:402,height:778),CGSize(width:1206,height:2334))] {
+                var camera=GDeskCamera()
+                camera.configure(stage:stage,source:source)
+                let before=camera.rect
+                camera.setBottomOcclusion(220)
+                assertThat(close(camera.rect.maxY,stage.height-220) && camera.rect.minY<before.minY && camera.rect.size==before.size)
+                camera.setBottomOcclusion(0)
+                assertThat(camera.rect==before)
+            }
+        }
         test("default fit shows the entire desktop; docked keyboard raises it at original scale") {
             let r=Trace()
             let stage=r.e.camera.stage,before=r.e.camera.rect
@@ -361,7 +384,7 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
                 let a=pt(400,10),b=pt(400,165),t=Double(i)
                 r.e.touchDown([1:a],at:t);r.e.touchMove([1:b],at:t+0.1);r.e.touchUp([1:b],at:t+0.12);r.e.tick(at:t+0.15)
             }
-            assertThat(close(r.e.cursor.y,1) && r.e.camera.pan.height<0)
+            assertThat(close(r.e.cursor.y,1) && r.e.camera.rect.minY<0)
             assertThat(r.e.camera.projected(r.e.cursor).y<=180.001 && r.e.camera.stage==stage)
             r.e.setKeyboardOcclusion(0)
             r.e.setCanvasLayout(.fit)

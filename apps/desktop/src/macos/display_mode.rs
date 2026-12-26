@@ -17,6 +17,7 @@ struct RawMode {
 }
 
 unsafe extern "C" {
+    fn gd_display_uuid(display:u32,output:*mut u8)->bool;
     fn gd_list_modes(
         display: u32,
         out: *mut RawMode,
@@ -220,49 +221,140 @@ pub(super) fn options(index:u32) -> super::DisplayOptions {
     let current=modes.iter().find(|m|m.mode_id==id).and_then(tuple);
     let mut modes:Vec<_>=modes.iter().filter_map(tuple).collect();
     modes.sort_unstable();modes.dedup();
-    super::DisplayOptions {index,current,modes,message:None}
+    super::DisplayOptions {index,current,modes,message:None,initial:None}
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Restore {
+    original: i32,
+    applied: i32,
+}
+impl Restore {
+    fn owns(self, current: i32) -> bool { current == self.applied }
+    fn after_change(self, applied: i32) -> Self { Self { original: self.original, applied } }
+}
+// Save only the pending recovery record (not a permanent "factory" value).
+// CoreGraphics normally reverts app-only modes on process exit; the record is
+// a fallback if it does not. Never apply it to another display or after local
+// settings changed independently.
+fn recovery_path(id:u32)->Option<std::path::PathBuf>{
+    let mut uuid=[0u8;16];
+    if !unsafe{gd_display_uuid(id,uuid.as_mut_ptr())}{return None}
+    Some(crate::identity::home().join(format!("display-recovery-{}.json",hex::encode(uuid))))
+}
+fn read_recovery(id:u32)->Option<Restore>{
+    serde_json::from_slice(&std::fs::read(recovery_path(id)?).ok()?).ok()
+}
+fn save_recovery(id:u32,saved:Restore)->bool{
+    use std::io::Write;
+    let Some(path)=recovery_path(id) else{return false};
+    let Some(dir)=path.parent() else{return false};
+    if std::fs::create_dir_all(dir).is_err(){return false}
+    let Ok(mut file)=tempfile::NamedTempFile::new_in(dir) else{return false};
+    let Ok(data)=serde_json::to_vec(&saved) else{return false};
+    file.write_all(&data).is_ok() && file.as_file().sync_all().is_ok() && file.persist(path).is_ok()
+}
+fn clear_recovery(id:u32,saved:Restore){
+    if read_recovery(id)==Some(saved) && let Some(path)=recovery_path(id){let _=std::fs::remove_file(path);}
 }
 #[derive(Default)]
 pub(super) struct Session {
     requested: Option<(u32, [u32; 3])>,
-    restore: Option<(u32, i32, i32)>,
+    // Keep the first successfully changed mode until that display is restored,
+    // even when multiple rotations or capture restarts occur in this session.
+    restore: std::collections::BTreeMap<u32, Restore>,
 }
 impl Session {
-    fn restore(&mut self) -> bool {
-        if let Some((id, mut old, mut applied)) = self.restore.take() {
-            return unsafe { gd_set_mode_id(id, old, true, &mut old, &mut applied) };
+    pub(super) fn initial(&self, id: u32) -> Option<[u32;3]> {
+        let (current,modes)=list_modes(id);
+        let guard=self.restore.get(&id).copied().or_else(||read_recovery(id).filter(|r|r.owns(current)))?;
+        let m=modes.iter().find(|m|m.mode_id==guard.original && m.logical_w>0)?;
+        Some([m.pixel_w,m.pixel_h,(m.pixel_w as f64*100.0/m.logical_w as f64).round() as u32])
+    }
+    fn restore_one(&mut self,id:u32) -> bool {
+        let Some(saved)=self.restore.get(&id).copied().or_else(||read_recovery(id)) else{return false};
+        self.restore.insert(id,saved);
+        for attempt in 0..3 {
+            let (current,modes)=list_modes(id);
+            if !modes.is_empty() && (current==saved.original || !saved.owns(current)) {
+                // Already restored or a local user changed the mode independently.
+                self.restore.remove(&id);
+                clear_recovery(id,saved);
+                return false;
+            }
+            if !modes.is_empty() {
+                let (mut old,mut applied)=(saved.original,saved.applied);
+                if unsafe{gd_set_mode_id(id,saved.original,true,&mut old,&mut applied)} {
+                    for _ in 0..15 {
+                        if list_modes(id).0==saved.original {
+                            self.restore.remove(&id);
+                            clear_recovery(id,saved);
+                            return true;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+            if attempt<2{std::thread::sleep(std::time::Duration::from_millis(50));}
         }
+        eprintln!("GDesk display {id}: original mode {} not yet restored; retaining snapshot",saved.original);
         false
     }
     pub(super) fn update(&mut self, id: u32, target: Option<[u32; 3]>) -> Option<[u32; 2]> {
         let requested = target.map(|t| (id, t));
         if self.requested == requested {
-            return None;
+            return if target.is_none() && self.restore_one(id){Some([0,0])}else{None};
         }
-        let mut expected = self.restore().then_some([0, 0]);
-        self.requested = requested;
-        let Some(target) = target else {
-            return expected;
+        let mut expected=None;
+        if let Some((old_id,_))=self.requested && old_id!=id && self.restore_one(old_id) {
+            expected=Some([0,0]);
+        }
+        self.requested=requested;
+        let Some(target)=target else{
+            return self.restore_one(id).then_some([0,0]).or(expected)
         };
-        let (current_id, modes) = list_modes(id);
-        let Some(chosen) = choose_macos_mode(&modes, target) else {
-            return expected;
-        };
-        if chosen.mode_id == current_id {
+        let (current_id,modes)=list_modes(id);
+        let Some(chosen)=choose_macos_mode(&modes,target) else{return expected};
+        if let Some(saved)=self.restore.get(&id).copied().or_else(||read_recovery(id)) {
+            if saved.owns(current_id){self.restore.insert(id,saved);}
+            else{
+                // Local changes or the OS's successful automatic rollback win.
+                self.restore.remove(&id);
+                clear_recovery(id,saved);
+            }
+        }
+        if chosen.mode_id==current_id{return expected}
+        let prior=self.restore.get(&id).copied();
+        let pending=prior.map(|r|r.after_change(chosen.mode_id)).unwrap_or(Restore{original:current_id,applied:chosen.mode_id});
+        // Journal before applying so abrupt process exit cannot lose the original.
+        if !save_recovery(id,pending) {
+            eprintln!("GDesk display {id}: unable to safely record original mode, skipping match");
             return expected;
         }
-        let (mut old, mut applied) = (0, 0);
-        if unsafe { gd_set_mode_id(id, chosen.mode_id, false, &mut old, &mut applied) } {
-            self.restore = Some((id, old, applied));
-            expected = Some([chosen.logical_w, chosen.logical_h]);
-        }
+        let (mut old,mut applied)=(0,0);
+        if unsafe{gd_set_mode_id(id,chosen.mode_id,false,&mut old,&mut applied)} {
+            let actual=prior.map(|r|r.after_change(applied)).unwrap_or(Restore{original:old,applied});
+            self.restore.insert(id,actual);
+            if actual!=pending{let _=save_recovery(id,actual);}
+            expected=Some([chosen.logical_w,chosen.logical_h]);
+        } else if let Some(prior)=prior{let _=save_recovery(id,prior);}
+        else{clear_recovery(id,pending);}
         expected
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        self.restore();
+        let ids:Vec<_>=self.restore.keys().copied().collect();
+        for id in ids {self.restore_one(id);}
     }
+}
+
+#[test]
+fn rotations_keep_first_original_and_track_latest_owned_mode() {
+    let initial=Restore{original:1,applied:2};
+    let rotated=initial.after_change(3).after_change(4);
+    assert_eq!(rotated.original,1);
+    assert!(rotated.owns(4));
+    assert!(!rotated.owns(3));
 }
 
 #[cfg(test)]

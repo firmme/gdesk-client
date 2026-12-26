@@ -88,7 +88,6 @@ final class GDeskInputEngine {
             // Cancel an in-progress gesture across the local coordinate change.
             if !touches.isEmpty || !buttonSources.isEmpty { release() }
             lastTap=nil;coast = .zero
-            if mode == .trackpad{camera.reveal(cursor)}
             changed()
         }
     }

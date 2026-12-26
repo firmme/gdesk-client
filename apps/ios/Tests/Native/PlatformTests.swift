@@ -6,6 +6,18 @@ import XCTest
 @testable import GDesk
 
 final class PlatformTests: XCTestCase {
+    @MainActor func testApprovedDeviceAtlasTiles() throws{
+        XCTAssertEqual(DeskDeviceArtwork.tiles.count,9)
+        let rendered=try DeskDeviceArtwork.tiles.map{tile in
+            XCTAssertEqual(tile.cgImage?.width,192)
+            XCTAssertEqual(tile.cgImage?.height,192)
+            return try XCTUnwrap(tile.pngData())
+        }
+        XCTAssertEqual(Set(rendered).count,9,"Each approved hardware silhouette must be distinct")
+        XCTAssertNil(DeskDeviceArtwork.image(nil))
+        XCTAssertNil(DeskDeviceArtwork.image(9))
+    }
+
     // This never opens the production service, uses a random keychain namespace on a
     // disposable simulator, and deletes only the records created by this test.
     func testIsolatedIdentityStableAndDeviceOnly() throws {

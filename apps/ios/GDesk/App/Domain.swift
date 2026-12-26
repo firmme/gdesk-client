@@ -23,6 +23,18 @@ enum DeskWire {
     }
 }
 
+/// One deadline per interruption, measured from the first background/network
+/// transition rather than from a delayed callback after iOS suspension.
+enum DeskReconnectWindow {
+    static let seconds:TimeInterval = 30
+    static func deadline(now:Date,backgrounded:Date?)->Date {
+        min(now,backgrounded ?? now).addingTimeInterval(seconds)
+    }
+    static func expired(now:Date,backgrounded:Date?)->Bool {
+        backgrounded.map{now >= $0.addingTimeInterval(seconds)} ?? false
+    }
+}
+
 struct DeskAccount: Decodable, Equatable {
     var user: UInt64?
     var providers: [String]
@@ -111,6 +123,9 @@ struct DeskDevice: Identifiable, Hashable {
         if hardwareForm.hasPrefix("mac") || ["iphone","ipad","ios_unknown"].contains(hardwareForm){return "apple"}
         return "unknown"
     }
+    var deviceIconIndex:Int? {
+        ["macbook","macmini","mac_desktop","win_laptop","win_desktop","iphone","ipad","android_phone","android_tablet"].firstIndex(of:hardwareForm)
+    }
     var systemIcon: String {switch hardwareForm {
         case "ipad":return "ipad"
         case "iphone":return "iphone"
@@ -198,19 +213,20 @@ struct DeskPreference: Codable, Equatable {
     var displayDensity:DeskDisplayDensity?
     var color:DeskColor?
     var coverCanvas:Bool?
+    var avoidDisplayObstructions:Bool?
     var keyboard:DeskKeyboardPreference?
     var floatingKeyboard:Bool?
     var privacyScreen:Bool?
     var lockAfter:Bool?
     // Missing new fields in older persisted profiles decode as nil: inherit, don't pin them.
     static let standard = Self(quality: .adaptive, route: .auto, audio: true, direct: true, clipboard: true, viewOnly: false,
-        resolution:.quality,matchDisplay:false,displayDensity:.automatic,color:.trueColor,coverCanvas:false,keyboard:.system,
+        resolution:.quality,matchDisplay:false,displayDensity:.automatic,color:.trueColor,coverCanvas:false,avoidDisplayObstructions:true,keyboard:.system,
         floatingKeyboard:false,privacyScreen:false,lockAfter:false)
     func filling(_ base: Self) -> Self {
         Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio,
              direct: direct ?? base.direct, clipboard: clipboard ?? base.clipboard, viewOnly: viewOnly ?? base.viewOnly,
              resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,displayDensity:displayDensity ?? base.displayDensity,color:color ?? base.color,
-             coverCanvas:coverCanvas ?? base.coverCanvas,keyboard:keyboard ?? base.keyboard,
+             coverCanvas:coverCanvas ?? base.coverCanvas,avoidDisplayObstructions:avoidDisplayObstructions ?? base.avoidDisplayObstructions,keyboard:keyboard ?? base.keyboard,
              floatingKeyboard:floatingKeyboard ?? base.floatingKeyboard,privacyScreen:privacyScreen ?? base.privacyScreen,
              lockAfter:lockAfter ?? base.lockAfter)
     }
@@ -302,6 +318,7 @@ struct DeskDisplay: Decodable, Identifiable, Equatable {
 struct DeskDisplayOptions: Decodable, Equatable {
     var index:UInt32
     var current:[Int]?
+    var initial:[Int]?
     var modes:[[Int]]
     var message:String?
     var validModes:[[Int]] {modes.filter{$0.count==3 && $0[0]>=320 && $0[1]>=240 && $0[2]>0}}

@@ -10,12 +10,13 @@ check(d.count==3,"controller + service grouped by machine")
 check(d.first(where:{$0.id=="gui"})?.host?.id=="02","only service can receive incoming Win remote")
 check(d.first(where:\.local)?.id=="pad","local controller grouped separately")
 check(d.first(where:{$0.id=="04"})?.host==nil,"offline cannot be connected")
-let classifications=[("macbook","laptopcomputer"),("macmini","macmini"),("iphone","iphone"),("ipad","ipad"),("win_laptop","laptopcomputer"),("win_desktop","desktopcomputer"),("android_phone","rectangle.portrait"),("android_tablet","rectangle.landscape")]
+let classifications=[("macbook","laptopcomputer"),("macmini","macmini"),("mac_desktop","desktopcomputer"),("iphone","iphone"),("ipad","ipad"),("win_laptop","laptopcomputer"),("win_desktop","desktopcomputer"),("android_phone","rectangle.portrait"),("android_tablet","rectangle.landscape")]
 for (hardware,icon) in classifications {
     let data=try! JSONSerialization.data(withJSONObject:[["id":"generic","name":"arbitrary-identifier","role":"ctrl","online":true,"form_factor":hardware]])
     let peers=try! JSONDecoder().decode([DeskPeer].self,from:data)
     let device=DeskDevice.group(peers,localID:"").first!
     check(device.systemIcon==icon,"form factor uses hardware for "+hardware)
+    check(device.deviceIconIndex==["macbook","macmini","mac_desktop","win_laptop","win_desktop","iphone","ipad","android_phone","android_tablet"].firstIndex(of:hardware),"shared icon atlas index for "+hardware)
     let platform=hardware.hasPrefix("win_") ? "windows":hardware.hasPrefix("android_") ? "android":"apple"
     check(device.iconPlatform==platform,"distinct platform badge for "+hardware)
 }
@@ -228,10 +229,16 @@ check(DeskHardwareName.displayName("iPad13,16",family:"iPad")=="iPad Air 5","phy
 check(DeskHardwareName.displayName("iPad99,1",family:"iPad")=="iPad (iPad99,1)","unknown model uses hardware identifier")
 check(DeskHardwareName.displayName("iPhone18,3",family:"iPad")=="iPad","malformed family cannot override local form")
 
+let retryStart=Date(timeIntervalSince1970:1000)
+check(DeskReconnectWindow.deadline(now:retryStart.addingTimeInterval(20),backgrounded:retryStart)==retryStart.addingTimeInterval(30),"late expiry callback keeps original 30 second deadline")
+check(DeskReconnectWindow.expired(now:retryStart.addingTimeInterval(30),backgrounded:retryStart),"long background never resumes stale session")
+check(!DeskReconnectWindow.expired(now:retryStart.addingTimeInterval(29),backgrounded:retryStart),"brief background keeps session")
+check(DeskReconnectWindow.deadline(now:retryStart,backgrounded:nil)==retryStart.addingTimeInterval(30),"network and update use 30 second reconnect window")
 var richer=DeskPreference(coverCanvas:true,keyboard:.computer,floatingKeyboard:true,privacyScreen:true,lockAfter:true)
 let inherited=DeskPreference(direct:false).filling(richer).filling(.standard)
 check(inherited.direct == false && inherited.coverCanvas == true && inherited.keyboard == .computer && inherited.floatingKeyboard == true,"device actual setting overrides default and inherits new defaults")
 check(inherited.privacyScreen == true && inherited.lockAfter == true,"explicit privacy and lock settings inherit")
+check(DeskPreference().filling(.standard).avoidDisplayObstructions == true && DeskPreference(avoidDisplayObstructions:false).filling(.standard).avoidDisplayObstructions == false,"safe area defaults on and explicit off survives inheritance")
 check(DeskPreference.standard.privacyScreen == false && DeskPreference.standard.lockAfter == false,"security defaults remain opt-in")
 richer=DeskPreference()
 check(richer.filling(.standard).keyboard == .system && richer.filling(.standard).coverCanvas == false,"reset restores factory default layout and keyboard")

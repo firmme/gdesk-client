@@ -33,6 +33,9 @@ struct RootView:View{
     @EnvironmentObject var store:DeskStore
     @Environment(\.horizontalSizeClass) var width
     @State private var page:DeskRoutePage = .devices
+    @StateObject private var homeOrientation=DeskSessionOrientation()
+    @Environment(\.scenePhase) private var phase
+    @State private var pendingHomePortrait=false
     var body:some View{
         Group{
             if width == .regular{
@@ -51,16 +54,37 @@ struct RootView:View{
             }
         }
         .safeAreaInset(edge:.top,spacing:0){
-            if let retry=store.retryStatus{
-                HStack{ProgressView();Text(retry).font(.footnote);Spacer();Button("取消",action:store.cancelRetry)}
-                    .padding().background(.thinMaterial)
-            }
             if let tool=store.toolSession,!store.toolVisible,tool.kind == .ports{
                 HiddenPortsBanner(session:tool).environmentObject(store)
             }
         }
         .tint(.teal)
-        .fullScreenCover(isPresented:Binding(get:{store.session != nil},set:{if !$0{store.endSession()}})){
+        .overlay(alignment:.top){
+            if let toast=store.disconnectToast,!store.remoteScreenVisible,!store.toolVisible{
+                Label(toast,systemImage:"checkmark.circle.fill")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal,16).padding(.vertical,10)
+                    .background(.regularMaterial,in:Capsule())
+                    .overlay{Capsule().strokeBorder(.primary.opacity(0.09),lineWidth:0.5)}
+                    .shadow(color:.black.opacity(0.12),radius:9,y:3)
+                    .padding(.top,8)
+                    .allowsHitTesting(false)
+                    .accessibilityIdentifier("home.disconnect.toast")
+                    .transition(.opacity.combined(with:.move(edge:.top)))
+            }
+        }
+        .animation(.easeInOut(duration:0.2),value:store.disconnectToast)
+        .background{DeskOrientationAnchor(orientation:homeOrientation).allowsHitTesting(false).accessibilityHidden(true)}
+        .onChange(of:store.remoteScreenVisible){_,visible in
+            if visible{pendingHomePortrait=false}
+        }
+        .onChange(of:phase){_,value in
+            if value == .active && pendingHomePortrait && !store.remoteScreenVisible {restoreHomePortrait()}
+        }
+        .fullScreenCover(isPresented:Binding(get:{store.remoteScreenVisible},set:{if !$0{store.cancelRemoteRecovery()}}),onDismiss:{
+            pendingHomePortrait=true;restoreHomePortrait()
+        }){
             SessionScreen().environmentObject(store).interactiveDismissDisabled()
         }
         .fullScreenCover(isPresented:$store.toolVisible,onDismiss:{
@@ -76,9 +100,15 @@ struct RootView:View{
                 .presentationDragIndicator(.visible)
         }
         .sheet(item:$store.browser){b in BrowserView(url:b.url).ignoresSafeArea()}
-        .alert("GDesk",isPresented:Binding(get:{store.notice != nil && store.session==nil && !store.toolVisible},set:{if !$0{store.notice=nil}})){
+        .alert("GDesk",isPresented:Binding(get:{store.notice != nil && !store.remoteScreenVisible && !store.toolVisible},set:{if !$0{store.notice=nil}})){
             Button("知道了"){store.notice=nil}
         }message:{Text(store.notice?.message ?? "")}
+    }
+    private func restoreHomePortrait(){
+        guard homeOrientation.manualRotationAvailable,!store.remoteScreenVisible,!store.toolVisible else{pendingHomePortrait=false;return}
+        // The actual attached UIWindowScene, not SwiftUI's possibly stale
+        // environment during dismissal, determines whether UIKit can rotate.
+        homeOrientation.restoreHomePortrait(while:{ !store.remoteScreenVisible && !store.toolVisible },onRestored:{pendingHomePortrait=false})
     }
     @ViewBuilder func content(_ p:DeskRoutePage)->some View{
         switch p{case .devices:DeviceListPage(goAccount:{page = .account})
@@ -143,24 +173,32 @@ struct DeviceListPage:View{
     }
 }
 
-private func deviceIcon(_ d:DeskDevice)->some View{
-    let tint:Color=d.iconPlatform == "windows" ? .blue:d.iconPlatform == "android" ? .green:.primary
-    return ZStack(alignment:.bottomTrailing){
-        Image(systemName:d.systemIcon).font(.title2).foregroundStyle(d.online ? tint:.secondary)
-            .frame(width:48,height:48).background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
-        if d.iconPlatform != "unknown" {
-            Group{
-                if d.iconPlatform == "android"{
-                    Canvas{ctx,size in
-                        let w=size.width,h=size.height;let color=Color.green
-                        var head=Path();head.addRoundedRect(in:CGRect(x:w*0.14,y:h*0.38,width:w*0.72,height:h*0.45),cornerSize:CGSize(width:w*0.18,height:w*0.18));ctx.fill(head,with:.color(color))
-                        var antenna=Path();antenna.move(to:CGPoint(x:w*0.29,y:h*0.4));antenna.addLine(to:CGPoint(x:w*0.18,y:h*0.17));antenna.move(to:CGPoint(x:w*0.71,y:h*0.4));antenna.addLine(to:CGPoint(x:w*0.82,y:h*0.17));ctx.stroke(antenna,with:.color(color),lineWidth:1.1)
-                        for x in [0.36,0.64]{ctx.fill(Path(ellipseIn:CGRect(x:w*x-w*0.045,y:h*0.55,width:w*0.09,height:w*0.09)),with:.color(.white))}
-                    }.frame(width:13,height:13)
-                }else{Image(systemName:d.iconPlatform == "windows" ? "square.grid.2x2.fill":"apple.logo").font(.system(size:10,weight:.semibold)).foregroundStyle(tint)}
-            }.padding(3).background(.regularMaterial,in:Circle()).overlay(Circle().strokeBorder(.secondary.opacity(0.25),lineWidth:0.5))
+// The reviewed 3x3 atlas is shared by Apple, Android and desktop clients.
+@MainActor enum DeskDeviceArtwork {
+    static let tiles:[UIImage]={
+        guard let atlas=UIImage(named:"DeviceIcons")?.cgImage,
+              atlas.width==576,atlas.height==576 else{return []}
+        return (0..<9).compactMap { i in
+            atlas.cropping(to:CGRect(x:(i%3)*192,y:(i/3)*192,width:192,height:192))
+                .map{UIImage(cgImage:$0,scale:3,orientation:.up)}
+        }
+    }()
+    static func image(_ index:Int?)->UIImage?{
+        guard let index,tiles.indices.contains(index) else{return nil}
+        return tiles[index]
+    }
+}
+@MainActor private func deviceIcon(_ d:DeskDevice)->some View{
+    Group{
+        if let art=DeskDeviceArtwork.image(d.deviceIconIndex){
+            Image(uiImage:art).renderingMode(.original).resizable().scaledToFit()
+                .frame(width:40,height:40).opacity(d.online ? 1:0.55)
+        }else{
+            Image(systemName:d.systemIcon).font(.title2).foregroundStyle(.secondary)
         }
     }
+    .frame(width:48,height:48)
+    .background(.thinMaterial,in:RoundedRectangle(cornerRadius:12))
 }
 @MainActor @ViewBuilder private func androidOpenButtons(_ device:DeskDevice,_ store:DeskStore)->some View{
     Button{store.start(device,androidMode:.view)}label:{Label("仅查看屏幕",systemImage:"eye")}
@@ -374,6 +412,7 @@ struct PreferencesPage:View{
                 Picker("连接线路",selection:pick(\.route,.auto)){
                     ForEach(DeskRoute.allCases){r in Text(r.title).tag(r)}}
                 flag("画面铺满（等比裁切）",\.coverCanvas,false)
+                flag("单应用防遮挡",\.avoidDisplayObstructions,true)
             }header:{Text("画面与线路")}footer:{Text("关闭铺满时完整等比适配；仅「匹配本机」请求调整远端显示器，单应用始终按可视区域适配。")}
             Section("操作与输入"){
                 flag("直接触控",\.direct,true)

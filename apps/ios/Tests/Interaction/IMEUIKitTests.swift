@@ -100,6 +100,36 @@ private struct InteractionViewportFixture:View {
         abs(a.minX-b.minX)<1 && abs(a.minY-b.minY)<1 &&
             abs(a.width-b.width)<1 && abs(a.height-b.height)<1
     }
+    func testExplicitSystemKeyboardRecoversAfterTransientResponder() async throws {
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap{$0 as? UIWindowScene}.first{$0.activationState == .foregroundActive})
+        let previous=scene.windows.first(where:{$0.isKeyWindow})
+        let c=GDeskInteractionController()
+        let host=UIHostingController(rootView:InteractionViewportFixture(controller:c))
+        let w=UIWindow(windowScene:scene)
+        w.rootViewController=host;w.makeKeyAndVisible()
+        defer{c.closeKeyboard();w.endEditing(true);w.isHidden=true;previous?.makeKey()}
+        let ready=await eventually{c.engine.enabled}
+        XCTAssertTrue(ready)
+        let ime=try XCTUnwrap(views(host.view).compactMap{$0 as? GDeskIMEView}.first)
+        let temporary=UITextField(frame:CGRect(x:10,y:10,width:90,height:28))
+        host.view.addSubview(temporary)
+        XCTAssertTrue(temporary.becomeFirstResponder())
+        c.choose(.system)
+        XCTAssertFalse(ime.isFirstResponder,"Do not steal a real active text entry")
+        _=temporary.resignFirstResponder();temporary.removeFromSuperview()
+        let focused=await eventually{ime.isFirstResponder}
+        XCTAssertTrue(focused,"Explicit keyboard choice survives a menu/focus transition")
+        let surface=try XCTUnwrap(views(host.view).compactMap{$0 as? GDeskInputView}.first)
+        for _ in 0..<12{
+            surface.route(source:CGSize(width:1920,height:1080),mac:false,enabled:false,singleApp:false,epoch:0,text:true,keyboardAllowed:true,send:{_ in})
+            XCTAssertTrue(ime.isFirstResponder,"Transient drawable mismatch must not resign IME")
+            surface.route(source:CGSize(width:1920,height:1080),mac:false,enabled:true,singleApp:false,epoch:0,text:true,keyboardAllowed:true,send:{_ in})
+        }
+        c.closeKeyboard()
+        try await Task.sleep(for:.seconds(1))
+        XCTAssertFalse(ime.isFirstResponder,"Delayed focus retry must not reopen a closed keyboard")
+    }
     func testHostedInteractionViewportAndKeyboardHitRouting() async throws {
         let scene=try XCTUnwrap(UIApplication.shared.connectedScenes
             .compactMap{$0 as? UIWindowScene}.first{$0.activationState == .foregroundActive})
@@ -163,7 +193,8 @@ private struct InteractionViewportFixture:View {
         assertViewport("native IME",unchanged:systemOcclusion==0)
         if systemOcclusion>20{
             let visible=c.engine.camera.visibleBottom
-            XCTAssertLessThan(c.engine.camera.rect.minY,video.minY)
+            if video.maxY<=visible+0.5{XCTAssertEqual(c.engine.camera.rect.minY,video.minY,accuracy:0.5)}
+            else{XCTAssertLessThan(c.engine.camera.rect.minY,video.minY)}
             XCTAssertLessThanOrEqual(c.engine.camera.rect.maxY,visible+0.5)
             XCTAssertEqual(c.engine.camera.rect.width,video.width,accuracy:0.5)
             XCTAssertEqual(c.engine.camera.rect.height,video.height,accuracy:0.5)
@@ -215,7 +246,8 @@ private struct InteractionViewportFixture:View {
         XCTAssertEqual(c.engine.camera.stage,stage,"The keyboard must not resize the host viewport")
         let visible=c.engine.camera.visibleBottom
         XCTAssertLessThan(visible,stage.height)
-        XCTAssertLessThan(c.engine.camera.rect.minY,full.minY,"Docked keyboard must raise the image into the space above")
+        if full.maxY<=visible+0.5{XCTAssertEqual(c.engine.camera.rect.minY,full.minY,accuracy:0.5,"No overlap: no unnecessary picture movement")}
+        else{XCTAssertLessThan(c.engine.camera.rect.minY,full.minY,"Docked keyboard moves only overlapping picture")}
         XCTAssertEqual(c.engine.camera.rect.width,full.width,accuracy:0.5)
         XCTAssertEqual(c.engine.camera.rect.height,full.height,accuracy:0.5)
         XCTAssertLessThanOrEqual(c.engine.camera.rect.maxY,visible+0.5)

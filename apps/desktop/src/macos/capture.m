@@ -1629,6 +1629,17 @@ size_t gd_list_modes(uint32_t display, GDDisplayModeInfo *out, size_t max_count,
     }
 }
 
+// A CoreGraphics display ID may be reassigned after reconnect. Use the display's
+// persistent UUID to associate a temporary resolution recovery record.
+bool gd_display_uuid(uint32_t display, uint8_t *output) {
+    CFUUIDRef uuid = CGDisplayCreateUUIDFromDisplayID(display);
+    if (!uuid || !output) { if (uuid) CFRelease(uuid); return false; }
+    CFUUIDBytes bytes = CFUUIDGetUUIDBytes(uuid);
+    memcpy(output, &bytes, 16);
+    CFRelease(uuid);
+    return true;
+}
+
 // Keep copied mode objects alive until CoreGraphics finishes configuring the display.
 bool gd_set_mode_id(uint32_t display, int32_t target_id, bool restore,
                     int32_t *original, int32_t *applied) {

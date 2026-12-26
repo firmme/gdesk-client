@@ -197,35 +197,59 @@ fn role(d: &Device) -> &'static str {
 fn primary(text: &str) -> egui::Button<'_> {
     egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(BLUE)
 }
-fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
-    let p=ui.painter();let at=|x,y|center+vec2(x,y)*size;
-    let rect=|x,y,w,h|egui::Rect::from_min_size(at(x,y),vec2(w,h)*size);
+// Same approved atlas as iOS and Android. Keep hardware detection independent
+// of the renderer and never label unknown legacy hardware as a different OS.
+const DEVICE_ATLAS: &[u8] = include_bytes!("../../../ios/GDesk/Assets.xcassets/DeviceIcons.imageset/device-icons.png");
+const DEVICE_FORMS: [&str; 9] = ["macbook","macmini","mac_desktop","win_laptop","win_desktop","iphone","ipad","android_phone","android_tablet"];
+#[cfg(test)]
+#[test]
+fn approved_device_atlas_contains_nine_distinct_transparent_tiles(){
+    let decoded=image::load_from_memory_with_format(DEVICE_ATLAS,image::ImageFormat::Png).unwrap().to_rgba8();
+    assert_eq!(decoded.dimensions(),(576,576));
+    let mut distinct=std::collections::HashSet::new();
+    for i in 0..9{
+        let tile=image::imageops::crop_imm(&decoded,(i%3)*192,(i/3)*192,192,192).to_image();
+        assert_eq!(tile.get_pixel(0,0).0[3],0);
+        assert!(tile.pixels().filter(|p|p.0[3]>0).count()>4000);
+        assert!(distinct.insert(tile.into_raw()));
+    }
+}
+fn device_form<'a>(group: &'a [&'a Device]) -> &'a str {
     let name=group[0].name.to_lowercase();
-    let known=group.iter().find_map(|d|d.form_factor.as_deref());
-    let form=known.unwrap_or_else(||if name.contains("ipad"){"ipad"}else if name.contains("iphone"){"iphone"}
+    group.iter().find_map(|d|d.form_factor.as_deref().filter(|form|!form.is_empty())).unwrap_or_else(|| {
+        if name.contains("ipad"){"ipad"}else if name.contains("iphone"){"iphone"}
         else if name.contains("macbook"){"macbook"}else if name.contains("mac mini")||name.contains("macmini"){"macmini"}
         else if group[0].is_android_host()||name.contains("android"){if name.contains("tablet"){"android_tablet"}else{"android_phone"}}
         else if name.contains("notebook")||name.contains("laptop"){"win_laptop"}
         else if group[0].role.as_deref()==Some("mac"){"mac_desktop"}
-        else if group.iter().any(|d|matches!(d.role.as_deref(),Some("win"|"svc"|"ctrl"|"ui"|"host"))){"win_desktop"}else{"unknown"});
-    let android=form.starts_with("android_");let windows=form.starts_with("win_");
-    let color=if android{Color32::from_rgb(35,160,104)}else if windows{BLUE}else{accent(ui)};
-    let line=Stroke::new((size/16.).clamp(1.5,2.5),color);
-    let seg=|x,y,a,b|p.line_segment([at(x,y),at(a,b)],line);
-    let panes=|x:f32,y:f32,s:f32|{for i in [0.,s*0.56]{for j in [0.,s*0.56]{p.rect_filled(rect(x+i,y+j,s*0.44,s*0.44),0.5,color);}}};
-    match form {
-        "iphone"|"ipad"|"android_phone"|"android_tablet"=>{
-            let tablet=form.ends_with("tablet")||form=="ipad";
-            let bounds=if tablet{rect(-0.45,-0.34,0.90,0.68)}else{rect(-0.28,-0.48,0.56,0.96)};
-            p.rect_stroke(bounds,3.,line,egui::StrokeKind::Inside);
-            if android{seg(-0.13,-0.13,-0.20,-0.25);seg(0.13,-0.13,0.20,-0.25);p.rect_stroke(rect(-0.20,-0.10,0.4,0.25),size*0.09,line,egui::StrokeKind::Inside);for x in [-0.07,0.07]{p.circle_filled(at(x,0.01),size*0.025,color);}}
-            else if form=="iphone"{seg(-0.09,-0.36,0.09,-0.36);seg(-0.09,0.34,0.09,0.34);}else{p.circle_filled(at(0.,-0.25),size*0.025,color);seg(-0.10,0.25,0.10,0.25);}
-        }
-        "macmini"=>{p.rect_stroke(rect(-0.46,-0.23,0.92,0.46),size*0.10,line,egui::StrokeKind::Inside);p.circle_filled(at(0.31,0.08),size*0.03,color);}
-        "macbook"|"win_laptop"=>{p.rect_stroke(rect(-0.45,-0.39,0.90,0.64),size*0.06,line,egui::StrokeKind::Inside);seg(-0.52,0.30,0.52,0.30);if windows{panes(-0.16,-0.24,0.32);}else{seg(-0.08,-0.30,0.08,-0.30);}}
-        "win_desktop"=>{p.rect_stroke(rect(-0.49,-0.38,0.70,0.58),2.,line,egui::StrokeKind::Inside);seg(-0.14,0.20,-0.14,0.35);seg(-0.35,0.35,0.07,0.35);panes(-0.29,-0.24,0.3);p.rect_stroke(rect(0.30,-0.31,0.21,0.69),2.,line,egui::StrokeKind::Inside);p.circle_filled(at(0.405,0.22),size*0.025,color);}
-        _=>{p.rect_stroke(rect(-0.46,-0.37,0.92,0.63),size*0.09,line,egui::StrokeKind::Inside);if form=="mac_desktop"{seg(-0.35,0.10,0.35,0.10);seg(-0.24,0.39,0.24,0.39);}else{seg(0.,0.26,0.,0.40);seg(-0.24,0.40,0.24,0.40);}}
-    }
+        else if group.iter().any(|d|matches!(d.role.as_deref(),Some("win"|"svc"|"ctrl"|"ui"|"host"))){"win_desktop"}else{"unknown"}
+    })
+}
+fn device_atlas(ctx:&egui::Context)->Option<egui::TextureHandle>{
+    let key=egui::Id::new("gdesk_device_atlas_v1");
+    if let Some(cached)=ctx.data_mut(|data|data.get_temp::<egui::TextureHandle>(key)){return Some(cached)}
+    let decoded=image::load_from_memory_with_format(DEVICE_ATLAS,image::ImageFormat::Png).ok()?.to_rgba8();
+    if decoded.dimensions()!=(576,576){return None}
+    let texture=ctx.load_texture("gdesk-device-icons",egui::ColorImage::from_rgba_unmultiplied([576,576],decoded.as_raw()),egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data|data.insert_temp(key,texture.clone()));
+    Some(texture)
+}
+fn device_art(ui:&egui::Ui,center:egui::Pos2,size:f32,group:&[&Device],tint:Color32)->bool{
+    let Some(i)=DEVICE_FORMS.iter().position(|form|*form==device_form(group)) else{return false};
+    let Some(atlas)=device_atlas(ui.ctx()) else{return false};
+    let (x,y)=((i%3) as f32/3.,(i/3) as f32/3.);
+    let uv=egui::Rect::from_min_max(egui::pos2(x,y),egui::pos2(x+1./3.,y+1./3.));
+    ui.painter().image(atlas.id(),egui::Rect::from_center_size(center,vec2(size,size)),uv,tint);
+    true
+}
+fn computer(ui: &egui::Ui, center: egui::Pos2, size: f32, group: &[&Device]) {
+    let tint=if group.iter().any(|d|d.online){Color32::WHITE}else{Color32::from_white_alpha(145)};
+    if device_art(ui,center,size,group,tint){return}
+    // Neutral fallback for unsupported/unknown form factors.
+    let p=ui.painter();let line=Stroke::new(1.6,muted(ui));
+    p.rect_stroke(egui::Rect::from_center_size(center-vec2(0.,2.),vec2(size*0.76,size*0.52)),3.,line,egui::StrokeKind::Inside);
+    p.line_segment([center+vec2(0.,size*0.22),center+vec2(0.,size*0.33)],line);
+    p.line_segment([center+vec2(-size*0.22,size*0.33),center+vec2(size*0.22,size*0.33)],line);
 }
 fn cover(ui: &mut egui::Ui, d: &Device) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 172.), egui::Sense::hover());
@@ -291,7 +315,11 @@ fn cover(ui: &mut egui::Ui, d: &Device) {
         egui::FontId::proportional(13.),
         Color32::WHITE,
     );
-    p.with_clip_rect(r.shrink(18.)).text(
+    let mut name_clip=r.shrink(18.);
+    if r.width()>=240. && device_art(ui,r.right_center()-vec2(60.,0.),96.,&[d],Color32::WHITE){
+        name_clip.max.x-=104.;
+    }
+    p.with_clip_rect(name_clip).text(
         r.left_bottom() + vec2(23., -23.),
         egui::Align2::LEFT_BOTTOM,
         &d.name,
@@ -2578,7 +2606,7 @@ impl App {
                                             accent(ui),
                                         );
                                     }
-                                    computer(ui, r.left_center() + vec2(29., 0.), 24., group);
+                                    computer(ui, r.left_center() + vec2(29., 0.), 36., group);
                                     let text = p.with_clip_rect(body.shrink(4.));
                                     text.text(
                                         body.left_center() + vec2(53., -10.),

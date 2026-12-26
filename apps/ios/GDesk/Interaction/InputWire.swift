@@ -132,6 +132,7 @@ struct GDeskCamera {
     var stage = CGSize.zero, source = CGSize.zero
     private(set) var layout=GDeskCanvasLayout.fit
     private(set) var bottomOcclusion:CGFloat=0
+    private var preKeyboardPan:CGSize?
     private(set) var userAdjustedZoom=false
     var zoom: CGFloat = 1
     var pan = CGSize.zero
@@ -152,7 +153,17 @@ struct GDeskCamera {
     var rect: CGRect {
         guard fitScale>0 else{return .zero}
         let scale=fitScale*zoom,w=source.width*scale,h=source.height*scale
-        return CGRect(x:(stage.width-w)/2+pan.width,y:(visibleBottom-h)/2+pan.height,width:w,height:h)
+        return CGRect(x:(stage.width-w)/2+pan.width,y:verticalBase(h)+pan.height,width:w,height:h)
+    }
+    // Preserve the normal full-stage position when the keyboard does not
+    // overlap the picture. Otherwise move only to the keyboard's top edge.
+    private func verticalBase(_ imageHeight:CGFloat)->CGFloat{
+        let natural=(stage.height-imageHeight)/2
+        guard bottomOcclusion>0 else{return natural}
+        // Even when the image is taller than the unobscured area (landscape
+        // or a full-height app), align its bottom with the keyboard initially.
+        // The visible crop remains pannable, rather than shrinking the image.
+        return min(natural,visibleBottom-imageHeight-(preKeyboardPan?.height ?? 0))
     }
     var presentation:GDeskCameraPresentation{GDeskCameraPresentation(stage:stage,source:source,rect:rect)}
     var visibleBottom:CGFloat{max(0,stage.height-bottomOcclusion)}
@@ -167,7 +178,7 @@ struct GDeskCamera {
         self.stage=stage;self.source=source
         bottomOcclusion=min(max(0,bottomOcclusion),max(0,stage.height-1))
         if retained{constrain()}
-        else{reset()}
+        else{preKeyboardPan=nil;reset()}
     }
     mutating func setLayout(_ value:GDeskCanvasLayout){
         if layout != value{layout=value;reset()}
@@ -176,7 +187,9 @@ struct GDeskCamera {
     var needsDefaultFit:Bool{layout == .fillHeight || (userAdjustedZoom && abs(zoom-1)>0.005)}
     mutating func restoreDefaultFit(){layout = .fit;reset()}
     private mutating func reset(){
-        zoom=preferredZoom;pan = .zero;userAdjustedZoom=false;constrain()
+        zoom=preferredZoom;pan = .zero;userAdjustedZoom=false
+        if bottomOcclusion>0{preKeyboardPan = .zero}
+        constrain()
     }
     func normalized(_ p: CGPoint, clamp: Bool) -> CGPoint? {
         let r = rect
@@ -191,8 +204,10 @@ struct GDeskCamera {
     }
     private var panLimits:(CGFloat,CGFloat,CGFloat){
         let r=rect
-        let lx=max(0,(r.width-stage.width)/2),ly=max(0,(r.height-visibleBottom)/2)
-        return(lx,-ly,ly)
+        let lx=max(0,(r.width-stage.width)/2)
+        guard r.height>visibleBottom else{return(lx,0,0)}
+        let base=verticalBase(r.height)
+        return(lx,visibleBottom-r.height-base,-base)
     }
     mutating func constrain() {
         guard rect.width>0,rect.height>0 else{pan = .zero;return}
@@ -203,11 +218,11 @@ struct GDeskCamera {
         guard points.isFinite else{return}
         let next=min(max(0,points),max(0,stage.height-1))
         if next==bottomOcclusion{return}
-        let shift=(next-bottomOcclusion)/2
+        if bottomOcclusion==0 && next>0{preKeyboardPan=pan}
+        if next==0,let saved=preKeyboardPan{pan=saved;preKeyboardPan=nil}
         bottomOcclusion=next
-        // Keep the frame at its original scale. Translate it upwards so the
-        // dock does not squeeze the remote image or renegotiate its resolution.
-        pan.height -= shift
+        // No resize or double translation; rect adjusts only pixels that
+        // are actually covered by the docked keyboard.
         constrain()
     }
     /// True only when a user drags a relative virtual cursor. Absolute taps and
@@ -235,10 +250,14 @@ struct GDeskCamera {
     }
     mutating func pinch(first: CGPoint, now: CGPoint, ratio: CGFloat) {
         guard ratio.isFinite,ratio>0,first.x.isFinite,first.y.isFinite,now.x.isFinite,now.y.isFinite else{return}
-        let z=min(max(6,preferredZoom*2),max(1,zoom*ratio)),r=z/zoom
-        pan.width=now.x-stage.width/2-(first.x-stage.width/2-pan.width)*r
-        pan.height=now.y-visibleBottom/2-(first.y-visibleBottom/2-pan.height)*r
+        let before=rect
+        let z=min(max(6,preferredZoom*2),max(1,zoom*ratio))
         if abs(z-zoom)>0.0001{userAdjustedZoom=true}
-        zoom=z;constrain()
+        zoom=z
+        let w=source.width*fitScale*z,h=source.height*fitScale*z
+        guard before.width>0,before.height>0 else{constrain();return}
+        pan.width=now.x-(stage.width-w)/2-(first.x-before.minX)*w/before.width
+        pan.height=now.y-verticalBase(h)-(first.y-before.minY)*h/before.height
+        constrain()
     }
 }

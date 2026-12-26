@@ -61,15 +61,15 @@ public final class Main extends Activity {
     private byte[] seed;
     private String peer, route;
     private volatile boolean foreground;
+    private long backgroundedAt;
     private boolean ready;
-    private static final long BACKGROUND_GRACE_MS = 60_000;
-    private static final long RETRY_WINDOW_MS = 120_000;
+    private static final long BACKGROUND_GRACE_MS = 30_000;
+    private static final long RETRY_WINDOW_MS = 30_000;
     private static final long RETRY_COOLDOWN_MS = 45_000;
     private final android.os.Handler sessionTimer = new android.os.Handler(android.os.Looper.getMainLooper());
     private final Runnable backgroundExpiry = () -> {
         if (!foreground) {
-            if(canResumeDesktop()) queueDesktopRetry("已暂停后台画面，返回时恢复",false);
-            else restart();
+            restart();
         }
     };
     private boolean assistanceConnection;
@@ -982,9 +982,10 @@ public final class Main extends Activity {
         }
         Artwork.Platform devicePlatform=hardware.startsWith("win_")?Artwork.Platform.WINDOWS:
                 hardware.startsWith("android_")?Artwork.Platform.ANDROID:
-                hardware.startsWith("mac")||"iphone".equals(hardware)||"ipad".equals(hardware)?Artwork.Platform.MAC:
+                hardware.startsWith("mac")||"iphone".equals(hardware)||"ipad".equals(hardware)||"ios_unknown".equals(hardware)?Artwork.Platform.MAC:
                 Artwork.Platform.from(role,mobile && d.isNull("machine"),service || (mobile && !d.isNull("machine")));
-        cover.addView(new Artwork(this,devicePlatform,machine,hardware));
+        String form=hardware.isEmpty()?name.toLowerCase(java.util.Locale.ROOT):hardware;
+        cover.addView(new Artwork(this,devicePlatform,machine,form));
         TextView badge=new TextView(this);
         badge.setText(local?"本机":online?"在线":"离线");
         badge.setTextSize(10);
@@ -1007,24 +1008,15 @@ public final class Main extends Activity {
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(0,0,0,dp(5));
         LinearLayout detail=row(body);
-        Artwork.Icon deviceIcon=Artwork.Icon.DEVICES;
-        int iconColor=BLUE;
         final String platform;
         switch(devicePlatform) {
-            case WINDOWS: deviceIcon=Artwork.Icon.WINDOWS; platform="Windows"; break;
-            case MAC: deviceIcon=Artwork.Icon.APPLE; iconColor=Color.BLACK; platform="iphone".equals(hardware)?"iOS":"ipad".equals(hardware)?"iPadOS":"macOS"; break;
-            case ANDROID: deviceIcon=Artwork.Icon.ANDROID; iconColor=0xff008554; platform="Android"; break;
+            case WINDOWS: platform="Windows"; break;
+            case MAC: platform="iphone".equals(hardware)||"ios_unknown".equals(hardware)?"iOS":"ipad".equals(hardware)?"iPadOS":"macOS"; break;
+            case ANDROID: platform="Android"; break;
             default: platform="客户端"; break;
         }
-        String form=d.optString("form_factor").toLowerCase(java.util.Locale.ROOT);
-        if(form.isEmpty())form=name.toLowerCase(java.util.Locale.ROOT);
-        if(form.contains("ipad"))deviceIcon=Artwork.Icon.IPAD;
-        else if(form.contains("iphone"))deviceIcon=Artwork.Icon.IPHONE;
-        else if(devicePlatform==Artwork.Platform.ANDROID)deviceIcon=form.contains("tablet")?Artwork.Icon.ANDROID_TABLET:Artwork.Icon.ANDROID_PHONE;
-        else if(form.contains("mac mini")||form.contains("macmini"))deviceIcon=Artwork.Icon.MINI;
-        else if(devicePlatform==Artwork.Platform.MAC)deviceIcon=form.contains("macbook")?Artwork.Icon.MACBOOK:Artwork.Icon.MAC_DESKTOP;
-        else if(devicePlatform==Artwork.Platform.WINDOWS)deviceIcon=form.contains("notebook")||form.contains("laptop")?Artwork.Icon.WIN_LAPTOP:Artwork.Icon.WIN_DESKTOP;
-        detail.addView(new Artwork(this,deviceIcon,iconColor),dp(18),dp(18));
+        Artwork.Icon deviceIcon=Artwork.deviceIcon(devicePlatform,form);
+        detail.addView(new Artwork(this,deviceIcon,SUB),dp(22),dp(22));
         String meta=platform+(mobile?" · 仅主控":AndroidHostController.hostRole(role)?" · 协助需确认":service?" · 服务":"");
         if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
         TextView caption=label(detail,"  "+meta,11,SUB);
@@ -2450,6 +2442,8 @@ public final class Main extends Activity {
         LinearLayout panel=screenModePanel;panel.removeAllViews();
         JSONArray current=info.optJSONArray("current"), modes=info.optJSONArray("modes");
         if(current!=null && current.length()==3)label(panel,"当前 "+current.optInt(0)+"×"+current.optInt(1)+" · "+current.optInt(2)+"%",13,0xffb8c7dd);
+        JSONArray original=info.optJSONArray("initial");
+        if(original!=null && original.length()==3)label(panel,"会话前 "+original.optInt(0)+"×"+original.optInt(1)+" · "+original.optInt(2)+"%",13,0xffb8c7dd);
         String msg=info.optString("message","");
         if(!msg.isEmpty() && !"null".equals(msg))label(panel,msg,13,0xffb8c7dd);
         java.util.LinkedHashMap<String,java.util.ArrayList<Integer>> byResolution=new java.util.LinkedHashMap<>();
@@ -2497,7 +2491,7 @@ public final class Main extends Activity {
             String[] wh=sizes[n].split("×");
             applyScreenMode(id,"["+wh[0]+","+wh[1]+","+byResolution.get(sizes[n]).get(k)+"]");
         },true);
-        screenModeButton(actions,"恢复默认",()->applyScreenMode(id,"null"),false);
+        screenModeButton(actions,"恢复会话前",()->applyScreenMode(id,"null"),false);
     }
 
     private void toolbar(LinearLayout bar) {
@@ -3234,6 +3228,11 @@ public final class Main extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        if(backgroundedAt>0 && android.os.SystemClock.elapsedRealtime()-backgroundedAt>=BACKGROUND_GRACE_MS){
+            clearRetry();
+            if(peer!=null)restart(true);
+        }
+        backgroundedAt=0;
         foreground = true;
         sessionTimer.removeCallbacks(backgroundExpiry);
         if (session==0) {
@@ -3292,6 +3291,7 @@ public final class Main extends Activity {
 
     @Override protected void onStop() {
         foreground = false;
+        backgroundedAt=android.os.SystemClock.elapsedRealtime();
         sessionTimer.removeCallbacks(refreshStats);
         android.os.PowerManager power=getSystemService(android.os.PowerManager.class);
         android.app.KeyguardManager keyguard=getSystemService(android.app.KeyguardManager.class);
@@ -3504,8 +3504,8 @@ public final class Main extends Activity {
         restart(true);
         retryPeer=dest;retryAccount=account;retryFailure=message;retryViewOnly=only;
         retryApplication=application;retrySingleApp=app;
-        retryNotBefore=now+(updating?10_000:1000);retryUntil=now+RETRY_WINDOW_MS;
-        sessionTimer.postDelayed(retryExpiry,RETRY_WINDOW_MS);
+        retryNotBefore=now+(updating?10_000:1000);retryUntil=(backgroundedAt>0?Math.min(now,backgroundedAt):now)+RETRY_WINDOW_MS;
+        sessionTimer.postDelayed(retryExpiry,Math.max(0,retryUntil-now));
         sessionTimer.postDelayed(retryPoll,1000);
         updateConnBanner();
     }

@@ -99,7 +99,7 @@ struct RestartWait {
 impl RestartWait {
     fn new(peer: String, account: i64, original_version: Option<String>,view_only:bool,app:Option<AppIntent>) -> Self {
         let now=Instant::now();
-        Self { peer, account, until:now+Duration::from_secs(120),
+        Self { peer, account, until:now+Duration::from_secs(30),
             earliest:now+Duration::from_secs(5), original_version, saw_offline:false,view_only,app }
     }
     fn ready(&mut self, peer: Option<&Device>, now: Instant) -> bool {

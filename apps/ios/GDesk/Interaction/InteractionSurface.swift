@@ -89,12 +89,22 @@ import QuartzCore
         }
     }
     fileprivate func updateKeyboardOcclusion(){
+        let before=engine.camera.rect
+        let oldHeight=engine.camera.bottomOcclusion
         engine.setKeyboardOcclusion(max(systemKeyboardOcclusion,computerKeyboardOcclusion))
+        if oldHeight != engine.camera.bottomOcclusion{
+            let c=engine.camera
+            DeskQATrace.event("layout stage=\(c.stage) before=\(before) after=\(c.rect) keyboardTop=\(c.visibleBottom)")
+        }
     }
     func releaseAll() {
         tapWork?.cancel(); tapWork = nil
         engine.release(); capsInjected.removeAll();capsSuppressed.removeAll(); if !modifiers.isEmpty { modifiers.removeAll() }
         surface?.releaseLocalInput()
+    }
+    fileprivate func releaseTransientRemoteKeys(){
+        engine.release();capsInjected.removeAll();capsSuppressed.removeAll()
+        if !modifiers.isEmpty {modifiers.removeAll()}
     }
     fileprivate func clearLocalStateForRouteChange() {
         tapWork?.cancel(); tapWork=nil
@@ -106,15 +116,19 @@ import QuartzCore
         releaseAll(); showing = false
         if isMac{capsLocked=false}
         setSystemKeyboardOcclusion(0);setComputerKeyboardOcclusion(0)
+        surface?.cancelSystemKeyboardRequest()
         surface?.focusAsNeeded()
     }
     func choose(_ keyboard:KeyboardKind) {
+        DeskQATrace.event("choose \(keyboard.rawValue) enabled=\(engine.enabled) text=\(engine.allowText) surface=\(surface != nil)")
         releaseAll(); kind = keyboard; showing = true; choosing = false
         if kind != .system{setSystemKeyboardOcclusion(0)}
         if kind != .computer{setComputerKeyboardOcclusion(0)}
-        surface?.focusAsNeeded()
+        if keyboard == .system {surface?.requestSystemKeyboard()}
+        else {surface?.cancelSystemKeyboardRequest();surface?.focusAsNeeded()}
     }
     func toolbarTap() {
+        DeskQATrace.event("toolbar tap enabled=\(engine.enabled) text=\(engine.allowText) showing=\(showing) kind=\(kind.rawValue)")
         guard !choosing else{return}
         if tapWork != nil {
             tapWork?.cancel(); tapWork = nil
@@ -122,12 +136,16 @@ import QuartzCore
         }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }; self.tapWork = nil
-            if self.showing { self.closeKeyboard() } else if self.kind == .system && !self.engine.allowText { self.openMenu() } else { self.choose(self.kind) }
+            if self.showing && self.kind == .system && self.surface?.systemKeyboardUnavailable == true {
+                self.surface?.requestSystemKeyboard()
+            } else if self.showing { self.closeKeyboard() }
+            else if self.kind == .system && !self.engine.allowText { self.openMenu() }
+            else { self.choose(self.kind) }
         }
         tapWork = work
         DispatchQueue.main.asyncAfter(deadline:.now()+0.27,execute:work)
     }
-    func openMenu() { tapWork?.cancel(); tapWork = nil; releaseAll(); choosing = true }
+    func openMenu() { DeskQATrace.event("keyboard menu enabled=\(engine.enabled) text=\(engine.allowText)");tapWork?.cancel(); tapWork = nil; releaseAll(); surface?.cancelSystemKeyboardRequest(); choosing = true }
     func toggleCaps(){
         guard engine.enabled else{return}
         // Mac's remote key table has no reliable Caps Lock toggle. Mirror the
@@ -179,6 +197,8 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     let singleApp: Bool
     let epoch: UInt64
     let textInput: Bool
+    // Presentation permission is independent of transient drawable/input geometry.
+    var keyboardAllowed:Bool?=nil
     var remoteCursor:DeskRemoteCursor = .arrow
     var nativeCursor:Bool = false
     let send: (String)->Void
@@ -188,7 +208,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         return view
     }
     func updateUIView(_ v:GDeskInputView, context:Context) {
-        v.route(source:videoPixels,mac:hostIsMac,enabled:enabled,singleApp:singleApp,epoch:epoch,text:textInput,send:send)
+        v.route(source:videoPixels,mac:hostIsMac,enabled:enabled,singleApp:singleApp,epoch:epoch,text:textInput,keyboardAllowed:keyboardAllowed ?? textInput,send:send)
         v.setRemoteCursor(remoteCursor,native:nativeCursor)
     }
     static func dismantleUIView(_ v:GDeskInputView, coordinator:()) { v.teardown() }
@@ -212,9 +232,12 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     private var mouseMask:UInt = 0
     private var lastWheel = CGPoint.zero, lastTrackpadAnchor = CGPoint.zero
     private var routeEnabled = false, attached = false, suppressBlur = false
+    private var routeKeyboardAllowed=false
     private var removing = false, focusPending = false
     private var keyboardVisible = false, keyboardRevision = 0
     private var keyboardEndFrame:CGRect?
+    private var keyboardRequest:UUID?
+    var systemKeyboardUnavailable:Bool{!keyboardVisible || !ime.isFirstResponder}
 
     init(controller:GDeskInteractionController) {
         self.controller = controller
@@ -232,6 +255,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
             self.keyboardEndFrame=nil
             self.controller?.setSystemKeyboardOcclusion(0)
             guard !self.suppressBlur, !self.removing else { return }
+            if self.keyboardRequest != nil {self.deferFocus();return}
             self.controller?.nativeResigned()
         }
         let hover = UIHoverGestureRecognizer(target:self,action:#selector(hovered(_:)))
@@ -255,21 +279,31 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     required init?(coder:NSCoder) { nil }
     override var canBecomeFirstResponder:Bool { true }
 
-    func route(source:CGSize,mac:Bool,enabled:Bool,singleApp:Bool,epoch:UInt64,text:Bool,send:@escaping (String)->Void) {
+    func route(source:CGSize,mac:Bool,enabled:Bool,singleApp:Bool,epoch:UInt64,text:Bool,keyboardAllowed:Bool,send:@escaping (String)->Void) {
         guard let engine else { return }
         let active = window?.windowScene?.activationState == .foregroundActive && controller?.choosing == false
-        let changedSession = engine.wire.singleApp != singleApp || engine.wire.epoch != epoch
-        let leaving = (engine.enabled && !enabled) || changedSession
-        if leaving {
-            controller?.clearLocalStateForRouteChange(); ime.clearDraft()
-            if ime.isFirstResponder { suppressBlur=true; _=ime.resignFirstResponder(); suppressBlur=false }
+        if engine.enabled != (enabled && active) || engine.allowText != text {
+            DeskQATrace.event("route enabled=\(enabled) active=\(active) text=\(text) epoch=\(epoch) single=\(singleApp)")
         }
+        let changedSession = engine.wire.singleApp != singleApp || engine.wire.epoch != epoch
+        let losingKeyboard = routeKeyboardAllowed && !keyboardAllowed
+        if changedSession || losingKeyboard {
+            controller?.clearLocalStateForRouteChange(); ime.clearDraft()
+            cancelSystemKeyboardRequest()
+            if ime.isFirstResponder { suppressBlur=true; _=ime.resignFirstResponder(); suppressBlur=false }
+        } else if engine.enabled && !enabled {
+            // A one-frame camera/drawable mismatch is not loss of the active
+            // remote session. Release remote keys without touching UIKit focus
+            // or its marked composition, which would otherwise trigger a loop.
+            controller?.releaseTransientRemoteKeys()
+        }
+        routeKeyboardAllowed=keyboardAllowed
         // Release the OLD scope before replacing its command sink.
         engine.route(enabled:enabled && active,mac:mac,singleApp:singleApp,epoch:epoch,text:text)
         engine.send = send
         routeEnabled = enabled
         if framePixels != source { framePixels = source; setNeedsLayout() }
-        if !engine.enabled { ime.clearDraft() }
+        if !keyboardAllowed { ime.clearDraft() }
         deferFocus()
     }
     private func deferFocus() {
@@ -279,13 +313,42 @@ struct GDeskInteractionSurface: UIViewRepresentable {
             if !self.removing { self.focusAsNeeded() }
         }
     }
+    // A menu dismissal, hardware keyboard disconnect or transient camera update
+    // may leave UITextView focused without a software input view. A deliberate
+    // request is retried for a bounded interval, never stealing another text field.
+    func cancelSystemKeyboardRequest(){keyboardRequest=nil}
+    func requestSystemKeyboard(){
+        DeskQATrace.event("request system enabled=\(engine?.enabled ?? false) text=\(engine?.allowText ?? false) keyWindow=\(window?.isKeyWindow ?? false)")
+        let request=UUID()
+        keyboardRequest=request;keyboardRevision+=1
+        focusAsNeeded()
+        for (delay,refresh) in [(0.12,false),(0.35,true),(0.8,false)] {
+            DispatchQueue.main.asyncAfter(deadline:.now()+delay){[weak self] in
+                guard let self,self.keyboardRequest==request,
+                      self.controller?.showing==true,self.controller?.kind == .system,
+                      self.controller?.choosing==false,!self.removing else{return}
+                self.focusAsNeeded()
+                if refresh && self.systemKeyboardUnavailable && self.ime.isFirstResponder
+                    && self.ime.markedTextRange==nil && (self.ime.text ?? "").isEmpty {
+                    // Rebind after the OS removes a hardware input provider.
+                    self.suppressBlur=true
+                    _=self.ime.resignFirstResponder()
+                    self.suppressBlur=false
+                    self.focusAsNeeded()
+                    self.ime.reloadInputViews()
+                }
+                if delay>=0.8 {self.keyboardRequest=nil}
+            }
+        }
+    }
     func focusAsNeeded() {
         guard !removing, window?.windowScene?.activationState == .foregroundActive,
               let c = controller, !c.choosing else { return }
-        if c.showing && c.kind == .system && engine?.enabled == true && engine?.allowText == true {
+        if c.showing && c.kind == .system && routeKeyboardAllowed && engine?.allowText == true {
             if !ime.isFirstResponder {
-                guard !otherTextEntryIsActive() else { return }
-                ime.beginDraft(); _ = ime.becomeFirstResponder()
+                guard !otherTextEntryIsActive() else { DeskQATrace.event("focus blocked by text entry");return }
+                ime.beginDraft(); let focused=ime.becomeFirstResponder()
+                DeskQATrace.event("focus become=\(focused) first=\(ime.isFirstResponder) key=\(window?.isKeyWindow ?? false)")
             }
         } else {
             if ime.isFirstResponder {
@@ -298,7 +361,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     private func otherTextEntryIsActive() -> Bool {
         guard let win = window else { return false }
         func active(_ v:UIView)->Bool {
-            if v !== self && v !== ime && v.isFirstResponder { return true }
+            if v !== self && v !== ime && v.isFirstResponder && v is UITextInput { return true }
             return v.subviews.contains(where:active)
         }
         return active(win)
@@ -316,6 +379,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         updateSystemKeyboardCoverage()
     }
     @objc private func becameInactive() {
+        cancelSystemKeyboardRequest()
         controller?.releaseAll()
         if let e = engine { e.route(enabled:false,mac:e.mac,singleApp:e.wire.singleApp,epoch:e.wire.epoch,text:e.allowText) }
         ime.clearDraft()
@@ -327,13 +391,18 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     }
     @objc private func keyboardShown(_ note:Notification) {
         if ime.isFirstResponder{
-            keyboardVisible=true;keyboardRevision+=1
+            DeskQATrace.event("keyboard will show")
             keyboardFrameChanged(note)
         }
     }
     @objc private func keyboardFrameChanged(_ note:Notification){
         guard ime.isFirstResponder,let frame=(note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else{return}
         keyboardEndFrame=frame
+        if frame.height>60 {
+            keyboardVisible=true;keyboardRevision+=1
+            cancelSystemKeyboardRequest()
+        }
+        DeskQATrace.event("keyboard frame h=\(frame.height) y=\(frame.minY)")
         updateSystemKeyboardCoverage()
     }
     private func updateSystemKeyboardCoverage(){
@@ -348,6 +417,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         controller?.setSystemKeyboardOcclusion(docked ? overlap.height:0)
     }
     @objc private func keyboardHidden() {
+        DeskQATrace.event("keyboard hidden first=\(ime.isFirstResponder) requested=\(keyboardRequest != nil)")
         keyboardEndFrame=nil
         controller?.setSystemKeyboardOcclusion(0)
         guard keyboardVisible else { return }
@@ -355,15 +425,16 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         let generation = keyboardRevision
         // A rotation can deliver hide/show in succession. Only a sustained dismissal
         // of OUR actually displayed keyboard counts as user closing it.
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.16) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.35) { [weak self] in
             guard let self, self.keyboardRevision==generation, !self.keyboardVisible,
                   self.ime.isFirstResponder, self.controller?.kind == .system,
-                  !self.removing, self.controller?.choosing == false else { return }
+                  !self.removing, self.controller?.choosing == false,
+                  self.keyboardRequest==nil else { return }
             self.controller?.closeKeyboard()
         }
     }
     func teardown() {
-        removing = true; controller?.releaseAll();controller?.setSystemKeyboardOcclusion(0);routeEnabled = false
+        removing = true; cancelSystemKeyboardRequest(); controller?.releaseAll();controller?.setSystemKeyboardOcclusion(0);routeEnabled = false
         link?.invalidate(); link = nil
         NotificationCenter.default.removeObserver(self)
         controller?.setSurface(nil); engine?.send = { _ in }; controller = nil
