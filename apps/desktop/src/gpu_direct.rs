@@ -427,7 +427,8 @@ async fn baseline(c: &Connection, mode: Settings, screen: Display) -> Result<()>
         })?;
     timeout(Duration::from_secs(8), rx.changed()).await??;
     let (delay, _) = watch::channel(0);
-    let encoders = vec!["h264_qsv".to_owned()];
+    let encoders =
+        vec![std::env::var("GDESK_GPU_AB_BASELINE").unwrap_or_else(|_| "h264_qsv".to_owned())];
     tokio::select! {res=encode(c,mode,mode.rate,&encoders,rx,&delay)=>res,r=worker=>{r??;anyhow::bail!("baseline capture ended")}}
 }
 #[tokio::test]

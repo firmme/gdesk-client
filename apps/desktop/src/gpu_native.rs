@@ -5,7 +5,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{mem::ManuallyDrop, thread};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use windows::{
     Win32::{
         Foundation::{BOOL, HMODULE, RECT},
@@ -23,6 +23,7 @@ use windows::{
 pub(super) struct Packet {
     pub captured: Instant,
     pub bytes: Vec<u8>,
+    credit: OwnedSemaphorePermit,
 }
 struct Mf;
 impl Mf {
@@ -70,7 +71,7 @@ impl Drop for Activations {
 struct Slot {
     surface: ID3D11Texture2D,
     view: ID3D11VideoProcessorOutputView,
-    pending: Option<(i64, Instant)>,
+    pending: Option<(i64, Instant, OwnedSemaphorePermit)>,
 }
 struct Encoder {
     // Drop transform before COM and device manager. MFT may retain GPU surfaces.
@@ -109,7 +110,14 @@ unsafe fn media(
     }
     Ok(t)
 }
-unsafe fn encoder(dev: &ID3D11Device, w: u32, h: u32, fps: u32, rate: u32) -> Result<Encoder> {
+unsafe fn encoder(
+    dev: &ID3D11Device,
+    adapter: &Dxgi::IDXGIAdapter1,
+    w: u32,
+    h: u32,
+    fps: u32,
+    rate: u32,
+) -> Result<Encoder> {
     let mut token = 0;
     let mut manager = None;
     MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -125,11 +133,23 @@ unsafe fn encoder(dev: &ID3D11Device, w: u32, h: u32, fps: u32, rate: u32) -> Re
     };
     let mut p = null_mut();
     let mut n = 0;
-    MFTEnumEx(
+    // A hybrid GPU system can expose encoders unrelated to the capture device.
+    // Select only hardware transforms registered for this exact adapter.
+    let mut desc = Dxgi::DXGI_ADAPTER_DESC1::default();
+    adapter.GetDesc1(&mut desc)?;
+    let mut attrs = None;
+    MFCreateAttributes(&mut attrs, 1)?;
+    let attrs = attrs.ok_or_else(|| anyhow::anyhow!("MFT enumeration attributes missing"))?;
+    let mut luid = [0u8; 8];
+    luid[..4].copy_from_slice(&desc.AdapterLuid.LowPart.to_le_bytes());
+    luid[4..].copy_from_slice(&desc.AdapterLuid.HighPart.to_le_bytes());
+    attrs.SetBlob(&MFT_ENUM_ADAPTER_LUID, &luid)?;
+    MFTEnum2(
         MFT_CATEGORY_VIDEO_ENCODER,
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
         Some(&input),
         Some(&output),
+        &attrs,
         &mut p,
         &mut n,
     )?;
@@ -217,9 +237,9 @@ unsafe fn output(
     let pts = sample.GetSampleTime()?;
     let slot = slots
         .iter_mut()
-        .find(|s| s.pending.is_some_and(|(t, _)| t == pts))
+        .find(|s| s.pending.as_ref().is_some_and(|(t, _, _)| *t == pts))
         .ok_or_else(|| anyhow::anyhow!("MFT output PTS not matched to GPU surface"))?;
-    let (_, captured) = slot.pending.take().unwrap();
+    let (_, captured, credit) = slot.pending.take().unwrap();
     let b = sample.ConvertToContiguousBuffer()?;
     let mut data = null_mut();
     let mut bytes = 0;
@@ -242,8 +262,12 @@ unsafe fn output(
     );
     // Don't drop encoded P frames. A full queue retires the stream, allowing a
     // caller to restart with a fresh IDR or fall back to the existing path.
-    tx.try_send(Packet { captured, bytes })
-        .map_err(|_| anyhow::anyhow!("native compressed packet queue unavailable"))?;
+    tx.try_send(Packet {
+        captured,
+        bytes,
+        credit,
+    })
+    .map_err(|_| anyhow::anyhow!("native compressed packet queue unavailable"))?;
     Ok(())
 }
 
@@ -252,6 +276,7 @@ pub(super) fn run(
     mode: Settings,
     tx: mpsc::Sender<Packet>,
     stop: Arc<std::sync::atomic::AtomicBool>,
+    credits: Arc<Semaphore>,
 ) -> Result<bool> {
     anyhow::ensure!(
         !mode.hevc && !mode.app_media && !mode.target_cursor,
@@ -398,7 +423,7 @@ pub(super) fn run(
                 _bitfield: (1 << 2) | (2 << 4),
             },
         );
-        let mut enc = encoder(&dev, w, h, fps, rate)?;
+        let mut enc = encoder(&dev, &adapter, w, h, fps, rate)?;
         let start = Instant::now();
         let mut due = start;
         let mut checked = start;
@@ -428,12 +453,14 @@ pub(super) fn run(
             anyhow::ensure!(
                 !slots.iter().any(|s| s
                     .pending
-                    .is_some_and(|(_, t)| t.elapsed() > Duration::from_millis(450))),
+                    .as_ref()
+                    .is_some_and(|(_, t, _)| t.elapsed() > Duration::from_millis(450))),
                 "native hardware encoder stalled"
             );
             if enc.need > 0
                 && Instant::now() >= due
                 && let Some(slot) = slots.iter_mut().find(|s| s.pending.is_none())
+                && let Ok(credit) = credits.clone().try_acquire_owned()
             {
                 let mut info = Dxgi::DXGI_OUTDUPL_FRAME_INFO::default();
                 let mut resource = None;
@@ -471,7 +498,7 @@ pub(super) fn run(
                             sample.SetSampleTime(pts)?;
                             sample.SetSampleDuration(10_000_000 / fps as i64)?;
                             enc.transform.ProcessInput(0, &sample, 0)?;
-                            slot.pending = Some((pts, captured));
+                            slot.pending = Some((pts, captured, credit));
                             enc.need -= 1;
                             due = if captured.saturating_duration_since(due) > interval {
                                 captured + interval
@@ -584,14 +611,17 @@ pub(super) async fn stream(
     screen: Display,
     delay: &watch::Sender<u64>,
 ) -> Result<bool> {
-    let (tx, mut rx) = mpsc::channel(1);
+    // One bounded credit follows each frame from raw capture through decode ACK.
+    // When downstream is busy, skip acquiring raw frames, never encoded reference frames.
+    let credits = Arc::new(Semaphore::new(4));
+    let (tx, mut rx) = mpsc::channel(2);
     let cancel = CancelWorker(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let stop = cancel.0.clone();
     let (done, worker) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("gdesk-native-encoder".into())
         .spawn(move || {
-            let _ = done.send(run(screen, mode, tx, stop));
+            let _ = done.send(run(screen, mode, tx, stop, credits));
         })?;
     let (w, h, fps, _) = profile(mode);
     let mut mux = ffmpeg()?
@@ -622,7 +652,7 @@ pub(super) async fn stream(
         input: mux.stdout.take().unwrap(),
         bytes: Vec::new(),
     };
-    let marks = Mutex::new(VecDeque::<Instant>::new());
+    let marks = Mutex::new(VecDeque::<(Instant, OwnedSemaphorePermit)>::new());
     let pump = async {
         let mut first = true;
         while let Some(frame) = rx.recv().await {
@@ -632,8 +662,8 @@ pub(super) async fn stream(
             );
             {
                 let mut pending = marks.lock().unwrap();
-                anyhow::ensure!(pending.len() < 4, "native compressed mux backlog");
-                pending.push_back(frame.captured);
+                anyhow::ensure!(pending.len() < 4, "native compressed credit invariant");
+                pending.push_back((frame.captured, frame.credit));
             }
             let bytes = annexb_delimited(&frame.bytes, first)?;
             first = false;
@@ -641,7 +671,7 @@ pub(super) async fn stream(
         }
         anyhow::bail!("native encoder returned EOF")
     };
-    let (packet_tx, mut packet_rx) = mpsc::channel::<(Instant, Vec<u8>)>(1);
+    let (packet_tx, mut packet_rx) = mpsc::channel::<(Instant, Vec<u8>, OwnedSemaphorePermit)>(1);
     let parse = async {
         let mut demux = nut::Demux::default();
         loop {
@@ -650,13 +680,13 @@ pub(super) async fn stream(
                 demux.width == w && demux.height == h,
                 "native NUT dimensions changed"
             );
-            let stamp = marks
+            let (stamp, credit) = marks
                 .lock()
                 .unwrap()
                 .pop_front()
                 .ok_or_else(|| anyhow::anyhow!("native mux emitted unexpected access unit"))?;
             packet_tx
-                .send((stamp, std::mem::take(&mut encoded.bytes)))
+                .send((stamp, std::mem::take(&mut encoded.bytes), credit))
                 .await?;
         }
         #[allow(unreachable_code)]
@@ -667,7 +697,7 @@ pub(super) async fn stream(
     s.0.set_priority(-2)?;
     write(&mut s.0, &mode).await?;
     let send = async {
-        let mut outstanding = VecDeque::<Instant>::new();
+        let mut outstanding = VecDeque::<(Instant, OwnedSemaphorePermit)>::new();
         let mut primed = false;
         loop {
             let budget = if primed {
@@ -677,20 +707,93 @@ pub(super) async fn stream(
             };
             let remaining = outstanding
                 .front()
-                .map(|t| budget.saturating_sub(t.elapsed()))
+                .map(|(t, _)| budget.saturating_sub(t.elapsed()))
                 .unwrap_or(budget);
             tokio::select! {
                 biased;
-                result=ack.read_u8(),if !outstanding.is_empty()=>{result?;let stamp=outstanding.pop_front().unwrap();let elapsed=stamp.elapsed();delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);crate::trace("native-capture-ack-us",elapsed.as_micros() as u64);primed=true;}
+                result=ack.read_u8(),if !outstanding.is_empty()=>{result?;let (stamp, credit)=outstanding.pop_front().unwrap();drop(credit);let elapsed=stamp.elapsed();delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);crate::trace("native-capture-ack-us",elapsed.as_micros() as u64);primed=true;}
                 _=tokio::time::sleep(remaining),if !outstanding.is_empty()||!primed=>anyhow::bail!("native media deadline"),
                 packet=packet_rx.recv(),if outstanding.len()<2=>{
-                    let(stamp,bytes)=packet.ok_or_else(||anyhow::anyhow!("native mux ended"))?;
+                    let(stamp,bytes,credit)=packet.ok_or_else(||anyhow::anyhow!("native mux ended"))?;
                     anyhow::ensure!(stamp.elapsed()<budget,"native encoded frame stale");
                     timeout(budget.saturating_sub(stamp.elapsed()),s.0.write_all(&bytes)).await??;
-                    outstanding.push_back(stamp);
+                    outstanding.push_back((stamp,credit));
                 }
             }
         }
     };
-    tokio::select! {r=pump=>r,r=parse=>r,r=send=>r,r=worker=>r?}
+    let watchdog = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            anyhow::ensure!(
+                !marks
+                    .lock()
+                    .unwrap()
+                    .front()
+                    .is_some_and(|(stamp, _)| stamp.elapsed() > Duration::from_millis(450)),
+                "native compressed mux deadline"
+            );
+        }
+        #[allow(unreachable_code)]
+        Ok::<bool, anyhow::Error>(false)
+    };
+    tokio::select! {r=pump=>r,r=parse=>r,r=send=>r,r=worker=>r?,r=watchdog=>r}
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires actual Windows hardware; probes each physical adapter without desktop pixels"]
+fn native_gpu_adapter_capabilities() -> Result<()> {
+    unsafe {
+        let _mf = Mf::start()?;
+        let factory: Dxgi::IDXGIFactory1 = Dxgi::CreateDXGIFactory1()?;
+        for index in 0..16 {
+            let Ok(adapter) = factory.EnumAdapters1(index) else {
+                break;
+            };
+            let mut desc = Dxgi::DXGI_ADAPTER_DESC1::default();
+            adapter.GetDesc1(&mut desc)?;
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            let mut outputs = vec![];
+            for n in 0..32 {
+                let Ok(o) = adapter.EnumOutputs(n) else { break };
+                let mut od = Dxgi::DXGI_OUTPUT_DESC::default();
+                o.GetDesc(&mut od)?;
+                if od.AttachedToDesktop.as_bool() {
+                    outputs.push((
+                        od.DesktopCoordinates.right - od.DesktopCoordinates.left,
+                        od.DesktopCoordinates.bottom - od.DesktopCoordinates.top,
+                    ));
+                }
+            }
+            let mut dev = None;
+            let res = D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                None,
+            )
+            .map_err(anyhow::Error::from)
+            .and_then(|_| encoder(&dev.unwrap(), &adapter, 1920, 1080, 60, 12));
+            println!(
+                "GPU_ADAPTER index={index} vendor={:04x} name={name} screens={outputs:?} h264_init={}",
+                desc.VendorId,
+                match res {
+                    Ok(_) => "PASS".into(),
+                    Err(e) => format!("FAIL {e:#}"),
+                }
+            );
+        }
+        Ok(())
+    }
 }
