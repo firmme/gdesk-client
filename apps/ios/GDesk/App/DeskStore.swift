@@ -760,6 +760,10 @@ final class DeskStore: ObservableObject {
         else{show("画面设置请求未送出。")}
     }
     func setBitrate(_ rate:DeskBitrate){changeMode(forNextApp:true){$0.bitrate=rate}}
+    func setPixelExact(_ enabled:Bool){
+        guard let s=session else{return};var p=preferences.overrides[s.preferencesKey] ?? .init()
+        p.pixelExact=enabled;p.coverCanvas=false;persist(p,device:s.preferencesKey)
+    }
     func setQuality(_ q:DeskQuality){changeMode(forNextApp:true){$0.quality=q}}
     func setResolution(_ r:DeskResolution){changeMode(forNextApp:true){$0.resolution=r}}
     func setMatchDisplay(_ match:Bool){changeMode{$0.matchDisplay=match}}
@@ -812,6 +816,14 @@ final class DeskStore: ObservableObject {
     }
     func setAudio(_ value:Bool){
         if sendAudio(value){session?.audio=value;pipeline.setAudioEnabled(value)}else{show("声音请求未送出。")}
+    }
+    func setAudioMode(_ mode:Int){
+        guard let s=session,s.android==nil,(!s.app || s.audioPlayback),mode != 2 || s.audioPlayback else{return}
+        let enabled=mode != 0,both=mode == 2
+        session?.audioBoth=both
+        guard sendAudio(enabled) else{session?.audioBoth=s.audioBoth;show("声音请求未送出。");return}
+        session?.audio=enabled;pipeline.setAudioEnabled(enabled)
+        var p=preferences.overrides[s.preferencesKey] ?? .init();p.audio=enabled;p.audioBoth=both;persist(p,device:s.preferencesKey)
     }
     func setAudioBoth(_ both:Bool){
         guard let s=session,s.audioPlayback else{return}

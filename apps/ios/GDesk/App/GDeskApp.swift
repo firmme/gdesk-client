@@ -382,6 +382,28 @@ struct AssistPage:View{
     }
 }
 
+// Keep the drag local until editing ends. The transport may restart its
+// encoder when the bitrate changes, so never send one Mode per slider tick.
+struct DeskBitrateSlider:View {
+    @Binding var value:DeskBitrate
+    var label:String="码率上限"
+    @State private var position=DeskBitrate.position(6)
+    @State private var dragging=false
+    var body:some View {
+        VStack(alignment:.leading,spacing:6){
+            Toggle("自动码率",isOn:Binding(get:{value == .automatic},set:{automatic in
+                value=automatic ? .automatic:DeskBitrate(DeskBitrate.rate(at:position))
+            }))
+            HStack{Text(label);Spacer();Text(value == .automatic ? "自动" : "\(DeskBitrate.rate(at:position)) Mbps").monospacedDigit().foregroundStyle(.secondary)}
+            Slider(value:$position,in:0...1000,step:1,onEditingChanged:{editing in
+                dragging=editing
+                if !editing && value != .automatic {value=DeskBitrate(DeskBitrate.rate(at:position))}
+            }).disabled(value == .automatic).accessibilityLabel("码率上限，1 至 100 Mbps")
+        }.onAppear{position=DeskBitrate.position(value.rawValue==0 ? 6:value.rawValue)}
+        .onChange(of:value){_,newValue in if !dragging && newValue != .automatic {position=DeskBitrate.position(newValue.rawValue)}}
+    }
+}
+
 struct PreferencesPage:View{
     @EnvironmentObject var store:DeskStore
     let device:String?,name:String
@@ -400,9 +422,11 @@ struct PreferencesPage:View{
             Section{
                 Picker("画质",selection:pick(\.quality,.adaptive)){
                     ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}}
-                Picker("码率上限",selection:pick(\.bitrate,.automatic)){
-                    ForEach(DeskBitrate.allCases){Text($0.title).tag($0)}
-                }.accessibilityIdentifier("preference.bitrate")
+                Picker("画面布局",selection:pick(\.pixelExact,false)){
+                    Text("1:1").tag(true);Text("适应屏幕").tag(false)
+                }.pickerStyle(.segmented)
+                DisclosureGroup("高级画质") {
+                    DeskBitrateSlider(value:pick(\.bitrate,.automatic)).accessibilityIdentifier("preference.bitrate")
                 Picker("传输分辨率",selection:pick(\.resolution,.quality)){
                     ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
                 }.accessibilityIdentifier("preference.resolution")
@@ -413,22 +437,27 @@ struct PreferencesPage:View{
                 Picker("色彩",selection:pick(\.color,.trueColor)){
                     ForEach(DeskColor.allCases){color in Text(color.title).tag(color)}
                 }.accessibilityIdentifier("preference.color")
+                }
                 Picker("连接线路",selection:pick(\.route,.auto)){
                     ForEach(DeskRoute.allCases){r in Text(r.title).tag(r)}}
-                flag("画面铺满（等比裁切）",\.coverCanvas,false)
                 flag("单应用防遮挡",\.avoidDisplayObstructions,true)
                 flag("性能浮窗",\.performanceHUD,false).accessibilityIdentifier("preference.performanceHUD")
-            }header:{Text("画面与线路")}footer:{Text("关闭铺满时完整等比适配；仅「匹配本机」请求调整远端显示器，单应用始终按可视区域适配。")}
+            }header:{Text("画面与线路")}footer:{Text("画面布局仅改变本机呈现；匹配本机分辨率才调整远端显示器。")}
             Section("操作与输入"){
-                flag("直接触控",\.direct,true)
+                Picker("输入方式",selection:pick(\.direct,true)){Text("触控").tag(true);Text("鼠标").tag(false)}.pickerStyle(.segmented)
                 flag("仅观看",\.viewOnly,false)
                 Picker("默认键盘类型",selection:pick(\.keyboard,.system)){
                     ForEach(DeskKeyboardPreference.allCases){Text($0.title).tag($0)}
                 }
                 flag("电脑键盘悬浮",\.floatingKeyboard,false)
                 flag("同步剪贴板",\.clipboard,true)
-                flag("播放电脑声音",\.audio,true)
-                flag("被控端同时播放",\.audioBoth,false)
+                Picker("声音",selection:Binding(get:{
+                    (effective.audio ?? true) ? ((effective.audioBoth ?? false) ? 2 : 1) : 0
+                },set:{mode in
+                    var v=value;v.audio=mode != 0;v.audioBoth=mode == 2;store.persist(v,device:device)
+                })){
+                    Text("关闭").tag(0);Text("主控播放").tag(1);Text("双方播放").tag(2)
+                }.pickerStyle(.segmented)
             }
             Section{
                 flag("连接时开启隐私屏",\.privacyScreen,false)

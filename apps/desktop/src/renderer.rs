@@ -14,6 +14,10 @@ pub struct Frame {
 #[derive(Default)]
 pub struct Surface {
     pub crop: Crop,
+    pub pixel_exact: bool,
+    pub pixel_pan: egui::Vec2,
+    pub native_span: egui::Vec2,
+    mapping: Option<(egui::Vec2,egui::Vec2)>,
     state: Option<Arc<Renderer>>,
     source_size: Option<[u32; 2]>,
     draws: Arc<AtomicU64>,
@@ -55,7 +59,7 @@ const SHADER: &str = r#"
 struct Vertex { @builtin(position) pos:vec4f, @location(0) tc:vec2f }
 @vertex fn vs(@builtin(vertex_index) i:u32)->Vertex{
  let p=vec2f(f32((i<<1u)&2u),f32(i&2u));
- return Vertex(vec4f(p*2.-1.,0.,1.),crop.xy+vec2f(p.x,1.-p.y)*crop.z);
+ return Vertex(vec4f(p*2.-1.,0.,1.),crop.xy+vec2f(p.x,1.-p.y)*crop.zw);
 }
 @fragment fn fs(v:Vertex)->@location(0) vec4f{
  let y=1.16438*(textureSample(luma,linear_filter,v.tc).r-16./255.);
@@ -160,7 +164,8 @@ impl Renderer {
     }
 }
 struct Draw {
-    crop: Crop,
+    uv_origin:egui::Vec2,
+    uv_span:egui::Vec2,
     renderer: Arc<Renderer>,
     uploaded: std::sync::Mutex<Option<std::time::Instant>>,
     draws: Arc<AtomicU64>,
@@ -175,10 +180,10 @@ impl ew::CallbackTrait for Draw {
         _: &mut ew::CallbackResources,
     ) -> Vec<CommandBuffer> {
         let params = [
-            self.crop.offset.x,
-            self.crop.offset.y,
-            1. / self.crop.scale(),
-            0.,
+            self.uv_origin.x,
+            self.uv_origin.y,
+            self.uv_span.x,
+            self.uv_span.y,
         ];
         q.write_buffer(
             &self.renderer.crop,
@@ -245,7 +250,27 @@ fn source_aspect_is_centered_and_letterbox_is_outside_pointer_region() {
     assert!((fallback.width() / fallback.height() - 16. / 9.).abs() < 1e-5);
 }
 
+// Map coded pixels to the monitor's physical pixels. Oversized images
+// are cropped at the viewport, never rescaled to fit in pixel-exact mode.
+fn pixel_rect(canvas:egui::Rect,size:[usize;2],ppp:f32)->(egui::Rect,egui::Vec2){
+    let native=egui::vec2(size[0].max(1) as f32,size[1].max(1) as f32)/ppp.max(0.01);
+    let visible=native.min(canvas.size().max(egui::Vec2::ZERO));
+    (egui::Rect::from_center_size(canvas.center(),visible),visible/native)
+}
+#[test]
+fn native_pixels_preserve_physical_scale_at_mixed_dpi(){
+    let canvas=egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,600.));
+    let (rect,span)=pixel_rect(canvas,[1920,1080],2.);
+    assert_eq!(rect.size(),egui::vec2(800.,540.));assert!((span.x-800./960.).abs()<1e-6);assert_eq!(span.y,1.);
+    let (rect,span)=pixel_rect(canvas,[640,360],2.);assert_eq!(rect.size(),egui::vec2(320.,180.));assert_eq!(span,egui::Vec2::ONE);
+}
 impl Surface {
+    pub fn set_pixel_exact(&mut self,value:bool){
+        if self.pixel_exact!=value{self.pixel_exact=value;self.pixel_pan=egui::Vec2::splat(0.5);self.crop=Default::default();}
+    }
+    pub fn map_uv(&self,uv:egui::Vec2)->egui::Vec2{
+        self.mapping.map(|(origin,span)|origin+uv*span).unwrap_or_else(||self.crop.map(uv))
+    }
     pub fn take_spare(&self) -> Option<Frame> {
         self.state.as_ref()?.spare.lock().unwrap().take()
     }
@@ -269,7 +294,17 @@ impl Surface {
             *renderer.pending.lock().unwrap() = Some(image);
         }
         let (canvas, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
-        let rect = display_rect(canvas, renderer.size, self.source_size);
+        let (rect,base_origin,base_span)=if self.pixel_exact {
+            let (rect,span)=pixel_rect(canvas,renderer.size,ui.ctx().pixels_per_point());
+            self.native_span=span;
+            (rect,(egui::Vec2::ONE-span)*self.pixel_pan,span)
+        } else {
+            self.native_span=egui::Vec2::ONE;
+            (display_rect(canvas,renderer.size,self.source_size),egui::Vec2::ZERO,egui::Vec2::ONE)
+        };
+        let uv_origin=base_origin+self.crop.offset*base_span;
+        let uv_span=base_span/self.crop.scale();
+        self.mapping=Some((uv_origin,uv_span));
         let response = ui.interact(
             rect,
             ui.id().with("remote-image"),
@@ -278,7 +313,7 @@ impl Surface {
         ui.painter().add(ew::Callback::new_paint_callback(
             rect,
             Draw {
-                crop: self.crop,
+                uv_origin,uv_span,
                 renderer,
                 uploaded: Default::default(),
                 draws: self.draws.clone(),

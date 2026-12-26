@@ -675,65 +675,31 @@ fn desktop_and_app_window_never_reuse_each_others_session() {
     assert!(model.focus_requests.contains("sid"));
 }
 
-fn connection_profile_controls(ui: &mut egui::Ui, p: &mut preferences::Profile) {
-    toggle(ui, &mut p.watch, "仅观看");
-    toggle(ui, &mut p.sound, "接收远程声音");
-    toggle(ui, &mut p.sound_both, "被控端同时播放");
-    toggle(ui, &mut p.stats, "显示帧率、延迟与码率");
-    toggle(ui, &mut p.zoom, "触控板捏合缩放");
-    toggle(ui, &mut p.match_remote_display, "让远端显示器匹配本机");
-    if p.match_remote_display {toggle(ui,&mut p.match_remote_window,"匹配远控窗口大小");}
-    super::density_menu(ui,&mut p.display_density);
-    toggle(ui, &mut p.privacy_screen, "连接时默认开启隐私屏");
-    toggle(ui, &mut p.lock_on_disconnect, "连接结束自动锁屏");
-    ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("default-color")
-            .selected_text(format!("色彩：{}", p.color.label()))
-            .show_ui(ui, |ui| {
-                use tools::ColorMode::*;
-                for value in [True, High, Indexed, Gray] {
-                    ui.selectable_value(&mut p.color, value, value.label());
-                }
-            });
-        egui::ComboBox::from_id_salt("default-mouse")
-            .selected_text(match p.mouse {
-                MousePolicy::Auto => "鼠标：自动",
-                MousePolicy::Desktop => "鼠标：桌面定位",
-                MousePolicy::Game => "鼠标：相对移动",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut p.mouse, MousePolicy::Auto, "自动");
-                ui.selectable_value(&mut p.mouse, MousePolicy::Desktop, "桌面定位");
-                ui.selectable_value(&mut p.mouse, MousePolicy::Game, "相对移动");
-            });
+fn connection_profile_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
+    ui.strong("显示");
+    toggle(ui,&mut p.match_remote_display,"匹配本机分辨率");
+    if p.match_remote_display {toggle(ui,&mut p.match_remote_window,"跟随远控窗口大小");super::density_menu(ui,&mut p.display_density);}
+    toggle(ui,&mut p.stats,"性能浮窗");
+    ui.separator();ui.strong("操作");
+    ui.horizontal(|ui|{ui.selectable_value(&mut p.watch,false,"远程控制");ui.selectable_value(&mut p.watch,true,"仅观看");});
+    ui.horizontal_wrapped(|ui|{ui.label("鼠标");ui.selectable_value(&mut p.mouse,MousePolicy::Auto,"自动");ui.selectable_value(&mut p.mouse,MousePolicy::Desktop,"桌面定位");ui.selectable_value(&mut p.mouse,MousePolicy::Game,"相对移动");});
+    ui.horizontal_wrapped(|ui|{ui.label("触控板捏合");ui.selectable_value(&mut p.zoom,false,"本机画面");ui.selectable_value(&mut p.zoom,true,"远端内容");});
+    toggle(ui,&mut p.arrow,"显示本机鼠标箭头");
+    ui.separator();ui.strong("声音");
+    let prior=if !p.sound{0}else if p.sound_both{2}else{1};let mut sound=prior;
+    ui.horizontal(|ui|{ui.selectable_value(&mut sound,0,"关闭");ui.selectable_value(&mut sound,1,"仅主控");ui.selectable_value(&mut sound,2,"两端播放");});
+    if sound!=prior{p.sound=sound!=0;p.sound_both=sound==2;}
+    ui.collapsing("隐私与色彩",|ui|{
+        toggle(ui,&mut p.privacy_screen,"连接时开启隐私屏");toggle(ui,&mut p.lock_on_disconnect,"断开时锁屏");
+        ui.horizontal_wrapped(|ui| {use tools::ColorMode::*;for value in [True,High,Indexed,Gray] {ui.selectable_value(&mut p.color,value,value.label());}});
     });
-    toggle(ui, &mut p.arrow, "默认显示本机鼠标箭头");
 }
 
-fn connection_video_controls(ui: &mut egui::Ui, mode: &mut video::Settings, android: bool) {
-    ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("res")
-            .selected_text(format!("传输分辨率：{}", resolution_choice(*mode)))
-            .show_ui(ui, |ui| {
-                for &i in video::TARGET_SIZES {
-                    let preset = mode.preset(i);
-                    ui.selectable_value(mode, preset, resolution_choice(preset));
-                }
-            });
-        egui::ComboBox::from_id_salt("fps")
-            .selected_text(format!("{} FPS", mode.fps))
-            .show_ui(ui, |ui| {
-                for &fps in video::FPS {
-                    ui.selectable_value(&mut mode.fps, fps, format!("{fps} FPS"));
-                }
-            });
-        ui.add(
-            egui::DragValue::new(&mut mode.rate)
-                .range(1..=150)
-                .suffix(" Mbps"),
-        );
-        if !android { ui.checkbox(&mut mode.hevc, "H.265"); }
-    });
+fn connection_video_controls(ui:&mut egui::Ui,mode:&mut video::Settings,android:bool){
+    ui.label("传输分辨率");super::resolution_controls(ui,mode);
+    ui.label("帧率");super::fps_controls(ui,&mut mode.fps);
+    super::bitrate_control(ui,"connection-bitrate",&mut mode.rate);
+    if !android{super::codec_controls(ui,&mut mode.hevc);}
 }
 
 fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, android: bool) {
@@ -1585,6 +1551,7 @@ impl App {
         if let Some(mode) = &mut p.mode {
             connection_video_controls(ui, mode, false);
         }
+        if ui.button("重置连接默认偏好").on_hover_text("只恢复全局连接偏好，不删除设备覆盖和账号。").clicked(){p=preferences::Profile::default();route=preferences::RouteChoice::default();}
         if p != m.preferences.defaults || route != m.preferences.default_route {
             m.preferences.defaults = p;
             m.preferences.default_route = route;

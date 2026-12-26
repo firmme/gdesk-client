@@ -73,7 +73,7 @@ import QuartzCore
         if canvasLayout != layout{canvasLayout=layout;engine.setCanvasLayout(layout)}
     }
     func restoreDefaultFit(){
-        canvasLayout = .fit
+        if canvasLayout != .pixel {canvasLayout = .fit}
         engine.restoreDefaultFit()
     }
     func setSystemKeyboardOcclusion(_ height:CGFloat){
@@ -192,6 +192,7 @@ import QuartzCore
 struct GDeskInteractionSurface: UIViewRepresentable {
     @ObservedObject var controller: GDeskInteractionController
     let videoPixels: CGSize
+    var codedPixels:CGSize?=nil
     let hostIsMac: Bool
     let enabled: Bool
     let singleApp: Bool
@@ -208,7 +209,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         return view
     }
     func updateUIView(_ v:GDeskInputView, context:Context) {
-        v.route(source:videoPixels,mac:hostIsMac,enabled:enabled,singleApp:singleApp,epoch:epoch,text:textInput,keyboardAllowed:keyboardAllowed ?? textInput,send:send)
+        v.route(source:videoPixels,coded:codedPixels,mac:hostIsMac,enabled:enabled,singleApp:singleApp,epoch:epoch,text:textInput,keyboardAllowed:keyboardAllowed ?? textInput,send:send)
         v.setRemoteCursor(remoteCursor,native:nativeCursor)
     }
     static func dismantleUIView(_ v:GDeskInputView, coordinator:()) { v.teardown() }
@@ -219,6 +220,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     private var engine:GDeskInputEngine? { controller?.engine }
     private let ime = GDeskIMEView()
     private var framePixels = CGSize.zero
+    private var codedFramePixels:CGSize?
     private var remoteCursor:DeskRemoteCursor = .arrow
     private var nativeCursor=false
     func setRemoteCursor(_ shape:DeskRemoteCursor,native:Bool){
@@ -279,7 +281,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     required init?(coder:NSCoder) { nil }
     override var canBecomeFirstResponder:Bool { true }
 
-    func route(source:CGSize,mac:Bool,enabled:Bool,singleApp:Bool,epoch:UInt64,text:Bool,keyboardAllowed:Bool,send:@escaping (String)->Void) {
+    func route(source:CGSize,coded:CGSize?=nil,mac:Bool,enabled:Bool,singleApp:Bool,epoch:UInt64,text:Bool,keyboardAllowed:Bool,send:@escaping (String)->Void) {
         guard let engine else { return }
         let active = window?.windowScene?.activationState == .foregroundActive && controller?.choosing == false
         if engine.enabled != (enabled && active) || engine.allowText != text {
@@ -302,7 +304,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         engine.route(enabled:enabled && active,mac:mac,singleApp:singleApp,epoch:epoch,text:text)
         engine.send = send
         routeEnabled = enabled
-        if framePixels != source { framePixels = source; setNeedsLayout() }
+        if framePixels != source || codedFramePixels != coded { framePixels = source;codedFramePixels=coded;setNeedsLayout() }
         if !keyboardAllowed { ime.clearDraft() }
         deferFocus()
     }
@@ -374,7 +376,7 @@ struct GDeskInteractionSurface: UIViewRepresentable {
     }
     override func layoutSubviews() {
         super.layoutSubviews()
-        engine?.geometry(stage:bounds.size,source:framePixels)
+        engine?.geometry(stage:bounds.size,source:framePixels,raster:codedFramePixels,pointScale:window?.screen.scale ?? contentScaleFactor)
         controller?.updateKeyboardOcclusion()
         updateSystemKeyboardCoverage()
     }

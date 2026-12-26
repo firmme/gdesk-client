@@ -163,11 +163,27 @@ enum DeskQuality: String, Codable, CaseIterable, Identifiable {
     case .adaptive: (5,30,6,1920,1080); case .saver: (1,24,2,960,540); case .standard: (2,30,3,1280,720); case .sharp: (5,30,6,1920,1080)
     case .smooth: (5,60,12,1920,1080); case .ultra: (8,30,16,2560,1440) } }
 }
-enum DeskBitrate: Int, Codable, CaseIterable, Identifiable {
-    case automatic=0, m2=2, m3=3, m4=4, m6=6, m8=8, m10=10, m12=12, m16=16, m20=20, m30=30
-    var id:Self{self}
+struct DeskBitrate: Codable, Equatable, Identifiable {
+    let rawValue:Int
+    init(_ value:Int){rawValue=min(100,max(0,value))}
+    init(from decoder:Decoder)throws{self.init(try decoder.singleValueContainer().decode(Int.self))}
+    func encode(to encoder:Encoder)throws{var c=encoder.singleValueContainer();try c.encode(rawValue)}
+    static let automatic=Self(0),m4=Self(4),m6=Self(6)
+    var id:Int{rawValue}
     var title:String{self == .automatic ? "自动" : "\(rawValue) Mbps"}
     func limit(_ recommended:Int)->Int {self == .automatic ? recommended : rawValue}
+    static func rate(at position:Double)->Int{
+        let p=min(1000,max(0,position))
+        if p<=500{return 1+Int((p*9/500).rounded())}
+        if p<=800{return 10+Int(((p-500)*20/300).rounded())}
+        return 30+Int(((p-800)*70/200).rounded())
+    }
+    static func position(_ rate:Int)->Double{
+        let r=Double(min(100,max(1,rate)))
+        if r<=10{return ((r-1)*500/9).rounded()}
+        if r<=30{return (500+(r-10)*300/20).rounded()}
+        return (800+(r-30)*200/70).rounded()
+    }
 }
 enum DeskRoute: String, Codable, CaseIterable, Identifiable {
     case auto, direct, udp, ws
@@ -227,17 +243,18 @@ struct DeskPreference: Codable, Equatable {
     var lockAfter:Bool?
     var performanceHUD:Bool?
     var bitrate:DeskBitrate?
+    var pixelExact:Bool?
     // Missing new fields in older persisted profiles decode as nil: inherit, don't pin them.
     static let standard = Self(quality: .adaptive, route: .auto, audio: true, audioBoth: false, direct: true, clipboard: true, viewOnly: false,
         resolution:.quality,matchDisplay:false,displayDensity:.automatic,color:.trueColor,coverCanvas:false,avoidDisplayObstructions:true,keyboard:.system,
-        floatingKeyboard:false,privacyScreen:false,lockAfter:false,performanceHUD:false,bitrate:.automatic)
+        floatingKeyboard:false,privacyScreen:false,lockAfter:false,performanceHUD:false,bitrate:.automatic,pixelExact:false)
     func filling(_ base: Self) -> Self {
         Self(quality: quality ?? base.quality, route: route ?? base.route, audio: audio ?? base.audio, audioBoth: audioBoth ?? base.audioBoth,
              direct: direct ?? base.direct, clipboard: clipboard ?? base.clipboard, viewOnly: viewOnly ?? base.viewOnly,
              resolution:resolution ?? base.resolution,matchDisplay:matchDisplay ?? base.matchDisplay,displayDensity:displayDensity ?? base.displayDensity,color:color ?? base.color,
              coverCanvas:coverCanvas ?? base.coverCanvas,avoidDisplayObstructions:avoidDisplayObstructions ?? base.avoidDisplayObstructions,keyboard:keyboard ?? base.keyboard,
              floatingKeyboard:floatingKeyboard ?? base.floatingKeyboard,privacyScreen:privacyScreen ?? base.privacyScreen,
-             lockAfter:lockAfter ?? base.lockAfter,performanceHUD:performanceHUD ?? base.performanceHUD,bitrate:bitrate ?? base.bitrate)
+             lockAfter:lockAfter ?? base.lockAfter,performanceHUD:performanceHUD ?? base.performanceHUD,bitrate:bitrate ?? base.bitrate,pixelExact:pixelExact ?? base.pixelExact)
     }
     var mode:[String:Any]{mode(viewport:nil,allowDisplayMatch:false)}
     func mode(viewport:DeskViewport?,allowDisplayMatch:Bool)->[String:Any] {

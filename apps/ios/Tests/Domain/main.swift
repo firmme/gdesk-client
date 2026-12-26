@@ -171,6 +171,8 @@ let padCap=big["fit"] as! [String:Any]
 check((padCap["height"] as! Int)>=1640 && (padCap["width"] as! Int)*(padCap["height"] as! Int)<=3840*2160,"iPad budget follows high-density viewport within host encoder limits")
 check((big["rate"] as! Int)<=8,"iPad adaptive bitrate capped at 8 Mbps")
 check(DeskAdaptiveVideoBudget.rate(width:1920,height:1080)==4,"1080p adaptive bitrate 4 Mbps")
+for value in 1...100 { check(DeskBitrate.rate(at:DeskBitrate.position(value))==value,"bitrate slider integer \(value)") }
+check(DeskBitrate.rate(at:500)==10 && DeskBitrate.rate(at:800)==30,"piecewise bitrate intervals")
 check(DeskPreference(quality:.adaptive,bitrate:.m4).mode(viewport:pad,allowDisplayMatch:false)["rate"] as? Int==4,"manual bitrate independent of resolution")
 check(DeskPreference(bitrate:.automatic).filling(DeskPreference(bitrate:.m6)).bitrate == .automatic,"explicit automatic bitrate overrides inherited manual limit")
 let manual=DeskPreference(quality:.adaptive,resolution:.p768).mode(viewport:phone,allowDisplayMatch:false)

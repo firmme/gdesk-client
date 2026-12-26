@@ -115,9 +115,10 @@ struct GDeskInputWire {
 /// Local presentation only. The remote desktop/application viewport always uses
 /// the stable session stage size independently of zoom, pan and keyboard overlays.
 enum GDeskCanvasLayout:String,CaseIterable,Identifiable {
-    case adaptive,fillHeight,fit
+    case adaptive,fillHeight,fit,pixel
+    static let visibleCases:[Self]=[.pixel,.fit]
     var id:Self{self}
-    var title:String{switch self{case .adaptive:"自动（竖屏铺满）";case .fillHeight:"铺满区域（跟随指针）";case .fit:"完整显示"}}
+    var title:String{switch self{case .adaptive:"自动（竖屏铺满）";case .fillHeight:"铺满区域（跟随指针）";case .fit:"适应屏幕";case .pixel:"1:1"}}
 }
 
 /// Publish all three coordinates together. Metal can draw directly into its
@@ -130,6 +131,8 @@ struct GDeskCameraPresentation:Equatable {
 }
 struct GDeskCamera {
     var stage = CGSize.zero, source = CGSize.zero
+    private(set) var raster = CGSize.zero
+    private(set) var pointScale:CGFloat=1
     private(set) var layout=GDeskCanvasLayout.fit
     private(set) var bottomOcclusion:CGFloat=0
     private var preKeyboardPan:CGSize?
@@ -142,6 +145,10 @@ struct GDeskCamera {
         return min(stage.width/source.width,stage.height/source.height)
     }
     private var preferredZoom:CGFloat{
+        if layout == .pixel,fitScale>0,source.width>0,source.height>0{
+            let pixels = raster.width>0 && raster.height>0 ? raster:source
+            return min(pixels.width/source.width,pixels.height/source.height)/max(1,pointScale)/fitScale
+        }
         guard (layout == .fillHeight || (layout == .adaptive && stage.height>stage.width && source.width>=source.height)),fitScale>0 else{return 1}
         // Aspect cover: fill height for a wide desktop on a portrait phone,
         // and fill width too when a narrow source meets a wide landscape stage.
@@ -172,20 +179,23 @@ struct GDeskCamera {
         let a=source.width/source.height,b=self.source.width/self.source.height
         return a.isFinite && b.isFinite && abs(a-b)<=max(a,b)*0.001
     }
-    mutating func configure(stage: CGSize, source: CGSize) {
-        guard stage != self.stage || source != self.source else { return }
+    mutating func configure(stage: CGSize, source: CGSize, raster:CGSize?=nil, pointScale:CGFloat=1) {
+        let nextRaster=raster ?? source
+        let nextScale=pointScale.isFinite ? max(1,pointScale):1
+        guard stage != self.stage || source != self.source || nextRaster != self.raster || nextScale != self.pointScale else { return }
         let retained=sameProjection(stage:stage,source:source)
-        self.stage=stage;self.source=source
+        let pixelChanged=layout == .pixel && (nextRaster != self.raster || nextScale != self.pointScale || !retained)
+        self.stage=stage;self.source=source;self.raster=nextRaster;self.pointScale=nextScale
         bottomOcclusion=min(max(0,bottomOcclusion),max(0,stage.height-1))
-        if retained{constrain()}
+        if retained && !(pixelChanged && !userAdjustedZoom){constrain()}
         else{preKeyboardPan=nil;reset()}
     }
     mutating func setLayout(_ value:GDeskCanvasLayout){
         if layout != value{layout=value;reset()}
     }
     // Keyboard avoidance and relative-cursor movement are not manual zoom.
-    var needsDefaultFit:Bool{layout == .fillHeight || (userAdjustedZoom && abs(zoom-1)>0.005)}
-    mutating func restoreDefaultFit(){layout = .fit;reset()}
+    var needsDefaultFit:Bool{layout == .fillHeight || (userAdjustedZoom && abs(zoom-preferredZoom)>0.005)}
+    mutating func restoreDefaultFit(){if layout != .pixel{layout = .fit};reset()}
     private mutating func reset(){
         zoom=preferredZoom;pan = .zero;userAdjustedZoom=false
         if bottomOcclusion>0{preKeyboardPan = .zero}
@@ -251,7 +261,7 @@ struct GDeskCamera {
     mutating func pinch(first: CGPoint, now: CGPoint, ratio: CGFloat) {
         guard ratio.isFinite,ratio>0,first.x.isFinite,first.y.isFinite,now.x.isFinite,now.y.isFinite else{return}
         let before=rect
-        let z=min(max(6,preferredZoom*2),max(1,zoom*ratio))
+        let z=min(max(6,preferredZoom*2),max(min(1,preferredZoom),zoom*ratio))
         if abs(z-zoom)>0.0001{userAdjustedZoom=true}
         zoom=z
         let w=source.width*fitScale*z,h=source.height*fitScale*z

@@ -245,6 +245,19 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             cam.setBottomOcclusion(0);cam.setLayout(.fillHeight)
             assertThat(cam.needsDefaultFit);cam.restoreDefaultFit();assertThat(!cam.needsDefaultFit)
         }
+        test("1:1 uses coded physical pixels and restores selected baseline") {
+            var cam=GDeskCamera();cam.setLayout(.pixel)
+            let stage=CGSize(width:400,height:800),src=CGSize(width:1920,height:1080)
+            cam.configure(stage:stage,source:src,raster:src,pointScale:3)
+            assertThat(close(cam.rect.width,640) && close(cam.rect.height,360))
+            assertThat(!cam.needsDefaultFit)
+            let mid=CGPoint(x:200,y:400);cam.pinch(first:mid,now:mid,ratio:1.5)
+            assertThat(cam.needsDefaultFit);cam.restoreDefaultFit()
+            assertThat(cam.layout == .pixel && close(cam.rect.width,640) && !cam.needsDefaultFit)
+            cam.configure(stage:stage,source:src,raster:CGSize(width:960,height:540),pointScale:3)
+            assertThat(close(cam.rect.width,320) && close(cam.rect.height,180))
+            cam.setLayout(.fit);assertThat(close(cam.rect.width,400))
+        }
         test("aspect cover fills portrait and landscape at uniform scale; fit remains selectable") {
             var cam=GDeskCamera()
             cam.setLayout(.fillHeight)

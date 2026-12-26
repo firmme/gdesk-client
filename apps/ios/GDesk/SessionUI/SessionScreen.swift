@@ -33,7 +33,7 @@ struct SessionScreen:View {
     private var defaultCanvasLayout:GDeskCanvasLayout{
         guard let s=store.session else{return .fit}
         let pref=store.preferences.effective(s.preferencesKey)
-        return pref.coverCanvas == true ? .fillHeight:(s.app && s.android == nil ? .adaptive:.fit)
+        return pref.pixelExact == true ? .pixel:.fit
     }
     private var protectAppContent:Bool{
         guard let s=store.session,s.app,s.android==nil else{return false}
@@ -76,6 +76,7 @@ struct SessionScreen:View {
                         GDeskVideoSurface(pipeline:store.pipeline,placement:GDeskDrawablePlacement(rect:camera.rect,stage:camera.stage,source:camera.source))
                         GDeskInteractionSurface(controller:input,
                             videoPixels:s.presented == s.video?.gen && s.displayPixels != .zero ? s.displayPixels : CGSize(width:s.video?.width ?? 0,height:s.video?.height ?? 0),
+                            codedPixels:s.video.map{CGSize(width:$0.codedW,height:$0.codedH)},
                             hostIsMac:s.mac,enabled:store.inputEnabled && store.notice==nil && panel==nil && !store.pickerShown && !orientation.isRotating && orientation.activeScene && currentCamera,
                             singleApp:s.app,epoch:s.video?.epoch ?? 0,textInput:s.text && !s.lockedDesktop,
                             keyboardAllowed:s.controlReady && s.text && !s.lockedDesktop && !s.waitingUnlock && !s.parking && !s.viewOnly && s.android?.allowsInput != false,
@@ -254,7 +255,7 @@ struct SessionScreen:View {
             oldIdle=UIApplication.shared.isIdleTimerDisabled;UIApplication.shared.isIdleTimerDisabled=true
             if let s=store.session{
                 let pref=store.preferences.effective(s.preferencesKey)
-                input.setCanvasLayout(pref.coverCanvas == true ? .fillHeight : (s.app && s.android == nil ? .adaptive : .fit))
+                input.setCanvasLayout(pref.pixelExact == true ? .pixel:.fit)
                 input.kind=GDeskInteractionController.KeyboardKind(rawValue:(pref.keyboard ?? .system).rawValue) ?? .system
                 input.floating=pref.floatingKeyboard ?? false
             }
@@ -408,129 +409,90 @@ private struct SessionControls:View {
     private func pixelTitle(_ size:CGSize)->String{"\(Int(size.width)) × \(Int(size.height))"}
     var body:some View{
         List{if let s=store.session{
-            Section("常用"){
-                Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}
-                if s.ownerDesktop && s.privacyAllowed{
-                    Button{store.security(privacy:true)}label:{
-                        Label(s.privacy ? "关闭隐私屏":"开启隐私屏",systemImage:s.privacy ? "eye":"eye.slash")
-                    }.disabled(s.pendingPrivacy || !store.inputEnabled)
-                }
-                if s.displays.count>1{Menu{ForEach(s.displays){d in Button(d.title){store.screen(d.id)}}}label:{Label("切换显示器",systemImage:"display.2")}}
-                if s.kind == .desktop && s.hotSwitch{Button(action:windows){Label("选择应用或窗口",systemImage:"macwindow.on.rectangle")}.disabled(s.parking || s.viewOnly)}
-                Button{input.toolbarTap();dismiss()}label:{Label("键盘",systemImage:"keyboard")}.disabled(!store.inputEnabled)
-                if s.mac && s.direct && s.ownerDesktop {
-                    Button{input.engine.chord([18,91,68]);dismiss()}label:{Label("显示或隐藏 Dock",systemImage:"dock.rectangle")}.disabled(!store.inputEnabled)
-                }
-            }
-            Toggle("性能浮窗",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).performanceHUD == true},set:store.setPerformanceHUD))
-                .accessibilityIdentifier("session.performance.hud.toggle")
-            DisclosureGroup("连接详情"){LabeledContent("连接",value:s.route.nonEmpty ?? s.status)
-                if let v=s.video{LabeledContent("实际视频",value:"\(v.codedW) × \(v.codedH)")}
-                if let v=store.currentViewport{LabeledContent("请求可视区域",value:"\(v.widthPX) × \(v.heightPX)")}
-                if let ms=s.ping{LabeledContent("往返延迟",value:"\(ms) ms")}
-                TimelineView(.periodic(from:.now,by:1.0)){_ in
-                    let t=store.pipeline.snapshot()
-                    LabeledContent(t.presentationMetricLabel,value:String(format:"%.0f FPS · P95 %.1f ms",t.presentedFPS,t.presentedIntervalP95MS))
-                    if t.decodedPixelSize.width>0{LabeledContent("实际解码像素",value:pixelTitle(t.decodedPixelSize))}
-                    if t.drawablePixelSize.width>0{LabeledContent("本机绘制像素",value:pixelTitle(t.drawablePixelSize))}
-                    if t.renderedPixelSize.width>0{LabeledContent("画面占用像素",value:pixelTitle(t.renderedPixelSize))}
-                    if let factor=t.rasterMagnification{
-                        LabeledContent("本地放大倍率",value:String(format:"%.2f×",factor))
-                        if factor>1.05{
-                            Text("铺满或缩放后的画面需要更多像素。选择更高清晰度或完整显示，可减少本地放大。").font(.caption).foregroundStyle(.secondary)
+            let pref=store.preferences.effective(s.preferencesKey)
+            Section("画面"){
+                Picker("画面布局",selection:Binding(get:{input.canvasLayout == .pixel ? GDeskCanvasLayout.pixel:.fit},set:{layout in
+                    input.setCanvasLayout(layout);store.setPixelExact(layout == .pixel)
+                })){
+                    ForEach(GDeskCanvasLayout.visibleCases){mode in Text(mode.title).tag(mode)}
+                }.pickerStyle(.segmented).accessibilityIdentifier("session.canvas.layout")
+                if s.android==nil && !s.parking && !s.waitingUnlock && (s.controlReady || s.app) {
+                    Picker(s.app && !s.liveAppMode ? "画质（下次连接）":"画质",selection:Binding(get:{pref.quality ?? .adaptive},set:store.setQuality)){
+                        ForEach(DeskQuality.allCases){Text($0.title).tag($0)}
+                    }
+                    DisclosureGroup("高级画质"){
+                        DeskBitrateSlider(value:Binding(get:{store.preferences.effective(s.preferencesKey).bitrate ?? .automatic},set:store.setBitrate),label:s.app && !s.liveAppMode ? "码率上限（下次连接）":"码率上限")
+                            .accessibilityIdentifier("session.bitrate")
+                        Picker(s.app && !s.liveAppMode ? "传输分辨率（下次连接）":"传输分辨率",selection:Binding(get:{store.preferences.effective(s.preferencesKey).resolution ?? .quality},set:store.setResolution)){
+                            ForEach(DeskResolution.allCases){Text($0.title).tag($0)}
+                        }
+                        if !s.app{
+                            Toggle("匹配本机分辨率",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).matchDisplay ?? false},set:store.setMatchDisplay))
+                        }
+                        if s.app || pref.matchDisplay == true{
+                            Picker("远端显示缩放",selection:Binding(get:{store.preferences.effective(s.preferencesKey).displayDensity ?? .automatic},set:store.setDisplayDensity)){
+                                ForEach(DeskDisplayDensity.allCases){Text($0.title).tag($0)}
+                            }.accessibilityIdentifier("session.displayDensity")
+                        }
+                        if !s.app{
+                            Picker("色彩",selection:Binding(get:{store.preferences.effective(s.preferencesKey).color ?? .trueColor},set:store.setColor)){
+                                ForEach(DeskColor.allCases){Text($0.title).tag($0)}
+                            }
+                        }else{
+                            Toggle("单应用防遮挡",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).avoidDisplayObstructions != false},set:store.setAvoidDisplayObstructions)).accessibilityIdentifier("session.avoidDisplayObstructions")
                         }
                     }
-                }}
+                }
+            }
             if let android=s.android{
-                Section("安卓屏幕共享"){
+                Section("屏幕共享"){
                     LabeledContent("当前权限",value:android.title)
                     if android.confirmedHost{
                         Button(android.requested == .control ? "改为仅查看":"请求远程控制"){
                             store.requestAndroid(android.requested == .control ? .view:.control)
                         }
                     }
-                    if android.allowsInput{
-                        ForEach(DeskAndroidNavigation.allCases,id:\.self){action in
-                            Button{store.androidNavigation(action);dismiss()}label:{Label(action.title,systemImage:action.icon)}
-                        }.disabled(!store.inputEnabled)
+                }
+            }else{
+                Section("操作"){
+                    Picker("操作权限",selection:Binding(get:{s.viewOnly},set:store.setWatch)){
+                        Text("远程控制").tag(false);Text("仅观看").tag(true)
+                    }.pickerStyle(.segmented)
+                    if !s.app {
+                        Button(action:clipboard){Label("剪贴板与文件",systemImage:"doc.on.clipboard")}.disabled(!store.clipboardAvailable)
+                    }
+                    if s.blocked && s.recover{Button("恢复窗口控制"){store.recover()}}
+                }
+                if !s.app || s.audioPlayback{
+                    Section("声音"){
+                        Picker("播放位置",selection:Binding(get:{!s.audio ? 0:(s.audioPlayback && s.audioBoth ? 2:1)},set:store.setAudioMode)){
+                            Text("关闭").tag(0);Text("仅主控").tag(1);if s.audioPlayback{Text("两端播放").tag(2)}
+                        }.pickerStyle(.segmented)
                     }
                 }
             }
-            Section("显示"){
-                if orientation.manualRotationAvailable {
-                    Button{input.closeKeyboard();_ = orientation.toggle()}label:{
-                        Label(orientation.actionTitle,systemImage:"rotate.right")
-                    }.disabled(!orientation.canRotate).accessibilityIdentifier("session.rotate.menu")
+            Section("诊断与安全"){
+                Toggle("性能浮窗",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).performanceHUD == true},set:store.setPerformanceHUD))
+                    .accessibilityIdentifier("session.performance.hud.toggle")
+                Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}
+                if s.ownerDesktop && s.privacyAllowed{
+                    Toggle(s.pendingPrivacy ? "隐私屏 · 等待确认":"隐私屏",isOn:Binding(get:{s.privacy},set:{value in if value != s.privacy{store.security(privacy:true)}})).disabled(s.pendingPrivacy || !store.inputEnabled)
                 }
-                if let direction=orientation.direction{
-                    LabeledContent("本机方向",value:direction.title)
+                if s.ownerDesktop && s.lockAllowed{
+                    Toggle(s.pendingLock ? "锁屏 · 等待确认":"断开时锁屏",isOn:Binding(get:{s.lock},set:{value in if value != s.lock{store.security(privacy:false)}})).disabled(s.pendingLock || !store.inputEnabled)
                 }
-                Text(s.android != nil ? "按安卓屏幕方向显示；旋转本机只会改变本机布局。" : orientation.manualRotationAvailable ? "可主动切换横竖屏，也可正常自动旋转。远程应用按实际可视区域适配；整桌面仅在启用远端分辨率匹配时调整被控显示器。" : "iPad 跟随系统自动旋转；远程应用按实际可视区域适配。整桌面仅在启用远端分辨率匹配时调整被控显示器。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if s.android == nil && !s.parking && !s.waitingUnlock && (s.app || store.preferences.effective(s.preferencesKey).matchDisplay == true) {
-                    Picker(s.app && !s.viewportUpdates ? "远端显示缩放（下次连接）":"远端显示缩放",selection:Binding(
-                        get:{store.preferences.effective(s.preferencesKey).displayDensity ?? .automatic},set:store.setDisplayDensity)){
-                        ForEach(DeskDisplayDensity.allCases){d in Text(d.title).tag(d)}
-                    }.accessibilityIdentifier("session.displayDensity")
-                    Text("缩放越低，一屏显示的内容越多；传输像素不变。系统仅应用实际支持的档位。").font(.caption).foregroundStyle(.secondary)
-                }
-                Picker("画面布局",selection:Binding(get:{input.canvasLayout},set:input.setCanvasLayout)){
-                    ForEach(GDeskCanvasLayout.allCases){mode in Text(mode.title).tag(mode)}
-                }.accessibilityIdentifier("session.canvas.layout")
-                Toggle("单应用防遮挡",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).avoidDisplayObstructions != false},set:store.setAvoidDisplayObstructions))
-                    .accessibilityIdentifier("session.avoidDisplayObstructions")
-                Text("防遮挡按设备实际安全区避开刘海和手势条。贴底键盘仅在遮挡画面时上移，悬浮键盘保留原布局；不缩放、不改变远端分辨率。双指可缩放与平移。")
-                    .font(.caption).foregroundStyle(.secondary)
-                if s.kind == .desktop && s.hotSwitch{Button(action:windows){Label("切换应用或桌面",systemImage:"macwindow.on.rectangle")}.disabled(s.parking || s.viewOnly)}
-                if s.android==nil && !s.app && s.controlReady && !s.parking && !s.waitingUnlock{
-                    Picker("画质",selection:Binding(get:{store.preferences.effective(s.preferencesKey).quality ?? .adaptive},set:store.setQuality)){
-                        ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}
+                DisclosureGroup("连接详情"){
+                    LabeledContent("连接",value:s.route.nonEmpty ?? s.status)
+                    if let v=s.video{LabeledContent("传输画面",value:"\(v.codedW) × \(v.codedH)")}
+                    if let ms=s.ping{LabeledContent("往返延迟",value:"\(ms) ms")}
+                    TimelineView(.periodic(from:.now,by:1.0)){_ in
+                        let t=store.pipeline.snapshot()
+                        LabeledContent(t.presentationMetricLabel,value:String(format:"%.0f FPS · P95 %.1f ms",t.presentedFPS,t.presentedIntervalP95MS))
+                        LabeledContent("码率",value:String(format:"%.2f Mbps",t.videoMbps))
                     }
-                    Picker("码率上限",selection:Binding(get:{store.preferences.effective(s.preferencesKey).bitrate ?? .automatic},set:store.setBitrate)){
-                        ForEach(DeskBitrate.allCases){Text($0.title).tag($0)}
-                    }.accessibilityIdentifier("session.bitrate")
-                    Picker("传输分辨率",selection:Binding(get:{store.preferences.effective(s.preferencesKey).resolution ?? .quality},set:store.setResolution)){
-                        ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
-                    }
-                    Toggle("远端分辨率匹配本机",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).matchDisplay ?? false},set:store.setMatchDisplay))
-                    Picker("色彩",selection:Binding(get:{store.preferences.effective(s.preferencesKey).color ?? .trueColor},set:store.setColor)){
-                        ForEach(DeskColor.allCases){color in Text(color.title).tag(color)}
-                    }
-                    if s.displays.count>1{Menu("切换显示器"){ForEach(s.displays){d in Button(d.title){store.screen(d.id)}}}}
-                    Button("重新请求画面"){store.refreshMedia()}
-                }else if s.app && !s.parking && !s.waitingUnlock {
-                    Picker(s.liveAppMode ? "画质":"画质（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).quality ?? .adaptive},set:store.setQuality)){
-                        ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}
-                    }
-                    Picker(s.liveAppMode ? "码率上限":"码率上限（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).bitrate ?? .automatic},set:store.setBitrate)){
-                        ForEach(DeskBitrate.allCases){Text($0.title).tag($0)}
-                    }.accessibilityIdentifier("session.bitrate")
-                    Picker(s.liveAppMode ? "传输分辨率":"传输分辨率（下次连接）",selection:Binding(get:{store.preferences.effective(s.preferencesKey).resolution ?? .quality},set:store.setResolution)){
-                        ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
-                    }
-                    Text(s.liveAppMode ? "传输分辨率实时生效，受远端真实窗口和可视区域物理像素限制。":"画质和传输分辨率会保存，下次连接生效。").font(.footnote).foregroundStyle(.secondary)
                 }
             }
-            Section("操作"){
-                if s.android==nil{Toggle("仅观看",isOn:Binding(get:{s.viewOnly},set:store.setWatch))}
-                Toggle("直接触控",isOn:Binding(get:{s.direct},set:store.setDirect)).disabled(s.viewOnly || s.android?.allowsInput==false)
-                if s.android==nil && (!s.app || s.audioPlayback) {
-                    Toggle("电脑声音",isOn:Binding(get:{s.audio},set:store.setAudio))
-                    if s.audioPlayback {Toggle("被控端同时播放",isOn:Binding(get:{s.audioBoth},set:store.setAudioBoth))}
-                }
-                if !s.app && s.android==nil {
-                    Button(action:clipboard){Label("剪贴板与文件",systemImage:"doc.on.clipboard")}.disabled(!store.clipboardAvailable)
-                }
-                if s.blocked && s.recover{Button("恢复窗口控制"){store.recover()}}
-            }
-            if s.ownerDesktop && (s.privacyAllowed || s.lockAllowed){
-                Section("本次桌面会话"){
-                    if s.privacyAllowed{Button(s.pendingPrivacy ? "等待对端确认…" : s.privacy ? "关闭隐私屏":"开启隐私屏"){store.security(privacy:true)}.disabled(s.pendingPrivacy || !store.inputEnabled)}
-                    if s.lockAllowed{Button(s.pendingLock ? "等待对端确认…" : s.lock ? "关闭断开时锁屏":"开启断开时锁屏"){store.security(privacy:false)}.disabled(s.pendingLock || !store.inputEnabled)}
-                }
-            }
-            Section{Button("断开连接",role:.destructive){input.releaseAll();store.requestDisconnect();dismiss()}}
-        }}.navigationTitle("会话工具").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
+        }}.navigationTitle("会话设置").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
     }
 }
 

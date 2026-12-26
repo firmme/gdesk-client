@@ -1643,93 +1643,74 @@ impl View {
     }
 
     fn display_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
-        ui.set_min_width(208.);
-        if !p.android_host { ui.menu_button("切换显示器", |ui| {
-            for (i, name) in &p.screens {
-                if ui.selectable_label(p.selected_screen == Some(*i), name).clicked() {
-                    p.selected_screen = Some(*i);
-                    send(p, Action::Screen(*i));
-                    ui.close();
-                }
-            }
-        });
+        ui.set_min_width(280.);
+        let mut exact=self.surface.pixel_exact;
+        ui.horizontal(|ui|{ui.selectable_value(&mut exact,true,"1:1");ui.selectable_value(&mut exact,false,"适应屏幕");});
+        self.surface.set_pixel_exact(exact);
+        if exact {
+            if self.surface.native_span.x<0.999 {ui.add(egui::Slider::new(&mut self.surface.pixel_pan.x,0.0..=1.0).show_value(false).text("横向位置"));}
+            if self.surface.native_span.y<0.999 {ui.add(egui::Slider::new(&mut self.surface.pixel_pan.y,0.0..=1.0).show_value(false).text("纵向位置"));}
         }
         let mut mode = p.video.mode;
-        if !p.android_host && ui.checkbox(&mut p.profile.match_remote_display, "让远端显示器匹配本机")
-            .on_hover_text("临时改变被控设备的系统分辨率和缩放，断开后尝试还原。")
-            .changed()
-        {
-            if !p.profile.match_remote_display {mode=mode.with_monitor(None);}
-            else if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}
-        }
-        if !p.android_host && p.profile.match_remote_display {
-            if ui.checkbox(&mut p.profile.match_remote_window,"匹配远控窗口大小")
-                .on_hover_text("拖动窗口停止后调整被控显示器；太小或系统不支持的尺寸保持最近可用模式。").changed() {
-                // follow_viewport debounces this change using the actual canvas, not the popup.
-                self.viewport_candidate=None;
-            }
-            let old=p.profile.display_density;
+        if p.app_window {
             density_menu(ui,&mut p.profile.display_density);
-            if old!=p.profile.display_density {
-                if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}
+        } else if !p.android_host {
+            if p.screens.len()>1 {
+                ui.strong("显示器");
+                ui.horizontal_wrapped(|ui| {
+                    for (i,name) in &p.screens {
+                        if ui.selectable_label(p.selected_screen == Some(*i),name).clicked(){p.selected_screen=Some(*i);send(p,Action::Screen(*i));}
+                    }
+                });
+            }
+            if ui.checkbox(&mut p.profile.match_remote_display,"匹配本机分辨率").changed(){
+                if !p.profile.match_remote_display {mode=mode.with_monitor(None);}
+                else if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}
+            }
+            if p.profile.match_remote_display {
+                if ui.checkbox(&mut p.profile.match_remote_window,"跟随远控窗口大小").changed(){self.viewport_candidate=None;}
+                let old=p.profile.display_density;density_menu(ui,&mut p.profile.display_density);
+                if old!=p.profile.display_density {if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}}
             }
         }
         ui.separator();
-        ui.menu_button(
-            format!("传输分辨率  {}", resolution_choice(mode)),
-            |ui| {
-                for &i in video::TARGET_SIZES {
-                    let preset = mode.preset(i).with_monitor(mode.monitor);
-                    if ui.selectable_label(mode.size == i, resolution_choice(preset)).clicked() {
-                        mode = preset;
-                        ui.close();
-                    }
-                }
-                ui.weak("只改变传输画质，不改被控设备的系统分辨率。");
-            },
-        );
-        ui.menu_button(format!("帧率  {} FPS", mode.fps), |ui| {
-            ui.weak("静止时不补帧");
-            egui::Grid::new("fps").num_columns(3).show(ui, |ui| {
-                for (i, &fps) in video::FPS.iter().enumerate() {
-                    if ui
-                        .selectable_value(&mut mode.fps, fps, format!("{fps} FPS"))
-                        .clicked()
-                    {
-                        ui.close();
-                    }
-                    if i % 3 == 2 {
-                        ui.end_row();
-                    }
-                }
-            });
-        });
-        if mode != p.video.mode {
-            p.video.mode = mode;
-            send(p, Action::Mode(mode));
+        if !p.app_window || p.live_app_mode {
+            ui.strong("传输分辨率");
+            resolution_controls(ui,&mut mode);
+            ui.strong("帧率");
+            fps_controls(ui,&mut mode.fps);
+            bitrate_control(ui,"session-bitrate",&mut mode.rate);
+            if !p.android_host {
+                ui.collapsing("高级画质",|ui| {
+                    codec_controls(ui,&mut mode.hevc);
+                    ui.horizontal_wrapped(|ui| {
+                        use tools::ColorMode::*;
+                        for color in [True,High,Indexed,Gray] {
+                            if ui.selectable_label(p.video.color==color,color.label()).clicked() && p.video.color!=color {p.video.color=color;send(p,Action::Color(color));}
+                        }
+                    });
+                    if ui.checkbox(&mut p.video.software,"使用 CPU 解码").on_hover_text("硬件解码异常时切换；仅本次连接").changed(){send(p,Action::Refresh);}
+                });
+            }
+        } else {ui.weak("此版本被控端暂不支持会话内画质调整。");}
+        if mode!=p.video.mode {p.video.mode=mode;p.profile.mode=Some(mode);send(p,Action::Mode(mode));}
+        if p.video.actual!=mode && !p.video.paused {
+            let actual=p.video.actual;ui.weak(format!("实际 {} · {} FPS · {} Mbps",resolution(actual),actual.fps,actual.rate));
         }
-        if self.surface.crop.scale() > 1.
-            && ui
-                .button(format!(
-                    "复原本地画面（{:.0}%）",
-                    self.surface.crop.scale() * 100.
-                ))
-                .clicked()
-        {
-            self.surface.crop = Default::default();
-        }
+        if self.surface.crop.scale()>1. && ui.button("恢复屏幕比例").clicked(){self.surface.crop=Default::default();}
     }
 
     fn advanced_panel(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         let viewport_id = ui.id();
         let tab_id = viewport_id.with("advanced-tab");
         let mut active_tab: u8 = ui.ctx().data_mut(|d| d.get_temp(tab_id).unwrap_or(0));
+        if active_tab==1 {active_tab=0;}
         let height = (ui.max_rect().height() - 120.).clamp(140., 360.);
         let modal = egui::Modal::new(viewport_id.with("advanced-toolbar")).show(ui.ctx(), |ui| {
             ui.set_width(320.);
             let mut done = false;
             ui.horizontal(|ui| {
-                ui.heading("高级设置");
+                ui.heading("输入与快捷键");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("完成").clicked() {
                         done = true;
@@ -1739,7 +1720,6 @@ impl View {
             ui.add_space(4.);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut active_tab, 0, "输入");
-                ui.selectable_value(&mut active_tab, 1, "画质");
                 ui.selectable_value(&mut active_tab, 2, "快捷键");
             });
             ui.separator();
@@ -1789,54 +1769,6 @@ impl View {
                             ui.selectable_value(&mut self.remote_zoom, true, "缩放远端内容");
                         });
                     });
-                }
-                1 => {
-                    ui.strong("码率上限");
-                    ui.weak("网络拥塞时自动下调");
-                    egui::Grid::new("rate").num_columns(4).show(ui, |ui| {
-                        for (i, rate) in [1, 2, 5, 8, 10, 15, 20, 30, 40, 60, 100, 150]
-                            .into_iter()
-                            .enumerate()
-                        {
-                            ui.selectable_value(&mut mode.rate, rate, format!("{rate}M"));
-                            if i % 4 == 3 {
-                                ui.end_row();
-                            }
-                        }
-                    });
-                    ui.add_space(6.);
-                    ui.strong("视频编码");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut mode.hevc, false, "H.264 / AVC");
-                        ui.selectable_value(&mut mode.hevc, true, "H.265 / HEVC");
-                    });
-                    ui.weak("硬件不支持时自动回退 H.264");
-                    ui.add_space(6.);
-                    ui.strong("色彩模式");
-                    ui.horizontal_wrapped(|ui| {
-                        use tools::ColorMode::*;
-                        for (color, label) in [
-                            (True, "真彩"),
-                            (High, "高彩"),
-                            (Indexed, "256 色"),
-                            (Gray, "黑白"),
-                        ] {
-                            if ui.selectable_label(p.video.color == color, label).clicked()
-                                && p.video.color != color
-                            {
-                                p.video.color = color;
-                                send(p, Action::Color(color));
-                            }
-                        }
-                    });
-                    ui.add_space(6.);
-                    if ui
-                        .checkbox(&mut p.video.software, "使用 CPU 解码")
-                        .on_hover_text("仅本次连接生效，硬件解码异常时可切换")
-                        .changed()
-                    {
-                        send(p, Action::Refresh);
-                    }
                 }
                 _ => {
                     #[cfg(windows)]
@@ -1953,16 +1885,21 @@ impl View {
         else if !p.app_window {send(p,Action::Sound(self.audio));}
     }
     fn audio_menu(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
-        if !p.app_window || p.audio_playback {
-            if ui.checkbox(&mut self.audio,"远程声音").changed() {self.send_audio(p);}
-        }
-        if p.audio_playback && ui.checkbox(&mut p.profile.sound_both,"被控端同时播放").changed() {self.send_audio(p);}
+        if p.app_window && !p.audio_playback{return;}
+        let current=if !self.audio {0}else if p.audio_playback && p.profile.sound_both {2}else{1};
+        let mut choice=current;
+        ui.label("声音");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut choice,0,"关闭");ui.selectable_value(&mut choice,1,"仅主控");
+            if p.audio_playback {ui.selectable_value(&mut choice,2,"两端播放");}
+        });
+        if choice!=current {self.audio=choice!=0;p.profile.sound_both=choice==2;self.send_audio(p);}
     }
     fn desktop_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel, compact: bool) {
         ui.set_min_width(208.);
         if p.android_host {
             self.android_menu(ui,p);
-            ui.checkbox(&mut self.show_stats, "帧率、延迟与码率");
+            ui.checkbox(&mut self.show_stats, "性能浮窗");
             return;
         }
         if compact {
@@ -1973,12 +1910,14 @@ impl View {
             });
             ui.separator();
         }
-        if !compact && p.audio_playback && ui.checkbox(&mut p.profile.sound_both,"被控端同时播放").changed() {self.send_audio(p);}
+        if !compact && p.audio_playback {self.audio_menu(ui,p);}
         ui.weak("会话");
-        if ui
-            .checkbox(&mut self.view_only, "仅观看（禁用控制）")
-            .changed()
-        {
+        let previous_view_only = self.view_only;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.view_only, false, "控制");
+            ui.selectable_value(&mut self.view_only, true, "仅观看");
+        });
+        if previous_view_only != self.view_only {
             p.view_only = self.view_only;
             p.apply_clipboard_preference();
             if !p.clip_closed {
@@ -2010,7 +1949,7 @@ impl View {
         }
         ui.separator();
         ui.weak("工具栏");
-        ui.checkbox(&mut self.show_stats, "帧率、延迟与码率");
+        ui.checkbox(&mut self.show_stats, "性能浮窗");
         if self.prefs.bindings[2] != 0
             && ui
                 .button(format!("隐藏工具栏 · {} 恢复", self.prefs.label(2)))
@@ -2020,7 +1959,7 @@ impl View {
             ui.close();
         }
         ui.separator();
-        if ui.button("高级设置…").clicked() {
+        if ui.button("输入与快捷键…").clicked() {
             self.advanced_open = true;
             ui.close();
         }
@@ -2428,26 +2367,7 @@ impl View {
         if privacy_badge && !compact {
             ui.label(egui::RichText::new("隐私屏已开").small().strong());
         }
-        if p.app_window {
-            ui.menu_button("显示",|ui|{
-                density_menu(ui,&mut p.profile.display_density);
-                if p.live_app_mode {
-                    let before=p.video.mode;
-                    for &size in video::TARGET_SIZES {
-                        if ui.selectable_label(p.video.mode.size==size,video::SIZES[size as usize].2).clicked() {
-                            p.video.mode=p.video.mode.preset(size);
-                        }
-                    }
-                    if p.video.mode!=before {p.profile.mode=Some(p.video.mode);send(p,Action::Mode(p.video.mode));}
-                }
-                if ui.button("适合窗口").on_hover_text("取消本地放大，显示完整窗口").clicked() {
-                    self.surface.crop = Default::default();
-                    ui.close();
-                }
-            });
-        } else {
-            ui.menu_button("显示", |ui| self.display_menu(ui, p));
-        }
+        ui.menu_button("画质", |ui| self.display_menu(ui,p)).response.on_hover_text("显示与画质");
         if p.android_host {
             let label = if p.android_grant.controls() {"可控制"} else if p.android_grant.requested()==protocol::AndroidAccess::Control {"等待确认"} else {"仅查看"};
             ui.menu_button(label, |ui| self.android_menu(ui,p));
@@ -2479,9 +2399,9 @@ impl View {
         let more = toolbar_icon(ui, ToolbarIcon::More, "更多", false);
         egui::Popup::menu(&more).show(|ui| {
             if p.app_window {
-                ui.label("远程应用 · Beta");
                 self.audio_menu(ui,p);
-                ui.checkbox(&mut self.show_stats, "帧率、延迟与码率");
+                ui.checkbox(&mut self.show_stats,"性能浮窗");
+                if ui.button("输入与快捷键…").clicked(){self.advanced_open=true;ui.close();}
             } else {
                 self.desktop_menu(ui, p, compact);
             }
@@ -3465,7 +3385,7 @@ impl View {
             }
             let size = rect.size().max(egui::Vec2::splat(1.));
             let uv = ((pos - rect.min) / size).clamp(egui::Vec2::ZERO, egui::Vec2::ONE);
-            let xy = self.surface.crop.map(uv) * 65535.;
+            let xy = self.surface.map_uv(uv) * 65535.;
             tools::Position {
                 seq: self.seq,
                 relative: false,
@@ -3963,6 +3883,56 @@ fn monitor_pixels(ctx: &egui::Context) -> Option<[u32; 3]> {
             (scale * 100.).round() as u32,
         ])
     })
+}
+
+// UI choices are reduced without changing the on-wire FPS whitelist. Stored
+// legacy values remain active until the user intentionally chooses a new one.
+const COMMON_FPS:[u32;4]=[15,30,60,120];
+fn bitrate_at(position:i32)->u32 {
+    let p=position.clamp(0,1000) as f32;
+    if p<=500. {(1.+p*9./500.).round() as u32}
+    else if p<=800. {(10.+(p-500.)*20./300.).round() as u32}
+    else {(30.+(p-800.)*70./200.).round() as u32}
+}
+fn bitrate_position(rate:u32)->i32 {
+    let v=rate.clamp(1,100) as f32;
+    if v<=10. {((v-1.)*500./9.).round() as i32}
+    else if v<=30. {(500.+(v-10.)*300./20.).round() as i32}
+    else {(800.+(v-30.)*200./70.).round() as i32}
+}
+#[test]
+fn segmented_bitrate_slider_reaches_every_integer(){
+    for r in 1..=100 {assert_eq!(bitrate_at(bitrate_position(r)),r);}
+    assert_eq!((bitrate_at(0),bitrate_at(500),bitrate_at(800),bitrate_at(1000)),(1,10,30,100));
+}
+pub(super) fn bitrate_control(ui:&mut egui::Ui,salt:&'static str,rate:&mut u32){
+    let id=ui.id().with(salt);
+    let remembered=ui.ctx().data_mut(|d|d.get_temp::<(u32,i32)>(id)).filter(|(original,_)|*original==*rate);
+    let mut pos=remembered.map(|(_,p)|p).unwrap_or_else(||bitrate_position(*rate));
+    ui.horizontal(|ui| {
+        ui.label("码率上限");
+        if ui.small_button("−").clicked(){*rate=rate.saturating_sub(1).clamp(1,100);pos=bitrate_position(*rate);ui.ctx().data_mut(|d|d.remove::<(u32,i32)>(id));}
+        let displayed=if remembered.is_some(){bitrate_at(pos)}else{*rate};
+        ui.monospace(format!("{displayed} Mbps"));
+        if ui.small_button("+").clicked(){*rate=rate.saturating_add(1).clamp(1,100);pos=bitrate_position(*rate);ui.ctx().data_mut(|d|d.remove::<(u32,i32)>(id));}
+    });
+    let response=ui.add(egui::Slider::new(&mut pos,0..=1000).show_value(false).text("1–100 Mbps"));
+    if response.is_pointer_button_down_on() {
+        ui.ctx().data_mut(|d|d.insert_temp(id,(*rate,pos)));
+        ui.weak(format!("{} Mbps · 松手应用",bitrate_at(pos)));
+    }else if response.changed() || response.drag_stopped() || remembered.is_some(){
+        *rate=bitrate_at(pos);ui.ctx().data_mut(|d|d.remove::<(u32,i32)>(id));
+    }
+}
+pub(super) fn resolution_controls(ui:&mut egui::Ui,mode:&mut video::Settings){
+    ui.horizontal_wrapped(|ui| {for &size in video::TARGET_SIZES {let preset=mode.preset(size).with_monitor(mode.monitor);if ui.selectable_label(mode.size==size,resolution_choice(preset)).clicked(){*mode=preset;}}});
+}
+pub(super) fn fps_controls(ui:&mut egui::Ui,fps:&mut u32){
+    ui.horizontal_wrapped(|ui|{for value in COMMON_FPS{ui.selectable_value(fps,value,format!("{value}"));}ui.weak("FPS");});
+    if !COMMON_FPS.contains(fps){ui.weak(format!("当前 {fps} FPS（旧设置）"));}
+}
+pub(super) fn codec_controls(ui:&mut egui::Ui,hevc:&mut bool){
+    ui.horizontal(|ui| {ui.label("编码");ui.selectable_value(hevc,false,"H.264");ui.selectable_value(hevc,true,"H.265");});
 }
 
 pub(super) fn density_menu(ui:&mut egui::Ui,setting:&mut u16) {

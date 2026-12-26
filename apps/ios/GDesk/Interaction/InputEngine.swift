@@ -56,12 +56,12 @@ final class GDeskInputEngine {
         self.enabled = enabled && (!singleApp || epoch != 0)
         self.mac = mac; wire.singleApp = singleApp; wire.epoch = epoch; allowText = text
     }
-    func geometry(stage:CGSize, source:CGSize) {
-        guard camera.stage != stage || camera.source != source else { return }
+    func geometry(stage:CGSize, source:CGSize, raster:CGSize?=nil,pointScale:CGFloat=1) {
+        guard camera.stage != stage || camera.source != source || camera.raster != (raster ?? source) || camera.pointScale != pointScale else { return }
         // Do not trust coordinates across rotations or new source geometry.
         let changedProjection = !camera.sameProjection(stage:stage,source:source)
         if changedProjection,(!touches.isEmpty || !buttonSources.isEmpty) { release() }
-        camera.configure(stage:stage,source:source)
+        camera.configure(stage:stage,source:source,raster:raster,pointScale:pointScale)
         if changedProjection{
             lastTap=nil;coast = .zero
             if mode == .trackpad{camera.reveal(cursor)}
