@@ -2218,7 +2218,7 @@ public final class Main extends Activity {
 
     private android.animation.Animator reveal;
     private static final int RAIL_VISUAL_DP=36;
-    private static final int RAIL_BACKGROUND=0x99000000;
+    private static final int RAIL_BACKGROUND=0xc01c1c1c;
     private boolean railLeft;
     private float railFraction=GestureMotion.DEFAULT_RAIL_FRACTION;
     private int controlsWidth, controlsHeight, controlsCount;
