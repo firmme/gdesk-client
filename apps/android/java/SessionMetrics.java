@@ -9,7 +9,9 @@ final class SessionMetrics {
     private long rendered, baseRendered, lastRenderNS;
     private int streams;
     private final java.util.ArrayDeque<Long> intervals = new java.util.ArrayDeque<>();
-    private String last = "";
+    private String last = "", compact = "";
+
+    synchronized String compact() { return compact; }
 
     synchronized void streamChanged() {
         streams++;
@@ -53,6 +55,8 @@ final class SessionMetrics {
         String renderRate = fps>0 && renderFPS==0 ? "—" : String.format(Locale.ROOT,"%.0f",renderFPS);
         last = String.format(Locale.ROOT,"解码 %.0f / 渲染 %s FPS · %.2f Mbps\n渲染 P95 %.1f ms · 流重建 %d",fps,renderRate,mbps,p95,Math.max(0,streams-1));
         if(skipped>0)last += " · 未解码 "+skipped;
+        String rate = mbps < 1 ? String.format(Locale.ROOT,"%.0f Kbps",mbps*1000) : String.format(Locale.ROOT,"%.1f Mbps",mbps);
+        compact = (renderRate.equals("—") ? String.format(Locale.ROOT,"%.0f 解码 FPS",fps) : renderRate+" FPS")+" · "+rate;
         started = now;
         baseBytes = bytes;
         baseReceived = received;

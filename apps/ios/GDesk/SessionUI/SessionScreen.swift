@@ -390,10 +390,9 @@ private struct DeskPerformanceHUD:View {
             let resolution=size.width>0 ? "\(Int(size.width))×\(Int(size.height))" : "—"
             VStack(alignment:.trailing,spacing:2) {
                 Text("\(route.isEmpty ? "连接中" : route) · \(resolution) · \(ping.map{String($0)+" ms"} ?? "— ms")")
-                Text(String(format:"解码 %.0f / 呈现 %.0f FPS · %.2f Mbps",t.decodeFPS,t.presentedFPS,t.videoMbps))
-                Text(String(format:"呈现 P95 %.1f ms · 流重建 %d",t.presentedIntervalP95MS,t.generation>0 ? max(0,Int(clamping:t.generation)-1):0))
+                Text(String(format:"%.0f FPS · %@",t.presentedFPS,t.videoMbps < 1 ? String(format:"%.0f Kbps",t.videoMbps*1000) : String(format:"%.1f Mbps",t.videoMbps)))
             }.font(.system(size:10,weight:.medium,design:.monospaced)).foregroundStyle(.white.opacity(0.9))
-                .padding(.horizontal,7).padding(.vertical,5)
+                .padding(.horizontal,6).padding(.vertical,3)
                 .background(.black.opacity(0.58),in:RoundedRectangle(cornerRadius:6))
                 .accessibilityIdentifier("session.performance.hud")
         }
@@ -488,6 +487,8 @@ private struct SessionControls:View {
                     TimelineView(.periodic(from:.now,by:1.0)){_ in
                         let t=store.pipeline.snapshot()
                         LabeledContent(t.presentationMetricLabel,value:String(format:"%.0f FPS · P95 %.1f ms",t.presentedFPS,t.presentedIntervalP95MS))
+                        LabeledContent("解码",value:String(format:"%.0f FPS",t.decodeFPS))
+                        LabeledContent("流重建",value:String(max(0,Int(clamping:t.generation)-1)))
                         LabeledContent("码率",value:String(format:"%.2f Mbps",t.videoMbps))
                     }
                 }

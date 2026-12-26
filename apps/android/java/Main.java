@@ -127,7 +127,7 @@ public final class Main extends Activity {
             String sample = metrics.sample(android.os.SystemClock.elapsedRealtime());
             String summary=sample.isEmpty()?"正在统计视频…":sample;
             if(showPanel)statistics.setText(summary);
-            if(showHUD)performanceHUD.setText((route.isEmpty()?"连接中":route)+" · "+(hasFrame?width+"×"+height:"—")+delay+"\n"+summary);
+            if(showHUD)performanceHUD.setText((route.isEmpty()?"连接中":route)+" · "+(hasFrame?width+"×"+height:"—")+delay+"\n"+(metrics.compact().isEmpty()?"— FPS · —":metrics.compact()));
             sessionTimer.postDelayed(this, 1000);
         }
     };
@@ -3229,7 +3229,7 @@ public final class Main extends Activity {
         performanceHUD=new TextView(this);
         performanceHUD.setTextSize(10);performanceHUD.setTextColor(0xe6ffffff);
         performanceHUD.setTypeface(Typeface.MONOSPACE);performanceHUD.setIncludeFontPadding(false);
-        performanceHUD.setPadding(dp(7),dp(5),dp(7),dp(5));performanceHUD.setGravity(Gravity.END);
+        performanceHUD.setPadding(dp(6),dp(3),dp(6),dp(3));performanceHUD.setGravity(Gravity.END);
         performanceHUD.setBackground(shape(0x99000000,6));performanceHUD.setVisibility(View.GONE);
         performanceHUD.setClickable(false);performanceHUD.setFocusable(false);
         FrameLayout.LayoutParams hudParams=new FrameLayout.LayoutParams(-2,-2,Gravity.BOTTOM|Gravity.END);
