@@ -1094,7 +1094,7 @@ impl eframe::App for App {
             }
         }
         #[cfg(target_os = "macos")]
-        service::update_screen_check(ctx, false);
+        if !updates::is_update_handoff() {service::update_screen_check(ctx, false);}
         #[cfg(target_os = "macos")]
         {
             let m=self.state.lock().unwrap();
@@ -1102,10 +1102,15 @@ impl eframe::App for App {
         }
         let _just_updated = updates::started();
         #[cfg(target_os = "macos")]
-        if _just_updated {
+        if _just_updated || updates::take_committed_relaunch() {
+            // The second launch is a normal macOS app launch, not a direct
+            // executable spawn. Notify any controller that reconnected during
+            // the temporary keychain handoff to wait for this planned restart.
             let state = self.state.clone();
             let ctx = ctx.clone();
             updates::relaunch_legacy_update(move || {
+                updates::announce_restart(&state);
+                std::thread::sleep(Duration::from_millis(300));
                 state.lock().unwrap().updates.restart = true;
                 ctx.request_repaint();
             });

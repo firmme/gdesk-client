@@ -478,7 +478,7 @@ final class AppLibrary {
         }
     }
 
-    private static final class Sheet {
+    static final class Sheet {
         final Main host;
         final Dialog dialog;
         final LinearLayout shell,header,body;

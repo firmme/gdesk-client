@@ -21,6 +21,7 @@ const ONLINE_TIMEOUT: Duration = Duration::from_secs(45);
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
 static KEY: OnceLock<Arc<SigningKey>> = OnceLock::new();
 static ONLINE: OnceLock<()> = OnceLock::new();
+static RELAUNCH_REQUESTED: OnceLock<()> = OnceLock::new();
 
 fn record_path() -> PathBuf { crate::identity::home().join(RECORD) }
 fn update_lock() -> Result<Option<File>> {
@@ -165,6 +166,7 @@ fn handoff_stage() -> Option<PathBuf> {
     if a.next().as_deref()!=Some(OsStr::new(MEMORY)) || a.next().is_some(){return None;}
     Some(stage)
 }
+pub(crate) fn is_update_handoff() -> bool { handoff_stage().is_some() }
 fn recovery_args() -> bool { std::env::args_os().nth(1).as_deref()==Some(OsStr::new(RECOVERY)) }
 pub(super) fn is_handoff() -> bool { handoff_stage().is_some() || recovery_args() }
 
@@ -213,10 +215,26 @@ pub(crate) fn mark_online() {
     if ONLINE.get().is_some() {return;}
     let Some(stage)=handoff_stage() else {return;};
     let Ok(Some(j))=journal() else {return;};
-    if j.stage!=stage || (j.screen && !crate::service::screen_access()) ||
-        (j.accessibility && !crate::service::accessibility()) {return;}
+    if j.stage!=stage {return;}
+    // This transient process was spawned directly to inherit the anonymous
+    // identity pipe. macOS can accept preflight yet refuse actual SCK capture
+    // in this launch context. Confirm authenticated registration here; the
+    // normal LaunchServices process must perform its own OS permission checks.
     if write_marker(&stage,"online").is_ok() { let _=ONLINE.set(()); }
 }
+// A successful supervisor clears the journal only after the new process has
+// registered and a separate noninteractive Keychain probe succeeds. Keep the
+// pipe recipient alive until then, then restart once via LaunchServices.
+// On rollback the supervisor stops this exact process before clearing it.
+fn committed_handoff(online: bool, journal_gone: bool, handoff: bool) -> bool {
+    online && journal_gone && handoff
+}
+pub(crate) fn take_committed_relaunch() -> bool {
+    if RELAUNCH_REQUESTED.get().is_some() || ONLINE.get().is_none() || handoff_stage().is_none() {return false;}
+    if !committed_handoff(true, matches!(journal(), Ok(None)), true) { return false; }
+    RELAUNCH_REQUESTED.set(()).is_ok()
+}
+
 // Run as a separate process: an Allow-once approval must not be mistaken for a
 // durable grant. Disabling interaction here affects only this short-lived probe.
 pub(crate) fn probe_mode() -> bool {
@@ -345,6 +363,12 @@ pub(crate) fn preflight() -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn only_committed_pipe_recipient_needs_normal_launch() {
+        assert!(committed_handoff(true,true,true));
+        assert!(!committed_handoff(true,false,true));
+        assert!(!committed_handoff(false,true,true));
+        assert!(!committed_handoff(true,true,false));
+    }
     #[test] fn watchdog_requires_both_online_and_durable_keychain() {
         let s=Duration::from_secs;
         let decide=|o,e,a,d,k|decision_with_limits(o,e,a,d,k,ONLINE_TIMEOUT,APPROVAL_TIMEOUT);

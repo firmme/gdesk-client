@@ -4,6 +4,16 @@ import CoreGraphics
 // Android and the desktop hosts use Windows virtual-key numbers, *including* on macOS.
 // Command is Meta (91), not Control (17). Do not rewrite the user's actual shortcuts.
 enum GDeskPointerMode: String, CaseIterable { case direct, trackpad }
+
+enum GDeskCursorGeometry {
+    static let size:CGFloat = 16
+    static let arrowScale:CGFloat = size/21
+    static let lineScale:CGFloat = size/18
+    static func arrowDirection(at point:CGPoint,visible:CGRect)->CGSize {
+        CGSize(width:point.x+15*arrowScale>visible.maxX ? -arrowScale:arrowScale,
+               height:point.y+size>visible.maxY ? -arrowScale:arrowScale)
+    }
+}
 enum GDeskInputTextPart: Equatable { case text(String), key(Int) }
 
 struct GDeskInputWire {

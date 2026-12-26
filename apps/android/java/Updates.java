@@ -68,16 +68,20 @@ final class Updates {
         sourceSelector=new Button(app);
         sourceSelector.setAllCaps(false);
         sourceSelector.setTextColor(Main.BLUE);
+        app.style(sourceSelector,0xffeaf3ff,12);
+        sourceSelector.setStateListAnimator(null);
+        sourceSelector.setPadding(app.dp(10),0,app.dp(10),0);
         sourceSelector.setText(channelName());
         sourceSelector.setContentDescription("更新渠道");
         channelRow.addView(sourceSelector,new LinearLayout.LayoutParams(app.dp(160),app.dp(48)));
         parent.addView(channelRow);
         app.lightButton(parent,"检查更新",()->check(CheckSource.MANUAL));
         progress=new ProgressBar(app,null,android.R.attr.progressBarStyleHorizontal);
+        progress.setProgressTintList(android.content.res.ColorStateList.valueOf(Main.BLUE));
         progress.setMax(100);progress.setVisibility(android.view.View.GONE);
         parent.addView(progress,new LinearLayout.LayoutParams(-1,app.dp(8)));
         status=app.label(parent,"",14,Main.SUB);
-        sourceSelector.setOnClickListener(v->new AlertDialog.Builder(app).setTitle("更新渠道")
+        sourceSelector.setOnClickListener(v->new AlertDialog.Builder(app,android.R.style.Theme_Material_Light_Dialog_Alert).setTitle("更新渠道")
             .setSingleChoiceItems(new String[]{"GitHub","Cloudflare"},prefs.getBoolean("updateViaCloudflare",false)?1:0,(dialog,position)->{
                 dialog.dismiss();
                 if(downloading)return;
@@ -152,7 +156,7 @@ final class Updates {
         if(release==null) { if(source==CheckSource.MANUAL) app.toast(text); return; }
         status.setText(text+" · 点击更新");
         status.setOnClickListener(v->download(release));
-        if(source==CheckSource.MANUAL || (source==CheckSource.STARTUP && app.isForeground())) new AlertDialog.Builder(app).setTitle(text)
+        if(source==CheckSource.MANUAL || (source==CheckSource.STARTUP && app.isForeground())) new AlertDialog.Builder(app,android.R.style.Theme_Material_Light_Dialog_Alert).setTitle(text)
             .setMessage("通过 "+(release.mirror?"Cloudflare":"GitHub")+" 下载并验证 APK，随后打开系统安装确认。")
             .setPositiveButton("下载并安装",(d,i)->download(release)).setNegativeButton("稍后",null).show();
     }
@@ -169,9 +173,10 @@ final class Updates {
         LinearLayout body=new LinearLayout(app);body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(app.dp(24),app.dp(12),app.dp(24),app.dp(12));
         dialogProgress=new ProgressBar(app,null,android.R.attr.progressBarStyleHorizontal);dialogProgress.setMax(100);
+        dialogProgress.setProgressTintList(android.content.res.ColorStateList.valueOf(Main.BLUE));
         body.addView(dialogProgress,new LinearLayout.LayoutParams(-1,app.dp(12)));
         dialogStatus=app.label(body,"正在连接下载源…",14,Main.SUB);
-        downloadDialog=new AlertDialog.Builder(app).setTitle("下载 GDesk 更新").setView(body)
+        downloadDialog=new AlertDialog.Builder(app,android.R.style.Theme_Material_Light_Dialog_Alert).setTitle("下载 GDesk 更新").setView(body)
             .setNegativeButton("后台下载",null).create();
         downloadDialog.setOnDismissListener(d->{downloadDialog=null;dialogProgress=null;dialogStatus=null;});
         downloadDialog.show();
@@ -215,7 +220,7 @@ final class Updates {
     private void install() {
         if(!alive() || !ready) return;
         if(!app.getPackageManager().canRequestPackageInstalls()) {
-            new AlertDialog.Builder(app).setTitle("允许 GDesk 安装更新")
+            new AlertDialog.Builder(app,android.R.style.Theme_Material_Light_Dialog_Alert).setTitle("允许 GDesk 安装更新")
                 .setMessage("Android 要求在系统设置里允许 GDesk 安装应用。返回后仍由你确认安装。")
                 .setPositiveButton("打开设置",(d,i)->{
                     try {

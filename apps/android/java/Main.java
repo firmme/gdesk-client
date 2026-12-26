@@ -179,7 +179,8 @@ public final class Main extends Activity {
     private JSONArray peers = new JSONArray(), screens = new JSONArray();
     private boolean screenModeCapability;
     private long expandedScreen=-1;
-    private android.app.AlertDialog screenDialog;
+    private android.app.Dialog screenDialog;
+    private Button screenModeArrow;
     private LinearLayout screenModePanel;
     private int screenModeRequest;
     private EditText search;
@@ -2366,52 +2367,69 @@ public final class Main extends Activity {
 
     private void pickSessionDisplay() {
         if(screens.length()==0)return;
-        ScrollView scroll=new ScrollView(this);
-        LinearLayout list=column();
-        list.setPadding(dp(16),dp(6),dp(16),dp(12));scroll.addView(list);
-        expandedScreen=-1;screenModePanel=null;
+        AppLibrary.Sheet sheet=new AppLibrary.Sheet(this,"远端显示器","选择屏幕，展开可调整对应显示器。",true);
+        expandedScreen=-1;screenModePanel=null;screenModeArrow=null;
         final long active=session;
         for(int i=0;i<screens.length();i++){
             JSONArray item=screens.optJSONArray(i);if(item==null)continue;
             long id=item.optLong(0,-1);if(id<0)continue;
-            LinearLayout row=row(list);
-            Button select=lightButton(row,item.optString(1),()->{
+            LinearLayout row=sheet.entry(item.optString(1),"",()->{
                 if(active!=session)return;
                 pad.release();resetZoom();command(session,"{\"Screen\":"+id+"}");
                 if(screenDialog!=null)screenDialog.dismiss();
             });
-            select.setAllCaps(false);select.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);
             LinearLayout details=column();
+            details.setBackground(shape(0xff29364a,12));
+            details.setPadding(dp(12),dp(4),dp(12),dp(8));
             if(screenModeCapability && ownerDesktop && !viewOnly && !singleApp){
-                Button arrow=button(row,"›",()->{
+                Button arrow=new Button(this);
+                arrow.setText("›");arrow.setAllCaps(false);arrow.setTextSize(22);
+                arrow.setTextColor(Color.WHITE);arrow.setPadding(0,0,0,0);
+                arrow.setMinWidth(0);arrow.setMinimumWidth(0);arrow.setMinHeight(0);arrow.setMinimumHeight(0);
+                arrow.setStateListAnimator(null);style(arrow,0xff3b4a61,10);
+                arrow.setContentDescription("展开 "+item.optString(1)+" 设置");
+                row.addView(arrow,new LinearLayout.LayoutParams(dp(44),dp(44)));
+                arrow.setOnClickListener(v->{
                     if(active!=session)return;
-                    if(expandedScreen==id){details.setVisibility(View.GONE);expandedScreen=-1;screenModePanel=null;return;}
+                    if(expandedScreen==id){
+                        details.setVisibility(View.GONE);arrow.setText("›");
+                        expandedScreen=-1;screenModePanel=null;screenModeArrow=null;++screenModeRequest;return;
+                    }
                     if(screenModePanel!=null)screenModePanel.setVisibility(View.GONE);
-                    expandedScreen=id;screenModePanel=details;details.setVisibility(View.VISIBLE);
+                    if(screenModeArrow!=null)screenModeArrow.setText("›");
+                    expandedScreen=id;screenModePanel=details;screenModeArrow=arrow;
+                    arrow.setText("⌄");details.setVisibility(View.VISIBLE);
                     requestScreenModes(id);
                 });
-                arrow.setAllCaps(false);arrow.setContentDescription("展开 "+item.optString(1)+" 设置");
-                arrow.setLayoutParams(new LinearLayout.LayoutParams(dp(48),dp(46)));
             }
-            list.addView(details,-1,-2);details.setVisibility(View.GONE);
+            LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2);
+            params.bottomMargin=dp(6);sheet.body.addView(details,params);details.setVisibility(View.GONE);
         }
-        screenDialog=new android.app.AlertDialog.Builder(this).setTitle("远端显示器").setView(scroll)
-            .setPositiveButton("完成",null).create();
-        screenDialog.setOnDismissListener(d->{expandedScreen=-1;screenModePanel=null;screenDialog=null;++screenModeRequest;});
-        dialog=screenDialog;screenDialog.show();
+        screenModeButton(sheet.shell,"完成",sheet.dialog::dismiss,false);
+        screenDialog=sheet.dialog;
+        screenDialog.setOnDismissListener(d->{expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenDialog=null;++screenModeRequest;});
+        dialog=screenDialog;sheet.show(null);
+    }
+
+    private Button screenModeButton(LinearLayout panel,String text,Runnable action,boolean primary){
+        Button b=lightButton(panel,text,action);
+        b.setTextSize(14);b.setTextColor(Color.WHITE);
+        b.setMinHeight(dp(44));b.setMinimumHeight(dp(44));
+        style(b,primary?ACTIVE:0xff3b4a61,10);
+        return b;
     }
 
     private void screenModeWaiting(String text){
         if(screenModePanel==null)return;
         screenModePanel.removeAllViews();
-        label(screenModePanel,text,14,SUB);
+        label(screenModePanel,text,14,0xffb8c7dd);
         final int request=++screenModeRequest;
         final long active=session;
         screenModePanel.postDelayed(()->{
             if(active==session && request==screenModeRequest && screenModePanel!=null && expandedScreen>=0){
                 screenModePanel.removeAllViews();
-                label(screenModePanel,"显示器查询超时，请重试",14,SUB);
-                lightButton(screenModePanel,"重新查询",()->requestScreenModes(expandedScreen));
+                label(screenModePanel,"显示器查询超时，请重试",14,0xffb8c7dd);
+                screenModeButton(screenModePanel,"重新查询",()->requestScreenModes(expandedScreen),false);
             }
         },6000);
     }
@@ -2431,9 +2449,9 @@ public final class Main extends Activity {
         ++screenModeRequest;
         LinearLayout panel=screenModePanel;panel.removeAllViews();
         JSONArray current=info.optJSONArray("current"), modes=info.optJSONArray("modes");
-        if(current!=null && current.length()==3)label(panel,"当前 "+current.optInt(0)+"×"+current.optInt(1)+" · "+current.optInt(2)+"%",13,SUB);
+        if(current!=null && current.length()==3)label(panel,"当前 "+current.optInt(0)+"×"+current.optInt(1)+" · "+current.optInt(2)+"%",13,0xffb8c7dd);
         String msg=info.optString("message","");
-        if(!msg.isEmpty() && !"null".equals(msg))label(panel,msg,13,SUB);
+        if(!msg.isEmpty() && !"null".equals(msg))label(panel,msg,13,0xffb8c7dd);
         java.util.LinkedHashMap<String,java.util.ArrayList<Integer>> byResolution=new java.util.LinkedHashMap<>();
         if(modes!=null)for(int i=0;i<modes.length();i++){
             JSONArray m=modes.optJSONArray(i);if(m==null || m.length()!=3)continue;
@@ -2442,12 +2460,18 @@ public final class Main extends Activity {
             java.util.ArrayList<Integer> scales=byResolution.computeIfAbsent(w+"×"+h,k->new java.util.ArrayList<>());
             if(!scales.contains(pct))scales.add(pct);
         }
-        if(byResolution.isEmpty()){lightButton(panel,"重新查询",()->requestScreenModes(id));return;}
+        if(byResolution.isEmpty()){screenModeButton(panel,"重新查询",()->requestScreenModes(id),false);return;}
         String[] sizes=byResolution.keySet().toArray(new String[0]);
         Spinner resolution=new Spinner(this), scale=new Spinner(this);
         resolution.setContentDescription("显示器分辨率");scale.setContentDescription("显示器缩放");
-        label(panel,"分辨率",13,SUB);panel.addView(resolution,-1,dp(48));
-        label(panel,"缩放比例",13,SUB);panel.addView(scale,-1,dp(48));
+        LinearLayout resolutionRow=row(panel);
+        TextView resolutionLabel=label(resolutionRow,"分辨率",14,0xffb8c7dd);
+        resolutionLabel.setLayoutParams(new LinearLayout.LayoutParams(dp(80),-2));
+        resolutionRow.addView(resolution,new LinearLayout.LayoutParams(0,dp(44),1));
+        LinearLayout scaleRow=row(panel);
+        TextView scaleLabel=label(scaleRow,"缩放比例",14,0xffb8c7dd);
+        scaleLabel.setLayoutParams(new LinearLayout.LayoutParams(dp(80),-2));
+        scaleRow.addView(scale,new LinearLayout.LayoutParams(0,dp(44),1));
         ArrayAdapter<String> ra=new ArrayAdapter<>(this,android.R.layout.simple_spinner_item,sizes);
         ra.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);resolution.setAdapter(ra);
         String actual=current==null?"":current.optInt(0)+"×"+current.optInt(1);
@@ -2467,13 +2491,13 @@ public final class Main extends Activity {
             public void onNothingSelected(AdapterView<?> p){}
         });
         LinearLayout actions=row(panel);
-        lightButton(actions,"应用",()->{
+        screenModeButton(actions,"应用",()->{
             int n=resolution.getSelectedItemPosition(),k=scale.getSelectedItemPosition();
             if(n<0||n>=sizes.length||k<0||k>=byResolution.get(sizes[n]).size())return;
             String[] wh=sizes[n].split("×");
             applyScreenMode(id,"["+wh[0]+","+wh[1]+","+byResolution.get(sizes[n]).get(k)+"]");
-        });
-        lightButton(actions,"恢复默认",()->applyScreenMode(id,"null"));
+        },true);
+        screenModeButton(actions,"恢复默认",()->applyScreenMode(id,"null"),false);
     }
 
     private void toolbar(LinearLayout bar) {
@@ -4134,6 +4158,10 @@ public final class Main extends Activity {
         final Pointer pointer = new Pointer(Main.this::sendInput,
                 ViewConfiguration.get(Main.this).getScaledTouchSlop(), dp(36));
         final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint ripplePaint=new Paint(Paint.ANTI_ALIAS_FLAG);
+        private long rippleStart=-1;
+        private float rippleX,rippleY;
+        private boolean mouseSecondaryDown,mouseSecondarySequence;
         final Runnable hold = () -> pointer.hold();
         final GestureMotion fingers=new GestureMotion(
                 ViewConfiguration.get(Main.this).getScaledTouchSlop(),dp(12));
@@ -4168,14 +4196,34 @@ public final class Main extends Activity {
         Pad() {
             super(Main.this);
             arrow.moveTo(0,0);
-            arrow.lineTo(1,23);
-            arrow.lineTo(7,17);
-            arrow.lineTo(12,27);
-            arrow.lineTo(17,24.5f);
-            arrow.lineTo(12,15);
-            arrow.lineTo(21,15);
+            arrow.lineTo(1,18);
+            arrow.lineTo(5,14);
+            arrow.lineTo(9,21);
+            arrow.lineTo(12,19);
+            arrow.lineTo(8,12);
+            arrow.lineTo(15,12);
             arrow.close();
             paint.setStrokeJoin(Paint.Join.ROUND);
+            pointer.rightClickFeedback=this::showRightClick;
+        }
+        private void showRightClick(float x,float y,boolean touch){
+            if(!acceptsInput() || !androidPeer.inputsAllowed())return;
+            if(touch)performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+            rippleX=x;rippleY=y;rippleStart=android.os.SystemClock.uptimeMillis();
+            invalidate();
+        }
+        private void drawRightClick(Canvas c){
+            if(rippleStart<0)return;
+            float t=(android.os.SystemClock.uptimeMillis()-rippleStart)/380f;
+            if(t>=1 || !acceptsInput()){rippleStart=-1;return;}
+            float x=videoLeft()+rippleX*video.getWidth(),y=videoTop()+rippleY*video.getHeight();
+            float radius=dp(8)+(float)(1-Math.pow(1-t,2))*dp(19);
+            ripplePaint.setStyle(Paint.Style.STROKE);
+            ripplePaint.setStrokeWidth(dp(4));ripplePaint.setColor(Color.BLACK);
+            ripplePaint.setAlpha((int)(150*(1-t)));c.drawCircle(x,y,radius,ripplePaint);
+            ripplePaint.setStrokeWidth(dp(2));ripplePaint.setColor(0xff72b8ff);
+            ripplePaint.setAlpha((int)(255*(1-t)));c.drawCircle(x,y,radius,ripplePaint);
+            postInvalidateOnAnimation();
         }
         private float videoLeft() { return video.getLeft()+video.getTranslationX(); }
         private float videoTop() { return video.getTop()+video.getTranslationY(); }
@@ -4200,6 +4248,7 @@ public final class Main extends Activity {
             }
         }
         void release() {
+            rippleStart=-1;mouseSecondaryDown=mouseSecondarySequence=false;invalidate();
             twoFingers=false;
             shortcuts.cancel();
             removeCallbacks(hold);
@@ -4210,19 +4259,19 @@ public final class Main extends Activity {
             if(oldW>0 && !twoFingers) release();
         }
         @Override protected void onDraw(Canvas c) {
+            drawRightClick(c);
             if (!ready || viewOnly || pointer.direct || nativeCursor || "Hidden".equals(remoteCursor)) return;
-            float x = pointer.x*video.getWidth(), y = pointer.y*video.getHeight();
-            // Keep the tip at the actual click coordinate, including at the edges.
-            float unit=getResources().getDisplayMetrics().density;
+            float x=videoLeft()+pointer.x*video.getWidth(), y=videoTop()+pointer.y*video.getHeight();
+            // All cursor shapes use local dp; only the hotspot follows the video.
+            float density=getResources().getDisplayMetrics().density;
             c.save();
-            c.translate(videoLeft()+x,videoTop()+y);
-            if(!"Default".equals(remoteCursor) && drawCursorShape(c,unit)){c.restore();return;}
-            c.scale(x+22*unit>video.getWidth()?-unit:unit,y+28*unit>video.getHeight()?-unit:unit);
+            c.translate(x,y);
+            if(!"Default".equals(remoteCursor) && drawCursorShape(c,Pointer.cursorShapeScale(density))){c.restore();return;}
+            float scale=Pointer.cursorArrowScale(density);
+            c.scale(Pointer.cursorArrowDirection(x,getWidth(),15,scale),
+                    Pointer.cursorArrowDirection(y,getHeight(),21,scale));
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(3.5f);
-            paint.setColor(0x66000000);
-            c.drawPath(arrow,paint);
-            paint.setStrokeWidth(2.4f);
+            paint.setStrokeWidth(1.5f);
             paint.setColor(0xff101723);
             c.drawPath(arrow,paint);
             paint.setStyle(Paint.Style.FILL);
@@ -4258,10 +4307,48 @@ public final class Main extends Activity {
                 case "Help":cursorPath.addCircle(0,0,9,Path.Direction.CW);cursorPath.moveTo(-3,-3);cursorPath.quadTo(-3,-7,1,-6);cursorPath.quadTo(6,-5,0,1);cursorLine(0,4,0,5);break;
                 default:return false;
             }
-            c.scale(unit,unit);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(3.5f);paint.setColor(0xff101723);c.drawPath(cursorPath,paint);
+            if("PointingHand".equals(remoteCursor)){
+                // The index fingertip is the click hotspot, not the center of the palm.
+                unit*=20f/25f;
+                c.scale(unit,unit);c.translate(0,10);
+            }else c.scale(unit,unit);
+            paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(3f);paint.setColor(0xff101723);c.drawPath(cursorPath,paint);
             paint.setStyle(filled?Paint.Style.FILL:Paint.Style.STROKE);paint.setStrokeWidth(1.5f);paint.setColor(Color.WHITE);c.drawPath(cursorPath,paint);return true;
         }
+        private boolean secondaryMouse(MotionEvent e){
+            if(!e.isFromSource(InputDevice.SOURCE_MOUSE))return false;
+            int action=e.getActionMasked();
+            boolean secondary=(e.getButtonState()&MotionEvent.BUTTON_SECONDARY)!=0;
+            if(action==MotionEvent.ACTION_DOWN && !secondary){mouseSecondarySequence=false;return false;}
+            if((action==MotionEvent.ACTION_BUTTON_PRESS && e.getActionButton()==MotionEvent.BUTTON_SECONDARY)
+                    || (action==MotionEvent.ACTION_DOWN && secondary)){
+                mouseSecondarySequence=true;
+                if(!mouseSecondaryDown){
+                    mouseSecondaryDown=true;
+                    if(acceptsInput()){
+                        if(pointer.isDragging())pointer.cancel();
+                        removeCallbacks(hold);shortcuts.cancel();stopPan();
+                        pointer.hardwareRightClick(e.getX()-videoLeft(),e.getY()-videoTop(),video.getWidth(),video.getHeight());
+                    }
+                }
+                return true;
+            }
+            if(action==MotionEvent.ACTION_BUTTON_RELEASE && e.getActionButton()==MotionEvent.BUTTON_SECONDARY){
+                mouseSecondaryDown=false;return true;
+            }
+            if(mouseSecondarySequence){
+                if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL){
+                    mouseSecondarySequence=mouseSecondaryDown=false;
+                }
+                return true;
+            }
+            return false;
+        }
+        @Override public boolean onGenericMotionEvent(MotionEvent e){
+            return secondaryMouse(e) || super.onGenericMotionEvent(e);
+        }
         @Override public boolean onTouchEvent(MotionEvent e) {
+            if(secondaryMouse(e))return true;
             int action=e.getActionMasked();
             if(action==MotionEvent.ACTION_CANCEL) {
                 release();

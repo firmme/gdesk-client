@@ -339,7 +339,7 @@ pub use install::{helper_mode, started, take_failure};
 #[cfg(target_os = "macos")]
 pub(crate) use install::relaunch_legacy_update;
 #[cfg(target_os="macos")]
-pub(crate) use install::mac_handoff::{receive_key, authorize_in_background, instance_error, remember_key, mark_online, preflight, probe_mode};
+pub(crate) use install::mac_handoff::{receive_key, authorize_in_background, instance_error, is_update_handoff, remember_key, mark_online, preflight, probe_mode, take_committed_relaunch};
 
 #[test]
 fn release_selection() {

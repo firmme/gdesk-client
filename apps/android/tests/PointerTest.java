@@ -4,6 +4,16 @@ import java.util.ArrayList;
 
 public final class PointerTest {
     public static void main(String[] args) {
+        for(float density:new float[]{1,2,3,3.5f}){
+            float scale=Pointer.cursorArrowScale(density);
+            assert Math.abs(21*scale/density-16)<.001;
+            assert Math.abs(20*Pointer.cursorShapeScale(density)/density-16)<.001;
+            for(float zoom:new float[]{1,2,4,6}){
+                float at=100*zoom;
+                assert Pointer.cursorArrowDirection(at,at+100,21,scale)==scale;
+                assert Pointer.cursorArrowDirection(at,at+1,21,scale)==-scale;
+            }
+        }
         ArrayList<String> events = new ArrayList<>();
         Pointer p = new Pointer(events::add, 5, 30);
         p.down(0, 0, 100, 100);
@@ -157,6 +167,26 @@ public final class PointerTest {
         events.clear();
         p.down(20,50,100,100);p.move(85,50,85,50,100,100,false,false,1);p.up();
         assert events.get(0).contains("[0,true,") && events.get(2).contains("[0,false,"); // Android-host touch unchanged
+        // Feedback happens once per actual right click, never for drag or left click.
+        Pointer feedback=new Pointer(events::add,5,30);
+        ArrayList<String> pulses=new ArrayList<>();
+        feedback.rightClickFeedback=(x,y,touch)->pulses.add(x+","+y+","+touch);
+        feedback.direct=true;
+        feedback.down(20,40,100,100);feedback.hold();feedback.up();
+        assert pulses.size()==1 && pulses.get(0).equals("0.2,0.4,true");
+        feedback.rightClick(30,50,100,100);
+        assert pulses.size()==2 && pulses.get(1).equals("0.3,0.5,true");
+        feedback.down(20,40,100,100);feedback.hold();feedback.move(40,50,100,100);feedback.up();
+        feedback.down(20,40,100,100);feedback.up();
+        feedback.rightClick(-1,50,100,100);
+        assert pulses.size()==2;
+        feedback.direct=false;feedback.x=.6f;feedback.y=.7f;
+        feedback.rightClick(1,1,100,100);
+        assert pulses.size()==3 && pulses.get(2).equals("0.6,0.7,true");
+        feedback.hardwareRightClick(80,90,100,100);
+        assert pulses.size()==4 && pulses.get(3).equals("0.8,0.9,false");
+        feedback.hardwareRightClick(100,90,100,100);
+        assert pulses.size()==4;
         System.out.println("Pointer tests passed");
     }
 }

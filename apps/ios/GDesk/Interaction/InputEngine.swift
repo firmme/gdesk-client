@@ -25,6 +25,7 @@ final class GDeskInputEngine {
     var changed: ()->Void = {}
     var schedule: ()->Void = {}
     var hint: (String)->Void = { _ in }
+    var rightClickFeedback: (CGPoint,Bool)->Void = { _,_ in }
     private(set) var camera = GDeskCamera()
     private(set) var cursor = CGPoint(x:0.5,y:0.5)
     private(set) var wire = GDeskInputWire()
@@ -119,7 +120,10 @@ final class GDeskInputEngine {
         guard enabled else { return }
         if down {
             guard buttonSources[source] == nil else { return }
-            if !buttonSources.values.contains(b) { emitButton(b,true) }
+            if !buttonSources.values.contains(b) {
+                emitButton(b,true)
+                if b == 1 {rightClickFeedback(cursor,!source.hasPrefix("mouse:"))}
+            }
             buttonSources[source] = b
         } else if let old = buttonSources.removeValue(forKey:source), !buttonSources.values.contains(old) {
             emitButton(old,false)

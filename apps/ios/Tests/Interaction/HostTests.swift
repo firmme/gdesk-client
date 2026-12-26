@@ -88,6 +88,27 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             tap(1,0.04,0);tap(2,0.21,0);tap(3,0.04,22)
             assertThat(r.taps(1)==1 && r.taps(0)==0)
         }
+        test("right click feedback once at the actual target, only touch haptics") {
+            let r=Trace(mode:.direct)
+            var feedback=[(CGPoint,Bool)]()
+            r.e.rightClickFeedback={point,touch in feedback.append((point,touch))}
+            let p=pt(100,400),q=pt(140,400)
+            r.e.touchDown([1:p],at:1);r.e.touchUp([1:p],at:1.6)
+            assertThat(feedback.count==1 && feedback[0].1 && close(feedback[0].0.x,0.25))
+            r.e.touchDown([1:p,2:q],at:2);r.e.touchUp([1:p,2:q],at:2.1)
+            assertThat(feedback.count==2 && feedback[1].1 && close(feedback[1].0.x,0.3))
+            r.e.touchDown([1:p],at:3);r.e.touchMove([1:q],at:3.6);r.e.touchUp([1:q],at:3.7)
+            r.e.touchDown([1:p],at:4);r.e.touchUp([1:p],at:4.1)
+            assertThat(feedback.count==2)
+            _=r.e.hardwareMouse(q)
+            r.e.button(1,down:true,source:"mouse:1")
+            r.e.button(1,down:true,source:"mouse:1")
+            r.e.button(1,down:false,source:"mouse:1")
+            assertThat(feedback.count==3 && !feedback[2].1 && close(feedback[2].0.x,0.35))
+            r.e.route(enabled:false,mac:false,singleApp:false,epoch:0,text:true)
+            r.e.button(1,down:true,source:"mouse:1")
+            assertThat(feedback.count==3 && r.taps(1)==3)
+        }
         test("axis locked both ways; Windows HWHEEL sign; ordinary scroll never becomes pinch") {
             let r=Trace()
             r.e.touchDown([1:pt(70,50),2:pt(120,50)],at:1)
@@ -360,6 +381,21 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             assertThat(close(r.e.camera.zoom,zoom) && close(r.e.camera.pan.width,pan.width) && close(r.e.camera.pan.height,pan.height))
             r.e.setKeyboardOcclusion(0)
             assertThat(close(r.e.camera.zoom,zoom) && r.e.camera.stage==stage)
+        }
+        test("compact cursor uses the same logical size across viewport zoom, with a fixed hotspot") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:402,height:874),source:CGSize(width:1920,height:1080))
+            let hotspot=pt(0.5,0.5),visible=CGRect(origin:.zero,size:camera.stage)
+            for zoom:CGFloat in [1,2,4,6] {
+                camera.zoom=zoom
+                let p=camera.projected(hotspot)
+                let scale=GDeskCursorGeometry.arrowDirection(at:p,visible:visible)
+                assertThat(close(abs(scale.height)*21,16))
+                assertThat(close(abs(scale.width),GDeskCursorGeometry.arrowScale))
+                assertThat(camera.normalized(p,clamp:true)==hotspot)
+                let edge=GDeskCursorGeometry.arrowDirection(at:pt(401,873),visible:visible)
+                assertThat(edge.width<0 && edge.height<0)
+            }
         }
         print("\(passed) host interaction tests passed (synthetic input traces, not physical-device validation).")
     }

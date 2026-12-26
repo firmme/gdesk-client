@@ -5,8 +5,17 @@ import java.util.function.Consumer;
 // Coordinates are normalized to the fitted video rectangle. Trackpad motion
 // accumulates here so that the local pointer and remote clicks always agree.
 final class Pointer {
+    // Local logical size, independent of the remote DPI and viewport zoom.
+    static final float CURSOR_SIZE_DP=16f;
+    static float cursorArrowScale(float density) { return CURSOR_SIZE_DP*density/21f; }
+    static float cursorShapeScale(float density) { return CURSOR_SIZE_DP*density/20f; }
+    static float cursorArrowDirection(float at,float visibleEnd,float extent,float scale) {
+        return at+extent*scale>visibleEnd?-scale:scale;
+    }
     private final Consumer<String> send;
     private final float slop, step;
+    interface RightClickFeedback { void clicked(float x,float y,boolean touch); }
+    RightClickFeedback rightClickFeedback = (x,y,touch)->{};
     float x = .5f, y = .5f;
     boolean direct;
     private float startX, startY, lastX, lastY, scroll, scrollX, scrollY;
@@ -116,9 +125,20 @@ final class Pointer {
             x=px/w;
             y=py/h;
         }
+        clickRight(true);
+    }
+
+    void hardwareRightClick(float px,float py,int w,int h) {
+        if(w<=0 || h<=0 || px<0 || px>=w || py<0 || py>=h) return;
+        x=px/w;y=py/h;
+        clickRight(false);
+    }
+
+    private void clickRight(boolean touch) {
         lastTap=-1;
         button(1,true);
         button(1,false);
+        rightClickFeedback.clicked(x,y,touch);
     }
 
     void second(float middleX, float middleY) {
@@ -157,8 +177,8 @@ final class Pointer {
         if (!active) return;
         if (dragging) button(0, false);
         else if (!multi && !moved) {
-            button(held ? 1 : 0, true);
-            button(held ? 1 : 0, false);
+            if(held) clickRight(true);
+            else {button(0,true);button(0,false);}
             if(!direct && !held && !secondTap) {
                 lastTap=time;
                 tapX=startX;

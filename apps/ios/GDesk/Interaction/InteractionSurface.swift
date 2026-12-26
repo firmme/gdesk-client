@@ -52,6 +52,9 @@ import QuartzCore
             }
         }
         engine.schedule = { [weak self] in self?.surface?.wakeDisplayLink() }
+        engine.rightClickFeedback = { [weak self] point,touch in
+            self?.surface?.showRightClick(point,touch:touch)
+        }
     }
     private func scheduleCameraPresentation(){
         guard !cameraPublishQueued else{return}
@@ -203,6 +206,8 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         remoteCursor=shape;nativeCursor=native;setNeedsDisplay()
     }
     private var link:CADisplayLink?
+    private var rightClickRipple:CAShapeLayer?
+    private let rightClickHaptic=UIImpactFeedbackGenerator(style:.light)
     private var registered = [ObjectIdentifier:Int](), nextID = 1
     private var mouseMask:UInt = 0
     private var lastWheel = CGPoint.zero, lastTrackpadAnchor = CGPoint.zero
@@ -364,8 +369,41 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         controller?.setSurface(nil); engine?.send = { _ in }; controller = nil
     }
     func releaseLocalInput() {
+        rightClickRipple?.removeFromSuperlayer(); rightClickRipple=nil
         registered.removeAll(); mouseMask = 0; ime.clearDraft()
         link?.invalidate(); link = nil; setNeedsDisplay()
+    }
+    fileprivate func showRightClick(_ point:CGPoint,touch:Bool){
+        guard let engine,engine.enabled,window != nil else{return}
+        if touch {rightClickHaptic.impactOccurred()}
+        let center=engine.camera.projected(point)
+        guard bounds.contains(center),center.y<=engine.camera.visibleBottom else{return}
+        rightClickRipple?.removeFromSuperlayer()
+        let circle=CAShapeLayer(),radius:CGFloat=9
+        circle.bounds=CGRect(x:0,y:0,width:radius*2,height:radius*2)
+        circle.position=center
+        circle.path=UIBezierPath(ovalIn:circle.bounds).cgPath
+        circle.fillColor=UIColor.clear.cgColor
+        circle.strokeColor=UIColor(red:0.45,green:0.72,blue:1,alpha:1).cgColor
+        circle.lineWidth=2
+        circle.shadowColor=UIColor.black.cgColor;circle.shadowRadius=1.5
+        circle.shadowOpacity=0.75;circle.shadowOffset = .zero
+        circle.opacity=0
+        layer.addSublayer(circle);rightClickRipple=circle
+        let fade=CABasicAnimation(keyPath:"opacity");fade.fromValue=1;fade.toValue=0
+        let expand=CABasicAnimation(keyPath:"transform.scale");expand.fromValue=1;expand.toValue=3
+        let reduced=UIAccessibility.isReduceMotionEnabled
+        let animation=CAAnimationGroup()
+        animation.animations=reduced ? [fade]:[fade,expand]
+        animation.duration=reduced ? 0.20:0.38
+        animation.timingFunction=CAMediaTimingFunction(name:.easeOut)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock{[weak self,weak circle] in
+            circle?.removeFromSuperlayer()
+            if self?.rightClickRipple === circle {self?.rightClickRipple=nil}
+        }
+        circle.add(animation,forKey:"right-click")
+        CATransaction.commit()
     }
     func wakeDisplayLink() {
         guard window != nil else { return }
@@ -386,17 +424,22 @@ struct GDeskInteractionSurface: UIViewRepresentable {
         ctx.saveGState(); defer { ctx.restoreGState() }
         ctx.translateBy(x:x,y:y)
         if remoteCursor == .text || remoteCursor == .crosshair {
+            let scale=GDeskCursorGeometry.lineScale
+            ctx.scaleBy(x:scale,y:scale)
             let path=UIBezierPath()
             if remoteCursor == .text {path.move(to:CGPoint(x:0,y:-9));path.addLine(to:CGPoint(x:0,y:9));for yy in [-9.0,9.0] {path.move(to:CGPoint(x:-4,y:yy));path.addLine(to:CGPoint(x:4,y:yy))}}
             else {path.move(to:CGPoint(x:-9,y:0));path.addLine(to:CGPoint(x:9,y:0));path.move(to:CGPoint(x:0,y:-9));path.addLine(to:CGPoint(x:0,y:9))}
             UIColor.black.setStroke();path.lineWidth=3;path.stroke();UIColor.white.setStroke();path.lineWidth=1.3;path.stroke();return
         }
-        if let name=remoteCursor.symbol,let image=UIImage(systemName:name,withConfiguration:UIImage.SymbolConfiguration(pointSize:19,weight:.semibold))?.withTintColor(.white,renderingMode:.alwaysOriginal){
-            ctx.setShadow(offset:.zero,blur:2,color:UIColor.black.cgColor)
-            let origin=remoteCursor == .hand ? CGPoint(x:-5,y:-2):CGPoint(x:-10,y:-10)
-            image.draw(in:CGRect(origin:origin,size:CGSize(width:20,height:20)));return
+        let size=GDeskCursorGeometry.size
+        if let name=remoteCursor.symbol,let image=UIImage(systemName:name,withConfiguration:UIImage.SymbolConfiguration(pointSize:size,weight:.semibold))?.withTintColor(.white,renderingMode:.alwaysOriginal){
+            ctx.setShadow(offset:.zero,blur:1.5,color:UIColor.black.cgColor)
+            let origin=remoteCursor == .hand ? CGPoint(x:-size/4,y:-size/10):CGPoint(x:-size/2,y:-size/2)
+            image.draw(in:CGRect(origin:origin,size:CGSize(width:size,height:size)));return
         }
-        ctx.scaleBy(x:x+15>bounds.maxX ? -1:1,y:y+20>e.camera.visibleBottom ? -1:1)
+        let visible=CGRect(x:bounds.minX,y:bounds.minY,width:bounds.width,height:max(0,min(bounds.maxY,e.camera.visibleBottom)-bounds.minY))
+        let direction=GDeskCursorGeometry.arrowDirection(at:point,visible:visible)
+        ctx.scaleBy(x:direction.width,y:direction.height)
         ctx.move(to:.zero); ctx.addLine(to:CGPoint(x:1,y:18)); ctx.addLine(to:CGPoint(x:5,y:14))
         ctx.addLine(to:CGPoint(x:9,y:21)); ctx.addLine(to:CGPoint(x:12,y:19))
         ctx.addLine(to:CGPoint(x:8,y:12)); ctx.addLine(to:CGPoint(x:15,y:12)); ctx.closePath()
