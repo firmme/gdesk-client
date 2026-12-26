@@ -3,7 +3,7 @@ import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
 
-struct DeskNotice: Identifiable { let id=UUID(); let message:String }
+struct DeskNotice: Identifiable { let id=UUID(); let message:String; var remoteEndAt:Date? = nil }
 struct AuthBrowser: Identifiable { let id=UUID(); let url:URL }
 enum DeskPrompt: Identifiable { case replace, unlock; var id:Int { self == .replace ? 0:1 } }
 enum DeskConnection { case idle, connecting, online, offline }
@@ -352,13 +352,13 @@ final class DeskStore: ObservableObject {
         if t.kind == .ports && t.ports.needsSession && !t.ended{toolVisible=false}
         else{closeTool()}
     }
-    func closeTool(_ reason:String="远程工具已断开。"){
+    func closeTool(_ reason:String="远程工具已断开。",remoteTermination:Bool=false){
         guard let tool=toolSession else{return}
         tool.disconnected(reason)
         toolSession=nil;toolOwner=nil;toolVisible=false
         if current != 0{teardown(reconnect:foreground);connection = .idle}
         else if foreground{connect()}
-        show(reason)
+        if remoteTermination{showRemoteEnd(reason)}else{show(reason)}
     }
 
     func launch() {
@@ -366,6 +366,16 @@ final class DeskStore: ObservableObject {
         if defaults.bool(forKey:"desk.auto.connect") {connect()}
     }
     func show(_ text:String){notice=DeskNotice(message:text)}
+    private func showRemoteEnd(_ text:String){
+        let now=Date()
+        guard !DeskReconnectWindow.suppressNotice(now:now,backgrounded:backgroundedAt) else{return}
+        notice=DeskNotice(message:text,remoteEndAt:now)
+    }
+    private func discardStaleRemoteEnd(){
+        guard let posted=notice?.remoteEndAt,
+              DeskReconnectWindow.suppressNotice(now:Date(),backgrounded:backgroundedAt,posted:posted) else{return}
+        notice=nil
+    }
     func connect() {
         guard current==0,foreground,toolSession==nil else{return}
         if tearingDown{reconnectWhenReady=true;return}
@@ -485,8 +495,8 @@ final class DeskStore: ObservableObject {
         guard Date()<plan.until else{
             let opening=session?.target==plan.target
             cancelRetry()
-            if opening{endSession("等待重连超时，请重新连接。")}
-            else{show("等待重连超时，请重新连接。")}
+            if opening{endSession("等待重连超时，请重新连接。",remoteTermination:true)}
+            else{showRemoteEnd("等待重连超时，请重新连接。")}
             return
         }
         if let owner=account?.user,owner != plan.account {cancelRetry();return}
@@ -513,17 +523,17 @@ final class DeskStore: ObservableObject {
         if !foreground {
             if DeskReconnectWindow.expired(now:Date(),backgrounded:backgroundedAt) {
                 cancelRetry()
-                if session != nil {endSession("后台停留超时，远程会话已结束。",reconnect:false)}
-                else if let tool=toolSession {closeTool(tool.kind == .ports ? "后台执行时间已到，端口映射已停止。":"后台执行时间已到，远程工具已断开。")}
+                if session != nil {endSession("后台停留超时，远程会话已结束。",reconnect:false,remoteTermination:true)}
+                else if let tool=toolSession {closeTool(tool.kind == .ports ? "后台执行时间已到，端口映射已停止。":"后台执行时间已到，远程工具已断开。",remoteTermination:true)}
                 else if current != 0 {teardown(reconnect:false);connection = .idle}
                 endBackgroundTask();return
             }
             if session != nil {
                 if queueRetry("后台已暂停，返回后等待恢复",updating:false){
                     teardown(reconnect:false);connection = .idle
-                }else{endSession("后台停留超时，远程会话已结束。",reconnect:false)}
+                }else{endSession("后台停留超时，远程会话已结束。",reconnect:false,remoteTermination:true)}
             }else if let tool=toolSession{
-                closeTool(tool.kind == .ports ? "后台执行时间已到，端口映射已停止。" : "后台执行时间已到，远程工具已断开。")
+                closeTool(tool.kind == .ports ? "后台执行时间已到，端口映射已停止。" : "后台执行时间已到，远程工具已断开。",remoteTermination:true)
             }else if current != 0{teardown(reconnect:false);connection = .idle}
         }
         endBackgroundTask()
@@ -564,10 +574,11 @@ final class DeskStore: ObservableObject {
             }
             foreground=false
         case .active:
+            discardStaleRemoteEnd()
             let wasBackgrounded=backgroundedAt != nil
             if DeskReconnectWindow.expired(now:Date(),backgrounded:backgroundedAt) {
                 cancelRetry()
-                if session != nil {endSession("后台停留超时，远程会话已结束。",reconnect:false)}
+                if session != nil {endSession("后台停留超时，远程会话已结束。",reconnect:false,remoteTermination:true)}
             }
             backgroundedAt=nil
             foreground=true;endBackgroundTask()
@@ -701,12 +712,12 @@ final class DeskStore: ObservableObject {
         guard let s=session else{return}
         if s.kind == .assist{disconnectConfirmation=true}else{endSession()}
     }
-    func endSession(_ reason:String?=nil,reconnect:Bool=true){
+    func endSession(_ reason:String?=nil,reconnect:Bool=true,remoteTermination:Bool=false){
         guard session != nil else{return}
         cancelRetry();disconnectConfirmation=false;interruptionDeadline=nil
         // An intentional disconnect is a successful navigation, not an error.
         // Do not show a modal over the home screen while restoring portrait.
-        if let reason{show(reason)}
+        if let reason{if remoteTermination{showRemoteEnd(reason)}else{show(reason)}}
         teardown(reconnect:reconnect);connection = .idle
         if reason==nil{showDisconnectToast()}
     }
@@ -1110,14 +1121,14 @@ final class DeskStore: ObservableObject {
                 // discard pending render callbacks immediately in that gap.
                 session?.controlReady=false;session?.blocked=true;session?.presented=nil
                 session?.status=errorMessage;pipeline.end(handle:h)
-                if !waiting{show(errorMessage)}
+                if !waiting{if key=="revoked"{show(errorMessage)}else{showRemoteEnd(errorMessage)}}
             };connection = .offline
         case "closed":
             DeskQATrace.event("closed session=\(session != nil) retry=\(retryPlan != nil) foreground=\(foreground)")
             let hadSession=session != nil,msg=errorMessage
             if hadSession && !failed && retryPlan==nil {
                 if interruptionDeadline.map({Date()<$0}) == true{_=queueRetry("网络中断，等待恢复",updating:false)}
-                if retryPlan==nil{show("对端已断开。")}
+                if retryPlan==nil{showRemoteEnd("对端已断开。")}
             }
             teardown(reconnect:(hadSession || retryPlan != nil) && foreground);connection = .offline;errorMessage=msg.nonEmpty ?? "连接已结束。"
         case "path":session?.route=arg;if session?.presented==nil{session?.status="已建立连接，等待画面…"}

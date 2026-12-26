@@ -33,6 +33,10 @@ enum DeskReconnectWindow {
     static func expired(now:Date,backgrounded:Date?)->Bool {
         backgrounded.map{now >= $0.addingTimeInterval(seconds)} ?? false
     }
+    static let noticeLifetime:TimeInterval = 300
+    static func suppressNotice(now:Date,backgrounded:Date?,posted:Date?=nil)->Bool {
+        [backgrounded,posted].compactMap{$0}.contains{now.timeIntervalSince($0)>=noticeLifetime}
+    }
 }
 
 struct DeskAccount: Decodable, Equatable {

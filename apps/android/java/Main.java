@@ -112,6 +112,7 @@ public final class Main extends Activity {
     private long retryAccount, retryUntil, nextRetryAllowed;
     private boolean retryViewOnly;
     private String retryFailure, pendingSessionNotice;
+    private long pendingSessionNoticeAt;
     private boolean resumed;
     private final Runnable retryExpiry = this::endDesktopRetry;
     private volatile SessionMetrics metrics = new SessionMetrics();
@@ -3354,6 +3355,7 @@ public final class Main extends Activity {
 
     @Override protected void onStart() {
         super.onStart();
+        discardStaleSessionNotice();
         if(backgroundedAt>0 && android.os.SystemClock.elapsedRealtime()-backgroundedAt>=BACKGROUND_GRACE_MS){
             clearRetry();
             if(peer!=null)restart(true);
@@ -3591,6 +3593,8 @@ public final class Main extends Activity {
 
     private void notifySessionEnded(String reason) {
         pendingSessionNotice=reason;
+        pendingSessionNoticeAt=android.os.SystemClock.elapsedRealtime();
+        discardStaleSessionNotice();
         showSessionNotice();
     }
 
@@ -3608,10 +3612,17 @@ public final class Main extends Activity {
         toast("远程连接已断开");
     }
 
+    private void discardStaleSessionNotice(){
+        if(pendingSessionNotice!=null && SessionNoticePolicy.suppress(android.os.SystemClock.elapsedRealtime(),backgroundedAt,pendingSessionNoticeAt)){
+            pendingSessionNotice=null;pendingSessionNoticeAt=0;
+        }
+    }
+
     private void showSessionNotice() {
+        discardStaleSessionNotice();
         if(!resumed || isFinishing() || isDestroyed() || pendingSessionNotice==null) return;
         String reason=pendingSessionNotice;
-        pendingSessionNotice=null;
+        pendingSessionNotice=null;pendingSessionNoticeAt=0;
         toast("连接已断开".equals(reason)?"远程连接已断开":"远程连接已断开："+reason);
     }
 
