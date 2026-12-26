@@ -1,6 +1,20 @@
 package fun.gblg.udphole;
 
 final class GestureMotion {
+    // Piecewise integer Mbps slider: 1–10 uses 50%, 10–30 30%, 30–100 20%.
+    static int bitrateAt(int position){
+        int p=Math.max(0,Math.min(1000,position));
+        return p<=500?1+Math.round(p*9f/500):p<=800?10+Math.round((p-500)*20f/300):30+Math.round((p-800)*70f/200);
+    }
+    static int bitratePosition(int rate){
+        int r=Math.max(1,Math.min(100,rate));
+        return r<=10?Math.round((r-1)*500f/9):r<=30?500+Math.round((r-10)*300f/20):800+Math.round((r-30)*200f/70);
+    }
+    static float nativePixelZoom(int codedW,int codedH,int sourceW,int sourceH,int stageW,int stageH){
+        float fit=fitScale(sourceW,sourceH,stageW,stageH);
+        if(fit<=0||codedW<=0||codedH<=0)return 1;
+        return Math.min(codedW/(float)sourceW,codedH/(float)sourceH)/fit;
+    }
     enum Intent { UNDECIDED, TRANSLATE, PINCH }
     static final float DEFAULT_RAIL_FRACTION=.2f;
     static float validRailFraction(float fraction){

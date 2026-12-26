@@ -2,6 +2,10 @@ package fun.gblg.udphole;
 
 public final class GestureMotionTest {
     public static void main(String[] args) {
+        for(int rate=1;rate<=100;rate++) assert GestureMotion.bitrateAt(GestureMotion.bitratePosition(rate))==rate : rate;
+        assert GestureMotion.bitrateAt(500)==10 && GestureMotion.bitrateAt(800)==30;
+        assert Math.abs(GestureMotion.nativePixelZoom(1920,1080,1920,1080,1080,2400)*.5625f-1)<.001f;
+        assert Math.abs(GestureMotion.nativePixelZoom(640,360,640,360,1280,720)-.5f)<.001f;
         assert Math.abs(GestureMotion.railTop(.2f,2800,120)+60-560)<.01f;
         float saved=GestureMotion.railCenterFraction(840,2800,120);
         assert Math.abs(GestureMotion.railTop(saved,2800,120)-840)<.01f;

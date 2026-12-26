@@ -26,7 +26,7 @@ final class Updates {
     private static final String MIRROR_API="https://github.212900.xyz/repos/firmme/gdesk-client/releases/latest";
     private static final String MIRROR_DOWNLOAD="https://github.212900.xyz/firmme/gdesk-client/releases/download/";
     private final SharedPreferences prefs;
-    private final Button sourceSelector;
+    private final Button[] sourceSelector;
     private final ProgressBar progress;
     private AlertDialog downloadDialog;
     private ProgressBar dialogProgress;
@@ -60,37 +60,14 @@ final class Updates {
         automatic.setChecked(prefs.getBoolean("autoUpdate",true));
         automatic.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean("autoUpdate",on).apply());
         parent.addView(automatic);
-        LinearLayout channelRow=new LinearLayout(app);
-        channelRow.setOrientation(LinearLayout.HORIZONTAL);
-        channelRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
-        TextView sourceLabel=new TextView(app); sourceLabel.setText("更新渠道"); sourceLabel.setTextColor(Main.TEXT); sourceLabel.setTextSize(14);
-        channelRow.addView(sourceLabel,new LinearLayout.LayoutParams(0,app.dp(48),1));
-        sourceSelector=new Button(app);
-        sourceSelector.setAllCaps(false);
-        sourceSelector.setTextColor(Main.BLUE);
-        app.style(sourceSelector,0xffeaf3ff,12);
-        sourceSelector.setStateListAnimator(null);
-        sourceSelector.setPadding(app.dp(10),0,app.dp(10),0);
-        sourceSelector.setText(channelName());
-        sourceSelector.setContentDescription("更新渠道");
-        channelRow.addView(sourceSelector,new LinearLayout.LayoutParams(app.dp(160),app.dp(48)));
-        parent.addView(channelRow);
+        app.label(parent,"更新渠道",14,Main.TEXT);
+        sourceSelector=app.segments(parent,new String[]{"GitHub","Cloudflare"},prefs.getBoolean("updateViaCloudflare",false)?1:0,false,this::selectChannel);
         app.lightButton(parent,"检查更新",()->check(CheckSource.MANUAL));
         progress=new ProgressBar(app,null,android.R.attr.progressBarStyleHorizontal);
         progress.setProgressTintList(android.content.res.ColorStateList.valueOf(Main.BLUE));
         progress.setMax(100);progress.setVisibility(android.view.View.GONE);
         parent.addView(progress,new LinearLayout.LayoutParams(-1,app.dp(8)));
         status=app.label(parent,"",14,Main.SUB);
-        sourceSelector.setOnClickListener(v->new AlertDialog.Builder(app,android.R.style.Theme_Material_Light_Dialog_Alert).setTitle("更新渠道")
-            .setSingleChoiceItems(new String[]{"GitHub","Cloudflare"},prefs.getBoolean("updateViaCloudflare",false)?1:0,(dialog,position)->{
-                dialog.dismiss();
-                if(downloading)return;
-                boolean chosen=position==1;
-                if(chosen==prefs.getBoolean("updateViaCloudflare",false))return;
-                prefs.edit().putBoolean("updateViaCloudflare",chosen).apply();
-                sourceSelector.setText(channelName());
-                ready=false;check(CheckSource.PAGE);
-            }).setNegativeButton("取消",null).show());
         cleanOldApks();
         if(automatic.isChecked()) check(CheckSource.STARTUP);
     }
@@ -124,7 +101,11 @@ final class Updates {
     }
 
     private boolean alive() { return !app.isFinishing() && !app.isDestroyed(); }
-    private String channelName(){return prefs.getBoolean("updateViaCloudflare",false)?"Cloudflare  ▾":"GitHub  ▾";}
+    private void selectChannel(int position){
+        if(downloading)return;boolean chosen=position==1;if(chosen==prefs.getBoolean("updateViaCloudflare",false))return;
+        prefs.edit().putBoolean("updateViaCloudflare",chosen).apply();app.selectSegment(sourceSelector,position,false);ready=false;check(CheckSource.PAGE);
+    }
+    private void enableChannels(boolean enabled){for(Button b:sourceSelector)b.setEnabled(enabled);}
 
     void onPageOpened() { if(!checking && !downloading && !ready)check(CheckSource.PAGE); }
 
@@ -182,14 +163,14 @@ final class Updates {
         downloadDialog.show();
     }
     private void finishDownload(){
-        downloading=false;sourceSelector.setEnabled(true);
+        downloading=false;enableChannels(true);
         if(downloadDialog!=null)downloadDialog.dismiss();
         progress.setVisibility(android.view.View.GONE);
     }
     private void download(Release release) {
         if(downloading)return;
         if(release.mirror!=prefs.getBoolean("updateViaCloudflare",false)){check(CheckSource.PAGE);return;}
-        ++checkGeneration;checking=false;downloading=true;sourceSelector.setEnabled(false);
+        ++checkGeneration;checking=false;downloading=true;enableChannels(false);
         ready=false;status.setOnClickListener(null);
         openDownloadProgress();showDownloadProgress("正在连接下载源…",0);
         new Thread(()->{
