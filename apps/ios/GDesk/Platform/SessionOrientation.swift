@@ -64,6 +64,21 @@ struct DeskSceneCanvas:Equatable {
     @Published private(set) var localRotation=false
     @Published private(set) var failure:String?
     private var physicalDirection:DeskInterfaceDirection?
+    private let retainsSessionDirection:Bool
+    @Published private var pendingEntry:DeskInterfaceDirection?
+    private var savedDirection:DeskInterfaceDirection?
+    private var sessionActive=false
+    init(retainsSessionDirection:Bool=false){self.retainsSessionDirection=retainsSessionDirection}
+    var readyForViewport:Bool{canvas != nil && pendingEntry == nil && !isRotating}
+    func beginSession(preferred:DeskInterfaceDirection?){
+        guard retainsSessionDirection else{return}
+        sessionActive=true;savedDirection=nil
+        pendingEntry=manualRotationAvailable ? preferred:nil
+        if window != nil{refresh()}
+    }
+    func endSession(){
+        sessionActive=false;pendingEntry=nil;savedDirection=nil;stopRequest()
+    }
     var rotationDegrees:Double{localRotation ? (direction == .landscape ? 90 : -90) : 0}
     private weak var window:UIWindow?
     private var anchor:UUID?
@@ -83,6 +98,9 @@ struct DeskSceneCanvas:Equatable {
     func attach(_ window:UIWindow?,anchor id:UUID){
         if let window{
             if self.window !== window || anchor != id{
+                if sessionActive && retainsSessionDirection && manualRotationAvailable && pendingEntry==nil {
+                    pendingEntry=direction ?? savedDirection
+                }
                 stopRequest();self.window=window;anchor=id
                 if direction != nil {direction=nil};canvas=nil;physicalDirection=nil;localRotation=false
             }
@@ -91,6 +109,7 @@ struct DeskSceneCanvas:Equatable {
     }
     func detach(anchor id:UUID){
         guard anchor==id else{return}
+        if sessionActive && retainsSessionDirection && manualRotationAvailable{savedDirection=direction ?? pendingEntry ?? savedDirection}
         stopRequest();window=nil;anchor=nil
         direction=nil;failure=nil;canvas=nil;physicalDirection=nil;localRotation=false
     }
@@ -107,6 +126,13 @@ struct DeskSceneCanvas:Equatable {
         let effective=localRotation ? actual?.opposite:actual
         if effective != direction{direction=effective}
         if target != nil,actual==target{stopRequest()}
+        // When a full-screen presenter is recreated, recover the existing
+        // logical direction once. Ordinary system rotations remain available.
+        if manualRotationAvailable,let wanted=pendingEntry,let actual,activeScene {
+            pendingEntry=nil
+            if effective != wanted,actual != wanted { _=request(wanted) }
+            else if effective != wanted {localRotation=false;refresh()}
+        }
     }
     func clearFailure(){failure=nil}
 

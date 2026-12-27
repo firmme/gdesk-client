@@ -34,6 +34,7 @@ struct RootView:View{
     @Environment(\.horizontalSizeClass) var width
     @State private var page:DeskRoutePage = .devices
     @StateObject private var homeOrientation=DeskSessionOrientation()
+    @StateObject private var sessionOrientation=DeskSessionOrientation(retainsSessionDirection:true)
     @Environment(\.scenePhase) private var phase
     @State private var pendingHomePortrait=false
     @State private var sessionCoverActive=false
@@ -78,15 +79,18 @@ struct RootView:View{
         .animation(.easeInOut(duration:0.2),value:store.disconnectToast)
         .background{DeskOrientationAnchor(orientation:homeOrientation).allowsHitTesting(false).accessibilityHidden(true)}
         .onChange(of:store.remoteScreenVisible){_,visible in
-            if visible{pendingHomePortrait=false}
+            if visible{pendingHomePortrait=false;sessionOrientation.beginSession(preferred:homeOrientation.direction)}
         }
         .onChange(of:phase){_,value in
             if value == .active && pendingHomePortrait && !store.remoteScreenVisible {restoreHomePortrait()}
         }
         .fullScreenCover(isPresented:Binding(get:{store.remoteScreenVisible},set:{if !$0{store.cancelRemoteRecovery()}}),onDismiss:{
-            sessionCoverActive=false;pendingHomePortrait=true;restoreHomePortrait()
+            sessionCoverActive=false
+            guard !store.remoteScreenVisible else{return}
+            sessionOrientation.endSession()
+            pendingHomePortrait=true;restoreHomePortrait()
         }){
-            SessionScreen().environmentObject(store).interactiveDismissDisabled().onAppear{sessionCoverActive=true}
+            SessionScreen(orientation:sessionOrientation).environmentObject(store).interactiveDismissDisabled().onAppear{sessionCoverActive=true}
         }
         .fullScreenCover(isPresented:$store.toolVisible,onDismiss:{
             // Tool views explicitly close or hide; no accidental swipe teardown.

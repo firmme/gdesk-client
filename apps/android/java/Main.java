@@ -63,6 +63,56 @@ public final class Main extends Activity {
     private volatile boolean foreground;
     private long backgroundedAt;
     private boolean ready;
+    private boolean retryOpening,homePortraitPending;
+    private int lastPhysicalOrientation=-1;
+    private android.view.OrientationEventListener homePortraitListener;
+    private boolean tablet(){return getResources().getConfiguration().smallestScreenWidthDp>=600;}
+    private boolean landscape(){return getResources().getConfiguration().orientation==android.content.res.Configuration.ORIENTATION_LANDSCAPE;}
+    private void applyDirection(SessionOrientationPolicy.Direction d){
+        switch(d){
+            case SYSTEM:setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);break;
+            case PORTRAIT:setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);break;
+            case LANDSCAPE:setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);break;
+            case KEEP:break;
+        }
+    }
+    private void cancelHomePortraitLock(){
+        homePortraitPending=false;lastPhysicalOrientation=-1;
+        if(homePortraitListener!=null)homePortraitListener.disable();
+    }
+    private void maybeReleaseHomePortrait(){
+        if(homePortraitPending && peer==null && retryPeer==null && !landscape()
+                && SessionOrientationPolicy.upright(lastPhysicalOrientation)){
+            cancelHomePortraitLock();applyDirection(SessionOrientationPolicy.Direction.SYSTEM);
+        }
+    }
+    private void activateHomePortraitListener(){
+        if(!homePortraitPending || !resumed)return;
+        if(homePortraitListener==null)homePortraitListener=new android.view.OrientationEventListener(this){
+            @Override public void onOrientationChanged(int value){
+                lastPhysicalOrientation=value;maybeReleaseHomePortrait();
+            }
+        };
+        if(homePortraitListener.canDetectOrientation())homePortraitListener.enable();
+    }
+    private void restoreHomePortrait(){
+        cancelHomePortraitLock();
+        applyDirection(SessionOrientationPolicy.reset(tablet(),true,false));
+        if(!tablet()){homePortraitPending=true;activateHomePortraitListener();}
+    }
+    private void retainRetryDirection(){
+        cancelHomePortraitLock();
+        if(tablet())return;
+        int current=getRequestedOrientation();
+        // Preserve an explicit manual direction even if configuration is
+        // still catching up. A sensor-following session gets a temporary
+        // hold on its currently visible orientation.
+        if(current==ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                || current==ActivityInfo.SCREEN_ORIENTATION_SENSOR
+                || current==ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                || current==ActivityInfo.SCREEN_ORIENTATION_USER)
+            applyDirection(SessionOrientationPolicy.entry(false,landscape(),false,true));
+    }
     private static final long BACKGROUND_GRACE_MS = 30_000;
     private static final long RETRY_WINDOW_MS = 30_000;
     private static final long RETRY_COOLDOWN_MS = 45_000;
@@ -464,7 +514,7 @@ public final class Main extends Activity {
         statusTitle.setPadding(0,0,0,dp(2));
         statusDetail=label(statusBox,"",13,SUB);
         statusDetail.setPadding(0,0,0,dp(8));
-        statusRetry=button(statusBox,"重新连接",()->{if(retryPeer!=null){clearRetry();updateConnBanner();toast("已取消自动重连");}else restart();});
+        statusRetry=button(statusBox,"重新连接",()->{if(retryPeer!=null){clearRetry();restoreHomePortrait();updateConnBanner();toast("已取消自动重连");}else restart();});
         style(statusRetry,BLUE,12);
         statusRetry.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams srlp=new LinearLayout.LayoutParams(-2,dp(40));
@@ -1953,8 +2003,11 @@ public final class Main extends Activity {
         audioBoth=connectionToggle(key,"sound_both",false);audioPlayback=false;
         pad.pointer.x = pad.pointer.y = .5f;
         expandRail();
-        setRequestedOrientation(getResources().getConfiguration().smallestScreenWidthDp>=600 || !androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock)?ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED:
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+        cancelHomePortraitLock();
+        boolean followSystem=!androidPeer.desktop() || singleApp || (desktopApp!=null && desktopApp.unlock);
+        // The retry kept the requested direction through the waiting page.
+        // Do not overwrite it with the default while the new peer opens.
+        if(!retryOpening || tablet())applyDirection(SessionOrientationPolicy.entry(tablet(),landscape(),followSystem,false));
         setWatch(only);
         if(singleApp) foldRail();
         coverVideo();
@@ -2089,7 +2142,9 @@ public final class Main extends Activity {
             ownerDesktop=hotSwitch=listening=matchRemoteDisplay=false;
             if(unknown) pad.pointer.direct=connectionToggle(peer,"direct",true);
         } else if(unknown) {
-            if(getResources().getConfiguration().smallestScreenWidthDp<600)setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT);
+            // A host role learned after the first frame must not rotate the controller.
+            if(!tablet() && !retryOpening && getRequestedOrientation()==ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
+                applyDirection(SessionOrientationPolicy.entry(false,landscape(),false,false));
             listening=connectionToggle(null,"sound",true);
         }
         setWatch(!androidPeer.wantsControl() || !androidPeer.inputsAllowed());
@@ -2520,10 +2575,9 @@ public final class Main extends Activity {
             sessionTimer.removeCallbacks(refreshStats);
             refreshStats.run();
         });
-        railButton("旋转",Symbol.Kind.ROTATE,()->{
-            boolean landscape=remote.getWidth()>remote.getHeight();
+        if(!tablet())railButton("旋转",Symbol.Kind.ROTATE,()->{
             foldRail();
-            setRequestedOrientation(landscape?ActivityInfo.SCREEN_ORIENTATION_PORTRAIT:ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+            applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
         });
         RailButton disconnect=railButton("断开连接",Symbol.Kind.EXIT,this::disconnectByUser);
         disconnect.tint(0xffff9399);
@@ -3480,8 +3534,8 @@ public final class Main extends Activity {
         super.onStart();
         discardStaleSessionNotice();
         if(backgroundedAt>0 && android.os.SystemClock.elapsedRealtime()-backgroundedAt>=BACKGROUND_GRACE_MS){
-            clearRetry();
             if(peer!=null)restart(true);
+            else if(retryPeer!=null)endDesktopRetry();
         }
         backgroundedAt=0;
         foreground = true;
@@ -3505,6 +3559,7 @@ public final class Main extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed=true;
+        activateHomePortraitListener();
         refreshSpeedCaptions();
         continueAppHandoff();
         resumeUnlockedApp();
@@ -3514,6 +3569,7 @@ public final class Main extends Activity {
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
+        maybeReleaseHomePortrait();
         releaseHardwareKeys();
         if(pad!=null) pad.release();
         if(keyboard!=null) keyboard.resetModifiers();
@@ -3533,6 +3589,7 @@ public final class Main extends Activity {
         pasteIntent.cancel();
         releaseHardwareKeys();
         resumed=false;
+        if(homePortraitListener!=null)homePortraitListener.disable();
         clearAppHandoff();
         if(pad!=null) pad.release();
         if(keyboard!=null) keyboard.resetModifiers();
@@ -3568,6 +3625,7 @@ public final class Main extends Activity {
     }
 
     @Override protected void onDestroy() {
+        cancelHomePortraitLock();
         HostSession.reset(this);
         sessionTimer.removeCallbacksAndMessages(null);
         clearAppViewportLayout();
@@ -3616,7 +3674,9 @@ public final class Main extends Activity {
         getWindow().setNavigationBarColor(light?PAPER:BG);
     }
 
-    private void reset() {
+    private void reset(){reset(false);}
+    private void reset(boolean retainDirection) {
+        boolean hadRemote=peer!=null || retryPeer!=null;
         HostSession.reset(this);
         sessionTimer.removeCallbacks(backgroundExpiry);
         sessionTimer.removeCallbacks(hideRailWhenIdle);
@@ -3673,15 +3733,17 @@ public final class Main extends Activity {
         requested=false;
         remote.setVisibility(View.GONE);
         remote.setKeepScreenOn(false);
-        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        if(SessionOrientationPolicy.reset(tablet(),hadRemote,retainDirection)!=SessionOrientationPolicy.Direction.KEEP)
+            restoreHomePortrait();
         showHome(true);
         devices.removeAllViews();
     }
     void restart() { restart(false); }
 
-    private void restart(boolean keepDeviceList) {
+    private void restart(boolean keepDeviceList) {restart(keepDeviceList,false);}
+    private void restart(boolean keepDeviceList,boolean retainDirection) {
         JSONArray previous=peers;
-        reset();
+        reset(retainDirection);
         connState = 0;
         connError = "";
         if(keepDeviceList) {
@@ -3712,6 +3774,7 @@ public final class Main extends Activity {
     private void endDesktopRetry() {
         String reason=retryFailure;
         clearRetry();
+        restoreHomePortrait();
         updateConnBanner();
         if(reason!=null) notifySessionEnded(reason);
     }
@@ -3761,7 +3824,8 @@ public final class Main extends Activity {
     private void queueDesktopRetry(String message,boolean updating){
         String dest=peer,application=appLaunch;long account=user,now=android.os.SystemClock.elapsedRealtime();
         boolean only=viewOnly,app=singleApp && !application.isEmpty();
-        restart(true);
+        retainRetryDirection();
+        restart(true,true);
         retryPeer=dest;retryAccount=account;retryFailure=message;retryViewOnly=only;
         retryApplication=application;retrySingleApp=app;
         retryNotBefore=now+(updating?10_000:1000);retryUntil=(backgroundedAt>0?Math.min(now,backgroundedAt):now)+RETRY_WINDOW_MS;
@@ -3774,7 +3838,7 @@ public final class Main extends Activity {
         String dest=retryPeer,reason=retryFailure,app=retryApplication;
         long account=retryAccount,until=retryUntil,earliest=retryNotBefore;
         boolean watch=retryViewOnly,one=retrySingleApp;
-        restart(true);
+        restart(true,true);
         retryPeer=dest;retryFailure=reason;retryApplication=app;retrySingleApp=one;
         retryAccount=account;retryUntil=until;retryNotBefore=earliest;retryViewOnly=watch;
         sessionTimer.postDelayed(retryExpiry,Math.max(0,until-android.os.SystemClock.elapsedRealtime()));
@@ -3794,8 +3858,11 @@ public final class Main extends Activity {
                     || d.optBoolean("controllerOnly")) continue;
             String key=retryPeer,app=retryApplication;boolean one=retrySingleApp,only=retryViewOnly;
             clearRetry();updateConnBanner();
-            if(one){connectApp(key,app);returnWatch=only;}else connect(key,only);
-            toast("远端已上线，正在重连");
+            retryOpening=true;
+            try{if(one){connectApp(key,app);returnWatch=only;}else connect(key,only);}
+            finally{retryOpening=false;}
+            if(peer==null)restoreHomePortrait();
+            else toast("远端已上线，正在重连");
             return;
         }
     }
@@ -3816,6 +3883,14 @@ public final class Main extends Activity {
             if(!revoked && canResumeDesktop() && (updating || (!foreground && transientNetwork) || (transientNetwork && now>=nextRetryAllowed))){
                 nextRetryAllowed=now+RETRY_COOLDOWN_MS;
                 queueDesktopRetry(updating?message:"网络中断，等待重新连接",updating);
+                return;
+            }
+            if(!revoked && retryPeer!=null && transientNetwork && now<retryUntil){
+                connState=2;updateConnBanner();
+                sessionTimer.postDelayed(()->{
+                    if(session==id && retryPeer!=null && android.os.SystemClock.elapsedRealtime()<retryUntil)
+                        restartPreservingRetry();
+                },1000);
                 return;
             }
             if (!revoked && peer!=null) {

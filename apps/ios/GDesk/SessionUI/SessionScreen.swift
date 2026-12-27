@@ -23,12 +23,17 @@ struct SessionScreen:View {
     @Environment(\.displayScale) var scale
     @Environment(\.scenePhase) var phase
     @StateObject private var input:GDeskInteractionController
-    @StateObject private var orientation=DeskSessionOrientation()
+    @StateObject private var orientation:DeskSessionOrientation
     @State private var panel:SessionPanel?
     @StateObject private var toolbar=DeskFloatingToolbarState()
     @State private var oldIdle=false
-    init(input:GDeskInteractionController?=nil){
+    init(input:GDeskInteractionController?=nil,orientation:DeskSessionOrientation?=nil){
         _input=StateObject(wrappedValue:input ?? GDeskInteractionController())
+        _orientation=StateObject(wrappedValue:orientation ?? DeskSessionOrientation())
+    }
+    private func sendViewport(_ size:CGSize,scale:CGFloat){
+        guard orientation.readyForViewport else{return}
+        store.setViewport(size,scale:scale)
     }
     private var defaultCanvasLayout:GDeskCanvasLayout{
         guard let s=store.session else{return .fit}
@@ -108,20 +113,23 @@ struct SessionScreen:View {
                         }
                     }.frame(width:stage.width,height:stage.height).clipped()
                     .onAppear {
-                        store.setViewport(stage,scale:scale)
+                        sendViewport(stage,scale:scale)
                         input.pointerMode=s.direct ? .direct:.trackpad
                     }
                     .onChange(of:s.id){_,_ in
-                        store.setViewport(stage,scale:scale)
+                        sendViewport(stage,scale:scale)
                         input.pointerMode=s.direct ? .direct:.trackpad
                     }
                     .onChange(of:geo.size){_,size in
                         orientation.refresh()
-                        store.setViewport(size,scale:scale)
+                        sendViewport(size,scale:scale)
+                    }
+                    .onChange(of:orientation.readyForViewport){_,ready in
+                        if ready{sendViewport(stage,scale:scale)}
                     }
                     .onChange(of:scale){_,value in
                         orientation.refresh()
-                        store.setViewport(stage,scale:value)
+                        sendViewport(stage,scale:value)
                     }
                     .onChange(of:s.direct){_,value in input.pointerMode=value ? .direct:.trackpad}
                     .onChange(of:s.lockedDesktop){_,locked in
