@@ -8,6 +8,12 @@ use tokio::sync::watch;
 #[cfg(windows)]
 #[path = "gpu_native.rs"]
 mod gpu_native;
+#[cfg(any(windows, test))]
+#[path = "native_mux.rs"]
+mod native_mux;
+#[cfg(any(windows, test))]
+#[path = "native_rate.rs"]
+mod native_rate;
 #[cfg(all(test, windows))]
 #[path = "gpu_direct.rs"]
 mod gpu_direct;
@@ -1736,9 +1742,12 @@ async fn capture(
         // desktop. Any encoder, packetization, transport or GPU failure
         // retires the generation and falls back to the established pipeline.
         // No privacy state is inferred from the encoded stream.
+        // Keep capture-to-decode latency for the UI. Rate adaptation sees
+        // only transport/decoder pressure, never time spent in GPU processing.
+        let (downstream, _) = watch::channel(0);
         let result=tokio::select! {
-            res=gpu_native::stream(c, mode, screen, delay)=>Some(res),
-            next=adapt(c,max,max,delay)=>{initial_rate=next;None},
+            res=gpu_native::stream(c, mode, screen, delay, &downstream)=>Some(res),
+            next=adapt(c,max,max,&downstream)=>{initial_rate=next;None},
         };
         match result {
             Some(Ok(true))=>return Ok(true),

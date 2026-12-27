@@ -265,7 +265,7 @@ async fn native_stream(
 
 async fn native_rust_stream(c: &Connection, mode: Settings, screen: Display) -> Result<()> {
     let (delay, _) = watch::channel(0);
-    super::gpu_native::stream(c, mode, screen, &delay)
+    super::gpu_native::stream(c, mode, screen, &delay, &watch::channel(0).0)
         .await
         .map(|_| ())
 }

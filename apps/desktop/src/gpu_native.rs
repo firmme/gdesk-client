@@ -24,6 +24,7 @@ pub(super) struct Packet {
     pub captured: Instant,
     pub bytes: Vec<u8>,
     credit: OwnedSemaphorePermit,
+    sequence_header: Vec<u8>,
 }
 struct Mf;
 impl Mf {
@@ -80,6 +81,9 @@ struct Encoder {
     _manager: IMFDXGIDeviceManager,
     output: MFT_OUTPUT_STREAM_INFO,
     need: usize,
+    rate_probe: Option<super::native_rate::RateProbe>,
+    first_output: bool,
+    frame_size: u64,
 }
 impl Drop for Encoder {
     fn drop(&mut self) {
@@ -153,6 +157,8 @@ unsafe fn encoder(
         &mut p,
         &mut n,
     )?;
+    crate::trace("native-adapter-vendor", desc.VendorId as u64);
+    crate::trace("native-hardware-transforms", n as u64);
     let list = Activations {
         ptr: p,
         len: n as usize,
@@ -189,6 +195,9 @@ unsafe fn encoder(
                 _manager: manager.clone(),
                 output: info,
                 need: 0,
+                rate_probe: super::native_rate::RateProbe::new(desc.VendorId, fps, rate),
+                first_output: true,
+                frame_size: ((w as u64) << 32) | h as u64,
             })
         };
         if let Ok(enc) = trial() {
@@ -224,8 +233,13 @@ unsafe fn output(
         .as_ref()
         .is_err_and(|e| e.code() == MF_E_TRANSFORM_STREAM_CHANGE)
     {
-        enc.transform
-            .SetOutputType(0, &enc.transform.GetOutputAvailableType(0, 0)?, 0)?;
+        let next = enc.transform.GetOutputAvailableType(0, 0)?;
+        anyhow::ensure!(
+            next.GetGUID(&MF_MT_SUBTYPE)? == MFVideoFormat_H264
+                && next.GetUINT64(&MF_MT_FRAME_SIZE)? == enc.frame_size,
+            "MFT changed native video format"
+        );
+        enc.transform.SetOutputType(0, &next, 0)?;
         enc.output = enc.transform.GetOutputStreamInfo(0)?;
         return Ok(());
     }
@@ -260,9 +274,45 @@ unsafe fn output(
         "native-capture-encoded-us",
         captured.elapsed().as_micros() as u64,
     );
+    // One in-place correction at most. Unsupported dynamic settings must
+    // never abort a working encoder, force an IDR, or stall on a retry loop.
+    if let Some(probe) = enc.rate_probe.as_mut()
+        && let Some(bps) = probe.observe(Duration::from_nanos(pts as u64 * 100), bytes.len())
+    {
+        enc.rate_probe = None;
+        let applied = enc
+            .transform
+            .cast::<ICodecAPI>()
+            .and_then(|api| api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(bps)));
+        crate::trace(
+            "native-amd-mean-bps",
+            if applied.is_ok() { bps as u64 } else { 0 },
+        );
+    }
     // Don't drop encoded P frames. A full queue retires the stream, allowing a
     // caller to restart with a fresh IDR or fall back to the existing path.
+    // Some hardware transforms expose SPS/PPS only on the output type.
+    // Query after the first output (including any initial format change).
+    let mut sequence_header = Vec::new();
+    if enc.first_output {
+        enc.first_output = false;
+        let media = enc.transform.GetOutputCurrentType(0)?;
+        anyhow::ensure!(
+            media.GetUINT64(&MF_MT_FRAME_SIZE)? == enc.frame_size,
+            "MFT output dimensions changed"
+        );
+        if let Ok(len @ 1..=65536) = media.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
+            sequence_header.resize(len as usize, 0);
+            if media
+                .GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut sequence_header, None)
+                .is_err()
+            {
+                sequence_header.clear();
+            }
+        }
+    }
     tx.try_send(Packet {
+        sequence_header,
         captured,
         bytes,
         credit,
@@ -377,6 +427,13 @@ pub(super) fn run(
             Some(&mut input),
         )?;
         let input = input.unwrap();
+        // A full 4K BGRA copy moves 32 MiB per update. Try a borrowed view
+        // only on the tested Intel 4K path. Never retain the duplication
+        // resource after ReleaseFrame. The encoder still owns its NV12 slot.
+        let mut gpu_desc = Dxgi::DXGI_ADAPTER_DESC1::default();
+        adapter.GetDesc1(&mut gpu_desc)?;
+        let mut direct = gpu_desc.VendorId == 0x8086 && sw >= 3840 && sh >= 2160;
+        let mut traced = false;
         let slot = || -> Result<Slot> {
             let surface = tex(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET.0 as u32)?;
             let mut view = None;
@@ -420,10 +477,23 @@ pub(super) fn run(
         vc.VideoProcessorSetOutputColorSpace(
             &vp,
             &D3D11_VIDEO_PROCESSOR_COLOR_SPACE {
-                _bitfield: (1 << 2) | (2 << 4),
+                _bitfield: (1 << 2) | ((D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235.0 as u32) << 4),
             },
         );
         let mut enc = encoder(&dev, &adapter, w, h, fps, rate)?;
+        // Poll async MFT events at millisecond resolution, also when the
+        // production host runs without a foreground GUI or audio callback.
+        struct Timer(bool);
+        impl Drop for Timer {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        windows::Win32::Media::timeEndPeriod(1);
+                    }
+                }
+            }
+        }
+        let _timer = Timer(windows::Win32::Media::timeBeginPeriod(1) == 0);
         let start = Instant::now();
         let mut due = start;
         let mut checked = start;
@@ -457,7 +527,16 @@ pub(super) fn run(
                     .is_some_and(|(_, t, _)| t.elapsed() > Duration::from_millis(450))),
                 "native hardware encoder stalled"
             );
+            // If a previous submission is already late, avoid queuing
+            // another full-resolution copy behind it. DXGI coalesces changes
+            // while we continue draining MFT events and checking the desktop.
+            let gpu_late = slots.iter().any(|s| {
+                s.pending
+                    .as_ref()
+                    .is_some_and(|(_, captured, _)| captured.elapsed() >= interval)
+            });
             if enc.need > 0
+                && !gpu_late
                 && Instant::now() >= due
                 && let Some(slot) = slots.iter_mut().find(|s| s.pending.is_none())
                 && let Ok(credit) = credits.clone().try_acquire_owned()
@@ -469,23 +548,48 @@ pub(super) fn run(
                         let _held = Acquired(&dda);
                         if info.LastPresentTime != 0 {
                             let captured = Instant::now();
+                            crate::trace("native-accumulated", info.AccumulatedFrames as u64);
                             let tex = resource
                                 .ok_or_else(|| anyhow::anyhow!("capture surface missing"))?
                                 .cast::<ID3D11Texture2D>()?;
-                            ctx.CopyResource(&bgra, &tex);
-                            let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                                Enable: BOOL(1),
-                                pInputSurface: ManuallyDrop::new(Some(input.clone())),
-                                ..Default::default()
+                            let blit = |view: ID3D11VideoProcessorInputView| {
+                                let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                                    Enable: BOOL(1),
+                                    pInputSurface: ManuallyDrop::new(Some(view)),
+                                    ..Default::default()
+                                };
+                                let result = vc.VideoProcessorBlt(
+                                    &vp,
+                                    &slot.view,
+                                    0,
+                                    std::slice::from_ref(&stream),
+                                );
+                                drop(ManuallyDrop::take(&mut stream.pInputSurface));
+                                result
                             };
-                            let result = vc.VideoProcessorBlt(
-                                &vp,
-                                &slot.view,
-                                0,
-                                std::slice::from_ref(&stream),
-                            );
-                            drop(ManuallyDrop::take(&mut stream.pInputSurface));
-                            result?;
+                            if direct {
+                                let mut borrowed = None;
+                                direct = vd
+                                    .CreateVideoProcessorInputView(
+                                        &tex,
+                                        &en,
+                                        &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                                            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                                            ..Default::default()
+                                        },
+                                        Some(&mut borrowed),
+                                    )
+                                    .is_ok()
+                                    && borrowed.is_some_and(|view| blit(view).is_ok());
+                                if !traced || !direct {
+                                    crate::trace("native-direct-input", direct as u64);
+                                    traced = true;
+                                }
+                            }
+                            if !direct {
+                                ctx.CopyResource(&bgra, &tex);
+                                blit(input.clone())?;
+                            }
                             let sample = MFCreateSample()?;
                             let b = MFCreateDXGISurfaceBuffer(
                                 &ID3D11Texture2D::IID,
@@ -500,7 +604,7 @@ pub(super) fn run(
                             enc.transform.ProcessInput(0, &sample, 0)?;
                             slot.pending = Some((pts, captured, credit));
                             enc.need -= 1;
-                            due = if captured.saturating_duration_since(due) > interval {
+                            due = if captured.saturating_duration_since(due) >= interval {
                                 captured + interval
                             } else {
                                 due + interval
@@ -519,102 +623,26 @@ pub(super) fn run(
     }
 }
 
-#[path = "../../../crates/mobile-controller/src/nut.rs"]
-mod nut;
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
-};
-use tokio::io::{AsyncRead, ReadBuf};
-struct Recording<R> {
-    input: R,
-    bytes: Vec<u8>,
-}
-impl<R: AsyncRead + Unpin> AsyncRead for Recording<R> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        let n = buf.filled().len();
-        let result = Pin::new(&mut self.input).poll_read(cx, buf);
-        if let Poll::Ready(Ok(())) = result {
-            self.bytes.extend_from_slice(&buf.filled()[n..]);
-            if self.bytes.len() > 8 * 1024 * 1024 {
-                return Poll::Ready(Err(std::io::Error::other("native NUT packet limit")));
-            }
-        }
-        result
-    }
-}
-fn prefix(data: &[u8], pos: usize) -> usize {
-    let s = &data[pos..];
-    if s.starts_with(&[0, 0, 0, 1]) {
-        4
-    } else if s.starts_with(&[0, 0, 1]) {
-        3
-    } else {
-        0
-    }
-}
-// Emit exactly one AUD per access-unit boundary. The delimiter following a
-// complete MFT sample allows the compressed remux parser to deliver that
-// image without waiting for the next desktop update. Other NALs are unchanged.
-fn annexb_delimited(data: &[u8], first: bool) -> Result<Vec<u8>> {
-    const AUD: &[u8] = &[0, 0, 0, 1, 9, 0xf0];
-    let mut out = Vec::with_capacity(data.len() + 12);
-    if first {
-        out.extend_from_slice(AUD)
-    }
-    let mut pos = 0;
-    while pos < data.len() {
-        let n = prefix(data, pos);
-        anyhow::ensure!(n > 0 && pos + n < data.len(), "invalid Annex B AU");
-        let mut end = pos + n + 1;
-        while end < data.len() && prefix(data, end) == 0 {
-            end += 1;
-        }
-        if data[pos + n] & 31 != 9 {
-            out.extend_from_slice(&data[pos..end]);
-        }
-        pos = end;
-    }
-    out.extend_from_slice(AUD);
-    Ok(out)
-}
-#[test]
-fn annexb_access_units_keep_payload_and_avoid_duplicate_delimiter() {
-    let data = [0, 0, 0, 1, 9, 0x10, 0, 0, 1, 7, 1, 0, 0, 1, 5, 2];
-    let a = annexb_delimited(&data, true).unwrap();
-    assert_eq!(
-        a,
-        [
-            0, 0, 0, 1, 9, 0xf0, 0, 0, 1, 7, 1, 0, 0, 1, 5, 2, 0, 0, 0, 1, 9, 0xf0
-        ]
-    );
-    assert_eq!(annexb_delimited(&data, false).unwrap(), &a[6..]);
-    assert!(annexb_delimited(&[9, 1], true).is_err());
-}
 struct CancelWorker(Arc<std::sync::atomic::AtomicBool>);
 impl Drop for CancelWorker {
     fn drop(&mut self) {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 }
-// Opt-in candidate. MFT owns compressed output and the two raw GPU surfaces.
-// FFmpeg is used solely for NUT packetization of already compressed H264.
-// Each emitted access unit must map to one capture timestamp and one decode
-// ACK. A stale stream is reset as a unit; no dependent P-frame is skipped.
+// One credit per ACK slot, including GPU work. Never pre-encode a third
+// dependent frame while both slots are waiting on the network or decoder.
+// DXGI can coalesce those updates until a slot is actually available.
+const NATIVE_WINDOW: usize = 2;
 pub(super) async fn stream(
     c: &Connection,
     mode: Settings,
     screen: Display,
     delay: &watch::Sender<u64>,
+    downstream: &watch::Sender<u64>,
 ) -> Result<bool> {
-    // One bounded credit follows each frame from raw capture through decode ACK.
-    // When downstream is busy, skip acquiring raw frames, never encoded reference frames.
-    let credits = Arc::new(Semaphore::new(4));
-    let (tx, mut rx) = mpsc::channel(2);
+    let profile = profile(mode);
+    let credits = Arc::new(Semaphore::new(NATIVE_WINDOW));
+    let (tx, mut rx) = mpsc::channel(NATIVE_WINDOW);
     let cancel = CancelWorker(Arc::new(std::sync::atomic::AtomicBool::new(false)));
     let stop = cancel.0.clone();
     let (done, worker) = tokio::sync::oneshot::channel();
@@ -623,121 +651,59 @@ pub(super) async fn stream(
         .spawn(move || {
             let _ = done.send(run(screen, mode, tx, stop, credits));
         })?;
-    let (w, h, fps, _) = profile(mode);
-    let mut mux = ffmpeg()?
-        .stdin(Stdio::piped())
-        .args([
-            "-f",
-            "h264",
-            "-framerate",
-            &fps.to_string(),
-            "-probesize",
-            "32",
-            "-analyzeduration",
-            "1",
-            "-i",
-            "pipe:0",
-            "-c:v",
-            "copy",
-            "-an",
-            "-flush_packets",
-            "1",
-            "-f",
-            "nut",
-            "pipe:1",
-        ])
-        .spawn()?;
-    let mut input = mux.stdin.take().unwrap();
-    let mut encoded = Recording {
-        input: mux.stdout.take().unwrap(),
-        bytes: Vec::new(),
-    };
-    let marks = Mutex::new(VecDeque::<(Instant, OwnedSemaphorePermit)>::new());
-    let pump = async {
-        let mut first = true;
-        while let Some(frame) = rx.recv().await {
-            anyhow::ensure!(
-                frame.captured.elapsed() < Duration::from_millis(450),
-                "native frame stale before mux"
-            );
-            {
-                let mut pending = marks.lock().unwrap();
-                anyhow::ensure!(pending.len() < 4, "native compressed credit invariant");
-                pending.push_back((frame.captured, frame.credit));
-            }
-            let bytes = annexb_delimited(&frame.bytes, first)?;
-            first = false;
-            timeout(Duration::from_millis(450), input.write_all(&bytes)).await??;
-        }
-        anyhow::bail!("native encoder returned EOF")
-    };
-    let (packet_tx, mut packet_rx) = mpsc::channel::<(Instant, Vec<u8>, OwnedSemaphorePermit)>(1);
-    let parse = async {
-        let mut demux = nut::Demux::default();
-        loop {
-            demux.frame(&mut encoded).await?;
-            anyhow::ensure!(
-                demux.width == w && demux.height == h,
-                "native NUT dimensions changed"
-            );
-            let (stamp, credit) = marks
-                .lock()
-                .unwrap()
-                .pop_front()
-                .ok_or_else(|| anyhow::anyhow!("native mux emitted unexpected access unit"))?;
-            packet_tx
-                .send((stamp, std::mem::take(&mut encoded.bytes), credit))
-                .await?;
-        }
-        #[allow(unreachable_code)]
-        Ok::<bool, anyhow::Error>(false)
-    };
     let (s, mut ack) = c.open_bi().await?;
     let mut s = ResetOnDrop(s);
     s.0.set_priority(-2)?;
     write(&mut s.0, &mode).await?;
     let send = async {
-        let mut outstanding = VecDeque::<(Instant, OwnedSemaphorePermit)>::new();
+        let mut mux = super::native_mux::NativeMux::default();
+        let mut outstanding = VecDeque::<(Instant, Instant, OwnedSemaphorePermit)>::new();
         let mut primed = false;
+        let startup = Instant::now();
         loop {
             let budget = if primed {
                 Duration::from_millis(450)
             } else {
                 Duration::from_secs(2)
             };
-            let remaining = outstanding
-                .front()
-                .map(|(t, _)| budget.saturating_sub(t.elapsed()))
-                .unwrap_or(budget);
+            let remaining =
+                budget.saturating_sub(outstanding.front().map_or(startup, |p| p.0).elapsed());
             tokio::select! {
                 biased;
-                result=ack.read_u8(),if !outstanding.is_empty()=>{result?;let (stamp, credit)=outstanding.pop_front().unwrap();drop(credit);let elapsed=stamp.elapsed();delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);crate::trace("native-capture-ack-us",elapsed.as_micros() as u64);primed=true;}
-                _=tokio::time::sleep(remaining),if !outstanding.is_empty()||!primed=>anyhow::bail!("native media deadline"),
-                packet=packet_rx.recv(),if outstanding.len()<2=>{
-                    let(stamp,bytes,credit)=packet.ok_or_else(||anyhow::anyhow!("native mux ended"))?;
-                    anyhow::ensure!(stamp.elapsed()<budget,"native encoded frame stale");
-                    timeout(budget.saturating_sub(stamp.elapsed()),s.0.write_all(&bytes)).await??;
-                    outstanding.push_back((stamp,credit));
+                result = ack.read_u8(), if !outstanding.is_empty() => {
+                    result?;
+                    let (captured, sent, credit) = outstanding.pop_front().unwrap();
+                    drop(credit);
+                    let elapsed = captured.elapsed();
+                    let transport = sent.elapsed();
+                    let reverse = c.rtt()/2;
+                    delay.send_replace(elapsed.saturating_sub(reverse).as_millis() as u64);
+                    downstream.send_replace(transport.saturating_sub(reverse).as_millis() as u64);
+                    crate::trace("native-capture-ack-us",elapsed.as_micros() as u64);
+                    crate::trace("native-send-ack-us",transport.as_micros() as u64);
+                    primed = true;
+                }
+                _ = tokio::time::sleep(remaining), if !outstanding.is_empty() || !primed =>
+                    anyhow::bail!("native media deadline"),
+                packet = rx.recv(), if outstanding.len() < NATIVE_WINDOW => {
+                    let Some(frame) = packet else { return Ok::<(),anyhow::Error>(()) };
+                    let bytes = mux.packet(profile, &frame.bytes, &frame.sequence_header)?;
+                    let sent = Instant::now();
+                    let age = sent.duration_since(frame.captured);
+                    crate::trace("native-capture-send-us",age.as_micros() as u64);
+                    anyhow::ensure!(age < budget,"native encoded frame stale");
+                    let available = if primed && outstanding.is_empty() {budget-age} else {remaining.min(budget-age)};
+                    timeout(available,s.0.write_all(&bytes)).await??;
+                    crate::trace("native-write-us",sent.elapsed().as_micros() as u64);
+                    outstanding.push_back((frame.captured, sent, frame.credit));
                 }
             }
         }
     };
-    let watchdog = async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            anyhow::ensure!(
-                !marks
-                    .lock()
-                    .unwrap()
-                    .front()
-                    .is_some_and(|(stamp, _)| stamp.elapsed() > Duration::from_millis(450)),
-                "native compressed mux deadline"
-            );
-        }
-        #[allow(unreachable_code)]
-        Ok::<bool, anyhow::Error>(false)
-    };
-    tokio::select! {r=pump=>r,r=parse=>r,r=send=>r,r=worker=>r?,r=watchdog=>r}
+    // A closed packet channel can race the worker's completion notification.
+    // Preserve its desktop-change result or device error in either order.
+    tokio::pin!(worker);
+    tokio::select! { r=&mut worker=>r?, r=send=>{r?; worker.await?} }
 }
 
 #[cfg(test)]

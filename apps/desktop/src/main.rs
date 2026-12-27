@@ -52,6 +52,12 @@ mod terminal_ui;
 mod tools;
 mod ui;
 mod updates;
+#[cfg(any(windows, test))]
+#[path = "../../../crates/mobile-controller/src/host_nut.rs"]
+mod host_nut;
+#[cfg(test)]
+#[path = "../../../crates/mobile-controller/src/nut.rs"]
+mod nut;
 mod video;
 mod window_picker;
 const APP_NAME: &str = "GDesk";
