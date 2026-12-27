@@ -936,15 +936,17 @@ enum SettingsSection {
     Account,
     Logs,
     Notifications,
+    Host,
     Connection,
     Updates,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Account,
         Self::Logs,
         Self::Notifications,
+        Self::Host,
         Self::Connection,
         Self::Updates,
     ];
@@ -958,6 +960,7 @@ impl SettingsSection {
             Self::Account => ("账号", "GDesk 账号", Icon::User),
             Self::Logs => ("记录", "连接记录", Icon::Monitor),
             Self::Notifications => ("通知", "飞书通知", Icon::Settings),
+            Self::Host => ("被控端", "本机被控设置", Icon::Monitor),
             Self::Connection => ("连接", "默认连接", Icon::Route),
             Self::Updates => ("更新", "软件更新", Icon::Update),
         }
@@ -1435,6 +1438,11 @@ impl App {
                         ui.separator();
                     }
                     self.home.feishu.show(ui, &self.state, &self.tx);
+                }
+                SettingsSection::Host => {
+                    crate::headless::settings(ui);
+                    #[cfg(windows)]
+                    if ui.button("虚拟屏驱动与诊断").clicked() { self.home.diagnostics = true; }
                 }
                 SettingsSection::Connection => self.connection_settings(ui),
                 SettingsSection::Updates => self.update_settings(ui),

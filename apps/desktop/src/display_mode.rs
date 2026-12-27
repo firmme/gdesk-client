@@ -225,6 +225,7 @@ pub(super) fn options(index:u32) -> super::DisplayOptions {
 }
 struct Restore {
     device: Name,
+    identity: Option<String>,
     original: [u32; 2],
     original_hz: u32,
     changed: Option<[u32; 2]>,
@@ -232,6 +233,10 @@ struct Restore {
 }
 impl Drop for Restore {
     fn drop(&mut self) {
+        // Windows can reuse a GDI name for a newly attached monitor.
+        if crate::app_window_windows::monitor::monitor_identity(&self.device) != self.identity {
+            return;
+        }
         // Restore resolution before DPI so DisplayConfig evaluates the original
         // DPI step against the original resolution's valid step range.
         if self.changed.is_some() && current(&self.device) == self.changed {
@@ -302,6 +307,7 @@ impl Session {
 
         let guard = self.restore.insert(Restore {
             device,
+            identity: crate::app_window_windows::monitor::monitor_identity(&device),
             original,
             original_hz,
             changed: None,
@@ -357,4 +363,15 @@ pub(crate) fn restore_virtual_scale(device: &Name, original: u32, applied: u32) 
     if let Some(s) = scale(device) && s.percent() == Some(applied) {
         s.set(original);
     }
+}
+
+/// The headless primary outlives a session, so it has no Restore guard.
+pub(crate) fn primary_scale(device: &Name, desired: u32) -> Option<u32> {
+    let current = scale(device)?;
+    let step = current.nearest(desired)?;
+    if current.percent() == Some(step) {
+        return Some(step);
+    }
+    current.set(step).then_some(())?;
+    scale(device)?.percent().filter(|pct| *pct == step)
 }

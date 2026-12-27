@@ -230,7 +230,7 @@ fn query(kind: u32) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_M
     None
 }
 
-fn is_session_target(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
+fn monitor_path(p: &DISPLAYCONFIG_PATH_INFO) -> Option<String> {
     let mut info = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
     info.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -238,12 +238,20 @@ fn is_session_target(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
         adapterId: p.targetInfo.adapterId,
         id: p.targetInfo.id,
     };
+    (unsafe { DisplayConfigGetDeviceInfo(&mut info.header) } == 0)
+        .then(|| name(&info.monitorDevicePath).to_ascii_uppercase())
+}
+
+pub(crate) fn monitor_identity(device: &GdiName) -> Option<String> {
+    let (paths, _) = query(QDC_ONLY_ACTIVE_PATHS)?;
+    let path = paths.iter().find(|p| source_name(p).as_ref() == Some(device))?;
+    monitor_path(path).filter(|id| !id.is_empty())
+}
+
+fn is_session_target(p: &DISPLAYCONFIG_PATH_INFO) -> bool {
     // Exact monitor model from the supported MttVDD package. Other virtual
     // adapters, stale paths and physical screen order are not candidates.
-    (unsafe { DisplayConfigGetDeviceInfo(&mut info.header) == 0 })
-        && name(&info.monitorDevicePath)
-            .to_ascii_uppercase()
-            .starts_with(r"\\?\DISPLAY#MTT1337#")
+    monitor_path(p).is_some_and(|id| id.starts_with(r"\\?\DISPLAY#MTT1337#"))
 }
 
 fn supported_adapter(p: &DISPLAYCONFIG_PATH_INFO, installed: &[String]) -> bool {
@@ -294,7 +302,7 @@ fn apply(paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]) -
             paths.len() as u32,
             paths.as_ptr(),
             modes.len() as u32,
-            modes.as_ptr(),
+            if modes.is_empty() { std::ptr::null() } else { modes.as_ptr() },
             flags | action,
         )
     };
@@ -399,6 +407,10 @@ pub(crate) fn disconnect_idle_virtual_output() -> anyhow::Result<bool> {
 // desktop. Only a different, inactive target with a free source is ours.
 fn spare_output(active: &[DISPLAYCONFIG_PATH_INFO]) -> Option<DISPLAYCONFIG_PATH_INFO> {
     if active.is_empty() { return None; }
+    inactive_output(active, false)
+}
+
+fn inactive_output(active: &[DISPLAYCONFIG_PATH_INFO], primary: bool) -> Option<DISPLAYCONFIG_PATH_INFO> {
     let installed = crate::virtual_driver::adapter_interfaces().ok()?;
     if installed.is_empty() { return None; }
     let (all, _) = query(QDC_ALL_PATHS)?;
@@ -410,12 +422,25 @@ fn spare_output(active: &[DISPLAYCONFIG_PATH_INFO]) -> Option<DISPLAYCONFIG_PATH
             && supported_adapter(p, &installed)
     });
     let first = candidates.next()?;
-    (!candidates.any(|p| target(&p) != target(&first))).then_some(first)
+    (primary || !candidates.any(|p| target(&p) != target(&first))).then_some(first)
 }
 
 pub(crate) fn spare_virtual_output() -> bool {
     query(QDC_ONLY_ACTIVE_PATHS).and_then(|(active, _)| spare_output(&active)).is_some()
 }
+
+fn activate(path: &mut DISPLAYCONFIG_PATH_INFO) {
+    path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+    path.sourceInfo.Anonymous.modeInfoIdx = u32::MAX;
+    path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
+    path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+    path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+    path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
+    path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+}
+
+#[path = "primary_windows.rs"]
+pub(crate) mod primary;
 
 pub(super) struct SessionOutput {
     target: Target,
@@ -431,13 +456,7 @@ impl SessionOutput {
         let (mut active, modes) = query(QDC_ONLY_ACTIVE_PATHS)?;
         let mut path = spare_output(&active)?;
         let key = target(&path);
-        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
-        path.sourceInfo.Anonymous.modeInfoIdx = u32::MAX;
-        path.targetInfo.Anonymous.modeInfoIdx = u32::MAX;
-        path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
-        path.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
-        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
-        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        activate(&mut path);
         active.push(path);
         let lease = crate::layout_journal::Lease::save("output", &key).ok()?;
         if !apply(&active, &modes) {

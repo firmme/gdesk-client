@@ -556,6 +556,10 @@ pub(super) async fn host(
         "远程应用：仅支持同一账号的设备。"
     );
     hello.settings.checked()?;
+    if !matches!(hello.catalog, Some(protocol::app_window::CatalogRequest::Scan)) {
+        // An app's viewport sizes its own window, never the primary desktop.
+        crate::headless::prepare(None).await;
+    }
     if let Some(error) = desktop_unavailable() {
         return reply_error(tx, error).await;
     }

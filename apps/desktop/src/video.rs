@@ -196,6 +196,8 @@ pub enum CaptureIssue {
 // Older hosts ignore the capability, and older viewers only receive Paused.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct VideoHello {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    headless_native: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     android_access: Option<protocol::AndroidAccess>,
     #[serde(flatten)]
@@ -230,6 +232,8 @@ enum Screens {
     Legacy(Vec<(u32, String)>),
     Enhanced {
         screens: Vec<(u32, String)>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        headless_native: bool,
         mac: bool,
         #[serde(default)]
         clip_files: bool,
@@ -1274,6 +1278,13 @@ fn displays() -> Result<Vec<Display>> {
     anyhow::ensure!(!out.is_empty(), "没有活动显示器");
     Ok(out)
 }
+fn desktop_output(outputs: &[Display], previous: Display, follow_primary: bool) -> Display {
+    let primary = || outputs.iter().find(|d| d.x == 0 && d.y == 0);
+    let selected = outputs.iter().find(|d| d.index == previous.index);
+    (if follow_primary { primary().or(selected) } else { selected.or_else(primary) })
+        .or_else(||outputs.first()).copied().unwrap_or(previous)
+}
+
 // Display enumeration can lag the power request, especially on macOS.
 async fn waking_displays(
     mut enumerate: impl FnMut() -> Result<Vec<Display>>,
@@ -1673,6 +1684,13 @@ impl Settings {
             monitor: None,
             ..self
         }
+    }
+
+    // Only negotiated for LAN desktops without an explicit resolution.
+    // Fit caps encoding at 4K even on a real 5K desktop. RateControl can
+    // subsequently lower bitrate without reconfiguring the display.
+    fn native_transport(self) -> Self {
+        self.preset(11).with_monitor(self.monitor)
     }
 
     fn for_screen(self, screen: Display) -> Self {
@@ -2975,7 +2993,7 @@ async fn viewer_phases(
         }
         let (mut tx, mut b) = c.open_bi().await?;
         tx.set_priority(10)?;
-        let (mut mode, monitor) = {
+        let (mut mode, monitor, headless_native) = {
             let panel = p.lock().unwrap();
             let mode = panel.profile.mode.unwrap_or_else(|| {
                 if c.remote_address().ip().is_loopback() {
@@ -2984,7 +3002,8 @@ async fn viewer_phases(
                     Settings::default()
                 }
             });
-            (mode, panel.monitor_target)
+            (mode, panel.monitor_target, panel.automatic_resolution && owner_desktop &&
+                is_lan_ip(c.remote_address().ip()))
         };
         if mode.fit.is_none() && mode.size <= 11 {
             mode = mode.preset(mode.size);
@@ -2994,6 +3013,7 @@ async fn viewer_phases(
         write(
             &mut tx,
             &VideoHello {
+                headless_native,
                 android_access: Some(requested),
                 mode,
                 capture_issues: true,
@@ -3035,6 +3055,7 @@ async fn viewer_phases(
                 Screens::Legacy(names) => names,
                 Screens::Enhanced {
                     screens,
+                    headless_native: native,
                     mac,
                     clip_files,
                     clipboard_bulk,
@@ -3049,6 +3070,7 @@ async fn viewer_phases(
                     display_options,
                     audio_playback,
                 } => {
+                    if native && headless_native { mode = mode.native_transport(); }
                     panel.audio_playback = !android && audio_playback;
                     panel.app_handoff = !android && owner_desktop && app_handoff;
                     panel.hot_switch = panel.app_handoff && hot_switch;
@@ -3410,6 +3432,7 @@ async fn host_phases(
         if display_power.is_none() {
             eprintln!("无法请求显示器保持唤醒");
         }
+        crate::headless::prepare(if owner_desktop { mode.monitor } else { None }).await;
         let mut color = ColorMode::default();
         #[cfg(windows)]
         let outputs = waking_displays(displays).await.unwrap_or_else(|_| {
@@ -3426,17 +3449,23 @@ async fn host_phases(
         });
         #[cfg(target_os = "macos")]
         let outputs = waking_displays(displays).await?;
-        let mut screen = outputs[0];
+        let mut managed = crate::headless::active();
+        let headless_native = managed && owner_desktop && hello.headless_native;
+        if headless_native { mode = mode.native_transport(); }
+        let mut screen = desktop_output(&outputs, outputs[0], managed);
         let names: Vec<_> = outputs
             .iter()
             .enumerate()
-            .map(|(i, d)| (d.index, format!("屏幕 {} · {}×{}", i + 1, d.w, d.h)))
+            .map(|(i, d)| (d.index, if managed && d.index == screen.index {
+                "GDesk Virtual Display".into()
+            } else { format!("屏幕 {} · {}×{}", i + 1, d.w, d.h) }))
             .collect();
         if hello.enhanced {
             write(
                 &mut tx,
                 &Screens::Enhanced {
                     screens: names,
+                    headless_native,
                     mac: cfg!(target_os = "macos"),
                     clip_files: true,
                     clipboard_bulk: can_share_clipboard && hello.clipboard_bulk,
@@ -3502,7 +3531,20 @@ async fn host_phases(
         loop {
             // The mode APIs cannot reliably modify a locked user desktop.
             // Do not mark a matching request applied before that desktop exists.
-            let target=manual_modes.get(&screen.index).copied().unwrap_or(mode.monitor);
+            // A removed output can leave a stale DXGI ordinal or WindowServer
+            // ID. Only full-desktop capture may follow the replacement primary.
+            let was_managed = managed;
+            managed = crate::headless::active();
+            if let Ok(list) = displays() {
+                let next = desktop_output(&list,screen,managed || was_managed);
+                if next != screen || managed != was_managed {
+                    worker.send(InputCmd::Action(Action::Release));
+                    if managed != was_managed || screen.index != next.index { manual_modes.clear(); }
+                    screen = next;
+                }
+            }
+            let target = if managed { None }
+                else {manual_modes.get(&screen.index).copied().unwrap_or(mode.monitor)};
             let match_deferred=defer_display_match(owner_desktop,target,app_desktop_state());
             let expected = if match_deferred { None } else {
                 display_match.update(screen.index, target)
@@ -3519,16 +3561,6 @@ async fn host_phases(
                     }
                 }
                 write(&mut tx,&Reply::DisplayOptions(options)).await?;
-            }
-            // Releasing a dedicated virtual screen on a headless Mac can give
-            // the ordinary desktop a new WindowServer display ID. This is
-            // already a full-desktop phase; never substitute it in app capture.
-            #[cfg(target_os = "macos")]
-            if let Ok(active) = displays()
-                && !active.iter().any(|d| d.index == screen.index)
-                && let Some(main) = active.iter().find(|d| d.index == core_graphics::display::CGDisplay::main().id)
-            {
-                screen = *main;
             }
             let mut issue = CaptureIssue::Video;
             #[cfg(windows)]
@@ -3582,9 +3614,8 @@ async fn host_phases(
                         geometry_tick = (geometry_tick + 1) % 5;
                         if geometry_tick == 0
                             && let Ok(current) = displays()
-                            && let Some(output) =
-                                current.into_iter().find(|d| d.index == screen.index)
-                            && output != screen
+                            && (desktop_output(&current,screen,managed) != screen
+                                || managed != crate::headless::active())
                         {
                             break None;
                         }
@@ -3899,19 +3930,32 @@ async fn host_phases(
                         }
                         Action::Refresh => return Ok(Some((mode, screen, color))),
                         Action::Mode(m) => {
-                            return Ok::<_, anyhow::Error>(Some((m.desktop_request()?, screen, color)));
+                            let next = m.desktop_request()?;
+                            if owner_desktop && next.monitor != mode.monitor && next.monitor.is_some() {
+                                crate::headless::prepare(next.monitor).await;
+                            }
+                            return Ok::<_, anyhow::Error>(Some((next, screen, color)));
                         }
                         Action::Color(new) => return Ok(Some((mode, screen, new))),
                         Action::DisplayOptions(index) => {
                             if owner_desktop {
                                 let mut options=display_options(index);
                                 options.initial=display_match.initial(index);
+                                if managed {
+                                    options.modes.clear();
+                                    options.message=Some("无屏虚拟显示器由被控端设置管理".into());
+                                }
                                 write(&mut tx,&Reply::DisplayOptions(options)).await?;
                             }
                         }
                         Action::SetDisplayMode {index,target} => {
                             if !owner_desktop { continue; }
                             let mut options=display_options(index);
+                            if managed {
+                                options.message=Some("无屏虚拟显示器由被控端设置管理".into());
+                                write(&mut tx,&Reply::DisplayOptions(options)).await?;
+                                continue;
+                            }
                             if options.current.is_none() || target.is_some_and(|t| !options.modes.contains(&t)) {
                                 if options.message.is_none(){options.message=Some("该显示模式已不可用，请重新选择".into());}
                                 write(&mut tx,&Reply::DisplayOptions(options)).await?;
@@ -4212,6 +4256,7 @@ mod tests {
             anyhow::ensure!(hello.enhanced && hello.clipboard_bulk && hello.clipboard_copy_gesture && hello.clipboard_changes);
             anyhow::ensure!(!hello.privacy_screen && !hello.lock_on_disconnect_ack && !hello.app_handoff);
             write(&mut tx, &Screens::Enhanced {
+                headless_native: false,
                 screens: vec![(0, "test".into())], mac: true, clip_files: true,
                 clipboard_bulk: true, clipboard_copy_gesture: true, clipboard_changes: true,
                 privacy_screen_allowed: true, privacy_screen_supported: true,
@@ -4584,6 +4629,7 @@ mod tests {
         let driver = async {
             let (mut send, mut receive) = viewer.open_bi().await?;
             write(&mut send, &VideoHello {
+                headless_native: false,
                 android_access: None,
                 mode: Settings::default(),
                 capture_issues: false,
@@ -4736,8 +4782,29 @@ mod tests {
         let main = input_name()?;
         let screen = displays()?.into_iter().find(|d| d.index == main)
             .ok_or_else(|| anyhow::anyhow!("missing main display"))?;
+        check_retina_stream(screen, &[5, 8]).await
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "requires a live 4K GDesk Virtual Display, screen recording access and FFmpeg"]
+    async fn mac_headless_4k_loopback() -> Result<()> {
+        use core_graphics::display::CGDisplay;
+        let screen = displays()?.into_iter().find(|screen| {
+            let d = CGDisplay::new(screen.index);
+            d.vendor_number() == 0x4744 && d.model_number() == 2 && d.serial_number() == 0x47440001
+        }).ok_or_else(||anyhow::anyhow!("missing GDesk Virtual Display"))?;
+        assert_eq!((screen.w, screen.h), (1920, 1080));
+        let backing = CGDisplay::new(screen.index).display_mode().unwrap();
+        assert_eq!((backing.pixel_width(), backing.pixel_height()), (3840, 2160));
+        assert_eq!(profile(Settings::default().native_transport().for_screen(screen)), (3840,2160,60,10));
+        check_retina_stream(screen, &[11]).await
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn check_retina_stream(screen: Display, tiers: &[u8]) -> Result<()> {
         let logical = [screen.w as u32, screen.h as u32];
-        for tier in [5, 8] {
+        for &tier in tiers {
             let (_a, _b, client, host) = crate::tests::pair().await?;
             let mode = Settings { fps: 30, ..Settings::default() }.preset(tier).for_screen(screen);
             let (w, h, _, _) = profile(mode);
@@ -4771,6 +4838,30 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn headless_transport_does_not_change_logical_geometry() {
+        let mode = Settings::default().with_monitor(Some([3840,2160,200])).native_transport();
+        for (logical, backing) in [([1920,1080],[3840,2160]), ([2560,1440],[5120,2880])] {
+            let hi = mode.with_screen_geometry(logical, Some(backing));
+            assert_eq!(profile(hi), (3840,2160,60,10));
+            assert_eq!(hi.source_size, Some(logical));
+            let low = Settings { rate:2, ..mode }.with_screen_geometry(logical, Some(backing));
+            assert_eq!(low.source_size, hi.source_size);
+            assert_eq!(low.monitor, Some([3840,2160,200]));
+            assert_eq!(low.fit, hi.fit);
+        }
+    }
+
+    #[test]
+    fn hotplug_follows_primary_without_losing_a_selected_physical_screen() {
+        let primary = Display { index: 7, x:0,y:0,w:1920,h:1080 };
+        let other = Display { index: 1, x:-2560,y:0,w:2560,h:1440 };
+        let outputs = [other,primary];
+        assert!(desktop_output(&outputs,other,false)==other);
+        assert!(desktop_output(&outputs,other,true)==primary);
+        assert!(desktop_output(&outputs,Display {index:42,..other},false)==primary);
     }
 
     #[test]

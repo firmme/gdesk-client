@@ -1,5 +1,5 @@
 // Private WindowServer types. Resolve by name so an OS change cannot prevent
-// GDesk from launching. Only the owning app session retains the display.
+// GDesk from launching. The desktop and each app have separate owners.
 @protocol GDVirtualScreen
 - (instancetype)initWithDescriptor:(id)descriptor;
 - (BOOL)applySettings:(id)settings;
@@ -93,10 +93,11 @@ static id<GDVirtualScreen> gd_make_screen(NSString *name, uint32_t width, uint32
     [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
     [descriptor setValue:name forKey:@"name"];
     [descriptor setValue:@(0x4744) forKey:@"vendorID"];
-    [descriptor setValue:@1 forKey:@"productID"];
-    [descriptor setValue:@(arc4random() | 1) forKey:@"serialNum"];
-    [descriptor setValue:@4608 forKey:@"maxPixelsWide"];
-    [descriptor setValue:@4608 forKey:@"maxPixelsHigh"];
+    bool desktop = [name isEqualToString:@"GDesk Virtual Display"];
+    [descriptor setValue:@(desktop ? 2 : 1) forKey:@"productID"];
+    [descriptor setValue:@(desktop ? 0x47440001 : (arc4random() | 1)) forKey:@"serialNum"];
+    [descriptor setValue:@(desktop ? 5120 : 4608) forKey:@"maxPixelsWide"];
+    [descriptor setValue:@(desktop ? 5120 : 4608) forKey:@"maxPixelsHigh"];
     double dpiValue = dpi >= 72 && dpi <= 1000 ? dpi : (hidpi ? 220 : 110);
     double mm = 25.4 * (hidpi ? 2 : 1) / dpiValue;
     [descriptor setValue:[NSValue valueWithSize:NSMakeSize(width * mm, height * mm)] forKey:@"sizeInMillimeters"];
@@ -203,5 +204,151 @@ bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
 void gd_virtual_release(void *handle) {
     @autoreleasepool {
         if (handle) CFRelease(handle);
+    }
+}
+
+// The primary owner's only native state. It lives on the helper's main
+// thread, independently of the capture and app session processes.
+static id<GDVirtualScreen> gd_primary;
+
+static bool gd_exact_mode(CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t scale) {
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(d);
+    if (!mode) return false;
+    bool exact = CGDisplayModeGetWidth(mode) == w && CGDisplayModeGetHeight(mode) == h &&
+        CGDisplayModeGetPixelWidth(mode) == w * scale && CGDisplayModeGetPixelHeight(mode) == h * scale &&
+        CGSizeEqualToSize(CGDisplayBounds(d).size, CGSizeMake(w,h));
+    CGDisplayModeRelease(mode);
+    return exact;
+}
+
+// Unknown outputs count as real. A sleeping panel is still connected.
+// WindowServer can expose an EDID-less placeholder even with no monitor.
+static bool gd_topology(CGDirectDisplayID *physical, CGDirectDisplayID *desktop) {
+    CGDirectDisplayID ids[64];
+    uint32_t count = 0;
+    *physical = *desktop = 0;
+    if (CGGetOnlineDisplayList(64, ids, &count) != kCGErrorSuccess || count >= 64) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        CGDirectDisplayID d = ids[i];
+        if (!d || !CGDisplayIsOnline(d)) return false;
+        uint32_t vendor = CGDisplayVendorNumber(d), model = CGDisplayModelNumber(d);
+        if (vendor == 0x4744 && model == 2 && CGDisplaySerialNumber(d) == 0x47440001) {
+            *desktop = d;
+            continue;
+        }
+        if (vendor == 0x4744 && model == 1) continue; // temporary app output
+        if (!CGDisplayIsBuiltin(d) && (model == 0x76697274 /* 'virt' */ ||
+            (vendor == 0x756e6b6e && model == 0x717 && CGDisplaySerialNumber(d) == 0))) continue;
+        if (!*physical || CGDisplayIsMain(d) || !CGDisplayIsActive(*physical)) *physical = d;
+    }
+    return true;
+}
+
+int gd_headless_probe(uint32_t w, uint32_t h, uint32_t scale) {
+    @autoreleasepool {
+        CGDirectDisplayID p, d;
+        if (!gd_topology(&p,&d)) return -1;
+        if (p) return d && CGDisplayIsMain(d) ? 2 : 1;
+        if (!d) return 0;
+        return CGDisplayIsMain(d) && CGDisplayIsActive(d) && gd_exact_mode(d,w,h,scale) ? 3 : 2;
+    }
+}
+
+// Translate the whole arrangement, preserving relative origins. Never save
+// temporary display coordinates in the user's persistent physical layout.
+static bool gd_promote(CGDirectDisplayID d) {
+    if (!CGDisplayIsActive(d) || CGDisplayIsAsleep(d)) return false;
+    if (CGDisplayIsMain(d)) return true;
+    CGDirectDisplayID ids[64];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(64,ids,&count) != kCGErrorSuccess || count >= 64) return false;
+    CGPoint delta = CGDisplayBounds(d).origin;
+    CGDisplayConfigRef cfg = NULL;
+    if (CGBeginDisplayConfiguration(&cfg) != kCGErrorSuccess) return false;
+    for (uint32_t i = 0; i < count; ++i) {
+        CGPoint origin = CGDisplayBounds(ids[i]).origin;
+        if (CGDisplayIsInMirrorSet(ids[i]) ||
+            CGConfigureDisplayOrigin(cfg,ids[i],origin.x-delta.x,origin.y-delta.y) != kCGErrorSuccess) {
+            CGCancelDisplayConfiguration(cfg);
+            return false;
+        }
+    }
+    return CGCompleteDisplayConfiguration(cfg,kCGConfigureForSession) == kCGErrorSuccess &&
+        CGDisplayIsMain(d);
+}
+
+static bool gd_primary_mode(CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t scale) {
+    if (gd_exact_mode(d,w,h,scale)) return true;
+    for (int i = 0; i < 20; i++) {
+        NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes:@YES};
+        NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(d,(__bridge CFDictionaryRef)opts));
+        for (id item in modes) {
+            CGDisplayModeRef m = (__bridge CGDisplayModeRef)item;
+            if (CGDisplayModeGetWidth(m)==w && CGDisplayModeGetHeight(m)==h &&
+                CGDisplayModeGetPixelWidth(m)==w*scale && CGDisplayModeGetPixelHeight(m)==h*scale) {
+                if (CGDisplaySetDisplayMode(d,m,NULL) != kCGErrorSuccess) return false;
+                break;
+            }
+        }
+        usleep(25000);
+        if (gd_exact_mode(d,w,h,scale)) return true;
+    }
+    return false;
+}
+
+// 0 = owner can exit, 1 = retained, -1 = retry without dropping a live display.
+int gd_headless_update(bool enabled, uint32_t w, uint32_t h, uint32_t scale) {
+    @autoreleasepool {
+        @try {
+            CGDirectDisplayID p,d;
+            if (!gd_topology(&p,&d)) return -1;
+            if (p || !enabled) {
+                if (gd_primary && p && CGDisplayIsMain(gd_primary.displayID)) {
+                    // A newly plugged mirror already receives the primary's
+                    // signal. Releasing its owner lets the physical sink take over.
+                    if (CGDisplayMirrorsDisplay(p) != gd_primary.displayID && !gd_promote(p))
+                        return -1;
+                    if (!CGDisplayIsOnline(p) || CGDisplayIsAsleep(p)) return -1;
+                }
+                gd_primary = nil;
+                return 0;
+            }
+            if (!uh_app_desktop_state() || (scale != 1 && scale != 2) ||
+                w < 320 || h < 240 || w > 5120/scale || h > 5120/scale) return -1;
+            if (gd_primary && !d && !CGDisplayIsOnline(gd_primary.displayID)) {
+                gd_primary = nil; // WindowServer reset the display during sleep
+            }
+            if (!gd_primary) {
+                if (d) return 0; // another owner, never adopt a foreign handle
+                int reason;
+                gd_primary = gd_make_screen(@"GDesk Virtual Display",w,h,scale==2 ? 220 : 110,&reason);
+                if (!gd_primary) return -1;
+                d = gd_primary.displayID;
+                for (int i=0; i<40 && !CGDisplayIsActive(d); i++) usleep(25000);
+            }
+            CGDirectDisplayID current;
+            if (!gd_topology(&p,&current) || p || current != gd_primary.displayID || !current ||
+                CGDisplayIsInMirrorSet(current) || !gd_promote(current)) return -1;
+            // Never cycle through a rejected mode every poll. A different
+            // request, a successful readback or a new display allows retry.
+            static uint32_t failedID, failedW, failedH, failedScale;
+            if (gd_exact_mode(current,w,h,scale)) { failedID = 0; return 1; }
+            if (failedID == current && failedW == w && failedH == h && failedScale == scale) return -1;
+            CGDisplayModeRef old = CGDisplayCopyDisplayMode(current);
+            if (!old) return -1;
+            uint32_t ow = (uint32_t)CGDisplayModeGetWidth(old), oh = (uint32_t)CGDisplayModeGetHeight(old);
+            bool retina = CGDisplayModeGetPixelWidth(old) == 2*ow;
+            CGDisplayModeRelease(old);
+            id settings = gd_virtual_settings(w,h,scale==2);
+            if (settings && [gd_primary applySettings:settings] && gd_primary_mode(current,w,h,scale))
+                return 1;
+            failedID = current; failedW = w; failedH = h; failedScale = scale;
+            id restore = gd_virtual_settings(ow,oh,retina);
+            if (restore && [gd_primary applySettings:restore]) gd_primary_mode(current,ow,oh,retina ? 2 : 1);
+            return -1;
+        } @catch(NSException *e) {
+            NSLog(@"GDesk virtual primary unavailable: %@",e.name);
+            return -1;
+        }
     }
 }

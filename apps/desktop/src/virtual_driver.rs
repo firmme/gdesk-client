@@ -231,6 +231,8 @@ async fn install() -> Result<bool> {
     if installed()? {
         return Ok(false);
     }
+    // A custom driver configuration belongs to the local user.
+    let _ = configure_modes();
     unsafe {
         let list = Devices(SetupDiCreateDeviceInfoList(
             &GUID_DEVCLASS_DISPLAY,
@@ -277,6 +279,7 @@ pub fn helper() {
         Some(INSTALL) => (tokio::runtime::Runtime::new()
             .map_err(anyhow::Error::from)
             .and_then(|rt| rt.block_on(install())), "安装"),
+        Some(MODES) => (configure_modes(), "配置"),
         Some(UNINSTALL) => (uninstall(), "卸载"),
         _ => return,
     };
@@ -402,7 +405,7 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
 pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     use eframe::egui::Button;
     ui.separator();
-    ui.strong("远程应用 · 虚拟屏");
+    ui.strong("虚拟屏驱动");
     if !cfg!(target_arch = "x86_64") {
         ui.label("一键安装仅支持 Windows 10 / 11 x64。");
         return;
@@ -455,6 +458,8 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
         )
         .clicked();
     let local = maintenance_available(has_sessions);
+    let configure = present && !managed_modes() && ui.add_enabled(!state.busy && local,
+        Button::new("扩展虚拟屏至 5K")).clicked();
     let mut disconnect = false;
     let mut uninstall = false;
     if ui
@@ -491,9 +496,9 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     if present && !local {
         ui.weak("断开当前会话后可在本机操作驱动。");
     }
-    if install || manage || uninstall || disconnect {
+    if install || manage || uninstall || disconnect || configure {
         state.busy = true;
-        state.message = if install {
+        state.message = if configure { "正在配置显示模式…" } else if install {
             "正在安装签名驱动，请确认系统提示…"
         } else if disconnect {
             "正在断开闲置虚拟屏…"
@@ -509,7 +514,12 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
         if let Err(error) = std::thread::Builder::new()
             .name("gdesk-vdd".into())
             .spawn(move || {
-                let result = if install {
+                let result = if configure {
+                    std::env::current_exe().map_err(anyhow::Error::from).and_then(|exe| match run_elevated(&exe,MODES)? {
+                        0 | 3010 => Ok("已配置显示模式，请重启 Windows 后使用。".into()),
+                        _ => anyhow::bail!("未修改驱动配置"),
+                    })
+                } else if install {
                     request_install()
                 } else if disconnect {
                     crate::app_window_windows::disconnect_idle_virtual_output().map(|closed|
@@ -532,4 +542,141 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     }
     ui.weak(&state.message);
     ui.ctx().request_repaint_after(Duration::from_secs(3));
+}
+
+// Driver 26.12.3 reads VDDPATH/option.txt at adapter startup. Preserve the
+// built-in modes and add real scanout timings, without touching custom XML.
+const VDD_KEY: &str = r"SOFTWARE\MikeTheTech\VirtualDisplayDriver";
+const MODES: &str = "--configure-virtual-modes";
+
+fn driver_path() -> anyhow::Result<std::path::PathBuf> {
+    let mut buf = [0u16; 260];
+    ensure!(
+        unsafe {
+            SHGetFolderPathW(
+                null_mut(),
+                CSIDL_PROGRAM_FILES as _,
+                null_mut(),
+                0,
+                buf.as_mut_ptr(),
+            )
+        } == 0,
+        "无法定位 Program Files"
+    );
+    Ok(std::path::PathBuf::from(String::from_utf16(
+        &buf[..buf.iter().position(|v| *v == 0).context("路径无效")?],
+    )?)
+    .join("GDesk Virtual Display"))
+}
+
+fn configured_path() -> Result<Option<std::path::PathBuf>> {
+    use windows_sys::Win32::System::Registry::*;
+    let mut buf = [0u16; 260];
+    let mut len = size_of_val(&buf) as u32;
+    let code = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            wide(VDD_KEY).as_ptr(),
+            wide("VDDPATH").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if code == 2 {
+        return Ok(None);
+    }
+    ensure!(code == 0, "无法读取驱动路径");
+    Ok(Some(
+        String::from_utf16(&buf[..buf.iter().position(|v| *v == 0).context("路径无效")?])?.into(),
+    ))
+}
+
+pub(crate) fn managed_modes() -> bool {
+    matches!((driver_path(),configured_path()),(Ok(dir),Ok(Some(path))) if dir==path && dir.join("option.txt").is_file())
+}
+
+fn driver_modes() -> String {
+    let mut data = String::from("1\r\n");
+    for (w, h) in [
+        (800, 600),
+        (1280, 720),
+        (1366, 768),
+        (1920, 1080),
+        (1920, 1200),
+        (2240, 1400),
+        (2560, 1440),
+        (2560, 1600),
+        (2560, 1664),
+        (2880, 1800),
+        (3024, 1964),
+        (3440, 1440),
+        (3456, 2234),
+        (3840, 2160),
+        (3840, 2400),
+        (5120, 2880),
+    ] {
+        for hz in [30, 60, 90, 120, 144, 165] {
+            data.push_str(&format!("{w},{h},{hz}\r\n"));
+        }
+    }
+    data
+}
+
+fn configure_modes() -> Result<bool> {
+    use std::io::Write;
+    use windows_sys::Win32::System::Registry::*;
+    ensure!(crate::admin::elevated(), "需要管理员权限");
+    if managed_modes() {
+        return Ok(false);
+    }
+    let default = std::path::Path::new(r"C:\VirtualDisplayDriver");
+    ensure!(
+        configured_path()?.is_none()
+            && !default.join("vdd_settings.xml").try_exists()?
+            && !default.join("option.txt").try_exists()?,
+        "已保留现有驱动配置，请在管理工具中添加 5120 × 2880"
+    );
+    let dir = driver_path()?;
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("option.txt");
+    if !path.try_exists()? {
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        file.write_all(driver_modes().as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(&path)?;
+    }
+    ensure!(
+        std::fs::read_to_string(path)? == driver_modes()
+            && !dir.join("vdd_settings.xml").try_exists()?,
+        "已保留现有自定义模式"
+    );
+    let value = wide(dir.to_str().context("路径无效")?);
+    ensure!(
+        unsafe {
+            RegSetKeyValueW(
+                HKEY_LOCAL_MACHINE,
+                wide(VDD_KEY).as_ptr(),
+                wide("VDDPATH").as_ptr(),
+                REG_SZ,
+                value.as_ptr().cast(),
+                (value.len() * 2) as u32,
+            )
+        } == 0,
+        "无法写入驱动模式路径"
+    );
+    Ok(true)
+}
+
+#[test]
+fn native_modes_include_all_headless_presets() {
+    for timing in [
+        "1920,1080,60",
+        "2560,1440,60",
+        "3840,2160,60",
+        "5120,2880,60",
+    ] {
+        assert!(driver_modes().lines().any(|line| line == timing));
+    }
 }

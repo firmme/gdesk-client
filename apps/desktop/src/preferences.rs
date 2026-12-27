@@ -305,6 +305,10 @@ impl Store {
         self.devices.get(id).map_or(base, |edits| edits.apply(base))
     }
 
+    pub fn automatic_resolution(&self, id: &str) -> bool {
+        self.defaults.mode.is_none() && self.devices.get(id).is_none_or(|edits| edits.video.resolution.is_none())
+    }
+
     pub fn video_mode(&self, id: &str, relay: bool) -> video::Settings {
         let mode = connection_preset(self.defaults.mode.unwrap_or_else(|| {
             if relay {
@@ -470,8 +474,11 @@ mod tests {
         let mut store = Store::default();
         let profile = store.profile("a");
         let mode = store.video_mode("a", false);
+        assert!(store.automatic_resolution("a"));
         let resolution = mode.preset(2);
         assert!(store.record("a", profile, profile, Some((mode, resolution))));
+        assert!(!reload(&store).automatic_resolution("a"));
+        assert!(store.automatic_resolution("b"));
         let relay = reload(&store).video_mode("a", true);
         assert_eq!(relay.fps, video::Settings::relay().fps);
         assert_eq!(relay.rate, video::Settings::relay().rate);
@@ -483,6 +490,7 @@ mod tests {
             hevc: true,
             ..mode
         });
+        assert!(!store.automatic_resolution("b"));
         let a = reload(&store).video_mode("a", false);
         assert_eq!((a.size, a.fps, a.rate, a.hevc), (2, 30, 5, true));
         assert!(!store.record(

@@ -168,6 +168,7 @@ pub struct Panel {
     pub app_motion: Option<tokio::sync::watch::Sender<(u64, Position)>>,
     pub profile: preferences::Profile,
     pub monitor_target: Option<[u32; 3]>,
+    pub automatic_resolution: bool,
     pub clipboard: u8,
     // Never inherit another partner's clipboard setting; keep only this accepted session's choice.
     pub assist_clipboard_opt_in: bool,
@@ -390,6 +391,7 @@ pub async fn run(
             panel.app_intent = model.app_window_requests.get(&r.sid).cloned();
             panel.profile = model.preferences.profile(&r.peer);
             if model.reconnect_watch.remove(&r.peer){panel.profile.watch=true;}
+            panel.automatic_resolution = model.preferences.automatic_resolution(&r.peer);
             panel.profile.mode = Some(model.preferences.video_mode(
                 &r.peer,
                 c.remote_address().ip().is_loopback(),

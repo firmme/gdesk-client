@@ -27,6 +27,7 @@ mod dxgi;
 mod files;
 mod files_ui;
 mod gestures;
+mod headless;
 #[cfg(windows)]
 mod touchpad_win;
 #[cfg_attr(target_os = "macos", path = "macos/identity.rs")]
@@ -328,6 +329,10 @@ fn main() -> Result<()> {
         return service::app_worker::run(&pipe);
     }
     #[cfg(target_os="macos")]
+    if std::env::args().nth(1).as_deref() == Some("--headless-display-owner") {
+        return headless::helper();
+    }
+    #[cfg(target_os="macos")]
     if updates::probe_mode() { return Ok(()); }
     if updates::helper_mode() {
         return Ok(());
@@ -377,6 +382,7 @@ fn main() -> Result<()> {
     let key = Arc::new(identity::load(URL)?);
     #[cfg(target_os="macos")]
     updates::remember_key(key.clone());
+    if !diag { headless::start(); }
     let id = hex::encode(key.verifying_key());
     let state = Shared::default();
     if !diag && !service::is_host() {

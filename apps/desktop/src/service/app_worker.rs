@@ -192,6 +192,10 @@ fn configuration() -> Result<(String, PathBuf)> {
     Ok((sid, worker))
 }
 
+pub(crate) fn owner_sid() -> Option<String> {
+    configuration().ok().map(|(sid, _)| sid)
+}
+
 pub(crate) fn configured() -> bool {
     configuration().is_ok()
 }
