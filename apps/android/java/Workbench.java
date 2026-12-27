@@ -236,9 +236,9 @@ final class Workbench {
         }
     }
 
-    private static final int ACTION_BG = 0xffeaf3ff;
-    private static final int ACTION_TEXT = 0xff105cbb;
-    private static final int DANGER = 0xffb42318;
+    private final int ACTION_BG = Main.ACCENT_BG;
+    private final int ACTION_TEXT = Main.ACCENT_TEXT;
+    private final int DANGER = Main.DANGER;
 
     private Button toolButton(LinearLayout parent, String text, Runnable action) {
         Button b = app.button(parent, text, action);
@@ -251,13 +251,13 @@ final class Workbench {
 
     private Button primaryButton(LinearLayout parent, String text, Runnable action) {
         Button b = toolButton(parent, text, action);
-        app.style(b, Main.BLUE, 13);
+        app.style(b, Main.PRIMARY, 13);
         b.setTextColor(Color.WHITE);
         return b;
     }
 
     private void styleCtrl(boolean selected) {
-        app.style(ctrlToggleBtn, selected ? Main.BLUE : ACTION_BG, 13);
+        app.style(ctrlToggleBtn, selected ? Main.PRIMARY : ACTION_BG, 13);
         ctrlToggleBtn.setTextColor(selected ? Color.WHITE : ACTION_TEXT);
         ctrlToggleBtn.setSelected(selected);
     }
@@ -416,7 +416,7 @@ final class Workbench {
             LinearLayout chip = new LinearLayout(app);
             chip.setOrientation(LinearLayout.HORIZONTAL);
             chip.setGravity(Gravity.CENTER_VERTICAL);
-            chip.setBackground(app.shape(sel ? ACTION_BG : Color.WHITE, 13));
+            chip.setBackground(app.shape(sel ? ACTION_BG : Main.SURFACE, 13));
             chip.setPadding(app.dp(10), 0, app.dp(4), 0);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, -2);
             lp.rightMargin = app.dp(6);
@@ -600,7 +600,7 @@ final class Workbench {
         filePathView.setEllipsize(android.text.TextUtils.TruncateAt.END);
 
         fileListView = new ListView(app);
-        fileListView.setBackground(app.shape(Color.WHITE, 16));
+        fileListView.setBackground(app.shape(Main.SURFACE, 16));
         fileListView.setClipToOutline(true);
         fileListView.setDivider(new android.graphics.drawable.ColorDrawable(Main.PAPER));
         fileListView.setDividerHeight(app.dp(1));
@@ -625,7 +625,7 @@ final class Workbench {
         ScrollView qScroll = new ScrollView(app);
         fileQueueBox = app.column();
         qScroll.addView(fileQueueBox);
-        qScroll.setBackground(app.shape(Color.WHITE, 16));
+        qScroll.setBackground(app.shape(Main.SURFACE, 16));
         qScroll.setClipToOutline(true);
         page.addView(qScroll, new LinearLayout.LayoutParams(-1, app.dp(116)));
         qScroll.setVisibility(View.GONE);
@@ -1150,7 +1150,7 @@ final class Workbench {
             boolean isDir = e.optBoolean("is_dir");
             boolean isLink = e.optBoolean("is_symlink");
             boolean sel = fileSelected.contains(name);
-            row.setBackgroundColor(sel ? ACTION_BG : Color.WHITE);
+            row.setBackgroundColor(sel ? ACTION_BG : Main.SURFACE);
 
             FileIcon.Category cat = FileIcon.classify(isDir, name);
             holder.icon.setImageDrawable(new FileIcon(cat, isLink, app.dp(24)));
@@ -1698,7 +1698,7 @@ final class Workbench {
                     : "error".equals(stateStr) ? "● " + portErrorLabel(st.optString("error_kind"))
                     : "disconnected".equals(stateStr) ? "○ 已断线释放"
                     : "○ 已停止";
-            int badgeColor = running ? 0xff067647 : ("error".equals(stateStr) ? DANGER : Main.SUB);
+            int badgeColor = running ? Main.HOME_GREEN : ("error".equals(stateStr) ? DANGER : Main.SUB);
             TextView name = app.label(hdr, preset.optString("name"), 15, Main.TEXT);
             name.setTypeface(Typeface.DEFAULT_BOLD);
             app.grow(name);

@@ -18,7 +18,10 @@ public final class HostConsentActivity extends Activity {
     private HostSession host;
     private boolean deciding,waitingSystem,noticesAsked,wantControl;
     private LinearLayout content;
+    private ThemePalette palette;
     @Override protected void onCreate(Bundle saved){
+        palette=new ThemePalette(ThemePalette.isDark(getSharedPreferences("identity",MODE_PRIVATE).getInt(ThemePalette.PREF,ThemePalette.AUTO),Main.systemDark(getResources().getConfiguration())));
+        setTheme(palette.dark?android.R.style.Theme_Material_NoActionBar:android.R.style.Theme_Material_Light_NoActionBar);
         super.onCreate(saved);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         host=HostSession.promptFor(getIntent());
@@ -28,7 +31,7 @@ public final class HostConsentActivity extends Activity {
             waitingSystem=saved.getBoolean("system");wantControl=saved.getBoolean("control");
             noticesAsked=saved.getBoolean("notices");deciding=saved.getBoolean("deciding");
         }
-        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(0xfff4f7f8);
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(palette.paper);
         content=new LinearLayout(this);content.setOrientation(LinearLayout.VERTICAL);content.setGravity(Gravity.CENTER_VERTICAL);
         int pad=dp(24);content.setPadding(pad,pad,pad,pad);scroll.addView(content);setContentView(scroll);
         render();
@@ -39,7 +42,7 @@ public final class HostConsentActivity extends Activity {
     }
     private int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
     private void text(String msg,int size,boolean bold){
-        TextView v=new TextView(this);v.setText(msg);v.setTextSize(size);v.setTextColor(bold?0xff142e30:0xff456267);
+        TextView v=new TextView(this);v.setText(msg);v.setTextSize(size);v.setTextColor(bold?palette.text:palette.sub);
         if(bold)v.setTypeface(Typeface.DEFAULT,Typeface.BOLD);v.setPadding(0,dp(4),0,dp(8));content.addView(v);
     }
     private void button(String label,Runnable action) {

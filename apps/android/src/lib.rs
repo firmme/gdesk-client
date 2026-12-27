@@ -22,15 +22,22 @@ pub extern "system" fn Java_fun_gblg_udphole_Main_command(
     _: JObject,
     id: i64,
     cmd: JString,
-) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let Ok(cmd) = env.get_string(&cmd) else {
-            return;
-        };
-        if let Some(tx) = active(id) {
-            let _: Result<(), _> = tx.send(cmd.into());
-        }
-    }));
+)->jni::sys::jboolean {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(cmd) = env.get_string(&cmd) else{return false;};
+        active(id).is_some_and(|tx|tx.send(cmd.into()).is_ok())
+    })).unwrap_or(false) as jni::sys::jboolean
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_fun_gblg_udphole_Main_queueInput(
+    mut env: JNIEnv, _: JObject, id:i64, payload:JString,
+)->jni::sys::jboolean {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(raw)=env.get_string(&payload) else{return false;};
+        let Ok(batch)=serde_json::from_str::<Vec<String>>(&raw.to_string_lossy()) else{return false;};
+        active(id).is_some_and(|tx|tx.send_input_batch(batch).is_ok())
+    })).unwrap_or(false) as jni::sys::jboolean
 }
 
 #[unsafe(no_mangle)]

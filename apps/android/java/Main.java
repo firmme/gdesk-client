@@ -29,7 +29,8 @@ public final class Main extends Activity {
     private Button clipAction,systemShortcut;
     private final java.util.concurrent.atomic.AtomicReference<java.util.List<java.io.File>> stagedClipboard
             = new java.util.concurrent.atomic.AtomicReference<>();
-    private native void command(long session, String message);
+    private native boolean command(long session, String message);
+    private native boolean queueInput(long session,String batch);
     private static final ExecutorService NETWORK = Executors.newSingleThreadExecutor();
     private static final ExecutorService DECODE = Executors.newSingleThreadExecutor();
     private static final AtomicLong NEXT = new AtomicLong();
@@ -472,7 +473,33 @@ public final class Main extends Activity {
         parent.addView(box,lp);
         return box;
     }
-    static final int PAPER=0xffeef3f7, BLUE=0xff1079ec, TEXT=0xff172332, SUB=0xff596b7c;
+    static int PAPER,BLUE,TEXT,SUB,SURFACE,PRIMARY,HOME_SOFT,ACCENT_BG,ACCENT_TEXT,NAV,LINE,OFFLINE,DANGER,DANGER_BG,HOME_GREEN;
+    private boolean themeDark,themeRecreationPending;
+    boolean darkTheme(){return themeDark;}
+    static boolean systemDark(android.content.res.Configuration c){return (c.uiMode & android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES;}
+    private void applyThemeBeforeViews(){
+        int mode=ThemePalette.mode(prefs.getInt(ThemePalette.PREF,ThemePalette.AUTO));
+        themeDark=ThemePalette.isDark(mode,systemDark(getResources().getConfiguration()));
+        ThemePalette t=new ThemePalette(themeDark);
+        PAPER=t.paper;SURFACE=t.surface;BLUE=t.blue;PRIMARY=t.primary;TEXT=t.text;SUB=t.sub;HOME_SOFT=t.soft;
+        ACCENT_BG=t.accentBg;ACCENT_TEXT=t.accentText;NAV=t.nav;LINE=t.line;OFFLINE=t.offline;DANGER=t.danger;DANGER_BG=t.dangerBg;HOME_GREEN=t.green;
+        setTheme(themeDark?android.R.style.Theme_Material_NoActionBar:android.R.style.Theme_Material_Light_NoActionBar);
+    }
+    private void applyPendingTheme(){
+        if(prefs==null || themeRecreationPending || isFinishing() || isDestroyed() || peer!=null || retryPeer!=null || HostSession.retain(this) || (work!=null&&work.active()))return;
+        if(ThemePalette.isDark(prefs.getInt(ThemePalette.PREF,ThemePalette.AUTO),systemDark(getResources().getConfiguration()))==themeDark)return;
+        themeRecreationPending=true;
+        recreate();
+    }
+    private void openThemeChoice(){
+        int current=ThemePalette.mode(prefs.getInt(ThemePalette.PREF,ThemePalette.AUTO));
+        choose("外观主题",ThemePalette.LABELS,n->{
+            prefs.edit().putInt(ThemePalette.PREF,n).apply();
+            if(themeChoice!=null)themeChoice.setText(ThemePalette.LABELS[n]);
+            stage.post(this::applyPendingTheme);
+        });
+    }
+    private TextView themeChoice;
     private LinearLayout info,header,nav;
     private TextView heading,filter,detailTitle;
     private ScrollView scroll;
@@ -500,7 +527,7 @@ public final class Main extends Activity {
             else search.setText("");
         });
         filter=label(header,FILTERS[0],13,TEXT);
-        style(filter,0xffe0e8ee,20);
+        style(filter,HOME_SOFT,20);
         filter.setPadding(dp(14),dp(8),dp(14),dp(8));
         filter.setOnClickListener(v->choose("显示设备",FILTERS,i->{
             scope=i; filter.setText(FILTERS[i]); renderPeers();
@@ -516,7 +543,7 @@ public final class Main extends Activity {
         statusDetail=label(statusBox,"",13,SUB);
         statusDetail.setPadding(0,0,0,dp(8));
         statusRetry=button(statusBox,"重新连接",()->{if(retryPeer!=null){clearRetry();restoreHomePortrait();updateConnBanner();toast("已取消自动重连");}else restart();});
-        style(statusRetry,BLUE,12);
+        style(statusRetry,PRIMARY,12);
         statusRetry.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams srlp=new LinearLayout.LayoutParams(-2,dp(40));
         srlp.topMargin=dp(4);
@@ -528,7 +555,7 @@ public final class Main extends Activity {
         search.setTextColor(TEXT);
         search.setTextSize(15);
         search.setHintTextColor(SUB);
-        search.setBackground(shape(Color.WHITE,14));
+        search.setBackground(shape(SURFACE,14));
         search.setPadding(dp(16),0,dp(16),0);
         list.addView(search,-1,dp(46));
         search.setVisibility(View.GONE);
@@ -570,7 +597,7 @@ public final class Main extends Activity {
             updateControl=new Updates(this,updatePanel,prefs,version);
         } catch(android.content.pm.PackageManager.NameNotFoundException ignored) {}
         nav=row(home);
-        nav.setBackgroundColor(0xfff9fcfe);
+        nav.setBackgroundColor(NAV);
         showTab(0);
         if(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()) openAccount();
     }
@@ -579,13 +606,13 @@ public final class Main extends Activity {
     private boolean inDetail;
     LinearLayout lightCard(LinearLayout parent) {
         LinearLayout panel=card(parent);
-        panel.setBackground(shape(Color.WHITE,20));
+        panel.setBackground(shape(SURFACE,20));
         return panel;
     }
     Button lightButton(LinearLayout parent,String text,Runnable action) {
         Button b=button(parent,text,action);
-        style(b,0xffeaf3ff,13);
-        b.setTextColor(0xff105cbb);
+        style(b,ACCENT_BG,13);
+        b.setTextColor(ACCENT_TEXT);
         b.setPadding(dp(10),0,dp(10),0);
         boolean inline=parent.getOrientation()==LinearLayout.HORIZONTAL;
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(inline?0:-1,-2,inline?1:0);
@@ -618,11 +645,11 @@ public final class Main extends Activity {
                 return;
             }
             statusBox.setVisibility(View.VISIBLE);
-            statusBox.setBackground(shape(0xffeaf3ff, 14));
+            statusBox.setBackground(shape(ACCENT_BG, 14));
             statusBox.setPadding(dp(14), dp(10), dp(14), dp(10));
             statusTitle.setText("正在连接服务器…");
             statusTitle.setTextSize(14);
-            statusTitle.setTextColor(0xff105cbb);
+            statusTitle.setTextColor(ACCENT_TEXT);
             statusDetail.setVisibility(View.GONE);
             statusRetry.setVisibility(View.GONE);
             return;
@@ -630,22 +657,22 @@ public final class Main extends Activity {
         String reason = (connError == null || connError.isEmpty()) ? "无法连接服务器，请检查网络" : connError;
         statusBox.setVisibility(View.VISIBLE);
         if (tab == 0) {
-            statusBox.setBackground(shape(Color.WHITE, 18));
+            statusBox.setBackground(shape(SURFACE, 18));
             statusBox.setPadding(dp(18), dp(16), dp(18), dp(16));
             statusTitle.setText("暂未连接到服务器");
             statusTitle.setTextSize(16);
-            statusTitle.setTextColor(0xffc93b2b);
+            statusTitle.setTextColor(DANGER);
             statusDetail.setText(reason);
             statusDetail.setMaxLines(2);
             statusDetail.setEllipsize(android.text.TextUtils.TruncateAt.END);
             statusDetail.setVisibility(View.VISIBLE);
             statusRetry.setVisibility(View.VISIBLE);
         } else {
-            statusBox.setBackground(shape(0xfffdf0ee, 12));
+            statusBox.setBackground(shape(DANGER_BG, 12));
             statusBox.setPadding(dp(14), dp(9), dp(14), dp(9));
             statusTitle.setText("未连接服务器 · 点此重试");
             statusTitle.setTextSize(13);
-            statusTitle.setTextColor(0xffc93b2b);
+            statusTitle.setTextColor(DANGER);
             statusDetail.setVisibility(View.GONE);
             statusRetry.setVisibility(View.GONE);
         }
@@ -715,7 +742,7 @@ public final class Main extends Activity {
         if(!viewingConnectionAudit())return;
         guidePanel.removeAllViews();
         if(connState==2){
-            label(guidePanel,"暂未连接到服务器",16,0xffc93b2b).setTypeface(Typeface.DEFAULT_BOLD);
+            label(guidePanel,"暂未连接到服务器",16,DANGER).setTypeface(Typeface.DEFAULT_BOLD);
             label(guidePanel,connError.isEmpty()?"请检查网络后重新连接。":connError,14,SUB);
             lightButton(guidePanel,"重新连接",this::restart);
             return;
@@ -728,8 +755,8 @@ public final class Main extends Activity {
         auditLabel.setTypeface(Typeface.DEFAULT_BOLD);
         grow(auditLabel);
         Button refresh=button(auditHeading,"刷新",()->{connectionAudit=null;renderConnectionAudit();command(session,"connection-audit");});
-        style(refresh,0xffeaf3ff,13);
-        refresh.setTextColor(0xff105cbb);
+        style(refresh,ACCENT_BG,13);
+        refresh.setTextColor(ACCENT_TEXT);
         if(connectionAudit==null){label(guidePanel,"正在读取连接日志…",15,SUB);return;}
         if(connectionAudit.length()==0)label(guidePanel,"暂无连接记录。",15,SUB);
         for(int i=0;i<connectionAudit.length();i++){
@@ -836,7 +863,7 @@ public final class Main extends Activity {
         accountPanel.removeAllViews();
         if(!accountReady){
             if(connState==2){
-                label(accountPanel,"暂未连接到服务器",16,0xffc93b2b).setTypeface(Typeface.DEFAULT_BOLD);
+                label(accountPanel,"暂未连接到服务器",16,DANGER).setTypeface(Typeface.DEFAULT_BOLD);
                 label(accountPanel,connError.isEmpty()?"请检查网络后重新连接。":connError,14,SUB);
                 lightButton(accountPanel,"重新连接",this::restart);
             } else {
@@ -848,7 +875,7 @@ public final class Main extends Activity {
         if(user==0) label(accountPanel,"使用同一账号登录电脑和手机。",14,SUB);
         for(String p:new String[]{"github","microsoft"}){
             String name=p.equals("github")?"GitHub":"Microsoft";
-            if(hasProvider(p)) label(accountPanel,"已关联 "+name,14,0xff08775f);
+            if(hasProvider(p)) label(accountPanel,"已关联 "+name,14,HOME_GREEN);
             else lightButton(accountPanel,(user==0?"使用 "+name+" 登录":"关联 "+name),()->command(session,"login "+p));
         }
         if(prefs.getLong("authorizationUntil",0)>System.currentTimeMillis()){
@@ -905,7 +932,7 @@ public final class Main extends Activity {
         LinearLayout hero=lightCard(info);
         LinearLayout top=row(hero);
         Artwork avatar=new Artwork(this,Artwork.Icon.DEVICES,BLUE);
-        avatar.setBackground(shape(0xffeaf3ff,16));
+        avatar.setBackground(shape(ACCENT_BG,16));
         avatar.setPadding(dp(11),dp(11),dp(11),dp(11));
         top.addView(avatar,dp(52),dp(52));
         LinearLayout details=column();
@@ -922,6 +949,7 @@ public final class Main extends Activity {
         LinearLayout accountActions=profileSection("账号与连接");
         profileAction(accountActions,Symbol.Kind.USER,"账号与设备","",this::openAccount);
         profileAction(accountActions,Symbol.Kind.SETTINGS,"默认会话设置","",this::openConnectionDefaults);
+        themeChoice=profileAction(accountActions,Symbol.Kind.SETTINGS,"外观主题",ThemePalette.LABELS[ThemePalette.mode(prefs.getInt(ThemePalette.PREF,ThemePalette.AUTO))],this::openThemeChoice);
         profileAction(accountActions,Symbol.Kind.SETTINGS,"连接日志","",this::openConnectionAudit);
         profileAction(accountActions,Symbol.Kind.ROTATE,"重新连接","",this::restart);
 
@@ -1025,7 +1053,7 @@ public final class Main extends Activity {
         line.setPadding(dp(10),dp(6),dp(10),dp(6));
         ImageView image=new ImageView(this);
         image.setImageDrawable(new Symbol(icon,dp(20)));
-        image.setBackground(shape(0xffeaf3ff,12));
+        image.setBackground(shape(ACCENT_BG,12));
         image.setColorFilter(BLUE);
         image.setPadding(dp(7),dp(7),dp(7),dp(7));
         line.addView(image,dp(34),dp(34));
@@ -1069,7 +1097,7 @@ public final class Main extends Activity {
             item.setGravity(Gravity.CENTER);
             Artwork icon=new Artwork(this,NAV_ICONS[i],tint);
             icon.setPadding(dp(9),dp(4),dp(9),dp(4));
-            if(i==tab)icon.setBackground(shape(0xffe7f1ff,14));
+            if(i==tab)icon.setBackground(shape(ACCENT_BG,14));
             item.addView(icon,dp(42),dp(32));
             TextView caption=label(item,NAV_LABELS[i],12,tint);
             if(i==tab)caption.setTypeface(Typeface.DEFAULT_BOLD);
@@ -1089,7 +1117,7 @@ public final class Main extends Activity {
         String key=d.optString("id"),name=d.optString("name"),role=d.optString("role");
         boolean online=d.optBoolean("online"), service="svc".equals(role);
         LinearLayout box=row(devices);
-        style(box,Color.WHITE,13);
+        style(box,SURFACE,13);
         box.setClipToOutline(true);
         LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)box.getLayoutParams();
         lp.height=-2;
@@ -1099,7 +1127,7 @@ public final class Main extends Activity {
         LinearLayout.LayoutParams coverSlot=new LinearLayout.LayoutParams(dp(66),dp(58));
         coverSlot.setMarginStart(dp(7));
         box.addView(cover,coverSlot);
-        cover.setBackground(shape(0xffeef3f7,12));
+        cover.setBackground(shape(PAPER,12));
         boolean local=key.equals(localKey);
         boolean mobile=d.optBoolean("controllerOnly");
         String hardware=d.optString("form_factor").toLowerCase(java.util.Locale.ROOT);
@@ -1133,7 +1161,7 @@ public final class Main extends Activity {
         grow(body);
         box.addView(body);
         body.setPadding(dp(10),0,0,0);
-        TextView title=label(body,(pinned?"★  ":"")+name,16,online?TEXT:0xff657486);
+        TextView title=label(body,(pinned?"★  ":"")+name,16,online?TEXT:OFFLINE);
         title.setSingleLine();
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         title.setPadding(0,0,0,dp(3));
@@ -1145,7 +1173,7 @@ public final class Main extends Activity {
             default: platform="客户端"; break;
         }
         String meta=platform+(AndroidHostController.hostRole(role)?" · 协助需确认":"");
-        TextView caption=label(body,meta,12,online?SUB:0xff657486);
+        TextView caption=label(body,meta,12,online?SUB:OFFLINE);
         caption.setSingleLine();
         caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
         caption.setPadding(0,0,0,0);
@@ -1182,7 +1210,7 @@ public final class Main extends Activity {
         android.app.Dialog sheet=new android.app.Dialog(this);
         sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
         LinearLayout shell=column();
-        android.graphics.drawable.GradientDrawable panelBackground=shape(Color.WHITE,0);
+        android.graphics.drawable.GradientDrawable panelBackground=shape(SURFACE,0);
         panelBackground.setCornerRadii(new float[]{dp(24),dp(24),dp(24),dp(24),0,0,0,0});
         shell.setBackground(panelBackground);
         shell.setPadding(dp(18),dp(8),dp(18),dp(16));
@@ -1192,7 +1220,7 @@ public final class Main extends Activity {
         });
         FrameLayout grip=new FrameLayout(this);
         View bar=new View(this);
-        bar.setBackground(shape(0xffd5dde6,4));
+        bar.setBackground(shape(LINE,4));
         grip.addView(bar,new FrameLayout.LayoutParams(dp(36),dp(4),Gravity.TOP|Gravity.CENTER_HORIZONTAL));
         grip.setContentDescription("关闭设备菜单，也可向下拖动");
         grip.setOnClickListener(v->sheet.dismiss());
@@ -1387,7 +1415,7 @@ public final class Main extends Activity {
         tile.setMinWidth(0);
         int color=primary?Color.WHITE:allowed?BLUE:SUB;
         tile.setTextColor(color);
-        tile.setBackground(shape(primary?BLUE:allowed?0xffeef4ff:0xfff1f3f6,12));
+        tile.setBackground(shape(primary?PRIMARY:allowed?ACCENT_BG:HOME_SOFT,12));
         if(icon!=null) {
             Symbol glyph=new Symbol(icon,dp(22));
             glyph.setColorFilter(new android.graphics.PorterDuffColorFilter(color,android.graphics.PorterDuff.Mode.SRC_IN));
@@ -1428,7 +1456,7 @@ public final class Main extends Activity {
         field.setHint(hint);
         field.setHintTextColor(SUB);
         field.setTextColor(TEXT);
-        field.setBackground(shape(Color.WHITE,12));
+        field.setBackground(shape(SURFACE,12));
         field.setPadding(dp(16),0,dp(16),0);
         assistance.addView(field,-1,dp(54));
         return field;
@@ -1490,7 +1518,7 @@ public final class Main extends Activity {
                 connect(key,false);
             });
         });
-        style(submit,BLUE,12);
+        style(submit,PRIMARY,12);
         submit.setTextColor(Color.WHITE);
         LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,dp(52));
         lp.topMargin=dp(24);
@@ -1716,7 +1744,7 @@ public final class Main extends Activity {
                         heading.setTypeface(Typeface.DEFAULT_BOLD);
                         heading.setPadding(0,0,dp(10),0);
                         View rule=new View(this);
-                        rule.setBackgroundColor(0xffd9e2eb);
+                        rule.setBackgroundColor(LINE);
                         divider.addView(rule,new LinearLayout.LayoutParams(0,dp(1),1));
                     }
                     heading.setText(DEVICE_SECTIONS[section]+(section==LOCAL_DEVICE?"":"  "+(++count)));
@@ -2312,7 +2340,7 @@ public final class Main extends Activity {
 
     Button[] segments(LinearLayout parent,String[] titles,int selected,boolean dark,java.util.function.IntConsumer change){
         LinearLayout group=row(parent);group.setPadding(dp(2),dp(2),dp(2),dp(2));
-        group.setBackground(shape(dark?0x33222222:0xffe7edf4,20));
+        group.setBackground(shape(dark?0x33222222:HOME_SOFT,20));
         Button[] buttons=new Button[titles.length];
         for(int i=0;i<titles.length;i++){final int ix=i;Button b=new Button(this);b.setText(titles[i]);b.setTextSize(13);b.setAllCaps(false);b.setMinWidth(0);b.setMinimumWidth(0);b.setMinHeight(0);b.setMinimumHeight(0);b.setPadding(dp(3),0,dp(3),0);b.setStateListAnimator(null);group.addView(b,new LinearLayout.LayoutParams(0,dp(38),1));buttons[i]=b;b.setOnClickListener(v->{change.accept(ix);});}
         selectSegment(buttons,selected,dark);return buttons;
@@ -2922,16 +2950,38 @@ public final class Main extends Activity {
         return singleApp?appTextInput:desktopTextInput && !remoteLocked;
     }
 
+    private long lastImeUnavailable;
+    private boolean imeDeliveryReady() {
+        return foreground && resumed && hasWindowFocus() && peer!=null && session!=0
+                && !viewOnly && ready && !blocked && !paused && !parkingApp && directTextAvailable()
+                && androidPeer.inputsAllowed() && (!singleApp || appFrameEpoch!=0);
+    }
+    // A temporarily blocked frame must never be reported as a successful IME
+    // commit. Keep the local composition; let the user retry without replaying
+    // text into a different window or after a session changes.
+    boolean sendImeCommit(String value) {
+        if(value.isEmpty())return true;
+        if(!imeDeliveryReady()) {
+            long now=android.os.SystemClock.elapsedRealtime();
+            if(now-lastImeUnavailable>1500 || lastImeUnavailable==0){lastImeUnavailable=now;toast("暂时无法输入，请等待画面恢复后重试");}
+            return false;
+        }
+        java.util.ArrayList<String> actions=new java.util.ArrayList<>();
+        ImeCommit.deliver(value,text->actions.add(textAction(text)),key->{
+            if(!androidPeer.android() || key==13 || key==8 || key==46){actions.add(keyAction(key,true));actions.add(keyAction(key,false));}
+        });
+        boolean accepted=queueInputActions(actions);
+        if(!accepted)toast("输入暂未发送，连接繁忙，请重试");
+        return accepted;
+    }
     boolean sendDirectText(String text) {
-        if(!foreground || !resumed || !hasWindowFocus() || peer==null || session==0
-                || viewOnly || !ready || blocked || paused || parkingApp || !directTextAvailable()) return false;
+        if(!imeDeliveryReady()) return false;
         if(text.isEmpty()) return false;
         if(text.length()>256 || text.codePoints().anyMatch(Character::isISOControl)) {
             toast("请输入 1 至 256 个字符，不含换行或控制字符");
             return false;
         }
-        sendInput("{"+JSONObject.quote(androidPeer.android()?"AndroidText":"AppText")+":"+JSONObject.quote(text)+"}");
-        return true;
+        return queueInputActions(java.util.Collections.singletonList(textAction(text)));
     }
 
     boolean sendText(String text, boolean paste) {
@@ -3088,29 +3138,40 @@ public final class Main extends Activity {
             }
         });
     }
-    private void sendInput(String event) {
-        if(!androidPeer.inputsAllowed()) return;
+    private String scopeInput(String event) {
         if(singleApp && appFrameEpoch!=0)
-            event="{\"AppScoped\":{\"epoch\":"+Long.toUnsignedString(appFrameEpoch)+",\"action\":"+event+"}}";
-        command(session,event);
+            return "{\"AppScoped\":{\"epoch\":"+Long.toUnsignedString(appFrameEpoch)+",\"action\":"+event+"}}";
+        return event;
     }
-    void chord(int... keys) {
+    private String textAction(String text){return "{"+JSONObject.quote(androidPeer.android()?"AndroidText":"AppText")+":"+JSONObject.quote(text)+"}";}
+    private String keyAction(int key,boolean down){return "{\"Key\":["+key+","+down+"]}";}
+    private boolean queueInputActions(java.util.List<String> events){
+        if(events.isEmpty())return true;
+        if(!androidPeer.inputsAllowed()||session==0||(singleApp&&appFrameEpoch==0))return false;
+        JSONArray batch=new JSONArray();for(String event:events)batch.put(scopeInput(event));
+        return queueInput(session,batch.toString());
+    }
+    private boolean sendInput(String event) {
+        return androidPeer.inputsAllowed() && command(session,scopeInput(event));
+    }
+    boolean chord(int... keys) {
         pasteIntent.cancel();
-        if (!canInput()) return;
-        if(androidPeer.android() && (keys.length!=1 || (keys[0]!=8 && keys[0]!=46 && keys[0]!=13))) return;
-        for (int k:keys) sendInput("{\"Key\":["+k+",true]}");
-        for (int i=keys.length-1;i>=0;i--) sendInput("{\"Key\":["+keys[i]+",false]}");
+        if (!canInput()) return false;
+        if(androidPeer.android() && (keys.length!=1 || (keys[0]!=8 && keys[0]!=46 && keys[0]!=13))) return false;
+        java.util.ArrayList<String> actions=new java.util.ArrayList<>();
+        for (int k:keys) actions.add(keyAction(k,true));
+        for (int i=keys.length-1;i>=0;i--) actions.add(keyAction(keys[i],false));
+        return queueInputActions(actions);
     }
     boolean repeatKey(int key) {
         if(!androidPeer.desktop()) return false;
         if(!foreground || !resumed || !hasWindowFocus() || peer==null || !ready || viewOnly || blocked || paused)
             return false;
-        command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
-        return true;
+        return command(session,"repeat-key "+System.currentTimeMillis()+" "+key+" "+Long.toUnsignedString(singleApp?appFrameEpoch:0));
     }
     private void sendHardwareKey(int key,boolean down) {
         if(down) pasteIntent.cancel();
-        if(session!=0 && peer!=null) sendInput("{\"Key\":["+key+","+down+"]}");
+        if(session!=0 && peer!=null && !sendInput(keyAction(key,down)) && !down)sendInput("\"Release\"");
     }
 
     private void releaseHardwareKeys() {
@@ -3309,10 +3370,11 @@ public final class Main extends Activity {
     };
 
     @Override public void onCreate(Bundle saved) {
+        prefs = getSharedPreferences("identity", MODE_PRIVATE);
+        applyThemeBeforeViews();
         super.onCreate(saved);
         getSystemService(android.hardware.input.InputManager.class).registerInputDeviceListener(
                 keyboardDevices,new android.os.Handler(getMainLooper()));
-        prefs = getSharedPreferences("identity", MODE_PRIVATE);
         String stored = prefs.getString("seed", null);
         if (stored == null) {
             seed = new byte[32];
@@ -3464,7 +3526,11 @@ public final class Main extends Activity {
             }
         });
         setContentView(root);
+        if(saved!=null)showTab(Math.max(0,Math.min(2,saved.getInt("appearanceTab",0))));
+        showHome(true);
     }
+
+    @Override protected void onSaveInstanceState(Bundle out){super.onSaveInstanceState(out);out.putInt("appearanceTab",tab);}
 
     private void fit() {
         int sw=stage.getWidth(), sh=stage.getHeight();
@@ -3581,10 +3647,12 @@ public final class Main extends Activity {
         resumeUnlockedApp();
         showSessionNotice();
         maybeOpenLockKeyboard();
+        applyPendingTheme();
     }
 
     @Override public void onConfigurationChanged(android.content.res.Configuration config) {
         super.onConfigurationChanged(config);
+        applyPendingTheme();
         maybeReleaseHomePortrait();
         releaseHardwareKeys();
         if(pad!=null) pad.release();
@@ -3682,12 +3750,13 @@ public final class Main extends Activity {
         if(show && android.os.Build.VERSION.SDK_INT>=30 && getWindow().getInsetsController()!=null)
             getWindow().getInsetsController().show(WindowInsets.Type.systemBars());
         home.setVisibility(show?View.VISIBLE:View.GONE);
-        boolean light=show || work.active();
-        ((View)home.getParent()).setBackgroundColor(light?PAPER:Color.BLACK);
-        getWindow().getDecorView().setSystemUiVisibility(light?
+        boolean chrome=show || (work!=null && work.active());
+        ((View)home.getParent()).setBackgroundColor(chrome?PAPER:Color.BLACK);
+        getWindow().getDecorView().setSystemUiVisibility(chrome && !themeDark?
             View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR:0);
-        getWindow().setStatusBarColor(light?PAPER:BG);
-        getWindow().setNavigationBarColor(light?PAPER:BG);
+        getWindow().setStatusBarColor(chrome?PAPER:BG);
+        getWindow().setNavigationBarColor(chrome?PAPER:BG);
+        if(show && stage!=null)stage.post(this::applyPendingTheme);
     }
 
     private void reset(){reset(false);}

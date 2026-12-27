@@ -8,7 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
     <application android:label="GDesk" android:icon="@mipmap/gdesk" android:roundIcon="@mipmap/gdesk" android:allowBackup="false" android:usesCleartextTraffic="false"
-        android:theme="@android:style/Theme.Material.NoActionBar">
+        android:theme="@style/GDeskTheme">
         <provider android:name=".UpdateFile" android:authorities="fun.gblg.udphole.update" android:exported="false" android:grantUriPermissions="true"/>
         <provider android:name=".ClipFiles" android:authorities="fun.gblg.udphole.clip" android:exported="false" android:grantUriPermissions="true"/>
         <service android:name=".TunnelService" android:exported="false" android:foregroundServiceType="dataSync"/>
@@ -20,7 +20,7 @@
         </service>
         <activity android:name=".HostConsentActivity" android:exported="false" android:excludeFromRecents="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|fontScale|keyboardHidden|keyboard"
-            android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+            android:theme="@style/GDeskTheme"/>
         <activity android:name=".Main" android:windowSoftInputMode="adjustResize" android:exported="true"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|density|uiMode|fontScale|keyboardHidden|keyboard">
             <intent-filter>

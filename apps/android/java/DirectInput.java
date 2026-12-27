@@ -58,9 +58,8 @@ final class DirectInput extends EditText {
         return isShown() && hasFocus() && hasWindowFocus() && host.directTextAvailable();
     }
 
-    private void commit(String value) {
-        if(!active() || value.isEmpty()) return;
-        ImeCommit.deliver(value,host::sendDirectText,key->host.chord(key));
+    private boolean commit(String value) {
+        return active() && host.sendImeCommit(value);
     }
 
     @Override public InputConnection onCreateInputConnection(EditorInfo info) {
@@ -75,9 +74,9 @@ final class DirectInput extends EditText {
             @Override public boolean commitText(CharSequence text,int cursor) {
                 if(!current()) return false;
                 String value=text.toString();
+                if(!commit(value)) return false;
                 clearComposition();
                 reportSelection();
-                commit(value);
                 return true;
             }
             @Override public boolean commitText(CharSequence text,int cursor,TextAttribute attribute) {
@@ -103,10 +102,10 @@ final class DirectInput extends EditText {
             @Override public boolean finishComposingText() {
                 if(!current()) return false;
                 String value=getEditable().toString();
+                if(!commit(value)) return false;
                 super.finishComposingText();
                 clearComposition();
                 reportSelection();
-                commit(value);
                 return true;
             }
             @Override public void closeConnection() {
@@ -125,19 +124,17 @@ final class DirectInput extends EditText {
                     reportSelection();
                     return true;
                 }
-                if(before==1 && after==0) host.chord(8);
-                else if(before==0 && after==1) host.chord(46);
-                else return false;
-                return true;
+                if(before==1 && after==0) return host.chord(8);
+                if(before==0 && after==1) return host.chord(46);
+                return false;
             }
             @Override public boolean deleteSurroundingTextInCodePoints(int before,int after) {
                 return deleteSurroundingText(before,after);
             }
             @Override public boolean performEditorAction(int action) {
                 if(!current()) return false;
-                finishComposingText();
-                host.chord(13);
-                return true;
+                if(!finishComposingText()) return false;
+                return host.chord(13);
             }
             @Override public boolean sendKeyEvent(KeyEvent event) {
                 if(!current()) return false;
@@ -167,7 +164,7 @@ final class DirectInput extends EditText {
                 case KeyEvent.KEYCODE_DPAD_RIGHT: key=39; break;
                 case KeyEvent.KEYCODE_DPAD_DOWN: key=40; break;
             }
-            if(key!=0 && composition.length()==0) { host.chord(key); return true; }
+            if(key!=0 && composition.length()==0) return host.chord(key);
             if(composition.length()==0 && !event.isCtrlPressed() && !event.isMetaPressed()) {
                 int c=event.getUnicodeChar();
                 if((c&KeyCharacterMap.COMBINING_ACCENT)!=0) {
@@ -178,8 +175,7 @@ final class DirectInput extends EditText {
                     int joined=deadAccent==0?0:KeyCharacterMap.getDeadChar(deadAccent,c);
                     String prefix=joined==0 && deadAccent!=0?new String(Character.toChars(deadAccent)):"";
                     deadAccent=0;
-                    commit(prefix+new String(Character.toChars(joined!=0?joined:c)));
-                    return true;
+                    return commit(prefix+new String(Character.toChars(joined!=0?joined:c)));
                 }
             }
         }

@@ -10,4 +10,5 @@ crate-type=["cdylib"]
 [dependencies]
 jni="0.21"
 anyhow.workspace=true
+serde_json.workspace=true
 mobile-controller={package="gdesk-mobile-controller",path="../../crates/mobile-controller"}

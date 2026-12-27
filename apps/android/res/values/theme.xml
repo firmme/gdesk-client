@@ -1,0 +1,1 @@
+<resources><style name="GDeskTheme" parent="android:style/Theme.Material.Light.NoActionBar"><item name="android:windowLightStatusBar">true</item><item name="android:windowLightNavigationBar">true</item><item name="android:windowBackground">#eef3f7</item></style></resources>

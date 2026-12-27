@@ -111,6 +111,25 @@ pub fn commands(id: i64) -> (ControllerTx, ControllerRx) {
 }
 #[derive(Copy,Clone,Debug,Eq,PartialEq)]
 pub enum SubmitError { Closed, Full, Invalid }
+const MAX_QUEUED_MOTION:usize=24;
+// Both Android and iOS wrap single-app pointer actions in AppScoped.
+// Recognize those as lossy as well as ordinary desktop pointer updates.
+fn scoped_input(command:&str, plain:&[&str], scoped:&[&str])->bool {
+    plain.iter().any(|prefix|command.starts_with(prefix)) ||
+        (command.starts_with("{\"AppScoped\":") && scoped.iter().any(|pattern|command.contains(pattern)))
+}
+fn lossy_input(command:&str)->bool {
+    scoped_input(command,&["{\"Move\":","{\"Wheel\":","{\"Scroll\":"],
+        &["\"action\":{\"Move\":","\"action\":{\"Wheel\":","\"action\":{\"Scroll\":"])
+}
+fn is_release_input(command:&str)->bool {
+    command=="\"Release\"" || (command.starts_with("{\"AppScoped\":")&&command.contains("\"action\":\"Release\""))
+}
+fn ordered_input(command:&str)->bool {
+    is_release_input(command)||scoped_input(command,
+        &["{\"Key\":","{\"Button\":","{\"AppText\":","{\"AndroidText\":","{\"Clipboard\":"],
+        &["\"action\":{\"Key\":","\"action\":{\"Button\":","\"action\":{\"AppText\":","\"action\":{\"AndroidText\":","\"action\":{\"Clipboard\":"])
+}
 impl ControllerTx {
     pub fn stop(&self) { self.android_host.revoke(); self.cancelled.send_replace(true); }
     /// Only for Android's local system consent/capture callbacks; not a remote command.
@@ -134,13 +153,27 @@ impl ControllerTx {
         }
         if command == "clip-cancel" {self.transfer_cancel.send_modify(|v|*v=v.wrapping_add(1));return Ok(());}
         if command.starts_with("repeat-key ") && self.tx.capacity() <= self.tx.max_capacity()-4 { return Err(SubmitError::Full); }
+        if lossy_input(&command) && self.tx.capacity()<=self.tx.max_capacity()-MAX_QUEUED_MOTION {return Err(SubmitError::Full);}
         self.tx.try_send(command).map_err(|e| match e {
             mpsc::error::TrySendError::Closed(_)=>SubmitError::Closed,
             mpsc::error::TrySendError::Full(s)=>{
-                if s == "\"Release\"" { self.stop(); }
+                if is_release_input(&s) { self.stop(); }
                 SubmitError::Full
             }
         })
+    }
+    // Atomic admission: an IME commit split into several protocol actions or
+    // a key-down/up chord is accepted in full or not at all. No replay into
+    // a later session if the queue is already closed/full.
+    pub fn send_input_batch(&self, commands:Vec<String>)->std::result::Result<(),SubmitError>{
+        if *self.cancelled.borrow(){return Err(SubmitError::Closed);}
+        if commands.is_empty()||commands.len()>64||commands.iter().any(|s|!ordered_input(s)){return Err(SubmitError::Invalid);}
+        let permits=self.tx.try_reserve_many(commands.len()).map_err(|e|match e{
+            mpsc::error::TrySendError::Closed(_)=>SubmitError::Closed,
+            mpsc::error::TrySendError::Full(_)=>SubmitError::Full,
+        })?;
+        for (permit,command) in permits.zip(commands){permit.send(command);}
+        Ok(())
     }
     pub fn clipboard(&self, kind: i32, data: Vec<u8>) -> std::result::Result<(),SubmitError> {
         if *self.cancelled.borrow() {return Err(SubmitError::Closed);}
@@ -329,16 +362,18 @@ async fn coordinate(
                             if input.capacity() > input.max_capacity() - 4 {
                                 let _ = input.try_send(cmd);
                             }
-                        } else if cmd.starts_with("{\"Move\":")
-                            || cmd.starts_with("{\"Wheel\":")
-                            || cmd.starts_with("{\"Scroll\":")
-                        {
-                            if input.capacity() > 32 {
-                                let _ = input.try_send(cmd);
+                        } else if lossy_input(&cmd) {
+                            if input.capacity() > input.max_capacity()-MAX_QUEUED_MOTION {let _=input.try_send(cmd);}
+                        } else if let Err(mpsc::error::TrySendError::Full(s))=input.try_send(cmd) {
+                            if ordered_input(&s) {
+                                // Preserve keyboard/chord ordering and surface a genuine
+                                // failure instead of silently dropping committed text.
+                                // Bound the wait so a stalled session cannot retain input.
+                                match timeout(Duration::from_secs(1),input.send(s)).await {
+                                    Ok(Ok(()))=>{},
+                                    _=>bail!("输入队列拥塞，连接已断开以释放按键"),
+                                }
                             }
-                        } else {
-                            if let Err(mpsc::error::TrySendError::Full(s))=input.try_send(cmd)
-                                && s == "\"Release\"" {bail!("Input backlog; releasing session");}
                         }
                     }
                     continue
@@ -1442,3 +1477,27 @@ async fn negotiate_app(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod reliable_input_tests {
+    use super::*;
+    #[test]
+    fn scoped_motion_reserves_keyboard_capacity_and_commit_admission_is_atomic(){
+        let (tx,mut rx)=commands(1);
+        let move_cmd=r#"{"AppScoped":{"epoch":7,"action":{"Move":{"seq":1}}}}"#;
+        assert!(lossy_input(move_cmd));
+        let text=r#"{"AppScoped":{"epoch":7,"action":{"AppText":"中文"}}}"#;
+        assert!(!lossy_input(text));assert!(ordered_input(text));
+        for _ in 0..MAX_QUEUED_MOTION {assert_eq!(tx.send(move_cmd.into()),Ok(()));}
+        assert_eq!(tx.send(move_cmd.into()),Err(SubmitError::Full));
+        let pair=vec![r#"{"Key":[65,true]}"#.into(),r#"{"Key":[65,false]}"#.into()];
+        for _ in 0..(256-MAX_QUEUED_MOTION-2)/2 {assert_eq!(tx.send_input_batch(pair.clone()),Ok(()));}
+        assert_eq!(tx.tx.capacity(),2);
+        assert_eq!(tx.send_input_batch(vec![text.into(),pair[0].clone(),pair[1].clone()]),Err(SubmitError::Full));
+        assert_eq!(tx.tx.capacity(),2);
+        assert_eq!(tx.send_input_batch(pair),Ok(()));
+        let queues=rx.queues.as_mut().unwrap();
+        for _ in 0..MAX_QUEUED_MOTION {assert_eq!(queues.commands.try_recv().unwrap(),move_cmd);}
+        for _ in 0..(256-MAX_QUEUED_MOTION)/2 {assert_eq!(queues.commands.try_recv().unwrap(),r#"{"Key":[65,true]}"#);assert_eq!(queues.commands.try_recv().unwrap(),r#"{"Key":[65,false]}"#);}
+    }
+}

@@ -95,7 +95,7 @@ final class AppLibrary {
         tile.setGravity(Gravity.CENTER);
         tile.setMinimumHeight(host.dp(68));
         tile.setPadding(host.dp(4),host.dp(6),host.dp(4),host.dp(6));
-        host.style(tile,app==null?0xffeef4ff:Main.PAPER,12);
+        host.style(tile,app==null?Main.ACCENT_BG:Main.PAPER,12);
         tile.setFocusable(true);
         tile.setContentDescription(name);
         tile.setOnClickListener(v->open.run());
@@ -161,7 +161,7 @@ final class AppLibrary {
     private LinearLayout tile(Grid grid,JSONObject app,String name,Runnable action){
         LinearLayout tile=host.column();
         tile.setGravity(Gravity.CENTER);
-        tile.setBackground(host.shape(0xffeef4ff,12));
+        tile.setBackground(host.shape(Main.ACCENT_BG,12));
         tile.setContentDescription(app==null?"添加远端应用":name+"，长按移除入口");
         tile.setFocusable(true);
         tile.setOnClickListener(v->action.run());
@@ -234,7 +234,7 @@ final class AppLibrary {
                     FrameLayout cell=new FrameLayout(host);
                     LinearLayout card=host.column();
                     card.setGravity(Gravity.CENTER);
-                    card.setBackground(host.shape(0xffeef4ff,12));
+                    card.setBackground(host.shape(Main.ACCENT_BG,12));
                     card.setPadding(host.dp(5),host.dp(12),host.dp(5),host.dp(5));
                     card.addView(glyph(item.getValue(),Symbol.Kind.WINDOWS),host.dp(30),host.dp(30));
                     TextView title=host.label(card,name,11,Main.TEXT);
@@ -254,11 +254,11 @@ final class AppLibrary {
                             return;
                         }
                         if(checked)selected.add(id);else selected.remove(id);
-                        card.setBackground(host.shape(checked?0xffdceaff:0xffeef4ff,12));
+                        card.setBackground(host.shape(checked?Main.HOME_SOFT:Main.ACCENT_BG,12));
                         add.setEnabled(!selected.isEmpty());
                         add.setText(selected.isEmpty()?"添加所选":"添加所选（"+selected.size()+"）");
                     });
-                    if(check.isChecked())card.setBackground(host.shape(0xffdceaff,12));
+                    if(check.isChecked())card.setBackground(host.shape(Main.HOME_SOFT,12));
                     cell.addView(check,new FrameLayout.LayoutParams(host.dp(36),host.dp(36),Gravity.TOP|Gravity.END));
                     card.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
                     if(!already)card.setOnClickListener(v->check.toggle());
@@ -543,7 +543,7 @@ final class AppLibrary {
             sheet.dialog.dismiss();
             if(cancel!=null)cancel.run();
         });
-        if(dark){
+        if(sheet.dark){
             host.style(close,0xff303d50,12);
             close.setTextColor(Color.WHITE);
         }
@@ -620,14 +620,14 @@ final class AppLibrary {
         final boolean dark;
         final int ink,sub;
         Sheet(Main host,String title,String hint,boolean dark){
-            this.host=host;this.dark=dark;
+            this.host=host;dark=dark||host.darkTheme();this.dark=dark;
             ink=dark?Color.WHITE:Main.TEXT;
             sub=dark?0xffb8c7dd:Main.SUB;
             dialog=new Dialog(host);
             dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
             shell=host.column();
             shell.setFocusableInTouchMode(true);
-            shell.setBackground(host.shape(dark?0xff202b3c:Color.WHITE,22));
+            shell.setBackground(host.shape(dark?0xff202b3c:Main.SURFACE,22));
             shell.setPadding(host.dp(16),host.dp(10),host.dp(16),host.dp(12));
             header=host.column();
             shell.addView(header,-1,-2);
@@ -656,7 +656,7 @@ final class AppLibrary {
         }
         LinearLayout entry(String title,String hint,Runnable click){
             LinearLayout line=host.row(body);
-            host.style(line,dark?0xff303d50:0xfff2f6fb,12);
+            host.style(line,dark?0xff303d50:Main.HOME_SOFT,12);
             line.setMinimumHeight(host.dp(50));
             line.setPadding(host.dp(12),host.dp(2),host.dp(8),host.dp(2));
             ((LinearLayout.LayoutParams)line.getLayoutParams()).bottomMargin=host.dp(6);

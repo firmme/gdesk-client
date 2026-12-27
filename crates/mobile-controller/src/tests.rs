@@ -1588,8 +1588,12 @@ mod ios_ports_contract;
 #[tokio::test]
 async fn decode_feedback_survives_a_full_input_queue() {
     let (tx, mut rx) = commands(314159);
-    while tx.tx.capacity() > 0 {
+    while tx.tx.capacity() > tx.tx.max_capacity()-MAX_QUEUED_MOTION {
         tx.send(r#"{"Move":{"seq":1,"x":100,"y":200}}"#.into()).unwrap();
+    }
+    assert_eq!(tx.send(r#"{"Move":{"seq":1,"x":100,"y":200}}"#.into()),Err(SubmitError::Full));
+    while tx.tx.capacity() > 0 {
+        tx.send(r#"{"Key":[65,true]}"#.into()).unwrap();
     }
     assert_eq!(tx.send("another".into()), Err(SubmitError::Full));
     for id in [7, 7, 7, 8] {
