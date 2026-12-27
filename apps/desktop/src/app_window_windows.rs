@@ -1226,50 +1226,37 @@ pub fn post_text(target: &Window, text: &str) -> bool {
 }
 
 pub fn post_scoped_text(scope: &Window, target: &Window, text: &str) -> bool {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{
-        GUITHREADINFO, GetGUIThreadInfo, IsWindowUnicode, PostMessageW, WM_CHAR,
-    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GUITHREADINFO, GetGUIThreadInfo};
     if !protocol::app_window::valid_app_text(text) || !allows_scoped_input(scope, target, None) {
         return false;
     }
     let root = target.id as usize as HWND;
-    // WinUI Notepad can focus an input site instead of the RichEdit HWND.
-    // A successful PostMessage to that site need not insert any text.
-    let notepad = catalog::process_name(target.pid)
-        .is_some_and(|name| name.eq_ignore_ascii_case("notepad"));
+    // Chromium/WebView and WinUI editors may live in a child input site or
+    // a separate GUI queue. Posting WM_CHAR can succeed without the actual
+    // editor receiving text. Use the same native Unicode injection as the
+    // complete desktop, while keeping the exact authorized foreground root.
     let focus = || unsafe {
+        if !allows_scoped_input(scope, target, None) {
+            return None;
+        }
         let mut info = GUITHREADINFO {
             cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
             ..std::mem::zeroed()
         };
-        // WinUI can host the editor on a different GUI thread. Query
-        // the foreground input queue and still require this exact root.
-        let queue = if notepad { 0 } else { target.thread };
-        if GetGUIThreadInfo(queue, &mut info) == 0 || info.hwndActive != root
-            || info.hwndFocus.is_null() || GetAncestor(info.hwndFocus, GA_ROOT) != root
-            || IsWindowUnicode(info.hwndFocus) == 0
+        if GetGUIThreadInfo(0, &mut info) == 0
+            || info.hwndActive.is_null()
+            || GetAncestor(info.hwndActive, GA_ROOT) != root
+            || info.hwndFocus.is_null()
+            || GetAncestor(info.hwndFocus, GA_ROOT) != root
         {
             return None;
         }
-        let mut pid = 0;
-        let thread = GetWindowThreadProcessId(info.hwndFocus, &mut pid);
-        (thread != 0 && (notepad || thread == target.thread) && pid == target.pid)
-            .then_some(info.hwndFocus)
+        Some(info.hwndFocus)
     };
-    let Some(hwnd) = focus() else { return false; };
-    if notepad {
-        return crate::video::send_unicode_text(text, || {
-            allows_scoped_input(scope, target, None) && focus() == Some(hwnd)
-        });
-    }
-    for unit in text.encode_utf16() {
-        if !allows_scoped_input(scope, target, None) || focus() != Some(hwnd)
-            || unsafe { PostMessageW(hwnd, WM_CHAR, usize::from(unit), 1) } == 0
-        {
-            return false;
-        }
-    }
-    true
+    let Some(hwnd) = focus() else { return false };
+    // Recheck the focus immediately before one ordered UTF-16 input batch.
+    // No auto-activation, clipboard mutation or replay on partial failure.
+    crate::video::send_unicode_text(text, || focus() == Some(hwnd))
 }
 
 struct Apartment;
