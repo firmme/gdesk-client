@@ -34,7 +34,7 @@ impl PathBadge {
             Self::Connecting => "连接中",
             Self::Lan => "LAN",
             Self::P2p => "P2P",
-            Self::Relay => "中继",
+            Self::Relay => "Relay",
         }
     }
 }
@@ -48,9 +48,9 @@ fn established_path_badges_distinguish_lan_p2p_and_relay() {
         ("[fe80::1]:51821", "LAN"),
         ("1.2.3.4:51821", "P2P"),
         ("[2001:4860::1]:51821", "P2P"),
-        ("127.0.0.1:51821", "中继"),
-        ("[::1]:51821", "中继"),
-        ("[::ffff:127.0.0.1]:51821", "中继"),
+        ("127.0.0.1:51821", "Relay"),
+        ("[::1]:51821", "Relay"),
+        ("[::ffff:127.0.0.1]:51821", "Relay"),
     ] {
         assert_eq!(PathBadge::from_remote(addr.parse().unwrap()).label(), expected, "{addr}");
     }

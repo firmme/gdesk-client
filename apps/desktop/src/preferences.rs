@@ -210,7 +210,7 @@ impl RouteChoice {
         match self {
             Self::Auto => "自动选择",
             Self::Direct => "仅 LAN/P2P",
-            Self::Relay => "仅中继",
+            Self::Relay => "仅 Relay",
         }
     }
     pub fn wire(self) -> &'static str {

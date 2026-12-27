@@ -199,7 +199,7 @@ enum DeskNativeGPUPolicy: String, Codable, CaseIterable, Identifiable {
 enum DeskRoute: String, Codable, CaseIterable, Identifiable {
     case auto, direct, udp, ws
     var id: Self { self }
-    var title: String { switch self { case .auto: "自动"; case .direct: "LAN/P2P"; case .udp: "UDP 中继"; case .ws: "WebSocket 中继" } }
+    var title: String { switch self { case .auto: "自动"; case .direct: "LAN/P2P"; case .udp: "UDP Relay"; case .ws: "WebSocket Relay" } }
 }
 /// Encoder preset and system display mode are independent, as on Android/desktop.
 enum DeskResolution:String,Codable,CaseIterable,Identifiable {

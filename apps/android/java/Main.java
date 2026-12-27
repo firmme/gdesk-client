@@ -182,7 +182,7 @@ public final class Main extends Activity {
     private static final String[] RESOLUTIONS = {"自动清晰", "768p", "1080p", "2K（1440p）", "4K（2160p）"};
     private static final String[] DISPLAY_DENSITIES = {"自动（适合本机）","100%","125%","150%","175%","200%","250%","300%"};
     private static final String[] DISPLAY_MATCH = {"不改变远端显示器", "让远端显示器匹配本机"};
-    private static final String[] ROUTES = {"自动选择", "仅 LAN/P2P", "UDP 中继", "WebSocket 中继"};
+    private static final String[] ROUTES = {"自动选择", "仅 LAN/P2P", "UDP Relay", "WebSocket Relay"};
     private static final String[] PATHS = {"auto", "direct", "udp", "ws"};
     private static final String[] COLORS = {"真彩", "高彩", "256 色", "黑白"};
     private static final String[] COLOR_IDS = {"True", "High", "Indexed", "Gray"};

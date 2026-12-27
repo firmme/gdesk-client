@@ -1177,8 +1177,8 @@ async fn session(
                 kind_name(r.kind),
                 if r.caller { "发起" } else { "接入" },
                 match link.path.split(' ').next() {
-                    Some("udp") => "UDP 中继",
-                    Some("ws") => "WebSocket 中继",
+                    Some("udp") => "UDP Relay",
+                    Some("ws") => "WebSocket Relay",
                     _ => net::PathBadge::from_remote(link.conn.remote_address()).label(),
                 }
             ),
