@@ -1133,18 +1133,53 @@ void uh_app_input_text(int32_t pid, uint64_t started, const uint16_t *text, size
         post_input_text(pid, text, len, tag);
 }
 
+// 1 = inserted, 0 = unsupported (use event fallback), -1 = uncertain.
+static int gd_insert_focused_text(pid_t pid, const uint16_t *text, size_t len) {
+    if (!AXIsProcessTrusted() || !len || len > 256) return false;
+    AXUIElementRef app = AXUIElementCreateApplication(pid);
+    if (!app) return false;
+    AXUIElementSetMessagingTimeout(app, 0.08f);
+    id focused = uh_input_ax(app, kAXFocusedUIElementAttribute);
+    CFRelease(app);
+    if (!uh_input_ax_type(focused)) return 0;
+    AXUIElementRef field = (__bridge AXUIElementRef)focused;
+    AXUIElementSetMessagingTimeout(field, 0.08f);
+    pid_t target=0;
+    if (AXUIElementGetPid(field,&target)!=kAXErrorSuccess || target!=pid) return -1;
+    id role=uh_input_ax(field,kAXRoleAttribute);
+    id subrole=uh_input_ax(field,kAXSubroleAttribute);
+    if ([subrole isEqual:(__bridge NSString*)kAXSecureTextFieldSubrole] ||
+        !([role isEqual:(__bridge NSString*)kAXTextFieldRole] ||
+          [role isEqual:(__bridge NSString*)kAXTextAreaRole] ||
+          [role isEqual:(__bridge NSString*)kAXComboBoxRole])) return 0;
+    Boolean settable=false;
+    AXError can=AXUIElementIsAttributeSettable(field,kAXSelectedTextAttribute,&settable);
+    if (can!=kAXErrorSuccess || !settable) return 0;
+    // Check the foreground target again; never overwrite an entire AX value
+    // or redirect typing into a background window. Setter replaces selection.
+    if (NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid || uh_app_desktop_state()!=1) return -1;
+    NSString *value=[[NSString alloc] initWithCharacters:text length:len];
+    AXError result=AXUIElementSetAttributeValue(field,kAXSelectedTextAttribute,(__bridge CFTypeRef)value);
+    if (result==kAXErrorSuccess) return 1;
+    // If the setter might already have modified text, avoid a second delivery.
+    return (result==kAXErrorAttributeUnsupported || result==kAXErrorNotImplemented ||
+            result==kAXErrorIllegalArgument) ? 0 : -1;
+}
+
 bool gd_desktop_input_text(const uint16_t *text, size_t len, int64_t tag) {
     @autoreleasepool {
         if (!CGPreflightPostEventAccess() || uh_app_desktop_state() != 1) return false;
-        // A Dock revealed by pointer hover can intercept HID Unicode events
-        // while the ordinary foreground app still owns the caret. Route the
-        // committed string to the *current* active regular app, never to a
-        // remembered window or PID. Physical keys and system UI retain HID.
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
         pid_t pid = front.processIdentifier;
         if (pid > 0 && front.active && !front.terminated &&
             front.activationPolicy == NSApplicationActivationPolicyRegular &&
             NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
+            // Committed phone input is text, not a physical key. Prefer the
+            // real editable selection to prevent a macOS input method or Dock
+            // from consuming a Unicode event. Fall back for unsupported apps.
+            int inserted=gd_insert_focused_text(pid,text,len);
+            if(inserted!=0) return inserted>0;
+            if(NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=pid || uh_app_desktop_state()!=1) return false;
             return post_input_text(pid, text, len, tag);
         }
         return post_input_text(0, text, len, tag);
