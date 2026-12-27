@@ -277,21 +277,57 @@ static bool gd_promote(CGDirectDisplayID d) {
         CGDisplayIsMain(d);
 }
 
+// A headless primary has its own stable vendor/product/serial identity.
+// On macOS 26 WindowServer can acknowledge CGDisplaySetDisplayMode and then
+// immediately reload the saved config, reverting the selected HiDPI mode.
+// Persist ONLY the lone GDesk-owned headless output, never a physical screen
+// or a transient single-app arrangement.
+static bool gd_only_primary(CGDirectDisplayID d) {
+    CGDirectDisplayID physical,desktop;
+    uint32_t count=0;
+    return gd_topology(&physical,&desktop) && !physical && desktop==d &&
+        CGDisplayIsMain(d) && CGDisplayIsActive(d) && !CGDisplayIsInMirrorSet(d) &&
+        CGGetActiveDisplayList(0,NULL,&count)==kCGErrorSuccess && count==1;
+}
+
+static bool gd_commit_primary_mode(CGDirectDisplayID d, CGDisplayModeRef mode) {
+    if (!gd_only_primary(d)) return false;
+    CGDisplayConfigRef cfg=NULL;
+    if (CGBeginDisplayConfiguration(&cfg)!=kCGErrorSuccess) return false;
+    if (CGConfigureDisplayWithDisplayMode(cfg,d,mode,NULL)!=kCGErrorSuccess || !gd_only_primary(d)) {
+        CGCancelDisplayConfiguration(cfg);
+        return false;
+    }
+    return CGCompleteDisplayConfiguration(cfg,kCGConfigurePermanently)==kCGErrorSuccess;
+}
+
 static bool gd_primary_mode(CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t scale) {
-    if (gd_exact_mode(d,w,h,scale)) return true;
-    for (int i = 0; i < 20; i++) {
-        NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes:@YES};
-        NSArray *modes = CFBridgingRelease(CGDisplayCopyAllDisplayModes(d,(__bridge CFDictionaryRef)opts));
-        for (id item in modes) {
-            CGDisplayModeRef m = (__bridge CGDisplayModeRef)item;
-            if (CGDisplayModeGetWidth(m)==w && CGDisplayModeGetHeight(m)==h &&
-                CGDisplayModeGetPixelWidth(m)==w*scale && CGDisplayModeGetPixelHeight(m)==h*scale) {
-                if (CGDisplaySetDisplayMode(d,m,NULL) != kCGErrorSuccess) return false;
-                break;
+    if (!gd_only_primary(d)) return false;
+    // applySettings can publish modes asynchronously. Issue at most one
+    // transaction; verify several readbacks over the WindowServer settle
+    // interval instead of accepting a transient matching mode.
+    bool submitted=false;
+    int stable=0;
+    for (int i=0;i<32;i++) {
+        if (!gd_only_primary(d)) return false;
+        if (gd_exact_mode(d,w,h,scale)) {
+            if (++stable>=6) return true;
+        } else {
+            stable=0;
+            if (!submitted) {
+                NSDictionary *opts=@{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes:@YES};
+                NSArray *modes=CFBridgingRelease(CGDisplayCopyAllDisplayModes(d,(__bridge CFDictionaryRef)opts));
+                for (id item in modes) {
+                    CGDisplayModeRef m=(__bridge CGDisplayModeRef)item;
+                    if (CGDisplayModeGetWidth(m)==w && CGDisplayModeGetHeight(m)==h &&
+                        CGDisplayModeGetPixelWidth(m)==w*scale && CGDisplayModeGetPixelHeight(m)==h*scale) {
+                        if (!gd_commit_primary_mode(d,m)) return false;
+                        submitted=true;break;
+                    }
+                }
             }
         }
-        usleep(25000);
-        if (gd_exact_mode(d,w,h,scale)) return true;
+        usleep(100000);
     }
     return false;
 }
@@ -333,6 +369,9 @@ int gd_headless_update(bool enabled, uint32_t w, uint32_t h, uint32_t scale) {
             // request, a successful readback or a new display allows retry.
             static uint32_t failedID, failedW, failedH, failedScale;
             if (gd_exact_mode(current,w,h,scale)) { failedID = 0; return 1; }
+            // An app virtual display or newly connected physical screen must
+            // never be included in a permanent mode configuration. Defer.
+            if (!gd_only_primary(current)) return -1;
             if (failedID == current && failedW == w && failedH == h && failedScale == scale) return -1;
             CGDisplayModeRef old = CGDisplayCopyDisplayMode(current);
             if (!old) return -1;
