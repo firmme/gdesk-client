@@ -266,13 +266,17 @@ struct GDeskCamera {
         let previous=pan
         if initial && bottomOcclusion==0 && preFloatingFocusPan==nil{preFloatingFocusPan=pan}
         if bottomOcclusion>0 {
-            keepKeyboardAnchor=true
+            let h=rect.height
+            keepKeyboardAnchor=h>visibleBottom
             if initial,let saved=preKeyboardPan {
-                let h=rect.height
                 pan.width=saved.width
-                pan.height=(stage.height-h)/2+saved.height-verticalBase(h)
-                constrain()
+                pan.height=keepKeyboardAnchor ? (stage.height-h)/2+saved.height-verticalBase(h):0
             }
+            // Only prioritize the focused crop if the image is really taller
+            // than the available height. Otherwise ordinary avoidance keeps
+            // the complete picture visible, regardless of the caret.
+            if !keepKeyboardAnchor {pan.height=0}
+            constrain()
         }
         let r=rect
         let x0=r.minX+focus.minX*r.width,x1=r.minX+focus.maxX*r.width
@@ -289,7 +293,7 @@ struct GDeskCamera {
             return 0
         }
         pan.width+=delta(x0,x1,stage.width)
-        pan.height+=delta(y0,y1,visibleBottom)
+        if bottomOcclusion==0 || r.height>visibleBottom {pan.height+=delta(y0,y1,visibleBottom)}
         constrain()
         return pan != previous
     }

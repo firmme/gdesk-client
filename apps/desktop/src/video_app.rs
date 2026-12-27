@@ -1362,7 +1362,9 @@ async fn stream_target(
             loop {
                 tokio::select! {
                     mut hint=focus_probe.next()=>{
-                        if blocked || !captured.load(Ordering::Acquire){hint.rect=None;}
+                        // Scoped macOS capture does not set the legacy captured
+                        // flag when using decoded acknowledgements.
+                        if blocked || decoded.load(Ordering::Acquire)!=epoch{hint.rect=None;}
                         write(tx,&Reply::InputFocus(hint)).await?;
                     }
                     _ = cursor_tick.tick(), if !blocked && mode.cursor_updates && !mode.target_cursor => {
@@ -1423,7 +1425,7 @@ async fn stream_target(
                         }
                         Action::InputFocus(id, requested_epoch) => {
                             if session.input_focus_hints && id != 0 && requested_epoch == epoch {
-                                if !blocked && captured.load(Ordering::Acquire) {
+                                if !blocked && decoded.load(Ordering::Acquire)==epoch {
                                     focus_probe.start(id,epoch,scoped.focus_bounds());
                                 }else{write(tx,&Reply::InputFocus(super::focus_follow::Reply{id,epoch,rect:None})).await?;}
                             }

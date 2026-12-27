@@ -113,7 +113,9 @@ import QuartzCore
         let initial=focusedRect == nil || focusGeneration != focus.generation
         if !initial && focusedRect==rect{return}
         focusGeneration=focus.generation;focusedRect=rect
+        let before=engine.camera.rect
         engine.revealInputFocus(rect,initial:initial)
+        DeskQATrace.event("focus-follow rect=\(rect) before=\(before) after=\(engine.camera.rect) keyboardTop=\(engine.camera.visibleBottom)")
     }
     func clearInputFocus(){focusedRect=nil;focusGeneration=nil;engine.finishFloatingFocus()}
     func releaseAll() {

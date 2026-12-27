@@ -373,6 +373,16 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             camera.setBottomOcclusion(0)
             assertThat(camera.rect==before)
         }
+        test("focus must keep the entire desktop visible when it fits above the IME") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:402,height:874),source:CGSize(width:1920,height:1080))
+            let before=camera.rect
+            camera.setBottomOcclusion(361)
+            _=camera.revealInputFocus(CGRect(x:0.1,y:0.1,width:0.1,height:0.1),initial:true)
+            assertThat(close(camera.rect.maxY,513) && camera.rect.size==before.size)
+            camera.setBottomOcclusion(0)
+            assertThat(camera.rect==before)
+        }
         test("remote input focus reveals only hidden bounds and restores prior camera") {
             var camera=GDeskCamera()
             camera.configure(stage:CGSize(width:400,height:800),source:CGSize(width:800,height:1600))

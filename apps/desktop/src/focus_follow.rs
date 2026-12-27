@@ -18,7 +18,12 @@ pub(super) struct Probe {
 impl Probe {
     pub fn start(&mut self,id:u64,epoch:u64,task:impl std::future::Future<Output=Option<[u16;4]>>+Send+'static) {
         if self.pending.is_none() {
-            self.pending=Some(Box::pin(async move {Reply{id,epoch,rect:task.await}}));
+            self.pending=Some(Box::pin(async move {
+                let start=std::time::Instant::now();
+                let rect=task.await;
+                if std::env::var_os("GDESK_FOCUS_TRACE").is_some(){eprintln!("focus probe epoch={epoch} rect={rect:?} ms={}",start.elapsed().as_millis());}
+                Reply{id,epoch,rect}
+            }));
         }
     }
     pub async fn next(&mut self)->Reply {
@@ -67,7 +72,10 @@ pub(super) async fn desktop(screen:Display)->Option<[u16;4]> {
 pub(super) fn mac(pid:i32,started:u64,window:u32,display:u32)->Option<[u16;4]> {
     unsafe extern "C" {fn gd_input_focus_rect(pid:i32,started:u64,window:u32,display:u32,rect:*mut f64)->bool;}
     let mut rect=[0.;8];
-    if !unsafe{gd_input_focus_rect(pid,started,window,display,rect.as_mut_ptr())}{return None}
+    let t=std::time::Instant::now();
+    let ok=unsafe{gd_input_focus_rect(pid,started,window,display,rect.as_mut_ptr())};
+    if std::env::var_os("GDESK_FOCUS_TRACE").is_some(){eprintln!("focus AX scoped={} ok={ok} ms={} geometry={rect:?}",pid!=0,t.elapsed().as_millis());}
+    if !ok{return None}
     normalize(rect[..4].try_into().ok()?,rect[4..].try_into().ok()?)
 }
 

@@ -1049,25 +1049,27 @@ int32_t gd_virtual_key_target(CGDirectDisplayID display);
 // Accessibility position/size and caret bounds only. Do not read field text.
 bool gd_input_focus_rect(pid_t pid, uint64_t started, uint32_t window, uint32_t display, double out[8]) {
     @autoreleasepool {
-        if (!out || !AXIsProcessTrusted()) return false;
+#define FOCUS_FAIL(reason) do { if(getenv("GDESK_FOCUS_TRACE")) fprintf(stderr,"focus AX failure: %s\n",reason); return false; } while(0)
+
+        if (!out || !AXIsProcessTrusted()) FOCUS_FAIL("permission");
         NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
-        if (!front) return false;
+        if (!front) FOCUS_FAIL("no foreground");
         pid_t expected = pid ? pid : front.processIdentifier;
         uint64_t identity = started ? started : uh_app_process_start(expected);
-        if (!identity || uh_app_process_start(expected) != identity) return false;
-        if (!display && front.processIdentifier != expected) return false;
-        if (display && pid && gd_virtual_key_target(display) != expected) return false;
+        if (!identity || uh_app_process_start(expected) != identity) FOCUS_FAIL("identity");
+        if (!display && front.processIdentifier != expected) FOCUS_FAIL("front scope");
+        if (display && pid && gd_virtual_key_target(display) != expected) FOCUS_FAIL("virtual key scope");
         id app = CFBridgingRelease(AXUIElementCreateApplication(expected));
-        if (!app) return false;
+        if (!app) FOCUS_FAIL("app");
         AXUIElementRef appAX = (__bridge AXUIElementRef)app;
         AXUIElementSetMessagingTimeout(appAX, 0.08f);
         id focus = uh_input_ax(appAX, kAXFocusedUIElementAttribute);
-        if (!uh_input_ax_type(focus)) return false;
+        if (!uh_input_ax_type(focus)) FOCUS_FAIL("no focused element");
         AXUIElementRef field = (__bridge AXUIElementRef)focus;
-        if ([uh_input_ax(field,kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole]) return false;
+        if ([uh_input_ax(field,kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole]) FOCUS_FAIL("secure");
         id role = uh_input_ax(field,kAXRoleAttribute);
         if (!([role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"] ||
-              [role isEqual:@"AXComboBox"] || [uh_input_ax(field,CFSTR("AXEditable")) boolValue])) return false;
+              [role isEqual:@"AXComboBox"] || [uh_input_ax(field,CFSTR("AXEditable")) boolValue])) FOCUS_FAIL("not editable");
         CGRect rect=CGRectNull;
         id selection=uh_input_ax(field,kAXSelectedTextRangeAttribute);
         if (selection && CFGetTypeID((__bridge CFTypeRef)selection)==AXValueGetTypeID()) {
@@ -1079,7 +1081,7 @@ bool gd_input_focus_rect(pid_t pid, uint64_t started, uint32_t window, uint32_t 
             }
         }
         if (CGRectIsNull(rect) || CGRectIsEmpty(rect)) {
-            if (!uh_ax_rect(field,&rect)) return false;
+            if (!uh_ax_rect(field,&rect)) FOCUS_FAIL("no field bounds");
         }
         CGRect bounds=CGRectNull;
         if (display) bounds=CGDisplayBounds(display);
@@ -1091,13 +1093,14 @@ bool gd_input_focus_rect(pid_t pid, uint64_t started, uint32_t window, uint32_t 
                     uh_input_rect(row,&bounds)) break;
             }
         }
-        if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds) || CGRectIsInfinite(rect)) return false;
-        if (uh_app_process_start(expected)!=identity || ![uh_input_ax(appAX,kAXFocusedUIElementAttribute) isEqual:focus]) return false;
-        if ((!pid || !display) && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=expected) return false;
-        if (pid && display && gd_virtual_key_target(display)!=expected) return false;
+        if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds) || CGRectIsInfinite(rect)) FOCUS_FAIL("capture bounds");
+        if (uh_app_process_start(expected)!=identity || ![uh_input_ax(appAX,kAXFocusedUIElementAttribute) isEqual:focus]) FOCUS_FAIL("focus changed");
+        if ((!pid || !display) && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=expected) FOCUS_FAIL("foreground changed");
+        if (pid && display && gd_virtual_key_target(display)!=expected) FOCUS_FAIL("virtual focus changed");
         double values[8]={rect.origin.x,rect.origin.y,rect.size.width,rect.size.height,bounds.origin.x,bounds.origin.y,bounds.size.width,bounds.size.height};
         memcpy(out,values,sizeof(values));
         return true;
+#undef FOCUS_FAIL
     }
 }
 

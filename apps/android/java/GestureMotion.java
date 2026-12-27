@@ -174,6 +174,10 @@ final class GestureMotion {
     // placement when possible. Translation is relative to the visible center.
     static float focusOffset(float lo,float hi,float content,float visible,float original,float current,float margin) {
         if(content<=0 || visible<=0 || lo<0 || hi>1 || hi<=lo)return current;
+        float natural=(visible-content)/2+original;
+        // If the complete image fits, reveal every pixel first. Focus-based
+        // clipping is reserved for actual overflow of the visible viewport.
+        if(content<=visible)return Math.max(0,Math.min(visible-content,natural))-(visible-content)/2;
         float top=(visible-content)/2+current;
         float a=top+lo*content,b=top+hi*content;
         margin=Math.max(0,Math.min(margin,visible/6));
@@ -182,7 +186,6 @@ final class GestureMotion {
             else if(a>visible-margin)top+=visible-margin-a;
         } else if(a<0)top+=margin-a;
         else if(b>visible)top+=visible-margin-b;
-        float natural=(visible-content)/2+original;
         float min=Math.min(natural,Math.min(0,visible-content));
         float max=Math.max(natural,Math.max(0,visible-content));
         return Math.max(min,Math.min(max,top))-(visible-content)/2;

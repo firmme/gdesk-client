@@ -326,6 +326,7 @@ public final class Main extends Activity {
             if(androidPeer.desktop() && imeDeliveryReady()){
                 focusGeneration=videoGeneration;focusEpoch=singleApp?appFrameEpoch:0;focusSession=session;
                 command(session,"focus-query "+Long.toUnsignedString(++focusRequest));
+                if(android.util.Log.isLoggable("GDeskFocusQA",android.util.Log.DEBUG))android.util.Log.d("GDeskFocusQA","query epoch="+focusEpoch+" id="+focusRequest);
             }
             stage.postDelayed(this,650);
         }
@@ -334,6 +335,7 @@ public final class Main extends Activity {
         remoteFocusRect=null;focusPanX=focusPanY=Float.NaN;focusDirty=false;focusMisses=0;focusSession=0;
     }
     private void receiveRemoteFocus(JSONObject value){
+        if(android.util.Log.isLoggable("GDeskFocusQA",android.util.Log.DEBUG))android.util.Log.d("GDeskFocusQA","reply epoch="+value.optLong("epoch",-1)+" id="+value.optLong("id",-1)+" rect="+value.optJSONArray("rect"));
         if(keyboard==null || !keyboard.isShown() || !keyboard.phoneIme() ||
                 focusSession!=session || focusGeneration!=videoGeneration ||
                 focusEpoch!=(singleApp?appFrameEpoch:0) ||
