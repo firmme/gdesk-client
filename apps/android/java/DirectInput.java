@@ -19,6 +19,9 @@ final class DirectInput extends EditText {
     private final SpannableStringBuilder composition=new SpannableStringBuilder();
     private int generation;
     private int deadAccent;
+    private long imeActivity;
+
+    long imeActivity() { return imeActivity; }
 
     DirectInput(Main host) {
         super(host);
@@ -74,6 +77,7 @@ final class DirectInput extends EditText {
             @Override public boolean commitText(CharSequence text,int cursor) {
                 if(!current()) return false;
                 String value=text.toString();
+                if(!value.isEmpty()) imeActivity++;
                 if(!commit(value)) return false;
                 clearComposition();
                 reportSelection();
@@ -92,6 +96,7 @@ final class DirectInput extends EditText {
             }
             @Override public boolean setComposingText(CharSequence text,int cursor) {
                 if(!current()) return false;
+                if(text.length()!=0) imeActivity++;
                 boolean handled=super.setComposingText(text,cursor);
                 reportSelection();
                 return handled;
@@ -114,6 +119,7 @@ final class DirectInput extends EditText {
             }
             @Override public boolean deleteSurroundingText(int before,int after) {
                 if(!current()) return false;
+                if(before!=0 || after!=0) imeActivity++;
                 if(composition.length()!=0) {
                     int caret=Math.max(0,Selection.getSelectionEnd(composition));
                     if(before<0 || after<0) return false;
@@ -153,6 +159,7 @@ final class DirectInput extends EditText {
 
     @Override public boolean onKeyDown(int code,KeyEvent event) {
         if(active()) {
+            imeActivity++;
             int key=0;
             switch(code) {
                 case KeyEvent.KEYCODE_DEL: key=8; break;

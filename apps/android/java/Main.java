@@ -3267,8 +3267,10 @@ public final class Main extends Activity {
             menu.getMenu().findItem(10+active).setChecked(true);
         menu.getMenu().add(2,20,3,"悬浮 GDesk 键盘").setCheckable(true).setChecked(floating);
         if(shown || keyboardPassthrough) menu.getMenu().add(2,21,6,keyboardPassthrough?"关闭键盘直通":"收起键盘");
+        if(keyboard.imeRecoveryFailed()) menu.getMenu().add(2,22,7,"切换系统输入法");
         menu.setOnMenuItemClickListener(item->{
             int id=item.getItemId();
+            if(id==22) { getSystemService(android.view.inputmethod.InputMethodManager.class).showInputMethodPicker(); return true; }
             if(id==21) { releaseHardwareKeys(); keyboardPassthrough=false; keyboard.close(); return true; }
             if(id==20) {
                 prefs.edit().putBoolean("floatingKeyboard",!floating).apply();
@@ -3391,7 +3393,7 @@ public final class Main extends Activity {
         boolean visible=covered>dp(50);
         int bottom=visible?Math.max(0,Math.max(i.getSystemWindowInsetBottom(),visibleGap)-root.getPaddingBottom()):0;
         if(remote.getPaddingBottom()!=bottom) remote.setPadding(0,0,0,bottom);
-        keyboard.systemImeVisibility(visible);
+        keyboard.systemImeVisibility(visible,covered);
     }
 
     // Some OEMs do not dispatch a useful typed IME inset with ADJUST_NOTHING.
@@ -3412,7 +3414,7 @@ public final class Main extends Activity {
             if(remote.getPaddingBottom()!=bottom) keyboardPanY=Float.NaN;
             remote.setPadding(left,top,right,bottom);
         }
-        if(keyboard!=null)keyboard.systemImeVisibility(visible);
+        if(keyboard!=null)keyboard.systemImeVisibility(visible,Math.max(Math.max(ime.left,ime.right),Math.max(ime.top,Math.max(ime.bottom,bottom))));
     }
 
     private void anchorReading() {

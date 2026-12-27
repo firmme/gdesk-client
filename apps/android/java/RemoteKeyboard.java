@@ -15,7 +15,7 @@ final class RemoteKeyboard extends LinearLayout {
     private final LinearLayout grip, tabs, body;
     private final ScrollView scroll;
     private final EditText field;
-    private final DirectInput direct;
+    private DirectInput direct;
     boolean phoneIme() { return page==0 || page==3; }
     private EditText editor() { return page==3?direct:field; }
     private final LinkedHashSet<Integer> modifiers=new LinkedHashSet<>();
@@ -40,17 +40,89 @@ final class RemoteKeyboard extends LinearLayout {
     private int dragPointer=-1;
     private int page=1;
     private boolean awaitingIme, sawSystemIme, restartImeConnection;
+    private boolean recoveringIme, imeRecoveryFailed;
+    private int imeCoverage;
+    private long imeActivityAtOpen;
+    private final ImeOpenRecovery imeRecovery=new ImeOpenRecovery();
     private final Runnable showIme=this::requestIme;
-    private final Runnable checkImeOpen=()->{
-        if(!awaitingIme || !isShown() || !phoneIme() || !hasWindowFocus() || android.os.Build.VERSION.SDK_INT<30)return;
+    private final Runnable retryIme=this::reopenIme;
+    private final Runnable checkImeOpen=this::verifyImeOpen;
+
+    private void verifyImeOpen() {
+        if(!isShown() || !phoneIme() || !hasWindowFocus() || android.os.Build.VERSION.SDK_INT<30)return;
         WindowInsets insets=getRootWindowInsets();
-        if(insets!=null && insets.isVisible(WindowInsets.Type.ime()))systemImeVisibility(true);
-        else dismiss(false); // System rejected the request. Keep the toolbar usable.
-    };
+        if(insets==null)return;
+        boolean visible=insets.isVisible(WindowInsets.Type.ime());
+        android.graphics.Insets edge=insets.getInsets(WindowInsets.Type.ime());
+        int coverage=Math.max(imeCoverage,Math.max(Math.max(edge.left,edge.right),Math.max(edge.top,edge.bottom)));
+        // API 35 can describe a floating keyboard even if it covers no edge.
+        // On OEMs without real bounds, only the specific positive 1px state
+        // is suspect; zero occlusion alone is not a reason to reopen.
+        if(visible && coverage==1 && android.os.Build.VERSION.SDK_INT>=35) {
+            try {
+                for(Rect rect:insets.getBoundingRects(WindowInsets.Type.ime())) {
+                    if(rect.width()>1 && rect.height()>1) { coverage=2; break; }
+                }
+            } catch(RuntimeException | LinkageError ignored) { /* optional OEM data */ }
+        }
+        boolean started=page==3?direct.imeActivity()!=imeActivityAtOpen:field.length()>0;
+        ImeOpenRecovery.Action action=imeRecovery.check(visible,coverage,started);
+        if(action==ImeOpenRecovery.Action.RETRY) {
+            // Some IMEs (including WeChat Keyboard on OriginOS) report visible
+            // with a one-pixel window. A fresh editor and explicit show request
+            // recover the local IME without touching the remote session.
+            android.util.Log.i("GDeskIME","Recovery: visible="+visible+" edge="+coverage);
+            recoveringIme=true;
+            awaitingIme=true;
+            sawSystemIme=false;
+            removeCallbacks(showIme);
+            host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(editor().getWindowToken(),0);
+            postDelayed(retryIme,260);
+        } else if(action==ImeOpenRecovery.Action.FAILED) {
+            imeRecoveryFailed=true;
+            android.util.Log.w("GDeskIME","Local IME still unavailable after bounded retry");
+            host.toast("输入法未正常显示，可在键盘菜单切换系统输入法");
+            if(!visible) dismiss(false);
+        } else if(visible) systemImeVisibility(true,coverage);
+    }
+
+    boolean imeRecoveryFailed() { return imeRecoveryFailed; }
+
+    private void reopenIme() {
+        if(!recoveringIme || !isShown() || !phoneIme() || !hasWindowFocus()) {
+            recoveringIme=false;
+            return;
+        }
+        if(page==3 && direct.getParent() instanceof ViewGroup) {
+            ViewGroup parent=(ViewGroup)direct.getParent();
+            int index=parent.indexOfChild(direct);
+            ViewGroup.LayoutParams params=direct.getLayoutParams();
+            direct.reset();
+            parent.removeView(direct);
+            direct=createDirectEditor();
+            parent.addView(direct,index,params);
+        }
+        recoveringIme=false;
+        sawSystemIme=false;
+        awaitingIme=true;
+        imeCoverage=0;
+        restartImeConnection=true;
+        imeActivityAtOpen=direct.imeActivity();
+        editor().requestFocus();
+        post(showIme);
+        postDelayed(showIme,180);
+        postDelayed(checkImeOpen,1800);
+    }
 
     private void openIme(boolean restart) {
         removeCallbacks(showIme);
+        removeCallbacks(retryIme);
         removeCallbacks(checkImeOpen);
+        recoveringIme=false;
+        imeRecoveryFailed=false;
+        imeRecovery.begin();
+        imeCoverage=0;
+        imeActivityAtOpen=direct.imeActivity();
         awaitingIme=true;
         restartImeConnection=restart || !editor().hasFocus();
         // Switching between two local IME editors can keep the same visible
@@ -64,12 +136,16 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     // Observe the system, rather than treating an old EditText as evidence a
-    // soft keyboard is still open. Ignore the initial hidden notification
-    // while showSoftInput is being dispatched and never close another deck.
-    void systemImeVisibility(boolean visible) {
-        if(getVisibility()!=VISIBLE || !phoneIme())return;
-        if(visible) { sawSystemIme=true; awaitingIme=false; }
-        else if(sawSystemIme) dismiss(false);
+    // soft keyboard is still open. The intentional recovery hide is not a
+    // user dismissal. A zero-inset floating keyboard remains valid.
+    void systemImeVisibility(boolean visible,int coverage) {
+        if(getVisibility()!=VISIBLE || !phoneIme() || recoveringIme)return;
+        imeCoverage=visible?coverage:0;
+        if(visible) {
+            sawSystemIme=true;
+            awaitingIme=false;
+            if(coverage!=1) imeRecoveryFailed=false;
+        } else if(sawSystemIme) dismiss(false);
     }
 
     @Override public boolean dispatchKeyEventPreIme(KeyEvent event) {
@@ -90,11 +166,17 @@ final class RemoteKeyboard extends LinearLayout {
         // after hide/reattach; its generation was invalidated on close. Give
         // every newly opened page a fresh InputConnection, even if an early
         // visibility callback already reported that the keyboard is visible.
-        if(restartImeConnection) {
+        boolean restarting=restartImeConnection;
+        if(restarting) {
             restartImeConnection=false;
             manager.restartInput(field);
         }
-        if(!awaitingIme)return;
+        if(!awaitingIme && !(restarting && imeRecovery.retried()))return;
+        if(imeRecovery.retried()) {
+            // Explicit IMM path complements the insets API used on the first
+            // attempt. Do not request a forced keyboard or change global IME.
+            manager.showSoftInput(field,0);
+        }
         if(android.os.Build.VERSION.SDK_INT>=30 && field.getWindowInsetsController()!=null) {
             field.getWindowInsetsController().show(WindowInsets.Type.ime());
         } else if(manager.showSoftInput(field,InputMethodManager.SHOW_IMPLICIT)) awaitingIme=false;
@@ -123,12 +205,7 @@ final class RemoteKeyboard extends LinearLayout {
         body=host.column();
         body.setPadding(dp(4),dp(3),dp(4),dp(4));
         scroll.addView(body);
-        direct=new DirectInput(host);
-        direct.setTextSize(15);
-        direct.setTextColor(Color.WHITE);
-        direct.setHintTextColor(DIM);
-        direct.setBackground(host.shape(KEY,9));
-        direct.setPadding(dp(10),0,dp(10),0);
+        direct=createDirectEditor();
         field=new EditText(host);
         field.setSingleLine();
         field.setFocusableInTouchMode(true);
@@ -142,6 +219,17 @@ final class RemoteKeyboard extends LinearLayout {
                 android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI |
                 android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN);
         field.setOnEditorActionListener((v,id,e)->{paste(); return true;});
+    }
+
+    private DirectInput createDirectEditor() {
+        DirectInput input=new DirectInput(host);
+        input.setId(View.generateViewId());
+        input.setTextSize(15);
+        input.setTextColor(Color.WHITE);
+        input.setHintTextColor(DIM);
+        input.setBackground(host.shape(KEY,9));
+        input.setPadding(dp(10),0,dp(10),0);
+        return input;
     }
 
     private int dp(int n) { return host.dp(n); }
@@ -229,15 +317,16 @@ final class RemoteKeyboard extends LinearLayout {
     }
 
     private void hideIme(boolean requestHide) {
-        awaitingIme=sawSystemIme=restartImeConnection=false;
+        awaitingIme=sawSystemIme=restartImeConnection=recoveringIme=false;
         removeCallbacks(showIme);
+        removeCallbacks(retryIme);
         removeCallbacks(checkImeOpen);
         direct.reset();
         editor().clearFocus();
         if(requestHide)host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
     }
 
-    void close() { dismiss(true); }
+    void close() { imeRecoveryFailed=false; dismiss(true); }
 
     private void dismiss(boolean requestHide) {
         if(getVisibility()!=VISIBLE) return;
