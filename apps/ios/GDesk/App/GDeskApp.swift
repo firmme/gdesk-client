@@ -123,7 +123,14 @@ struct RootView:View{
     }
 }
 
+private func desktopPresenceColor(_ local:Bool,_ scheme:ColorScheme)->Color {
+    if local {
+        return scheme == .dark ? Color(red:0.47,green:0.73,blue:1) : Color(red:0.06,green:0.35,blue:0.73)
+    }
+    return scheme == .dark ? Color(red:1,green:0.70,blue:0.40) : Color(red:0.63,green:0.32,blue:0.04)
+}
 struct DeviceListPage:View{
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject var store:DeskStore
     @State private var search=""
     let goAccount:()->Void
@@ -171,7 +178,11 @@ struct DeviceListPage:View{
                 }.buttonStyle(.plain).disabled(d.host==nil || d.local || !store.isLoggedIn)
                 NavigationLink{DeviceDetails(deviceID:d.id)}label:{VStack(alignment:.leading,spacing:4){
                     Text(d.name).font(.headline)
-                    if d.host?.isAndroidHost == true{Text("需对方确认").font(.caption).foregroundStyle(.secondary)}
+                    if let status=d.controlledPeer?.desktop_session {
+                        Text(status.caption).font(.caption).foregroundStyle(desktopPresenceColor(status.local,colorScheme))
+                    }else if let active=store.session,active.target==d.host?.id,active.controlReady {
+                        Text("本机已连接").font(.caption).foregroundStyle(desktopPresenceColor(true,colorScheme))
+                    }else if d.host?.isAndroidHost == true{Text("需对方确认").font(.caption).foregroundStyle(.secondary)}
                     else if (d.local || d.peers.allSatisfy(\.isController)) && !d.online{Text("未连接").font(.caption).foregroundStyle(.secondary)}
                 }.frame(maxWidth:.infinity,alignment:.leading)}
             }}
@@ -213,11 +224,19 @@ struct DeviceListPage:View{
         .accessibilityIdentifier("android.control")
 }
 struct DeviceDetails:View{
+    @Environment(\.colorScheme) private var colorScheme
     @EnvironmentObject var store:DeskStore
     let deviceID:String
+    @State private var disconnectPeer:DeskPeer?
     var body:some View{
         if let d=store.devices.first(where:{$0.id==deviceID}){
             List{
+                if let peer=d.controlledPeer,let status=peer.desktop_session,store.isLoggedIn{
+                    Section("当前远程连接"){
+                        Text(status.caption).foregroundStyle(desktopPresenceColor(status.local,colorScheme))
+                        Button("断开连接",role:.destructive){disconnectPeer=peer}
+                    }
+                }
                 if !d.local,d.host != nil,store.isLoggedIn,d.representative.isAndroidHost{
                     Section{androidOpenButtons(d,store).disabled(d.host==nil || !store.isLoggedIn)}
                     header:{Text("安卓屏幕共享")}
@@ -267,6 +286,11 @@ struct DeviceDetails:View{
                     }header:{Text("高级工具")}
                 }
             }.navigationTitle(d.name)
+                .alert(item:$disconnectPeer){peer in
+                    Alert(title:Text("断开 \(peer.title) 的连接？"),
+                          primaryButton:.destructive(Text("断开")){store.disconnectDesktop(peer)},
+                          secondaryButton:.cancel())
+                }
         }else{ContentUnavailableView("设备暂不可用",systemImage:"desktopcomputer.trianglebadge.exclamationmark")}
     }
 }

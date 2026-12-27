@@ -1260,7 +1260,7 @@ mod tests {
                 last_ip: None,
                 app_version: None,
                 form_factor: None,
-                permissions: None,
+                permissions: None, desktop_session: None,
             });
             model.cancellations.insert(host_req.sid.clone(), tokio::sync::oneshot::channel().0);
             assert!(trusted_tool_peer(&model, &host_req));

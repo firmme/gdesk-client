@@ -1153,6 +1153,39 @@ public final class Main extends Activity {
         updateConnBanner();
     }
 
+    private JSONObject controlledPeer(java.util.List<JSONObject> members) {
+        for(JSONObject item:members) if(item.optBoolean("online") && item.optJSONObject("desktop_session")!=null) return item;
+        return null;
+    }
+    private String controlCaption(JSONObject presence) {
+        return presence.optBoolean("local")?"本机已连接":"其他设备已连接";
+    }
+    private int controlColor(JSONObject presence) {
+        return presence.optBoolean("local")?ACCENT_TEXT:themeDark?0xffffb469:0xffa1530a;
+    }
+    private void disconnectDesktop(JSONObject target,Runnable after) {
+        JSONObject presence=target.optJSONObject("desktop_session");
+        if(presence==null)return;
+        final String device=target.optString("id"), sid=presence.optString("sid");
+        final long owner=user;
+        if(sid.isEmpty() || owner==0)return;
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("断开 "+target.optString("name")+" 的连接？")
+            .setNegativeButton("取消",null)
+            .setPositiveButton("断开",(dialog,which)->{
+                if(user!=owner || !accountReady)return;
+                for(int i=0;i<peers.length();i++){
+                    JSONObject current=peers.optJSONObject(i);
+                    if(current==null || !current.optString("id").equals(device))continue;
+                    JSONObject state=current.optJSONObject("desktop_session");
+                    if(state!=null && sid.equals(state.optString("sid"))){
+                        if(command(session,"disconnect-desktop "+new JSONArray().put(device).put(sid)))after.run();
+                        else toast("断开请求发送失败，请重试");
+                    }
+                    return;
+                }
+            }).show();
+    }
     private void deviceCard(String machine,java.util.List<JSONObject> members,JSONObject d,boolean pinned) {
         String key=d.optString("id"),name=d.optString("name"),role=d.optString("role");
         boolean online=d.optBoolean("online"), service="svc".equals(role);
@@ -1213,11 +1246,16 @@ public final class Main extends Activity {
             default: platform="客户端"; break;
         }
         String meta=platform+(AndroidHostController.hostRole(role)?" · 协助需确认":"");
-        TextView caption=label(body,meta,12,online?SUB:OFFLINE);
+        JSONObject controlled=controlledPeer(members);
+        JSONObject presence=controlled==null?null:controlled.optJSONObject("desktop_session");
+        boolean localConnected=online && ready && key.equals(peer);
+        String subtitle=presence!=null?controlCaption(presence):localConnected?"本机已连接":meta;
+        int tint=presence!=null?controlColor(presence):localConnected?ACCENT_TEXT:online?SUB:OFFLINE;
+        TextView caption=label(body,subtitle,12,tint);
         caption.setSingleLine();
         caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
         caption.setPadding(0,0,0,0);
-        bindSpeedCaption(caption,key,meta,true);
+        bindSpeedCaption(caption,key,subtitle,true);
         Artwork more=new Artwork(this,Artwork.Icon.NEXT,SUB);
         more.setPadding(dp(14),dp(12),dp(14),dp(12));
         more.setContentDescription(name+" 详情");
@@ -1245,9 +1283,42 @@ public final class Main extends Activity {
             else connect(key,false);
         });
     }
+    private android.app.Dialog desktopStatusDialog;
+    private LinearLayout desktopStatusRows;
+    private String desktopStatusMachine, desktopStatusSignature;
+    private void refreshDeviceConnectionStatus() {
+        if(desktopStatusDialog==null || desktopStatusRows==null)return;
+        JSONObject controlled=null;
+        if(accountReady && user!=0 && connState==1){
+            for(int i=0;i<peers.length();i++){
+                JSONObject item=peers.optJSONObject(i);
+                if(item==null || !item.optBoolean("online") || item.optJSONObject("desktop_session")==null)continue;
+                String machine=item.isNull("machine")?"":item.optString("machine");
+                if(machine.isEmpty())machine=item.optString("id");
+                if(machine.equals(desktopStatusMachine)){controlled=item;break;}
+            }
+        }
+        JSONObject presence=controlled==null?null:controlled.optJSONObject("desktop_session");
+        String signature=presence==null?"":controlled.optString("id")+":"+presence.toString();
+        if(signature.equals(desktopStatusSignature))return;
+        desktopStatusSignature=signature;
+        desktopStatusRows.removeAllViews();
+        desktopStatusRows.setVisibility(presence==null?View.GONE:View.VISIBLE);
+        if(presence!=null){
+            final JSONObject target=controlled;
+            final android.app.Dialog sheet=desktopStatusDialog;
+            label(desktopStatusRows,controlCaption(presence),13,controlColor(presence));
+            lightButton(desktopStatusRows,"断开连接",()->disconnectDesktop(target,sheet::dismiss));
+        }
+    }
     private void openExternalDeviceSheet(String machine,java.util.List<JSONObject> members,
             JSONObject device,boolean pinned,String platform) {
         android.app.Dialog sheet=new android.app.Dialog(this);
+        sheet.setOnDismissListener(dialog->{
+            if(desktopStatusDialog==sheet){
+                desktopStatusDialog=null;desktopStatusRows=null;desktopStatusMachine=null;desktopStatusSignature=null;
+            }
+        });
         sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
         LinearLayout shell=column();
         android.graphics.drawable.GradientDrawable panelBackground=shape(SURFACE,0);
@@ -1342,6 +1413,9 @@ public final class Main extends Activity {
         title.setPadding(0,dp(12),0,dp(3));
         label(body,(online?"在线":"离线")+" · "+platform+" · "+(androidTarget?"本次连接须由对方同意":service?"后台服务":"前台客户端"),13,online?BLUE:SUB);
         showOfflinePresence(body,device);
+        desktopStatusDialog=sheet;desktopStatusMachine=machine;desktopStatusSignature=null;
+        desktopStatusRows=column();body.addView(desktopStatusRows,-1,-2);
+        refreshDeviceConnectionStatus();
         Runnable refresh=()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,advanced);
 
         if(appHost!=null){
@@ -1731,6 +1805,7 @@ public final class Main extends Activity {
     private static final String[] DEVICE_SECTIONS={"可远程连接","本机","离线设备","不支持远程设备"};
 
     void renderPeers() {
+        refreshDeviceConnectionStatus();
         devices.removeAllViews();
         if(tab==1) {findTarget();return;}
         if(tab==2 || inDetail) return;

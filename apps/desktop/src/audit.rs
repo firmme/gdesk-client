@@ -80,7 +80,7 @@ mod display_tests {
             last_ip: Some("192.0.2.10".into()),
             app_version: None,
             form_factor: None,
-            permissions: None,
+            permissions: None, desktop_session: None,
         };
         assert!(presence(&device).is_none());
         device.online = false;

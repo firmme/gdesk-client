@@ -10,6 +10,12 @@ check(d.count==3,"controller + service grouped by machine")
 check(d.first(where:{$0.id=="gui"})?.host?.id=="02","only service can receive incoming Win remote")
 check(d.first(where:\.local)?.id=="pad","local controller grouped separately")
 check(d.first(where:{$0.id=="04"})?.host==nil,"offline cannot be connected")
+let present=DeskWire.parse([DeskPeer].self,#"[{"id":"ui","name":"GUI7","role":"ctrl","machine":"g","online":true},{"id":"host","name":"GUI7","role":"svc","machine":"g","online":true,"desktop_session":{"sid":"active","local":false}},{"id":"mac","name":"Mac","online":true,"desktop_session":{"sid":"local","local":true}},{"id":"offline","name":"Offline","online":false,"desktop_session":{"sid":"stale","local":true}}]"#)!
+let groups=DeskDevice.group(present,localID:"")
+check(groups.first(where:{$0.id=="g"})?.controlledPeer?.id=="host","grouped Windows status belongs to host endpoint")
+check(groups.first(where:{$0.id=="g"})?.controlledPeer?.desktop_session?.caption=="其他设备已连接","other-controller caption")
+check(groups.first(where:{$0.id=="mac"})?.controlledPeer?.desktop_session?.caption=="本机已连接","local-controller caption")
+check(groups.first(where:{$0.id=="offline"})?.controlledPeer==nil && d.first(where:{$0.id=="gui"})?.controlledPeer==nil,"offline and legacy rosters do not show stale session")
 let classifications=[("macbook","laptopcomputer"),("macmini","macmini"),("mac_desktop","desktopcomputer"),("iphone","iphone"),("ipad","ipad"),("win_laptop","laptopcomputer"),("win_desktop","desktopcomputer"),("android_phone","rectangle.portrait"),("android_tablet","rectangle.landscape")]
 for (hardware,icon) in classifications {
     let data=try! JSONSerialization.data(withJSONObject:[["id":"generic","name":"arbitrary-identifier","role":"ctrl","online":true,"form_factor":hardware]])

@@ -299,6 +299,8 @@ async fn coordinate(
     let mut own_hosts = std::collections::HashSet::new();
     let mut android_hosts = std::collections::HashSet::new();
     let mut cross_supported = false;
+    let mut presence_supported = false;
+    let mut desktop_presence = std::collections::HashMap::<String, String>::new();
     let mut requested_confirm_only = false;
     let mut pending = None;
     let mut mode = Value::Null;
@@ -331,10 +333,15 @@ async fn coordinate(
                     Msg::GetConnectionAudit
                 } else if cmd=="logout" {
                     if let Some(h)=host.as_ref(){h.revoke();}
-                    session=None; incoming=None; route=None; sid.clear(); online.clear(); android_hosts.clear(); app_account=None; clear_observed_peers(&observed);
+                    session=None; incoming=None; route=None; sid.clear(); online.clear(); android_hosts.clear(); app_account=None; desktop_presence.clear(); clear_observed_peers(&observed);
                     Msg::Logout
                 }
                 else if let Some(peer)=cmd.strip_prefix("remove ") {Msg::RemoveDevice(peer.into())}
+                else if let Some(value)=cmd.strip_prefix("disconnect-desktop ") {
+                    let Ok((device,sid))=serde_json::from_str::<(String,String)>(value) else {continue};
+                    if !presence_supported || app_account.is_none() || desktop_presence.get(&device)!=Some(&sid) {continue;}
+                    Msg::DisconnectDesktop{device,sid}
+                }
                 else if let Some(options)=cmd.strip_prefix("open ") {
                     let (peer,path,kind,settings): (String,String,Kind,Value)=serde_json::from_str(options)?;
                     if incoming.is_some(){continue;} ensure!(requested.is_none());
@@ -411,8 +418,9 @@ async fn coordinate(
                         if feishu_toggle_supported {event("feishuToggleSupported",&[])?;}
                         if perms_supported {event("permsSupported",&[])?;}
                         cross_supported=supports_cross_assist(&nonce);
+                        presence_supported=supports_desktop_presence(&nonce);
                         if cross_supported {event("crossAssistSupported",&[])?;}
-                        Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&hello_proof(&nonce,name)),version:1,app_version:Some(version.into()),form_factor:form_factor.map(str::to_owned),assistance:true,controller_roster:true,cross_assist:true}
+                        Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&hello_proof(&nonce,name)),version:1,app_version:Some(version.into()),form_factor:form_factor.map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,cross_assist:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
                         if audit_supported {event(&format!("connection-audit {}",json!({"records":records,"feishu":feishu_configured})),&[])?;}
@@ -438,7 +446,7 @@ async fn coordinate(
                     }
                     Msg::Account{user,providers}=>{
                         if app_account != user && (app_account.is_some() || user.is_none()) {
-                            own_hosts.clear(); android_hosts.clear(); online.clear(); clear_observed_peers(&observed);
+                            own_hosts.clear(); android_hosts.clear(); online.clear(); desktop_presence.clear(); clear_observed_peers(&observed);
                             if let Some(h)=host.as_ref(){h.revoke();}
                             if incoming.take().is_some(){
                                 session=None;route=None;
@@ -458,6 +466,8 @@ async fn coordinate(
                     Msg::Revoked=>{event("revoked",&[])?;return Ok(())},
                     Msg::Peers(p)=>{
                         update_observed_peers(&observed,&p);
+                        desktop_presence = p.iter().filter(|d|d.online).filter_map(|d|
+                            d.desktop_session.as_ref().map(|s|(d.id.clone(),s.sid.clone()))).collect();
                         online=p.iter().filter(|d|d.online).map(|d|(d.id.clone(),d.name.chars().filter(|c|!c.is_control()).take(80).collect())).collect();
                         if incoming.as_ref().is_some_and(|(peer,same)|*same&&!online.contains_key(peer)){
                             if let Some(h)=host.as_ref(){h.revoke();}
@@ -511,13 +521,14 @@ async fn coordinate(
                         continue
                     }
                     Msg::Prepare{sid,..}=>Msg::Closed(sid),
-                    Msg::Stop(id) if id==sid && incoming.is_some()=>{
+                    Msg::Stop(id)|Msg::DesktopDisconnected(id) if id==sid && incoming.is_some()=>{
                         if let Some(h)=host.as_ref(){h.revoke();}
                         session=None;incoming=None;route=None;
                         // A takeover waits for the host to acknowledge release.
                         // Revoke and drop the old task before acknowledging.
                         Msg::Closed(std::mem::take(&mut sid))
                     }
+                    Msg::DesktopDisconnected(id) if id==sid=>bail!("{}",protocol::DESKTOP_DISCONNECT_STATUS),
                     Msg::Stop(id) if id==sid=>bail!("会话已结束"),
                     m@Msg::Route{..}|m@Msg::Start(_)=>{
                         if matches!(&m,Msg::Route{sid:s,..}|Msg::Start(s) if *s==sid) && let Some(route)=&route{let _ = route.try_send(m);}
@@ -601,6 +612,7 @@ async fn outbound(
     if let Some(quinn::ConnectionError::ApplicationClosed(close)) = c.close_reason() {
         match close.reason.as_ref() {
             protocol::UPDATE_RESTART_REASON => bail!("{}",protocol::UPDATE_RESTART_STATUS),
+            protocol::DESKTOP_DISCONNECT_REASON => bail!("{}",protocol::DESKTOP_DISCONNECT_STATUS),
             b"user-session" => bail!("请确认被控端已由绑定的 Windows 用户登录并解锁"),
             b"consent" => bail!("对端未授权或协助验证码无效"),
             b"screen" => bail!("对端 Mac 未授权录屏"),
@@ -712,6 +724,7 @@ fn friendly_error_maps_raw_network_errors_and_keeps_chinese_messages() {
         friendly_error(&anyhow::anyhow!("本机权限已撤销，请联系管理员")),
         "本机权限已撤销，请联系管理员"
     );
+    assert_eq!(friendly_error(&anyhow::anyhow!("已在设备页断开远程连接")), "已在设备页断开远程连接");
 }
 
 #[test]

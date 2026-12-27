@@ -177,7 +177,7 @@ final class DeskStore: ObservableObject {
             let peer=DeskPeer(id:localID,name:name,online:connected,machine:nil,role:"ios",number:nil,
                               app_version:Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
                               form_factor:deviceType == "iPad" ? "ipad":"iphone",last_seen:nil,last_ip:nil,
-                              permissions:nil,controllerOnly:true)
+                              permissions:nil,controllerOnly:true,desktop_session:nil)
             result.append(DeskDevice(id:localID.nonEmpty ?? "local-device",peers:[peer],local:true))
         }
         return result
@@ -613,6 +613,12 @@ final class DeskStore: ObservableObject {
         if current==0,let offlineCommand{return offlineCommand(value)}
         #endif
         return current != 0 && transport.command(current,value)
+    }
+    func disconnectDesktop(_ peer:DeskPeer) {
+        guard isLoggedIn,connected,let presence=peer.desktop_session,
+              peers.contains(where:{$0.id==peer.id && $0.online && $0.desktop_session?.sid==presence.sid}),
+              let payload=DeskWire.json([peer.id,presence.sid]) else{return}
+        _=cmd("disconnect-desktop "+payload)
     }
     private func sendJSON(_ object:[String:Any])->Bool {DeskWire.json(object).map{cmd($0)} ?? false}
     func requestInputFocus(){

@@ -121,7 +121,7 @@ impl RestartWait {
 fn update_reconnect_waits_for_restart_and_rejects_controller_only() {
     let mut w=RestartWait::new("peer".into(),1,Some("0.6.11".into()),false,None);
     let mut p=Device {id:"peer".into(),name:"PC".into(),online:true,role:Some("mac".into()),machine:None,
-        last_seen:None,last_ip:None,app_version:Some("0.6.11".into()),form_factor:None,permissions:None};
+        last_seen:None,last_ip:None,app_version:Some("0.6.11".into()),form_factor:None,permissions:None, desktop_session: None};
     assert!(!w.ready(Some(&p),w.earliest));
     assert!(!w.ready(None,w.earliest));
     p.role=Some("ios".into());assert!(!w.ready(Some(&p),w.earliest));
@@ -446,6 +446,11 @@ fn main() -> Result<()> {
                 v.feature_permissions_supported = false;
                 v.self_permissions = FeaturePermissions::default();
                 v.audit = audit::Model::default();
+                if res.is_err() && (!v.outbound_sessions.is_empty() || !v.pending.is_empty()) {
+                    let names=target_names(&v,v.outbound_sessions.values().map(|(id,_)|id.as_str())
+                        .chain(v.pending.keys().map(String::as_str)));
+                    v.failure=Some(format!("{names}：协调连接中断，远程会话已结束。"));
+                }
                 v.peers.clear();
                 v.cancellations.clear();
                 v.live_links.clear();v.reconnect_watch.clear();
@@ -643,13 +648,36 @@ fn session_hint(reason: &str) -> &'static str {
         "会话中断，请在对端确认连接请求、访问权限与网络状态。"
     }
 }
+fn target_names<'a>(model: &Model, peers: impl Iterator<Item = &'a str>) -> String {
+    let mut names: Vec<_> = peers.map(|id| model.peers.iter().find(|d| d.id == id)
+        .map(|d| d.name.clone())
+        .unwrap_or_else(|| id.strip_prefix("assist:").map(str::to_owned)
+            .unwrap_or_else(|| assist::machine(id)))).collect();
+    names.sort(); names.dedup();
+    if names.is_empty() { "协调服务".into() } else { names.join("、") }
+}
+#[test]
+fn connection_failure_target_names_are_stable_and_deduplicated() {
+    let mut model=Model::default();
+    model.peers=serde_json::from_value(serde_json::json!([
+        {"id":"one","name":"GUI7","online":true},
+        {"id":"two","name":"MacBook","online":true}
+    ])).unwrap();
+    assert_eq!(target_names(&model,["one","two","one"].into_iter()),"GUI7、MacBook");
+    assert_eq!(target_names(&model,["assist:ABCD1234ABCD"].into_iter()),"ABCD1234ABCD");
+    assert_eq!(target_names(&model,std::iter::empty()),"协调服务");
+    let state=Arc::new(Mutex::new(model));
+    state.lock().unwrap().sessions.insert("a".into(),"GUI7 · 远程桌面 · 正在连接…".into());
+    peer_stopped(&state,"a");
+    assert!(state.lock().unwrap().failure.as_deref().unwrap().starts_with("GUI7"));
+}
 fn peer_stopped(state: &Shared, sid: &str) {
     if let Some(label) = remove_session(state, sid) {
         if label.ends_with(" · 远程协助 · 正在连接…") {
-            state.lock().unwrap().failure = Some(session_hint("协助").into());
+            state.lock().unwrap().failure = Some(format!("{label}：{}", session_hint("协助")));
         } else if label.ends_with("正在连接…") {
             state.lock().unwrap().failure =
-                Some("会话启动中断，请检查对端是否在线并确认访问请求。".into());
+                Some(format!("{label}：会话启动中断，请检查对端是否在线并确认访问请求。"));
         }
         note(
             state,
@@ -675,7 +703,7 @@ fn windows_only_accepts_bound_service_requests() {
     let mut model = Model { online: true, account_ready: true, user: Some(1), ..Default::default() };
     model.peers.push(Device {
         id: "controller".into(), role: Some("ctrl".into()), online: true, name: "PC".into(),
-        machine: None, last_seen: None, last_ip: None, app_version: None, form_factor: None, permissions: None,
+        machine: None, last_seen: None, last_ip: None, app_version: None, form_factor: None, permissions: None, desktop_session: None,
     });
     for kind in [Kind::Desktop, Kind::Files, Kind::Terminal, Kind::Tcp, Kind::Benchmark] {
         assert!(!windows_inbound(&model, false, "controller", kind, false));
@@ -741,7 +769,7 @@ async fn run(
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
             v.cross_assist_supported = supports_cross_assist(&nonce);
-            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,cross_assist:!interactive_admin() && !diag}
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,cross_assist:!interactive_admin() && !diag}
         },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
@@ -942,13 +970,23 @@ async fn run(
                 } else {
                     session_hint(&reason).into()
                 };
-                v.lock().unwrap().failure=Some(hint);
+                v.lock().unwrap().failure=Some(format!("{}：{hint}", removed.as_deref().unwrap_or("远程设备")));
             }
             note(&v,format!("会话失败 {e:#}"))
         }
         let _=done.send(Msg::Closed(id)).await;
         });
         continue}
+        }
+        Msg::DesktopDisconnected(sid)=>{
+            // Signal the direct data plane too. If a mobile caller observes
+            // QUIC closing before its coordinator message, it still knows
+            // this was deliberate and will not attempt a network retry.
+            let conn=state.lock().unwrap().live_links.get(&sid).map(|(c,_,_)|c.clone());
+            if let Some(c)=conn { c.close(0u32.into(),protocol::DESKTOP_DISCONNECT_REASON); }
+            handles.remove(&sid);
+            peer_stopped(state,&sid);
+            continue
         }
         Msg::Stop(sid)=>{
             handles.remove(&sid);
@@ -977,6 +1015,7 @@ async fn run(
         }
         Msg::Error(e)=>{
             let mut v=state.lock().unwrap();
+            let request_targets=target_names(&v,v.pending.keys().map(String::as_str));
             v.reconnect_watch.clear();
             v.pending.clear();
             v.pending_kind.clear();
@@ -994,7 +1033,7 @@ async fn run(
                 }
             }
             v.codes.clear();
-            v.failure=Some(match e.as_str(){
+            let hint:String=match e.as_str(){
                 "等待旧桌面断开超时"=>"切换超时，请在原被控端断开桌面并检查网络后重试。".into(),
                 "客户端版本不兼容"=>"请先更新双方客户端再使用远程协助或端口映射。".into(),
                 "远程协助桌面忙"=>"该桌面正在使用或存在控制冲突，请结束原连接后再试。".into(),
@@ -1009,7 +1048,8 @@ async fn run(
                 _ if e.contains("自己")=>"不能连接本机，请选择另一台设备。".into(),
                 _ if e.contains("切换")=>"桌面正在切换，请稍后重试。".into(),
                 _=>"协调服务未能建立连接，请检查设备授权与版本，详见诊断。".into(),
-            });
+            };
+            v.failure=Some(format!("{request_targets}：{hint}"));
             drop(v);note(state,e);continue
         }
         _=>continue
@@ -1156,7 +1196,7 @@ async fn session(
         .iter()
         .find(|d| d.id == r.peer)
         .map(|d| d.name.clone())
-        .unwrap_or_else(|| if assisted { assist::machine(&r.peer) } else { String::new() });
+        .unwrap_or_else(|| assist::machine(&r.peer));
     let label = if verified {
         format!("{peer_name} · {label} · 验证码协助")
     } else if unattended {
@@ -1244,6 +1284,10 @@ async fn session(
         },
         _ => tools::run(&r, c, v, audit_supported).await,
     };
+    if matches!(c.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(close))
+        if close.reason.as_ref()==protocol::DESKTOP_DISCONNECT_REASON) {
+        return Ok(());
+    }
     let planned=matches!(c.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(close)) if close.reason.as_ref()==protocol::UPDATE_RESTART_REASON);
     if planned && r.caller && r.kind==Kind::Desktop && !confirm_only {
         let eligible={

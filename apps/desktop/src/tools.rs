@@ -324,7 +324,7 @@ fn privacy_features_require_signed_in_own_desktop_and_not_assistance() {
             last_ip: None,
             app_version: None,
             form_factor: None,
-            permissions: None,
+            permissions: None, desktop_session: None,
         }],
         ..Default::default()
     };

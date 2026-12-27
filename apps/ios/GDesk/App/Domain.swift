@@ -72,6 +72,11 @@ enum DeskHardwareName {
         return family+" ("+identifier+")"
     }
 }
+struct DeskDesktopPresence: Decodable, Hashable {
+    let sid: String
+    let local: Bool
+    var caption: String { local ? "本机已连接" : "其他设备已连接" }
+}
 struct DeskPeer: Decodable, Identifiable, Hashable {
     let id: String
     let name: String
@@ -85,6 +90,7 @@ struct DeskPeer: Decodable, Identifiable, Hashable {
     let last_ip:String?
     let permissions:DeskFeaturePermissions?
     let controllerOnly: Bool?
+    let desktop_session: DeskDesktopPresence?
     var isAndroidHost:Bool { role == "android-host" && controllerOnly != true }
     var isWindowsHost:Bool { !isController && ["svc","host","windows"].contains(role ?? "") }
     var isController:Bool {
@@ -100,6 +106,7 @@ struct DeskDevice: Identifiable, Hashable {
     let peers: [DeskPeer]
     let local: Bool
     var online: Bool { peers.contains(where: \.online) }
+    var controlledPeer: DeskPeer? { peers.first { $0.online && $0.desktop_session != nil } }
     var host: DeskPeer? {
         peers.filter { !$0.isController && $0.online }.sorted {
             if ($0.role == "svc") != ($1.role == "svc") { return $0.role == "svc" }

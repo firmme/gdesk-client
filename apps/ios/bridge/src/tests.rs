@@ -99,7 +99,7 @@ fn bridge_real_loopback_challenge_roster_browser_and_command() {
         let mut ws = accept(tcp).unwrap();
         msg(
             &mut ws,
-            &Msg::Challenge("audit1:feishu2:perms1:assist2:local-test".into()),
+            &Msg::Challenge("audit1:feishu2:perms1:assist2:presence1:local-test".into()),
         );
         let hello = recv(&mut ws);
         let Msg::Hello {
@@ -121,7 +121,7 @@ fn bridge_real_loopback_challenge_roster_browser_and_command() {
         assert!(fields[2].bytes().all(|x| x.is_ascii_hexdigit()));
         verify(
             &id,
-            &hello_proof("audit1:feishu2:perms1:assist2:local-test", &name),
+            &hello_proof("audit1:feishu2:perms1:assist2:presence1:local-test", &name),
             &sig,
         )
         .unwrap();
@@ -154,6 +154,16 @@ fn bridge_real_loopback_challenge_roster_browser_and_command() {
             },
         );
         assert!(matches!(recv(&mut ws), Msg::SubscribeFeishu { user: 17 }));
+        let owned:protocol::Device=serde_json::from_value(serde_json::json!({
+            "id":"real-host","name":"MacBook","online":true,
+            "desktop_session":{"sid":"active","local":false}
+        })).unwrap();
+        msg(&mut ws,&Msg::Peers(vec![owned]));
+        assert!(matches!(recv(&mut ws), Msg::DisconnectDesktop {device,sid}
+            if device=="real-host" && sid=="active"));
+        msg(&mut ws,&Msg::Peers(vec![serde_json::from_value(serde_json::json!({
+            "id":"real-host","name":"MacBook","online":true
+        })).unwrap()]));
         server_done.send(()).unwrap();
         let _ = ws.read(); // caller destroys active transport
     });
@@ -174,6 +184,13 @@ fn bridge_real_loopback_challenge_roster_browser_and_command() {
     assert!(client.wait("auth ").text.contains("example.invalid"));
     assert_eq!(client.send("pin 12345678"), 0);
     assert!(client.wait("account ").text.contains("17"));
+    assert!(client.wait("peers ").text.contains("desktop_session"));
+    // Stale and wrong-target handles are swallowed by the native bridge;
+    // only the current account's exact advertised handle reaches the hub.
+    assert_eq!(client.send(r#"disconnect-desktop ["real-host","stale"]"#),0);
+    assert_eq!(client.send(r#"disconnect-desktop ["outside","active"]"#),0);
+    assert_eq!(client.send(r#"disconnect-desktop ["real-host","active"]"#),0);
+    assert!(!client.wait("peers ").text.contains("desktop_session"));
     done.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(gdesk_ios_stop(client.h), 0);
     assert_eq!(gdesk_ios_destroy(client.h), 0);
@@ -210,8 +227,15 @@ fn stop_interrupts_wait_queue_and_delivery_binds_frame_generation() {
     let f = client.wait("frame");
     assert_eq!(f.bytes, [0, 0, 1, 101]);
     assert_eq!(f.g, 23);
-    for _ in 0..256 {
-        assert_eq!(client.send("{\"Move\":[0,0]}"), 0);
+    // Motion has an existing 24-entry budget. Saturate the remaining
+    // reliable slots instead of assuming lossy motion can fill all 256.
+    for _ in 0..24 {
+        assert_eq!(client.send(r#"{"Move":[0,0]}"#), 0);
+    }
+    assert_eq!(client.send(r#"{"Move":[0,0]}"#), FULL);
+    for _ in 0..116 {
+        assert_eq!(client.send(r#"{"Key":[65,true]}"#), 0);
+        assert_eq!(client.send(r#"{"Key":[65,false]}"#), 0);
     }
     assert_eq!(client.send("logout"), FULL);
     assert_eq!(client.send("clip-cancel"), 0);

@@ -67,7 +67,7 @@ fn session_and_pending_requests_are_scoped_to_the_service_id() {
             last_ip: None,
             app_version: None,
             form_factor: None,
-            permissions: None,
+            permissions: None, desktop_session: None,
         });
     }
     model
@@ -180,6 +180,34 @@ impl Home {
 }
 fn key(d: &Device) -> &str {
     d.machine.as_ref().unwrap_or(&d.id)
+}
+fn controlled_peer<'a>(group: &[&'a Device]) -> Option<&'a Device> {
+    group.iter().copied().find(|d| d.online && d.desktop_session.is_some())
+}
+#[test]
+fn connection_presence_only_uses_online_group_members() {
+    let rows:Vec<Device>=serde_json::from_value(serde_json::json!([
+        {"id":"ui","name":"GUI7","online":true,"role":"ctrl","machine":"one"},
+        {"id":"svc","name":"GUI7","online":true,"role":"svc","machine":"one",
+         "desktop_session":{"sid":"abc","local":false}},
+        {"id":"offline","name":"offline","online":false,"desktop_session":{"sid":"old","local":true}}
+    ])).unwrap();
+    assert_eq!(controlled_peer(&[&rows[0],&rows[1]]).unwrap().id,"svc");
+    assert!(controlled_peer(&[&rows[0],&rows[2]]).is_none());
+    let ctx=egui::Context::default();
+    let _=ctx.run(Default::default(),|ctx|{ egui::CentralPanel::default().show(ctx,|ui|{
+        let (local,blue)=control_caption(ui,true);
+        let (other,orange)=control_caption(ui,false);
+        assert_eq!(local,"本机已连接");
+        assert_eq!(other,"其他设备已连接");
+        assert_ne!(blue,orange);
+    }); });
+}
+fn control_caption(ui: &egui::Ui, local: bool) -> (&'static str, Color32) {
+    if local { ("本机已连接", accent(ui)) }
+    else { ("其他设备已连接", if ui.visuals().dark_mode {
+        Color32::from_rgb(255, 181, 105)
+    } else { Color32::from_rgb(161, 83, 10) }) }
 }
 fn online(d: &Device) -> &'static str {
     if d.online { "在线" } else { "离线" }
@@ -1411,7 +1439,15 @@ impl App {
             self.home.confirm = None;
             let mut m = self.state.lock().unwrap();
             m.auth_error.clear();
-            if self.tx.try_send(msg).is_err() {
+            if let Msg::DisconnectDesktop { device, sid } = &msg {
+                if !m.online || m.user.is_none() || !m.peers.iter().any(|p| p.id == *device
+                    && p.desktop_session.as_ref().is_some_and(|s| s.sid == *sid)) {
+                    return;
+                }
+                if self.tx.try_send(msg).is_err() {
+                    m.failure = Some("断开连接请求发送失败，请重试。".into());
+                }
+            } else if self.tx.try_send(msg).is_err() {
                 m.auth_error = "连接忙，请重试".into();
             }
         } else if cancelled || modal.should_close() {
@@ -2125,7 +2161,8 @@ impl App {
                     }
                 }
                 m.codes.clear();
-                m.failure = Some("连接超时，请检查网络并确认对端已在线。".into());
+                let names = crate::target_names(&m, expired.iter().map(String::as_str));
+                m.failure = Some(format!("{names}：连接超时，请检查网络并确认对端已在线。"));
             }
             (
                 m.controller.clone(),
@@ -2470,6 +2507,7 @@ impl App {
             app_version: Some(env!("CARGO_PKG_VERSION").into()),
             form_factor: crate::device_form_factor().map(str::to_owned),
             permissions: Some(self.state.lock().unwrap().self_permissions),
+            desktop_session: None,
         };
         let mut groups = machine_groups(peers);
         if let Some(group) = groups.iter_mut().find(|g| key(g[0]) == key(&local)) {
@@ -2580,7 +2618,11 @@ impl App {
                                     computer(ui, r.left_center() + vec2(29., 0.), 36., group);
                                     let text = p.with_clip_rect(body.shrink(4.));
                                     let controller = d.controller_only() && !local;
-                                    let y = if controller { -10. } else { 0. };
+                                    let control = controlled_peer(group)
+                                        .and_then(|d| d.desktop_session.as_ref())
+                                        .map(|s| control_caption(ui, s.local))
+                                        .or_else(|| (available && active_desktop).then(|| control_caption(ui, true)));
+                                    let y = if controller || control.is_some() { -10. } else { 0. };
                                     let color = if available { positive(ui) } else { muted(ui) };
                                     text.circle_filled(body.left_center() + vec2(53., y), 3.5, color);
                                     text.text(
@@ -2590,7 +2632,11 @@ impl App {
                                         egui::FontId::proportional(16.),
                                         ink(ui),
                                     );
-                                    if controller {
+                                    if let Some((caption, tint)) = control {
+                                        text.text(body.left_center() + vec2(64., 12.),
+                                            egui::Align2::LEFT_CENTER, caption,
+                                            egui::FontId::proportional(13.), tint);
+                                    } else if controller {
                                         text.text(body.left_center() + vec2(64., 12.),
                                             egui::Align2::LEFT_CENTER, "仅主控",
                                             egui::FontId::proportional(13.), muted(ui));
@@ -2814,6 +2860,20 @@ impl App {
                         });
                         cover(ui, d);
                         let peer = d;
+                        if let Some(host) = controlled_peer(group)
+                            && let Some(s) = &host.desktop_session
+                        {
+                            let (caption, tint) = control_caption(ui, s.local);
+                            ui.horizontal(|ui| {
+                                ui.colored_label(tint, caption);
+                                if ui.add_enabled(online_local, egui::Button::new("断开连接")).clicked() {
+                                    self.home.confirm = Some((
+                                        format!("断开 {} 的当前远程桌面连接？", d.name),
+                                        Msg::DisconnectDesktop { device: host.id.clone(), sid: s.sid.clone() }
+                                    ));
+                                }
+                            });
+                        }
                         ui.colored_label(if peer.online { positive(ui) } else { muted(ui) }, online(peer));
                         if let Some(presence) = crate::audit::presence(peer) {
                             ui.weak(presence);
@@ -2880,7 +2940,8 @@ impl App {
                         drop(model);
                         ui.add_space(14.);
                         for (sid, label) in sessions {
-                            if session_peers
+                            if !group.iter().any(|d| d.desktop_session.as_ref().is_some_and(|s| s.sid == *sid))
+                                && session_peers
                                 .get(sid)
                                 .is_some_and(|k| group.iter().any(|d| d.id == *k))
                             {

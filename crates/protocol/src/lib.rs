@@ -53,6 +53,10 @@ pub const CONNECTION_AUDIT_MARKER: &str = "audit1:";
 pub const FEISHU_TOGGLE_MARKER: &str = "audit1:feishu2:";
 pub const FEATURE_PERMS_MARKER: &str = "audit1:feishu2:perms1:";
 pub const CROSS_ASSIST_MARKER: &str = "audit1:feishu2:perms1:assist2:";
+pub const DESKTOP_PRESENCE_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:";
+pub fn supports_desktop_presence(challenge: &str) -> bool {
+    challenge.starts_with(DESKTOP_PRESENCE_MARKER)
+}
 
 pub fn supports_cross_assist(challenge: &str) -> bool {
     challenge.starts_with(CROSS_ASSIST_MARKER)
@@ -170,6 +174,13 @@ pub fn verify(id: &str, msg: &str, sig: &str) -> Result<()> {
         .verify_strict(msg.as_bytes(), &Signature::from_slice(&hex::decode(sig)?)?)?;
     Ok(())
 }
+/// Account-scoped, server-observed remote desktop session. The session ID is
+/// an exact-match handle for ending this session, never a credential.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopPresence {
+    pub sid: String,
+    pub local: bool,
+}
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Device {
     pub id: String,
@@ -193,6 +204,8 @@ pub struct Device {
     /// Server-enforced feature permissions for inbound sessions to this device.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<FeaturePermissions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desktop_session: Option<DesktopPresence>,
 }
 impl Device {
     /// A UI capability, not authority. An older hub may return the unparsed signed name.
@@ -220,7 +233,7 @@ fn mobile_is_not_a_host() {
         last_ip: None,
         app_version: None,
         form_factor: None,
-        permissions: None,
+        permissions: None, desktop_session: None,
     };
     assert!(d.controller_only());
     for role in ["win", "ctrl", "ui"] {
@@ -296,6 +309,8 @@ pub enum Msg {
         cross_assist: bool,
         #[serde(default)]
         controller_roster: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        desktop_presence: bool,
     },
     PairService(String),
     ClaimService(String),
@@ -385,6 +400,12 @@ pub enum Msg {
         device: String,
         permissions: FeaturePermissions,
     },
+    /// Ends an exact, already opened desktop session on a device owned by
+    /// the authenticated requester. Not a general-purpose Stop override.
+    DisconnectDesktop { device: String, sid: String },
+    /// Explicit account-owner termination (only sent to capable clients).
+    /// Unlike transport interruption this must not trigger auto-reconnect.
+    DesktopDisconnected(String),
     Stop(String),
     Closed(String),
     Error(String),
@@ -399,6 +420,9 @@ fn is_false(value: &bool) -> bool {
 /// Sent only by the authenticated peer before a verified desktop binary update.
 pub const UPDATE_RESTART_REASON: &[u8] = b"gdesk-update-restart-v1";
 pub const UPDATE_RESTART_STATUS: &str = "被控端正在更新，等待重新连接";
+/// Authenticated coordinator or peer initiated a user-confirmed device-page stop.
+pub const DESKTOP_DISCONNECT_REASON: &[u8] = b"gdesk-user-disconnect-v1";
+pub const DESKTOP_DISCONNECT_STATUS: &str = "已在设备页断开远程连接";
 pub fn proof(sid: &str, cert: &str, addresses: &[std::net::SocketAddr]) -> String {
     format!("udphole/1/{sid}/{cert}/{addresses:?}")
 }
