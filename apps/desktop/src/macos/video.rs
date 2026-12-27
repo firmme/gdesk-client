@@ -3,6 +3,8 @@ use core_graphics::display::CGDisplay;
 
 #[path = "input.rs"]
 mod input;
+#[path = "cursor.rs"]
+pub(super) mod cursor;
 pub(super) use input::WindowInput;
 
 pub(super) fn frame_pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
@@ -289,9 +291,9 @@ pub(super) async fn capture(
     delay: &watch::Sender<u64>,
     audio: Option<Arc<Mutex<crate::audio::Sender>>>,
 ) -> Result<()> {
-    // ScreenCaptureKit composites the real system cursor (links, text, resize, custom shapes).
-    let mut mode = mode;
-    mode.target_cursor |= mode.cursor_updates && !mode.relative_input;
+    // Prefer independent shape delivery for capable controllers; SCK remains
+    // the explicit raw path and the compatibility fallback.
+    let mode = cursor::desktop_mode(mode).await;
     let _live = LiveIntent::new();
     let _lane = STREAM_LANE.read().await;
     let (w, h, fps, max) = profile(mode);
@@ -774,6 +776,7 @@ pub(super) async fn capture_window(
         "Screen recording permission is required"
     );
 
+    let mode = cursor::app_mode(mode).await;
     let _live = LiveIntent::new();
     let _lane = STREAM_LANE.read().await;
     let (w, h, fps, _) = profile(mode);

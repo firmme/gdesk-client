@@ -419,6 +419,11 @@ private struct SessionControls:View {
                     Picker(s.app && !s.liveAppMode ? "画质（下次连接）":"画质",selection:Binding(get:{pref.quality ?? .adaptive},set:store.setQuality)){
                         ForEach(DeskQuality.allCases){Text($0.title).tag($0)}
                     }
+                    if s.mac{
+                        Picker("鼠标指针",selection:Binding(get:{store.preferences.effective(s.preferencesKey).rawCursor == true},set:store.setRawCursor)){
+                            Text("智能").tag(false);Text("原始").tag(true)
+                        }.pickerStyle(.segmented).accessibilityIdentifier("session.cursor.mode")
+                    }
                     DisclosureGroup("高级画质"){
                         DeskBitrateSlider(value:Binding(get:{store.preferences.effective(s.preferencesKey).bitrate ?? .automatic},set:store.setBitrate),label:s.app && !s.liveAppMode ? "码率上限（下次连接）":"码率上限")
                             .accessibilityIdentifier("session.bitrate")

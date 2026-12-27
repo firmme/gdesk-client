@@ -119,6 +119,8 @@ public final class Main extends Activity {
     private TextView statistics,performanceHUD;
     private android.widget.Switch performanceHUDToggle;
     private Button nativeGPUChoice;
+    private LinearLayout cursorModeGroup;
+    private Button[] cursorModeOptions;
     private boolean syncingPerformanceHUD;
     private final Runnable refreshStats = new Runnable() {
         @Override public void run() {
@@ -311,7 +313,7 @@ public final class Main extends Activity {
 
     private void useGlobalConnectionDefaults(String key) {
         SharedPreferences.Editor edit=prefs.edit();
-        for(String field:new String[]{"quality","bitrate","bitrateMbps","resolution","matchRemoteDisplay","displayDensity","direct","appDirect","pixelExact","color","route","syncClipboard","sound","sound_both","performanceHUD"})
+        for(String field:new String[]{"quality","bitrate","bitrateMbps","resolution","matchRemoteDisplay","displayDensity","direct","appDirect","pixelExact","color","route","syncClipboard","sound","sound_both","performanceHUD","rawCursor"})
             edit.remove(field+key);
         edit.apply();
     }
@@ -362,7 +364,7 @@ public final class Main extends Activity {
         int selectedRate=bitrateLimit(peer);
         if(selectedRate>0)rate=selectedRate;
         String fit=",\"fit\":{\"width\":"+w+",\"height\":"+h+",\"follow_source\":true}";
-        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"native_gpu\":"+(nativeGPUChoice(peer)==2)+",\"native_gpu_policy\":\""+NATIVE_GPU_WIRE[nativeGPUChoice(peer)]+"\",\"cursor_updates\":true,\"relative_input\":false"+fit+monitor+"}";
+        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"native_gpu\":"+(nativeGPUChoice(peer)==2)+",\"native_gpu_policy\":\""+NATIVE_GPU_WIRE[nativeGPUChoice(peer)]+"\",\"cursor_updates\":true,\"relative_input\":false,\"independent_cursor\":true,\"target_cursor\":"+connectionToggle(peer,"rawCursor",false)+fit+monitor+"}";
     }
 
     private void applyVideoMode() {
@@ -2290,6 +2292,10 @@ public final class Main extends Activity {
         selectSegment(accessOptions,viewOnly?1:0,true);
         selectSegment(audioOptions,!listening?0:audioBoth?2:1,true);
         selectSegment(layoutOptions,pixelExact?0:1,true);
+        if(cursorModeGroup!=null){
+            cursorModeGroup.setVisibility(mac && androidPeer.desktop()?View.VISIBLE:View.GONE);
+            selectSegment(cursorModeOptions,connectionToggle(peer,"rawCursor",false)?1:0,true);
+        }
         sessionInputActions.setVisibility(!androidPeer.desktop() || viewOnly || singleApp?View.GONE:View.VISIBLE);
         audioModeRow.setVisibility(androidPeer.desktop() && (!singleApp || audioPlayback)?View.VISIBLE:View.GONE);
         audioOptions[2].setVisibility(audioPlayback?View.VISIBLE:View.GONE);
@@ -2721,6 +2727,14 @@ public final class Main extends Activity {
         sessionDisplays=sessionRow(bar,"切换远端显示器",Symbol.Kind.DISPLAY,this::pickSessionDisplay);
         appReading=new Button(this);appReading.setVisibility(View.GONE); // retired legacy control
         layoutOptions=segments(bar,new String[]{"1:1","适应屏幕"},1,true,this::selectLocalLayout);
+        cursorModeGroup=column();bar.addView(cursorModeGroup,-1,-2);
+        label(cursorModeGroup,"鼠标指针",13,0xffb8c7dd);
+        cursorModeOptions=segments(cursorModeGroup,new String[]{"智能","原始"},0,true,n->{
+            if(peer==null)return;
+            prefs.edit().putBoolean("rawCursor"+peer,n==1).apply();
+            applyVideoMode();updateControls();
+        });
+        cursorModeGroup.setVisibility(View.GONE);
         sessionQuality=sessionRow(bar,"画质",Symbol.Kind.IMAGE,()->choose("画质",QUALITY,n->{
             quality=n;
             prefs.edit().putInt("quality"+peer,n).apply();

@@ -952,6 +952,44 @@ async fn hot_switch_keeps_android_on_one_connection_and_resumes_desktop() -> Res
 }
 
 #[tokio::test]
+async fn cursor_shape_status_arrives_independently_of_video() -> Result<()> {
+    for single_app in [false,true] {
+        let (_server,_client,host,viewer)=pair().await?;
+        let (_actions,rx)=mpsc::channel(4);
+        let (observed,mut events)=mpsc::channel(4);
+        let callback=|s:&str,_:&[u8]|->Result<()> {
+            if let Some(raw)=s.strip_prefix("status ") {
+                let v:Value=serde_json::from_str(raw)?;
+                if let Some(shape)=v["Cursor"].as_str(){observed.try_send(shape.to_owned())?;}
+            }
+            Ok(())
+        };
+        let hello=if single_app {json!({"size":2,"single_app":true,"app_launch":"a".repeat(64),"cursor_updates":true,"independent_cursor":true})}
+            else {json!({"size":2,"cursor_updates":true,"independent_cursor":true})};
+        let driver=async {
+            let (mut tx,mut input)=host.accept_bi().await?;
+            let request=read(&mut input).await?;
+            if single_app {
+                ensure!(request["single_app"]==1);
+                write(&mut tx,r#"{"single_app":1,"title":"TextEdit","interactive":true,"hot_switch":true}"#).await?;
+            } else {write(&mut tx,r#"{"screens":[],"hot_switch":true}"#).await?;}
+            // No video media stream is ever opened. Shapes must arrive over
+            // the control stream independently of encoded frames.
+            for shape in ["Text","PointingHand","ResizeHorizontal"] {
+                write(&mut tx,&json!({"Cursor":shape}).to_string()).await?;
+                ensure!(events.recv().await.as_deref()==Some(shape));
+            }
+            Ok::<_,anyhow::Error>(())
+        };
+        tokio::select!{
+            res=control(&viewer,rx,hello,&callback,true)=>{res?;bail!("unexpected disconnect")},
+            res=timeout(Duration::from_secs(5),driver)=>res??,
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn catalog_picker_launches_and_hot_switches_app_in_one_connection() -> Result<()> {
     let (_server, _client, host, viewer) = pair().await?;
     let (actions_tx, actions) = mpsc::channel(16);

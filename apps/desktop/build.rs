@@ -22,12 +22,14 @@ fn macos_capture() {
     println!("cargo:rerun-if-changed=src/macos/chrome.m");
     println!("cargo:rerun-if-changed=src/macos/audio_tap.m");
     println!("cargo:rerun-if-changed=src/macos/capture.m");
+    println!("cargo:rerun-if-changed=src/macos/cursor.m");
     println!("cargo:rerun-if-changed=src/macos/port_notice.m");
     println!("cargo:rerun-if-changed=src/macos/background_tray.m");
     println!("cargo:rerun-if-changed=src/macos/virtual_display.h");
     cc::Build::new()
         .file("src/macos/chrome.m")
         .file("src/macos/capture.m")
+        .file("src/macos/cursor.m")
         .file("src/macos/audio_tap.m")
         .file("src/macos/port_notice.m")
         .file("src/macos/background_tray.m")

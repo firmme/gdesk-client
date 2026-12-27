@@ -1562,6 +1562,9 @@ pub struct Settings {
     pub native_gpu_policy: Option<NativeGpuPolicy>,
     #[serde(default)]
     pub cursor_updates: bool,
+    /// New controllers can draw Mac cursor shapes outside decoded video.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub independent_cursor: bool,
     #[serde(default)]
     pub relative_input: bool,
 }
@@ -1583,6 +1586,7 @@ impl Default for Settings {
             native_gpu: false,
             native_gpu_policy: None,
             cursor_updates: true,
+            independent_cursor: true,
             relative_input: true,
         }
     }
@@ -1625,6 +1629,7 @@ impl Settings {
             native_gpu: false,
             native_gpu_policy: None,
             cursor_updates: true,
+            independent_cursor: true,
             relative_input: true,
         }
     }
@@ -4887,6 +4892,7 @@ mod tests {
                         native_gpu: false,
                         native_gpu_policy: None,
                         cursor_updates: true,
+                        independent_cursor: true,
                         relative_input: true,
                     };
                     let wire = serde_json::to_vec(&m).unwrap();

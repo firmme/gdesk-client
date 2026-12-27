@@ -255,6 +255,8 @@ check(DeskPreference().filling(.standard).effectiveNativeGPU == .autoIntel,"GPU 
 check(DeskPreference(nativeGPU:true).filling(.standard).effectiveNativeGPU == .experimental,"legacy GPU opt-in preserved")
 check(DeskPreference(nativeGPUPolicy:.compatible).filling(DeskPreference(nativeGPUPolicy:.experimental)).effectiveNativeGPU == .compatible,"explicit compatible GPU policy overrides experimental")
 check(DeskPreference().mode["native_gpu"] as? Bool == false && DeskPreference().mode["native_gpu_policy"] as? String == "auto_intel","old host stays compatible with auto policy")
+check(DeskPreference().mode["independent_cursor"] as? Bool == true && DeskPreference().mode["target_cursor"] as? Bool == false,"native Mac cursor shape delivery is preferred")
+check(DeskPreference(rawCursor:true).mode["target_cursor"] as? Bool == true && DeskPreference().filling(DeskPreference(rawCursor:true)).rawCursor == true,"raw cursor explicitly overrides smart cursor and persists")
 check(DeskPreference(nativeGPUPolicy:.experimental).mode["native_gpu"] as? Bool == true,"deliberate experimental opt-in reaches old host")
 check(DeskPreference.standard.privacyScreen == false && DeskPreference.standard.lockAfter == false,"security defaults remain opt-in")
 richer=DeskPreference()

@@ -426,6 +426,7 @@ pub(super) async fn view(
                     panel.awaiting_switch = false;
                     panel.switching = false;
                 }
+                Reply::Cursor(shape) => panel.video.cursor = shape,
                 Reply::Blocked(value) => panel.video.blocked = value,
                 Reply::Delay(ms) => panel.video.delay_ms = Some(ms),
                 Reply::CaptureIssue(issue) => {
@@ -503,7 +504,7 @@ fn mode_for_window(mode: Settings, target: &AppWindow) -> Settings {
         monitor: None,
         relative_input: false,
         cursor_updates: mode.cursor_updates,
-        target_cursor: cfg!(target_os = "macos") && (mode.target_cursor || (mode.cursor_updates && !mode.relative_input)),
+        target_cursor: cfg!(target_os = "macos") && (mode.target_cursor || (mode.cursor_updates && !mode.relative_input && !mode.independent_cursor)),
         app_epoch: None,
         app_dpi: None,
         app_viewport: None,
@@ -1044,9 +1045,23 @@ pub(crate) async fn host_inner(
         let mut focus = tokio::time::interval(Duration::from_millis(125));
         focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        #[cfg(target_os = "macos")]
+        let mut cursor = mac::cursor::Sampler::new();
+        #[cfg(target_os = "macos")]
+        let mut cursor_tick = tokio::time::interval(Duration::from_millis(16));
+        #[cfg(target_os = "macos")]
+        cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             let action = tokio::select! {
                 action = actions.next() => Some(action.unwrap()?),
+                _ = async {
+                    #[cfg(target_os = "macos")] { cursor_tick.tick().await; }
+                    #[cfg(windows)] std::future::pending::<()>().await;
+                }, if mode.cursor_updates && !mode.target_cursor => {
+                    #[cfg(target_os = "macos")]
+                    if !blocked { if let Some(shape)=cursor.poll(){write(&mut tx,&Reply::Cursor(shape)).await?;} }
+                    continue;
+                }
                 packet = c.read_datagram() => Position::parse(&packet?).map(Action::Move),
                 _ = focus.tick() => {
                     #[cfg(windows)]
@@ -1292,6 +1307,9 @@ async fn stream_target(
         let mut clicked = None::<Instant>;
         let mut blocked = true;
         write(tx, &Reply::Blocked(true)).await?;
+        let mut cursor = mac::cursor::Sampler::new();
+        let mut cursor_tick = tokio::time::interval(Duration::from_millis(16));
+        cursor_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let [width, height] = layout.screen_size();
         let scale = if sizes.controller.is_some() { 2 } else { 1 };
         let original = session.mode;
@@ -1319,6 +1337,9 @@ async fn stream_target(
             tokio::pin!(video);
             loop {
                 tokio::select! {
+                    _ = cursor_tick.tick(), if !blocked && mode.cursor_updates && !mode.target_cursor => {
+                        if let Some(shape)=cursor.poll(){write(tx,&Reply::Cursor(shape)).await?;}
+                    }
                     result = &mut video => {
                         if tokio::task::block_in_place(|| layout.window_missing()) {
                             scoped.release();

@@ -250,7 +250,7 @@ impl InputWorker {
         let (blocked_tx, blocked) = watch::channel(false);
         let (cursor_tx, cursor) = watch::channel(CursorShape::Default);
         let handle = std::thread::spawn(move || {
-            let _cursor = cursor_tx;
+            let mut cursor_sample = super::cursor::Sampler::new();
             let Ok(source) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
                 blocked_tx.send_replace(true);
                 return;
@@ -264,6 +264,11 @@ impl InputWorker {
             };
             for (generation, cmd) in input_commands(rx) {
                 if matches!(cmd, InputCmd::PollCursor) {
+                    if let Some(shape) = cursor_sample.poll() {
+                        cursor_tx.send_if_modified(|current| {
+                            if *current == shape { false } else { *current = shape; true }
+                        });
+                    }
                     continue;
                 }
                 if generation != active.load(Ordering::Acquire)
