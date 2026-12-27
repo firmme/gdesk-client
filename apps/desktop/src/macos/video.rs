@@ -90,6 +90,9 @@ unsafe extern "C" {
         display: *mut u32, minimized: *mut bool) -> bool;
     fn gd_window_restore(id: u32, pid: i32, started: u64, original: *const [f64; 4],
         display: u32, minimized: bool) -> bool;
+    fn gd_window_returned_to_physical(id:u32,pid:i32,started:u64,original_display:u32,owned_display:u32,minimized:bool)->bool;
+    #[cfg(test)]
+    fn gd_window_safe_return_rect(frame:*const [f64;4],physical:*const [f64;4],owned:*const [f64;4])->bool;
     fn uh_layout_window(
         id: u32, pid: i32, started: u64, state: *mut LayoutState,
         activate: bool, restore: bool, width: u32, height: u32, display: u32, initial_screen: *mut std::ffi::c_void, density: u32,
@@ -444,10 +447,13 @@ impl Placement {
     fn restore(&self) -> bool {
         unsafe { gd_window_restore(self.id, self.pid, self.started, &self.original, self.display, self.minimized) }
     }
+    fn returned_to_physical(&self,owned:u32)->bool {
+        unsafe { gd_window_returned_to_physical(self.id,self.pid,self.started,self.display,owned,self.minimized) }
+    }
 }
 
 pub(crate) fn recover_layouts() -> bool {
-    crate::layout_journal::recover("mac-window", |placement:Placement| placement.restore())
+    crate::layout_journal::recover("mac-window", |placement:Placement| placement.restore() || placement.returned_to_physical(0))
 }
 
 pub(super) struct AppLayout {
@@ -524,6 +530,12 @@ impl AppLayout {
         // Connecting a display can move windows and temporarily stall AX.
         // Snapshot the selected document before changing the topology.
         let initial_placement = Placement::read(target.id as u32, pid, started);
+        // This is an explicit selection. Activate the verified document while
+        // the current topology is stable, before attaching a virtual display.
+        // AXWindows can be temporarily unavailable immediately after attach.
+        if started!=0 && app_desktop_state()==DesktopState::Ready {
+            tokio::task::block_in_place(|| unsafe {gd_activate_scoped_window(target.id as u32,pid,started);});
+        }
         let mut id = 0;
         let mut creation_error = 12;
         // Only the real-window integration test can force a missing provider.
@@ -580,6 +592,28 @@ impl AppLayout {
         if self.display() == 0 { return [0, 0]; }
         let size = CGDisplay::new(self.display()).bounds().size;
         [size.width as u32, size.height as u32]
+    }
+
+    // Once the previous target is safely restored, a transient AX failure
+    // is recoverable within this same session instead of requiring another
+    // tap or a new QUIC connection. Only retry an explicitly selected window.
+    pub(super) async fn prepare_selected(
+        &mut self,target:&protocol::app_window::AppWindow,
+        viewport:Option<protocol::app_window::Viewport>,
+    )->Result<protocol::app_window::AppWindow>{
+        match self.prepare(true,viewport).await {
+            Ok(window)=>Ok(window),
+            Err(first) if app_desktop_state()==DesktopState::Ready && crate::service::accessibility()
+                && self.display()!=0 && !self.window_missing()=>{
+                eprintln!("GDesk: initial selected-window layout rejected; retrying once: {first:#}");
+                if !tokio::task::block_in_place(||self.restore()){return Err(first)}
+                if self.display()==0 {*self=Self::new(target,viewport);}
+                else {self.retarget(target);}
+                tokio::time::sleep(Duration::from_millis(220)).await;
+                self.prepare(true,viewport).await
+            }
+            Err(error)=>Err(error)
+        }
     }
 
     pub(super) async fn prepare(
@@ -708,8 +742,11 @@ impl AppLayout {
                             .map_or(std::ptr::null_mut(), |screen| screen.handle);
                         tokio::task::block_in_place(|| unsafe {
                             if gd_layout_reconcile_pending(display,self.id,self.pid,self.started,&mut self.state,!self.committed) {
+                                // Only an explicit initial selection may re-activate an
+                                // unresolved target. Once moved, never steal local focus.
+                                let retry_activation=activate && !self.committed && !self.state.changed;
                                 uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                                    false, false, w.max(self.mode.0), h.max(self.mode.1), display, initial_screen, self.mode.2);
+                                    retry_activation, false, w.max(self.mode.0), h.max(self.mode.1), display, initial_screen, self.mode.2);
                             }
                         });
                         continue;
@@ -762,6 +799,11 @@ impl AppLayout {
         self.id = window.id as u32;
         self.pid = window.pid as i32;
         self.started = unsafe { uh_app_process_start(self.pid) };
+        // Snapshot before foreground changes can alter minimized/zoomed state.
+        self.initial_placement=Placement::read(self.id,self.pid,self.started);
+        if self.started!=0 && app_desktop_state()==DesktopState::Ready {
+            tokio::task::block_in_place(||unsafe{gd_activate_scoped_window(self.id,self.pid,self.started);});
+        }
         self.minimum_width = 0;
         self.awaiting_focus = true;
         self.committed = false;
@@ -771,8 +813,15 @@ impl AppLayout {
         let Some((original,lease))=self.saved.take() else {
             self.state=LayoutState::default();self.committed=false;return true;
         };
+        let owned=self.display();
         for attempt in 0..3 {
-            if original.restore() {
+            let exact=original.restore();
+            // AX can report success before WindowServer settles. Conversely,
+            // an app may snap by a few pixels or enforce its minimum size.
+            // A safe real-screen return is enough to proceed; never keep
+            // killing a virtual output solely for an inexact AX rectangle.
+            if original.returned_to_physical(owned) {
+                if !exact {eprintln!("GDesk: previous window returned to physical screen with system-adjusted geometry");}
                 lease.clear();self.state=LayoutState::default();self.committed=false;return true;
             }
             std::thread::sleep(Duration::from_millis(70*(attempt+1)));
@@ -784,7 +833,9 @@ impl AppLayout {
         drop(self.screen.take());
         for attempt in 0..4 {
             std::thread::sleep(Duration::from_millis(90*(attempt+1)));
-            if original.restore() {
+            let exact=original.restore();
+            if original.returned_to_physical(owned) {
+                if !exact {eprintln!("GDesk: previous window returned after display release with system-adjusted geometry");}
                 lease.clear();self.state=LayoutState::default();self.committed=false;return true;
             }
         }
@@ -1281,3 +1332,16 @@ mod tests {
 #[cfg(test)]
 #[path = "virtual_test.rs"]
 mod virtual_test;
+
+#[cfg(test)]
+#[test]
+fn restored_window_accepts_visible_system_clamp_but_rejects_virtual_overlap() {
+    let real=[0.,0.,1710.,1112.];let owned=[1710.,0.,630.,1348.];
+    let safe=|frame:[f64;4]|unsafe{gd_window_safe_return_rect(&frame,&real,&owned)};
+    assert!(safe([0.,38.,1708.,1015.]));
+    assert!(safe([140.,38.,1024.,800.]));
+    assert!(!safe([1710.,38.,630.,1015.]));
+    assert!(!safe([1640.,38.,630.,800.]));
+    assert!(!safe([0.,-80.,600.,600.]));
+    assert!(!safe([1700.,40.,400.,400.]));
+}

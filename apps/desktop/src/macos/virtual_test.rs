@@ -437,3 +437,31 @@ fn native_dock_shortcut_and_privacy_preflight() -> Result<()> {
     for _ in 0..30 {if dock_state()==Some(before){println!("REAL native Dock shortcut toggled and restored prior state={before}");return Ok(());}std::thread::sleep(Duration::from_millis(100));}
     anyhow::bail!("Dock state was changed, but restoration could not be verified; user may need to toggle once")
 }
+
+/// Real installed application (not an AppKit fixture). Select only an
+/// explicitly named test window, and always restore its original placement.
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires an unlocked Mac, existing real test window and AX authority"]
+async fn real_window_layout_diagnosis()->Result<()> {
+    let title=std::env::var("GDESK_REAL_WINDOW_QA_TITLE")?;
+    let title2=std::env::var("GDESK_REAL_WINDOW_QA_TITLE2").ok();
+    let viewport=Some(Viewport::logical(630,1348));
+    let all=app_windows().await?;
+    let first=all.iter().find(|w|w.title.contains(&title)).cloned().ok_or_else(||anyhow::anyhow!("named real test window not found"))?;
+    let second=title2.as_ref().and_then(|title|all.iter().find(|w|w.title.contains(title)).cloned());
+    let mut layout=AppLayout::new(&first,viewport);
+    for i in 0..if second.is_some(){6}else{1} {
+        let w=if i%2==0{&first}else{second.as_ref().unwrap()};
+        if i>0 {
+            if layout.display()==0{layout=AppLayout::new(w,viewport)}else{layout.retarget(w)}
+        }
+        let started=Instant::now();
+        let res=layout.prepare_selected(w,viewport).await;
+        eprintln!("real layout {i} result={res:?} duration={:?} mode={:?} display={} state changed={} detached={} original={:?} applied={:?}",started.elapsed(),layout.mode,layout.display(),layout.state.changed,layout.state.detached,layout.state.original,layout.state.applied);
+        eprintln!("current AX placement={:?}",Placement::read(w.id as u32,w.pid as i32,layout.started).map(|p|p.original));
+        let ok=layout.restore();eprintln!("rollback={ok} kept display={}",layout.display());
+        assert!(ok,"real window rollback failed");
+        res?;
+    }
+    Ok(())
+}

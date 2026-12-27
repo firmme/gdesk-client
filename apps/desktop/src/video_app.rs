@@ -1300,14 +1300,14 @@ async fn host_scoped(
 async fn stream_target(
     c: &Connection, p: &PanelRef, tx: &mut quinn::SendStream,
     actions: &mut (impl futures_util::Stream<Item = Result<Action>> + Unpin),
-    session: &mut ScopedSession, layout: &mut mac::AppLayout, _root: AppWindow, _original: Settings,
+    session: &mut ScopedSession, layout: &mut mac::AppLayout, root: AppWindow, _original: Settings,
 ) -> Result<Option<Root>> {
     use futures_util::StreamExt;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     let viewport = session.viewport;
     let keyboard_hints = session.keyboard_hints;
     let mut sizes = ViewportChanges::new(viewport);
-    let mut active = layout.prepare(true, viewport).await?;
+    let mut active = layout.prepare_selected(&root,viewport).await?;
     session.ready(tx, Ready {
         hot_switch: false, catalog_switch: false, single_app: VERSION, title: active.title.clone(),
         interactive: crate::service::accessibility(), text_input: true,

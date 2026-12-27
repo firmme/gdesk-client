@@ -512,30 +512,105 @@ static id uh_layout_match(AXUIElementRef app, CGRect frame) {
 
 // Resolve a specific WindowServer ID, including minimized documents. A
 // geometry-only fallback is permitted only for one unambiguous AX match.
+// Keep a small cache of previously verified AX window handles. Creating
+// or retargeting a virtual display can temporarily invalidate AXWindows,
+// although an already-resolved document is still accessible. Bind every
+// cached handle to the original process lifetime and exact WindowServer ID.
+static NSMutableDictionary<NSString *,id> *gd_layout_window_cache(void) {
+    static NSMutableDictionary<NSString *,id> *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{cache=[NSMutableDictionary new];});
+    return cache;
+}
+static NSString *gd_layout_window_key(CGWindowID wid,pid_t pid,uint64_t started){
+    return [NSString stringWithFormat:@"%d:%llu:%u",pid,(unsigned long long)started,wid];
+}
+static id gd_layout_remember_window(NSString *key,id window){
+    if(!key || !window)return window;
+    NSMutableDictionary *cache=gd_layout_window_cache();
+    @synchronized(cache){
+        if(cache.count>=96 && !cache[key]){NSString *old=cache.allKeys.firstObject;if(old)[cache removeObjectForKey:old];}
+        cache[key]=window;
+    }
+    return window;
+}
+
 static id gd_window_element(CGWindowID wid, pid_t pid, CGRect *frame) {
-    if (!AXIsProcessTrusted() || uh_app_desktop_state() != 1) return nil;
+    bool trace=getenv("GDESK_LAYOUT_TRACE")!=NULL;
+    if (!AXIsProcessTrusted() || uh_app_desktop_state() != 1) {if(trace)fprintf(stderr,"AX lookup blocked by permission/desktop\n");return nil;}
     NSArray *info = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, wid));
     NSDictionary *row = info.firstObject;
     if ([row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != wid ||
         [row[(__bridge NSString *)kCGWindowOwnerPID] intValue] != pid ||
         [row[(__bridge NSString *)kCGWindowLayer] intValue] != 0 ||
-        !uh_input_rect(row, frame)) return nil;
+        !uh_input_rect(row, frame)) {if(trace)fprintf(stderr,"AX lookup: CG exact window unavailable id=%u pid=%d\n",wid,pid);return nil;}
+    uint64_t started=uh_app_process_start(pid);
+    if(!started)return nil;
+    NSString *key=gd_layout_window_key(wid,pid,started);
+    typedef AXError (*WindowNumber)(AXUIElementRef, CGWindowID *);
+    WindowNumber number = (WindowNumber)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
+    NSMutableDictionary *cache=gd_layout_window_cache();
+    id cached=nil;
+    @synchronized(cache){cached=cache[key];}
+    if(uh_input_ax_type(cached)){
+        AXUIElementRef win=(__bridge AXUIElementRef)cached;
+        AXUIElementSetMessagingTimeout(win,0.25f);
+        CGWindowID current=0;CGRect r;
+        AXError result=number?number(win,&current):kAXErrorNotImplemented;
+        if(uh_ax_rect(win,&r) && uh_app_process_start(pid)==started &&
+           ((result==kAXErrorSuccess && current==wid) ||
+             ((result!=kAXErrorSuccess || !current || uh_app_window_presence(current,pid)==0) &&
+             uh_input_same_rect(*frame,r)))){
+            *frame=r;return cached;
+        }
+        @synchronized(cache){[cache removeObjectForKey:key];}
+    }
     id owner = CFBridgingRelease(AXUIElementCreateApplication(pid));
     if (!owner) return nil;
     AXUIElementRef app = (__bridge AXUIElementRef)owner;
     AXUIElementSetMessagingTimeout(app, 0.25f);
-    typedef AXError (*WindowNumber)(AXUIElementRef, CGWindowID *);
-    WindowNumber number = (WindowNumber)dlsym(RTLD_DEFAULT, "_AXUIElementGetWindow");
-    if (!number) return uh_layout_match(app, *frame);
+    if (!number) return gd_layout_remember_window(key,uh_layout_match(app,*frame));
+    // The foreground/main window often remains accessible while AXWindows
+    // is temporarily missing after the display topology changes. Prefer it
+    // only when its WindowServer ID matches the exact selected document.
+    const CFStringRef quickKeys[]={kAXFocusedWindowAttribute,kAXMainWindowAttribute};
+    for(int i=0;i<2;i++){
+        id item=uh_input_ax(app,quickKeys[i]);
+        if(!uh_input_ax_type(item))continue;
+        AXUIElementRef win=(__bridge AXUIElementRef)item;CGWindowID current=0;
+        if(number(win,&current)==kAXErrorSuccess && current==wid && uh_ax_rect(win,frame))return gd_layout_remember_window(key,item);
+    }
     NSArray *windows = uh_input_ax(app, kAXWindowsAttribute);
-    if (![windows isKindOfClass:NSArray.class]) return nil;
+    if (![windows isKindOfClass:NSArray.class]) {if(trace)fprintf(stderr,"AX lookup: no AXWindows id=%u pid=%d\n",wid,pid);return nil;}
     for (id item in windows) {
         if (!uh_input_ax_type(item)) continue;
         AXUIElementRef window = (__bridge AXUIElementRef)item;
         CGWindowID current = 0;
         if (number(window, &current) == kAXErrorSuccess && current == wid &&
-            uh_ax_rect(window, frame)) return item;
+            uh_ax_rect(window, frame)) return gd_layout_remember_window(key,item);
     }
+    // AX window IDs can briefly be absent or stale during WindowServer
+    // topology changes. The selected CG ID/owner was verified above.
+    // Accept a geometry match only if unique across ALL AX windows and the
+    // candidate's reported different ID does not identify any live window.
+    id fallback=nil;
+    int geometryMatches=0;
+    CGRect candidateRect=CGRectNull;
+    for (id item in windows) {
+        if (!uh_input_ax_type(item))continue;
+        AXUIElementRef window=(__bridge AXUIElementRef)item;
+        CGRect r;
+        if (!uh_ax_rect(window,&r) || !uh_input_same_rect(*frame,r))continue;
+        geometryMatches++;
+        CGWindowID current=0;
+        AXError status=number(window,&current);
+        if (status!=kAXErrorSuccess || !current ||
+            (current!=wid && uh_app_window_presence(current,pid)==0)) {
+            fallback=item;candidateRect=r;
+        }
+    }
+    if(geometryMatches==1 && fallback){*frame=candidateRect;return gd_layout_remember_window(key,fallback);}
+    if(trace)fprintf(stderr,"AX lookup miss selected id=%u, count=%lu, geometry matches=%d\n",wid,(unsigned long)windows.count,geometryMatches);
     return nil;
 }
 
@@ -692,6 +767,57 @@ bool gd_window_restore(CGWindowID wid, pid_t pid, uint64_t started, const CGRect
     }
 }
 
+// A window may be moved back correctly while AppKit snaps its final
+// size/position (for example a maximized Chrome or a fixed-width document).
+// Verify WindowServer geometry, not AX's requested rectangle. Never reuse
+// a virtual display while any meaningful piece of the previous window is on it.
+bool gd_window_safe_return_rect(const CGRect *frame, const CGRect *physical,
+                                const CGRect *owned) {
+    if (!frame || !physical || CGRectIsNull(*frame) || CGRectIsInfinite(*frame)
+        || CGRectIsEmpty(*frame) || CGRectIsEmpty(*physical)) return false;
+    CGRect visible=CGRectIntersection(*frame,*physical);
+    if (CGRectIsNull(visible) || visible.size.width < MIN(160.,frame->size.width)
+        || visible.size.height < MIN(80.,frame->size.height)) return false;
+    // The title area must remain accessible on the real screen.
+    CGRect title=CGRectMake(frame->origin.x,frame->origin.y,frame->size.width,MIN(32.,frame->size.height));
+    CGRect visibleTitle=CGRectIntersection(title,*physical);
+    if (CGRectIsNull(visibleTitle) || visibleTitle.size.width<MIN(80.,title.size.width)
+        || visibleTitle.size.height<MIN(12.,title.size.height)) return false;
+    if (owned && !CGRectIsEmpty(*owned)) {
+        CGRect overlap=CGRectIntersection(*frame,*owned);
+        if (!CGRectIsNull(overlap) && overlap.size.width>1. && overlap.size.height>1.) return false;
+    }
+    return true;
+}
+
+bool gd_window_returned_to_physical(CGWindowID wid,pid_t pid,uint64_t started,
+                                     uint32_t originalDisplay,uint32_t ownedDisplay,bool minimized) {
+    @autoreleasepool {
+        int presence=uh_app_window_presence(wid,pid);
+        uint64_t live=uh_app_process_start(pid);
+        if (presence==0 || (live && live!=started)) return true;
+        if (presence!=1 || !started || live!=started || uh_app_desktop_state()!=1) return false;
+        CGDirectDisplayID target=originalDisplay;
+        if (!CGDisplayIsActive(target) || target==ownedDisplay)target=CGMainDisplayID();
+        if (!CGDisplayIsActive(target) || target==ownedDisplay) return false;
+        NSArray *info=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,wid));
+        NSDictionary *row=info.firstObject;CGRect current;
+        if (!row || [row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]!=wid
+            || [row[(__bridge NSString *)kCGWindowOwnerPID] intValue]!=pid
+            || [row[(__bridge NSString *)kCGWindowLayer] intValue]!=0 || !uh_input_rect(row,&current)
+            || uh_app_process_start(pid)!=started) return false;
+        CGRect real=CGDisplayBounds(target),owned=CGRectZero;
+        if (ownedDisplay && CGDisplayIsActive(ownedDisplay))owned=CGDisplayBounds(ownedDisplay);
+        if (minimized && ![row[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) {
+            CGRect ax;
+            id el=gd_window_element(wid,pid,&ax);
+            if (el && [uh_input_ax((__bridge AXUIElementRef)el,kAXMinimizedAttribute) boolValue])
+                return true;
+        }
+        return gd_window_safe_return_rect(&current,&real,&owned);
+    }
+}
+
 void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
                       bool activate, bool restore, uint32_t width, uint32_t height, CGDirectDisplayID destination, void *initialScreen, uint32_t density) {
     @autoreleasepool {
@@ -699,6 +825,27 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
         if (!started || uh_app_process_start(pid) != started || uh_app_desktop_state() != 1) return;
         if (activate) {
             id element = gd_window_element(wid,pid,&frame);
+            if (!element && AXIsProcessTrusted()) {
+                // An explicit app selection may arrive while AX is still
+                // publishing the window list for the newly attached display.
+                // Make the known owning process frontmost first, then resolve
+                // the exact selected window. Never move another AX element.
+                // LaunchServices/AppKit activation works even while the
+                // AX provider has not republished its windows.
+                NSRunningApplication *running=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+                if(running && uh_app_process_start(pid)==started)[running activateWithOptions:0];
+                id owner=CFBridgingRelease(AXUIElementCreateApplication(pid));
+                if (owner && uh_app_process_start(pid)==started) {
+                    AXUIElementRef app=(__bridge AXUIElementRef)owner;
+                    AXUIElementSetMessagingTimeout(app,0.15f);
+                    AXUIElementSetAttributeValue(app,kAXFrontmostAttribute,kCFBooleanTrue);
+                    for(int attempt=0;attempt<3 && !element;attempt++){
+                        usleep(40000);
+                        if(uh_app_process_start(pid)!=started || uh_app_desktop_state()!=1)return;
+                        element=gd_window_element(wid,pid,&frame);
+                    }
+                }
+            }
             if (!element) return;
             AXUIElementRef target = (__bridge AXUIElementRef)element;
             if ([uh_input_ax(target,kAXMinimizedAttribute) boolValue]) {
@@ -1289,14 +1436,19 @@ bool gd_activate_scoped_window(CGWindowID wid, pid_t pid, uint64_t started) {
     @autoreleasepool {
         CGRect frame;
         if (!started || uh_app_process_start(pid)!=started || uh_app_desktop_state()!=1 || !AXIsProcessTrusted()) return false;
-        id win=gd_window_element(wid,pid,&frame);
-        if (!win) return false;
         NSRunningApplication *application=[NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         [application activateWithOptions:0];
         id app=CFBridgingRelease(AXUIElementCreateApplication(pid));
         if (!app) return false;
-        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app,0.08f);
+        AXUIElementSetMessagingTimeout((__bridge AXUIElementRef)app,0.15f);
         AXUIElementSetAttributeValue((__bridge AXUIElementRef)app,kAXFrontmostAttribute,kCFBooleanTrue);
+        id win=gd_window_element(wid,pid,&frame);
+        for(int i=0; i<2 && !win; i++){
+            usleep(45000);
+            if(uh_app_process_start(pid)!=started || uh_app_desktop_state()!=1)return false;
+            win=gd_window_element(wid,pid,&frame);
+        }
+        if(!win)return false;
         AXUIElementSetAttributeValue((__bridge AXUIElementRef)win,kAXMainAttribute,kCFBooleanTrue);
         AXUIElementPerformAction((__bridge AXUIElementRef)win,kAXRaiseAction);
         return true;
