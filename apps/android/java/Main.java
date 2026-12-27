@@ -425,7 +425,7 @@ public final class Main extends Activity {
     private ScrollView scroll;
     private static final String[] NAV_LABELS={"工作台","连接码","账户"};
     private static final Artwork.Icon[] NAV_ICONS={
-        Artwork.Icon.WORKSPACE,Artwork.Icon.CODE,Artwork.Icon.PREFERENCES
+        Artwork.Icon.NAV_MONITOR,Artwork.Icon.NAV_CONNECT,Artwork.Icon.NAV_ACCOUNT
     };
     private int tab,scope;
     private static final String[] FILTERS={"全部设备","仅在线","仅置顶"};
@@ -955,7 +955,7 @@ public final class Main extends Activity {
         return section;
     }
 
-    private void profileAction(LinearLayout parent,Symbol.Kind icon,String title,String value,Runnable action) {
+    private TextView profileAction(LinearLayout parent,Symbol.Kind icon,String title,String value,Runnable action) {
         LinearLayout line=row(parent);
         style(line,Color.TRANSPARENT,14);
         line.setOnClickListener(v->action.run());
@@ -970,8 +970,9 @@ public final class Main extends Activity {
         TextView name=label(line,title,16,TEXT);
         grow(name);
         name.setPadding(dp(10),0,dp(6),0);
+        TextView current=null;
         if(!value.isEmpty()) {
-            TextView current=label(line,value,14,SUB);
+            current=label(line,value,14,SUB);
             current.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
             current.setMaxWidth(dp(Math.max(88,Math.min(150,getResources().getConfiguration().screenWidthDp/3))));
             current.setMaxLines(2);
@@ -979,6 +980,7 @@ public final class Main extends Activity {
             current.setPadding(0,0,dp(6),0);
         }
         line.addView(new Artwork(this,Artwork.Icon.NEXT,SUB),dp(16),dp(16));
+        return current;
     }
 
     private void showTab(int index) {
@@ -1004,16 +1006,18 @@ public final class Main extends Activity {
             LinearLayout item=column();
             item.setGravity(Gravity.CENTER);
             Artwork icon=new Artwork(this,NAV_ICONS[i],tint);
-            icon.setPadding(0,dp(4),0,dp(4));
-            if(i==tab)icon.setBackground(shape(0xffe3edff,16));
-            item.addView(icon,dp(54),dp(30));
+            icon.setPadding(dp(9),dp(4),dp(9),dp(4));
+            if(i==tab)icon.setBackground(shape(0xffe7f1ff,14));
+            item.addView(icon,dp(42),dp(32));
             TextView caption=label(item,NAV_LABELS[i],12,tint);
             if(i==tab)caption.setTypeface(Typeface.DEFAULT_BOLD);
             caption.setGravity(Gravity.CENTER);
             caption.setPadding(0,dp(3),0,0);
             item.setOnClickListener(v->showTab(n));
+            item.setContentDescription(NAV_LABELS[i]);
             item.setSelected(i==tab);
-            nav.addView(item,new LinearLayout.LayoutParams(0,dp(62),1));
+            item.setMinimumHeight(dp(58));
+            nav.addView(item,new LinearLayout.LayoutParams(0,-2,1));
         }
         renderPeers();
         updateConnBanner();
@@ -1026,10 +1030,14 @@ public final class Main extends Activity {
         style(box,Color.WHITE,13);
         box.setClipToOutline(true);
         LinearLayout.LayoutParams lp=(LinearLayout.LayoutParams)box.getLayoutParams();
-        lp.height=dp(78);
-        lp.bottomMargin=dp(10);
+        lp.height=-2;
+        box.setMinimumHeight(dp(68));
+        lp.bottomMargin=dp(8);
         FrameLayout cover=new FrameLayout(this);
-        box.addView(cover,dp(121),-1);
+        LinearLayout.LayoutParams coverSlot=new LinearLayout.LayoutParams(dp(66),dp(58));
+        coverSlot.setMarginStart(dp(7));
+        box.addView(cover,coverSlot);
+        cover.setBackground(shape(0xffeef3f7,12));
         boolean local=key.equals(localKey);
         boolean mobile=d.optBoolean("controllerOnly");
         String hardware=d.optString("form_factor").toLowerCase(java.util.Locale.ROOT);
@@ -1045,25 +1053,28 @@ public final class Main extends Activity {
                 hardware.startsWith("mac")||"iphone".equals(hardware)||"ipad".equals(hardware)||"ios_unknown".equals(hardware)?Artwork.Platform.MAC:
                 Artwork.Platform.from(role,mobile && d.isNull("machine"),service || (mobile && !d.isNull("machine")));
         String form=hardware.isEmpty()?name.toLowerCase(java.util.Locale.ROOT):hardware;
-        cover.addView(new Artwork(this,devicePlatform,machine,form));
-        // Section headings already express normal / offline availability.
-        // A subtle dot retains per-device presence (also in the local and
-        // controller-only sections) without repeating a text badge.
-        View dot=new View(this);
-        dot.setBackground(shape(online?0xff30df87:0xffaeb9c7,6));
-        dot.setContentDescription(online?"在线":"离线");
-        FrameLayout.LayoutParams tag=new FrameLayout.LayoutParams(dp(9),dp(9),Gravity.TOP|Gravity.START);
-        tag.setMargins(dp(8),dp(8),0,0);
-        cover.addView(dot,tag);
+        Artwork deviceArt=new Artwork(this,Artwork.deviceIcon(devicePlatform,form),SUB);
+        deviceArt.setPadding(dp(7),dp(7),dp(7),dp(7));
+        if(!online)deviceArt.muteDevice();
+        cover.addView(deviceArt,new FrameLayout.LayoutParams(-1,-1));
+        // Presence only matters for remotely controllable devices. The
+        // controller-only section must not look like an actionable host.
+        if(!mobile){
+            View dot=new View(this);
+            dot.setBackground(shape(online?0xff30df87:0xffaeb9c7,6));
+            dot.setContentDescription(online?"在线":"离线");
+            FrameLayout.LayoutParams tag=new FrameLayout.LayoutParams(dp(9),dp(9),Gravity.TOP|Gravity.START);
+            tag.setMargins(dp(8),dp(8),0,0);
+            cover.addView(dot,tag);
+        }
         LinearLayout body=column();
         grow(body);
         box.addView(body);
-        body.setPadding(dp(14),0,0,0);
-        TextView title=label(body,(pinned?"★  ":"")+name,16,TEXT);
+        body.setPadding(dp(10),0,0,0);
+        TextView title=label(body,(pinned?"★  ":"")+name,16,online?TEXT:0xff657486);
         title.setSingleLine();
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        title.setPadding(0,0,0,dp(5));
-        LinearLayout detail=row(body);
+        title.setPadding(0,0,0,dp(3));
         final String platform;
         switch(devicePlatform) {
             case WINDOWS: platform="Windows"; break;
@@ -1071,23 +1082,22 @@ public final class Main extends Activity {
             case ANDROID: platform="Android"; break;
             default: platform="客户端"; break;
         }
-        Artwork.Icon deviceIcon=Artwork.deviceIcon(devicePlatform,form);
-        detail.addView(new Artwork(this,deviceIcon,SUB),dp(22),dp(22));
-        String meta=platform+(AndroidHostController.hostRole(role)?" · 协助需确认":service?" · 服务":"");
-        if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
-        TextView caption=label(detail,"  "+meta,11,SUB);
+        String meta=platform+(AndroidHostController.hostRole(role)?" · 协助需确认":"");
+        TextView caption=label(body,meta,12,online?SUB:0xff657486);
         caption.setSingleLine();
+        caption.setEllipsize(android.text.TextUtils.TruncateAt.END);
         caption.setPadding(0,0,0,0);
-        Artwork more=new Artwork(this,Artwork.Icon.MORE,SUB);
-        more.setPadding(dp(11),0,dp(11),0);
-        more.setContentDescription(name+" 更多");
+        bindSpeedCaption(caption,key,meta,true);
+        Artwork more=new Artwork(this,Artwork.Icon.NEXT,SUB);
+        more.setPadding(dp(14),dp(12),dp(14),dp(12));
+        more.setContentDescription(name+" 详情");
         box.addView(more,dp(46),dp(48));
         if(local || mobile) {
             more.setOnClickListener(v->{
+                if(local){openLocalDeviceDetails();return;}
                 guidePanel.removeAllViews();
-                detail(local?"本机 · 设备信息":"仅主控 · 设备信息",guidePanel);
+                detail("设备信息",guidePanel);
                 label(guidePanel,name+"  ·  "+(online?"在线":"离线"),17,TEXT);
-                label(guidePanel,"此设备仅可发起连接",14,SUB);
                 showOfflinePresence(guidePanel,d);
                 label(guidePanel,"客户端版本："+d.optString("app_version","未知"),14,SUB);
                 label(guidePanel,"设备公钥",14,SUB);
@@ -1290,11 +1300,13 @@ public final class Main extends Activity {
         });
 
         if(advanced && !androidTarget){
-            if(online) profileAction(body,Symbol.Kind.SPEED,"上传测速",lastSpeed(key),()->{
-                sheet.dismiss();
-                openTool(key,"Benchmark",name);
-            });
-            else if(prefs.contains("speed"+key)) label(body,lastSpeed(key),13,SUB);
+            String speed=recentSpeedText(key,false);
+            if(online){
+                TextView value=profileAction(body,Symbol.Kind.SPEED,"上传测速",speed,()->{
+                    sheet.dismiss();openTool(key,"Benchmark",name);
+                });
+                if(value!=null)bindSpeedCaption(value,key,"",false);
+            }else if(!speed.isEmpty())bindSpeedCaption(label(body,speed,13,SUB),key,"",false);
         }
     }
 
@@ -1491,8 +1503,42 @@ public final class Main extends Activity {
         updatePrivacyActions();
     }
     private Workbench work;
-    private String lastSpeed(String key) {
-        return prefs.contains("speed"+key)?"上次 "+prefs.getString("speed"+key,""):"4 MiB";
+    // Speed is a transient observation, not a saved device property. A
+    // monotonic timestamp and a single timer keep all visible labels fresh
+    // even without a new roster event; old persistent values are ignored.
+    private final java.util.Map<String,SpeedNotice> recentSpeeds=new java.util.HashMap<>();
+    private static final class SpeedCaption {
+        final String key,base;final boolean compact;
+        SpeedCaption(String key,String base,boolean compact){this.key=key;this.base=base;this.compact=compact;}
+    }
+    private final java.util.WeakHashMap<TextView,SpeedCaption> speedCaptions=new java.util.WeakHashMap<>();
+    private final Runnable speedExpiry=this::refreshSpeedCaptions;
+    private String recentSpeedText(String key,boolean compact){
+        SpeedNotice notice=recentSpeeds.get(key);
+        if(notice==null || !notice.active(android.os.SystemClock.elapsedRealtime()))return "";
+        return compact?notice.shortText():"上次 "+notice.text;
+    }
+    private void bindSpeedCaption(TextView view,String key,String base,boolean compact){
+        SpeedCaption binding=new SpeedCaption(key,base,compact);
+        speedCaptions.put(view,binding);updateSpeedCaption(view,binding);
+    }
+    private void updateSpeedCaption(TextView view,SpeedCaption binding){
+        String speed=recentSpeedText(binding.key,binding.compact);
+        view.setText(speed.isEmpty()?binding.base:binding.base.isEmpty()?speed:binding.base+" · "+speed);
+        view.setVisibility(binding.base.isEmpty() && speed.isEmpty()?View.GONE:View.VISIBLE);
+    }
+    private void refreshSpeedCaptions(){
+        sessionTimer.removeCallbacks(speedExpiry);
+        long now=android.os.SystemClock.elapsedRealtime(),next=Long.MAX_VALUE;
+        java.util.Iterator<SpeedNotice> it=recentSpeeds.values().iterator();
+        while(it.hasNext()){
+            SpeedNotice n=it.next();
+            if(!n.active(now))it.remove();else next=Math.min(next,n.remaining(now));
+        }
+        for(java.util.Map.Entry<TextView,SpeedCaption> entry:speedCaptions.entrySet()){
+            TextView view=entry.getKey();if(view!=null)updateSpeedCaption(view,entry.getValue());
+        }
+        if(next!=Long.MAX_VALUE)sessionTimer.postDelayed(speedExpiry,Math.max(1,next));
     }
     private boolean available(String key) {
         if(connState!=1) {
@@ -1508,8 +1554,9 @@ public final class Main extends Activity {
     }
     private String toolName;
     private void speedResult(String key,String name,String result) {
-        prefs.edit().putString("speed"+key,result).apply();
-        restart();
+        recentSpeeds.put(key,new SpeedNotice(result,android.os.SystemClock.elapsedRealtime()));
+        prefs.edit().remove("speed"+key).apply();
+        refreshSpeedCaptions();restart();
         guidePanel.removeAllViews();
         detail("测速完成",guidePanel);
         LinearLayout card=lightCard(guidePanel);
@@ -1547,7 +1594,7 @@ public final class Main extends Activity {
     }
 
     private static final int ONLINE_DEVICES=0, LOCAL_DEVICE=1, OFFLINE_DEVICES=2, CONTROLLER_ONLY=3;
-    private static final String[] DEVICE_SECTIONS={"可远程连接","本机","离线设备","仅主控设备"};
+    private static final String[] DEVICE_SECTIONS={"可远程连接","本机","离线设备","不支持远程设备"};
 
     void renderPeers() {
         devices.removeAllViews();
@@ -3444,6 +3491,7 @@ public final class Main extends Activity {
     @Override protected void onResume() {
         super.onResume();
         resumed=true;
+        refreshSpeedCaptions();
         continueAppHandoff();
         resumeUnlockedApp();
         showSessionNotice();

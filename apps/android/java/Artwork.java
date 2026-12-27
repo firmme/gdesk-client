@@ -7,7 +7,7 @@ import android.view.View;
 
 // Local device illustrations and vector controls. Never cache remote pixels on the phone.
 final class Artwork extends View {
-    enum Icon { WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID, LAPTOP, MINI, PHONE, TABLET, MACBOOK, WIN_LAPTOP, WIN_DESKTOP, MAC_DESKTOP, IPHONE, IPAD, ANDROID_PHONE, ANDROID_TABLET }
+    enum Icon { NAV_MONITOR, NAV_CONNECT, NAV_ACCOUNT, WORKSPACE, CODE, PREFERENCES, DEVICES, ASSIST, PROFILE, SEARCH, MORE, NEXT, WINDOWS, COVER, APPLE, ANDROID, LAPTOP, MINI, PHONE, TABLET, MACBOOK, WIN_LAPTOP, WIN_DESKTOP, MAC_DESKTOP, IPHONE, IPAD, ANDROID_PHONE, ANDROID_TABLET }
     enum Platform {
         WINDOWS, MAC, ANDROID, GENERIC;
 
@@ -30,7 +30,10 @@ final class Artwork extends View {
     private Shader backdrop;
     private static Bitmap deviceAtlas;
     private static boolean atlasAttempted;
+    private static final ColorMatrixColorFilter GRAYSCALE;
+    static {ColorMatrix matrix=new ColorMatrix();matrix.setSaturation(0);GRAYSCALE=new ColorMatrixColorFilter(matrix);}
     private final Paint bitmapPaint=new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
+    void muteDevice(){bitmapPaint.setColorFilter(GRAYSCALE);setAlpha(.62f);invalidate();}
     private final Rect sourceTile=new Rect();
     private final RectF targetTile=new RectF();
 
@@ -162,6 +165,28 @@ final class Artwork extends View {
         c.translate(getWidth()/2f-12*unit,getHeight()/2f-12*unit);
         c.scale(unit,unit);
         switch(icon) {
+            // Bottom navigation: equal 24-unit boxes, stroke weight and
+            // optical center. The silhouettes match their actual destinations.
+            case NAV_MONITOR:
+                c.drawRoundRect(3,4,21,16,2.5f,2.5f,p);
+                c.drawLine(12,16,12,20,p);
+                c.drawLine(8,20,16,20,p);
+                break;
+            case NAV_CONNECT:
+                c.drawRoundRect(3,3,9,9,1.3f,1.3f,p);
+                c.drawRoundRect(15,3,21,9,1.3f,1.3f,p);
+                c.drawRoundRect(3,15,9,21,1.3f,1.3f,p);
+                c.drawLine(15,15,15,21,p);
+                c.drawLine(15,21,21,21,p);
+                c.drawPoint(21,15,p);
+                break;
+            case NAV_ACCOUNT:
+                c.drawCircle(12,7.5f,3.8f,p);
+                shape.rewind();shape.moveTo(4,21);
+                shape.cubicTo(4,16.5f,7.4f,14.5f,12,14.5f);
+                shape.cubicTo(16.6f,14.5f,20,16.5f,20,21);
+                c.drawPath(shape,p);
+                break;
             case WORKSPACE:
                 c.drawRoundRect(2,3,10,14,2,2,p);
                 c.drawRoundRect(14,3,22,9,2,2,p);
