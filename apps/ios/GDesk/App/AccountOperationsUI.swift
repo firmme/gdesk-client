@@ -12,7 +12,7 @@ struct AccountAuditPage:View {
                     Button("重新连接"){store.reconnectCoordinator()}
                 }
             }else if !store.isLoggedIn{
-                ContentUnavailableView("登录后查看连接日志",systemImage:"person.crop.circle",description:Text("本账号近期的连接记录和通知设置会在这里显示。"))
+                ContentUnavailableView("登录后查看连接日志",systemImage:"person.crop.circle",description:nil)
             }else if store.accountOps.auditSupported==false{
                 ContentUnavailableView("服务器暂不支持连接日志",systemImage:"clock.badge.exclamationmark",description:Text("请更新 GDesk 服务器。"))
             }else if store.accountOps.auditSupported==nil{
@@ -70,7 +70,7 @@ struct AccountAuditPage:View {
                     Button("重新连接查看状态"){store.reconnectCoordinator()}
                 }
             }
-        }header:{Text("飞书通知")}footer:{Text("会话被确认打开时通知。同账号设备共享通知设置；Webhook 保存到账号服务器后不再显示。")}
+        }header:{Text("飞书通知")}footer:{Text("同账号共享通知设置；Webhook 保存后隐藏。")}
     }
     @ViewBuilder private var history:some View{
         Section{
@@ -107,7 +107,7 @@ private struct WebhookEditor:View{
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .keyboardType(.URL).privacySensitive().accessibilityIdentifier("feishu.webhook")
                     if !problem.isEmpty{Text(problem).foregroundStyle(.red).font(.footnote)}
-                }footer:{Text("只发送给当前已登录的 GDesk 账号服务器。不会直接调用机器人，也不会显示已保存的链接。")}
+                }footer:{Text("链接只保存到当前账号服务器，不会显示已保存的链接。")}
             }.navigationTitle("飞书通知")
             .toolbar{
                 ToolbarItem(placement:.cancellationAction){Button("取消"){draft="";dismiss()}}

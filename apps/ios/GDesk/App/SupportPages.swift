@@ -12,7 +12,7 @@ struct BenchmarkEntry:View{
                 Button{store.startTool(device,kind:.benchmark)}label:{Label("开始上传测速",systemImage:"speedometer")}
                     .disabled(!store.connected || !store.isLoggedIn || device.host==nil)
                     .accessibilityIdentifier("benchmark.start")
-            }footer:{Text("通过 GDesk 的实际连接线路发送固定测试数据，并校验电脑返回的哈希。测试占用少量网络带宽，仅点击后执行；结果不是公网线路的最大带宽。")}
+            }footer:{Text("测量当前 GDesk 连接的上传速率，并非公网最大带宽。")}
         }.navigationTitle("上传测速")
     }
 }
@@ -115,7 +115,7 @@ struct AboutDeskPage:View {
                 Button("检查项目版本"){Task{await release.check(mirror:mirror)}}.disabled(release.state == .loading)
                     .accessibilityIdentifier("about.check")
                 switch release.state{
-                case .idle:Text("可查看 GDesk 最新公开稳定版本。").font(.footnote).foregroundStyle(.secondary)
+                case .idle:EmptyView()
                 case .loading:ProgressView("正在读取公开版本…")
                 case .failed:Text("无法读取公开版本，请稍后重试。").foregroundStyle(.secondary)
                 case .result(let latest):
@@ -127,7 +127,7 @@ struct AboutDeskPage:View {
                 }
                 Link("GDesk 公开发行记录",destination:URL(string:"https://github.com/firmme/gdesk-client/releases")!)
             }header:{Text("软件更新")}footer:{
-                Text("iOS 不能像 Android 那样下载 APK 覆盖安装。若使用 Xcode / Personal Team 安装，请重新构建并签名；通过 App Store 或 TestFlight 分发的版本，使用其系统更新流程。公开项目版本并不代表已经提供 iOS 安装包。")
+                Text("侧载版需重新签名安装；App Store / TestFlight 版使用系统更新。公开版本不一定包含 iOS 安装包。")
             }
             Section{
                 Link("项目源码",destination:URL(string:"https://github.com/firmme/gdesk-client")!)

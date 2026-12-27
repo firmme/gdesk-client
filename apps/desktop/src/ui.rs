@@ -2083,20 +2083,18 @@ impl View {
                 p.profile.clipboard_files_on_paste = enabled;
             }
         }
-        if !enabled {
-            ui.weak("开启后，双方可以共享剪贴板。");
-        } else if p.clip_copy.offers && p.clip_lazy {
-            ui.weak("支持双方复制和粘贴，包括右键菜单。大文件切换到目标端后传输，完成再粘贴。");
+        if enabled && p.clip_copy.offers && p.clip_lazy {
+            ui.weak("大文件切换到目标端后传输，完成后粘贴。");
             if p.clip_copy.deferred && p.clip_copy.active.is_some() && ui.button("立即取回大文件").clicked() {
                 p.clip_copy.local_target = true;
             }
-        } else if p.clip_copy.negotiated && p.clip_lazy {
+        } else if enabled && p.clip_copy.negotiated && p.clip_lazy {
             ui.weak("对端版本较旧。远端右键复制后请点「获取到本机」，更新两端后可自动同步。");
             if p.clip_copy.deferred && ui.button("立即取回大文件").clicked() {
                 p.clip_copy.local_target = true;
             }
-        } else {
-            ui.weak("本机图片、文件在粘贴时发送；远端内容请点「获取到本机」。");
+        } else if enabled {
+            ui.weak("本机粘贴时发送；远端内容点「获取到本机」。");
         }
         if cfg!(target_os = "macos") || p.mac_host {
             ui.weak("Mac 需在系统设置中允许 GDesk 粘贴。");
@@ -3950,7 +3948,6 @@ pub(super) fn codec_controls(ui:&mut egui::Ui,hevc:&mut bool){
 
 pub(super) fn density_menu(ui:&mut egui::Ui,setting:&mut u16) {
     ui.menu_button(format!("显示缩放 {}",preferences::display_density_label(*setting)),|ui|{
-        ui.weak("独立于传输分辨率；数值越低内容越多。");
         for percent in preferences::DISPLAY_DENSITIES {
             if ui.selectable_value(setting,percent,preferences::display_density_label(percent)).clicked(){ui.close();}
         }

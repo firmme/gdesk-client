@@ -717,17 +717,12 @@ fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, 
             let customized =
                 preferences.devices.contains_key(peer) || preferences.routes.contains_key(peer);
 
-            ui.horizontal_wrapped(|ui| {
-                ui.weak(if customized {
-                    "未单独设置的项目跟随默认；更改在下次连接生效。"
-                } else {
-                    "当前使用默认设置；修改仅应用到此设备。"
-                });
-            });
-            if ui
-                .add_enabled(customized, egui::Button::new("恢复默认"))
-                .clicked()
-            {
+            let reset = ui.horizontal_wrapped(|ui| {
+                ui.weak(if customized { "设备专属设置" } else { "使用全局默认" });
+                ui.add_enabled(customized, egui::Button::new("恢复默认"))
+                    .on_hover_text("清除此设备的独立设置；下次连接生效。").clicked()
+            }).inner;
+            if reset {
                 model.preferences.devices.remove(peer);
                 model.preferences.routes.remove(peer);
                 model.save_preferences();
@@ -741,9 +736,6 @@ fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, 
             }
             ui.separator();
             ui.label("传输画质");
-            if preferences.defaults.mode.is_none() {
-                ui.weak("默认自动选择画质。只记住你改动的参数。");
-            }
             connection_video_controls(ui, &mut video, android);
             if !android {
                 ui.separator();
@@ -1118,6 +1110,10 @@ fn settings_chapter_buttons_jump_without_scrolling_navigation_away() {
 }
 
 fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
+    toggle_with_hint(ui, value, title, None)
+}
+
+fn toggle_with_hint(ui: &mut egui::Ui, value: &mut bool, title: &str, hint: Option<&str>) -> bool {
     let (r, mut response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 32.), egui::Sense::click());
     if response.clicked() {
@@ -1151,6 +1147,7 @@ fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
     );
     let t = ui.ctx().animate_bool(response.id, *value);
     p.circle_filled(center + vec2(18. * t - 9., 0.), 8., Color32::WHITE);
+    if let Some(hint) = hint { response = response.on_hover_text(hint); }
     response.changed()
 }
 
@@ -1430,9 +1427,7 @@ impl App {
                 SettingsSection::Notifications => {
                     #[cfg(target_os = "macos")]
                     {
-                        ui.strong("系统通知");
-                        ui.weak("接收端口映射开启提醒，可在「系统设置 → 通知」中管理。");
-                        if ui.button("授权系统通知").clicked() {
+                        if ui.button("授权系统通知").on_hover_text("接收端口映射开启提醒；可在系统设置中管理。").clicked() {
                             crate::port_notice::request_permission();
                         }
                         ui.separator();
@@ -1477,7 +1472,7 @@ impl App {
         let mut route = m.updates.route;
         ui.add_enabled_ui(idle, |ui| {
             ui.horizontal(|ui| {
-                ui.label("更新连接");
+                ui.label("更新连接").on_hover_text("仅影响更新检查和下载，暂不支持 PAC。");
                 ui.selectable_value(&mut route, updates::Route::Direct, "直连");
                 ui.selectable_value(&mut route, updates::Route::SystemProxy, "系统代理");
             });
@@ -1488,7 +1483,6 @@ impl App {
                 Err(e) => m.failure = Some(format!("更新设置保存失败 · {e}")),
             }
         }
-        ui.weak("仅用于检查与下载更新（暂不支持 PAC）。");
         let check = ui
             .add_enabled(
                 idle,
@@ -1530,11 +1524,10 @@ impl App {
         }
         let mut m = self.state.lock().unwrap();
         let mut borderless = !m.preferences.framed_remote_windows;
-        if toggle(ui, &mut borderless, "无边框远控窗口") {
+        if toggle_with_hint(ui, &mut borderless, "无边框远控窗口", Some("下次打开远控窗口时生效。")) {
             m.preferences.framed_remote_windows = !borderless;
             m.save_preferences();
         }
-        ui.weak("关闭后使用系统标题栏；下次打开远控窗口时生效。");
         ui.separator();
         let mut p = m.preferences.defaults;
         let mut route = m.preferences.default_route;
@@ -1559,7 +1552,7 @@ impl App {
         }
         if !m.preferences.devices.is_empty() {
             ui.weak(format!(
-                "{} 台设备有单独设置，未修改的项目跟随默认值",
+                "{} 台设备使用独立设置",
                 m.preferences.devices.len()
             ));
         }

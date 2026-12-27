@@ -699,7 +699,7 @@ public final class Main extends Activity {
     private void renderFeishuSettings(){
         LinearLayout panel=lightCard(guidePanel);
         label(panel,"飞书通知",16,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
-        label(panel,"会话打开时通知（同账号设备共享）。",13,SUB);
+        label(panel,"同账号共享通知设置",13,SUB);
         final long account=user;
         if(feishuToggleSupported){
             if(feishuPrefs==null){
@@ -857,7 +857,7 @@ public final class Main extends Activity {
         details.setPadding(dp(14),0,0,0);
         top.addView(details,new LinearLayout.LayoutParams(0,-2,1));
         label(details,android.os.Build.MODEL,20,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
-        label(details,"Android "+android.os.Build.VERSION.RELEASE+" · 仅发起连接",13,SUB)
+        label(details,"Android "+android.os.Build.VERSION.RELEASE,13,SUB)
                 .setPadding(0,0,0,dp(6));
         TextView deviceDetails=label(top,"设备详情",14,BLUE);
         deviceDetails.setGravity(Gravity.CENTER);
@@ -865,29 +865,29 @@ public final class Main extends Activity {
         deviceDetails.setPadding(dp(10),0,dp(4),0);
         deviceDetails.setOnClickListener(v->openLocalDeviceDetails());
         LinearLayout accountActions=profileSection("账号与连接");
-        profileAction(accountActions,Symbol.Kind.USER,"账号与设备","登录、关联和管理设备",this::openAccount);
-        profileAction(accountActions,Symbol.Kind.SETTINGS,"连接默认参数","画质、线路、输入和剪贴板",this::openConnectionDefaults);
-        profileAction(accountActions,Symbol.Kind.SETTINGS,"连接日志","查看连接记录与通知设置",this::openConnectionAudit);
-        profileAction(accountActions,Symbol.Kind.ROTATE,"重新连接","重新连接服务器并刷新设备",this::restart);
+        profileAction(accountActions,Symbol.Kind.USER,"账号与设备","",this::openAccount);
+        profileAction(accountActions,Symbol.Kind.SETTINGS,"默认会话设置","",this::openConnectionDefaults);
+        profileAction(accountActions,Symbol.Kind.SETTINGS,"连接日志","",this::openConnectionAudit);
+        profileAction(accountActions,Symbol.Kind.ROTATE,"重新连接","",this::restart);
 
         LinearLayout helpActions=profileSection("帮助与更新");
-        profileAction(helpActions,Symbol.Kind.HELP,"手势指南","指针、触控与缩放",()->guide("手势指南",
+        profileAction(helpActions,Symbol.Kind.HELP,"手势指南","",()->guide("手势指南",
             "鼠标指针","单指滑动移动指针，轻点左击，长按拖动。",
             "屏幕触控","轻点定位点击，单指滑动拖拽，长按右击。",
             "双指","轻点右击，横向或纵向滑动滚动，捏合缩放。放大后可双指平移。",
             "三指","左滑后退，右滑前进；向内捏合打开任务视图或调度中心（仅完整桌面）。"));
-        profileAction(helpActions,Symbol.Kind.KEYBOARD,"键盘使用","输入法、快捷键与电脑键盘",()->guide("键盘使用",
+        profileAction(helpActions,Symbol.Kind.KEYBOARD,"键盘使用","",()->guide("键盘使用",
             "快速切换","打开键盘后，可直接点击顶部标签在输入法、快捷键和电脑键盘间切换。",
             "更多模式","长按工具栏「键盘」可开启外接键盘直通或悬浮键盘。"));
-        profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","查看版本和更新设置",()->detail("软件更新",updatePanel));
+        profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","",()->detail("软件更新",updatePanel));
     }
 
     private void openConnectionDefaults() { renderConnectionDefaults(0); }
 
     private void renderConnectionDefaults(int position) {
         guidePanel.removeAllViews();
-        detail("连接默认参数",guidePanel);
-        label(guidePanel,"新连接默认生效，可对单台设备单独覆盖。",13,SUB);
+        detail("默认会话设置",guidePanel);
+
         LinearLayout picture=lightCard(guidePanel);
         label(picture,"画面",13,SUB);
         defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
@@ -953,23 +953,30 @@ public final class Main extends Activity {
         return section;
     }
 
-    private void profileAction(LinearLayout parent,Symbol.Kind icon,String title,String hint,Runnable action) {
+    private void profileAction(LinearLayout parent,Symbol.Kind icon,String title,String value,Runnable action) {
         LinearLayout line=row(parent);
         style(line,Color.TRANSPARENT,14);
         line.setOnClickListener(v->action.run());
-        line.setPadding(dp(10),dp(12),dp(10),dp(12));
+        line.setMinimumHeight(dp(48));
+        line.setPadding(dp(10),dp(6),dp(10),dp(6));
         ImageView image=new ImageView(this);
         image.setImageDrawable(new Symbol(icon,dp(20)));
         image.setBackground(shape(0xffeaf3ff,12));
         image.setColorFilter(BLUE);
-        image.setPadding(dp(9),dp(9),dp(9),dp(9));
-        line.addView(image,dp(38),dp(38));
-        LinearLayout text=column();
-        text.setPadding(dp(12),0,dp(4),0);
-        line.addView(text,new LinearLayout.LayoutParams(0,-2,1));
-        label(text,title,16,TEXT).setPadding(0,0,0,dp(3));
-        if(!hint.isEmpty()) label(text,hint,12,SUB).setPadding(0,0,0,0);
-        line.addView(new Artwork(this,Artwork.Icon.NEXT,SUB),dp(18),dp(18));
+        image.setPadding(dp(7),dp(7),dp(7),dp(7));
+        line.addView(image,dp(34),dp(34));
+        TextView name=label(line,title,16,TEXT);
+        grow(name);
+        name.setPadding(dp(10),0,dp(6),0);
+        if(!value.isEmpty()) {
+            TextView current=label(line,value,14,SUB);
+            current.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+            current.setMaxWidth(dp(Math.max(88,Math.min(150,getResources().getConfiguration().screenWidthDp/3))));
+            current.setMaxLines(2);
+            current.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            current.setPadding(0,0,dp(6),0);
+        }
+        line.addView(new Artwork(this,Artwork.Icon.NEXT,SUB),dp(16),dp(16));
     }
 
     private void showTab(int index) {
@@ -1231,9 +1238,9 @@ public final class Main extends Activity {
             }
         }
 
-        profileAction(body,Symbol.Kind.SETTINGS,advanced?"收起连接设置":"连接设置","调整单台设备偏好",()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,!advanced));
+        profileAction(body,Symbol.Kind.SETTINGS,advanced?"收起连接设置":"连接设置","",()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,!advanced));
         if(advanced) {
-        label(body,"连接偏好",13,SUB);
+
         int routeIndex=connectionChoice(key,"route",ROUTES,0);
         externalDeviceChoice(body,Symbol.Kind.ROUTE,"连接线路",ROUTES,routeIndex,n->{
             prefs.edit().putInt("route"+key,n).apply();
@@ -1252,7 +1259,7 @@ public final class Main extends Activity {
             prefs.edit().putInt("displayDensity"+key,n).apply();
             refresh.run();
         });
-        profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","清除这台设备的连接参数覆盖",()->{
+        profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","",()->{
             useGlobalConnectionDefaults(key);
             refresh.run();
             toast("已恢复使用全局连接默认值");
@@ -2649,7 +2656,7 @@ public final class Main extends Activity {
         sessionRow(bar,"高级画质设置  ›",Symbol.Kind.IMAGE,()->advancedPicture.setVisibility(advancedPicture.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));bar.addView(advancedPicture);
         sessionBitrate=new RateControl(true,()->peer,()->{if(peer!=null)applyVideoMode();});advancedPicture.addView(sessionBitrate);
         sessionResolution=sessionRow(advancedPicture,"传输分辨率",Symbol.Kind.DISPLAY,()->choose(
-                "传输画质，不改变远端显示器",RESOLUTIONS,n->{
+                "传输分辨率",RESOLUTIONS,n->{
             resolution=n;
             saveResolution(peer,n);
             applyVideoMode();
@@ -2658,7 +2665,7 @@ public final class Main extends Activity {
         Switch matchSwitch=new Switch(this);matchSwitch.setText("匹配本机分辨率");matchSwitch.setTextColor(Color.WHITE);matchSwitch.setMinHeight(dp(44));advancedPicture.addView(matchSwitch);sessionRemoteDisplay=matchSwitch;
         matchSwitch.setOnClickListener(v->{matchRemoteDisplay=matchSwitch.isChecked();prefs.edit().putBoolean("matchRemoteDisplay"+peer,matchRemoteDisplay).apply();applyVideoMode();updateControls();});
         sessionDensity=sessionRow(advancedPicture,"远端显示缩放",Symbol.Kind.DISPLAY,()->choose(
-                "远端显示缩放（数值越低内容越多）",DISPLAY_DENSITIES,n->{
+                "远端显示缩放",DISPLAY_DENSITIES,n->{
             if(peer==null)return;
             prefs.edit().putInt("displayDensity"+peer,n).apply();
             if(!singleApp || appViewportUpdates) {

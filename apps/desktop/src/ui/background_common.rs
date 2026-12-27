@@ -38,12 +38,6 @@ pub(super) fn autostart_settings(
         crate::autostart::set_enabled(enabled)?;
         *autostart = enabled;
     }
-    let hint = if cfg!(target_os = "macos") {
-        "登录系统后自动在后台启动客户端，默认关闭。"
-    } else {
-        "登录 Windows 后自动在后台启动客户端，默认关闭。"
-    };
-    ui.weak(hint);
     Ok(())
 }
 

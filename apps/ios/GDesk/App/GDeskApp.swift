@@ -259,7 +259,7 @@ struct DeviceDetails:View{
                     Section{
                         NavigationLink{BenchmarkEntry(device:d)}label:{Label("上传测速",systemImage:"speedometer")}
                             .disabled(d.host==nil || !store.isLoggedIn)
-                    }header:{Text("高级工具")}footer:{Text("手动测试本机到此电脑的上传链路。")}
+                    }header:{Text("高级工具")}
                 }
             }.navigationTitle(d.name)
         }else{ContentUnavailableView("设备暂不可用",systemImage:"desktopcomputer.trianglebadge.exclamationmark")}
@@ -377,7 +377,7 @@ struct AssistPage:View{
                 }
                 Button("发起远程协助"){store.assist(number:number,code:partner?.isAndroidHost==true ? "":code,androidMode:androidMode);code="";androidMode = .view}
                     .disabled(!store.connected || !store.isLoggedIn || number.trimmingCharacters(in:.whitespacesAndNewlines).count != 12)
-            } header: { Text("伙伴设备") } footer:{Text("请对方提供设备 ID。安卓共享和跨账号协助均由对方确认。此模式不提供隐私屏、断开锁屏和单应用。")}
+            } header: { Text("伙伴设备") } footer:{Text("安卓共享及跨账号协助需对方确认。不支持隐私屏、断开锁屏和单应用。")}
         }.navigationTitle("远程协助")
     }
 }
@@ -430,7 +430,7 @@ struct PreferencesPage:View{
                 Picker("传输分辨率",selection:pick(\.resolution,.quality)){
                     ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
                 }.accessibilityIdentifier("preference.resolution")
-                flag("远端分辨率匹配本机",\.matchDisplay,true).accessibilityIdentifier("preference.matchDisplay")
+                flag("匹配本机分辨率",\.matchDisplay,true).accessibilityIdentifier("preference.matchDisplay")
                 Picker("远端显示缩放",selection:pick(\.displayDensity,.automatic)){
                     ForEach(DeskDisplayDensity.allCases){Text($0.title).tag($0)}
                 }.accessibilityIdentifier("preference.displayDensity")
@@ -445,7 +445,7 @@ struct PreferencesPage:View{
                     ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
                 }.accessibilityIdentifier("preference.nativeGPU")
                 flag("性能浮窗",\.performanceHUD,false).accessibilityIdentifier("preference.performanceHUD")
-            }header:{Text("画面与线路")}footer:{Text("画面布局仅改变本机呈现；匹配本机分辨率才调整远端显示器。")}
+            }header:{Text("画面与线路")}footer:{Text("仅「匹配本机分辨率」会调整远端显示器。")}
             Section("操作与输入"){
                 Picker("输入方式",selection:pick(\.direct,true)){Text("触控").tag(true);Text("鼠标").tag(false)}.pickerStyle(.segmented)
                 flag("仅观看",\.viewOnly,false)
@@ -465,7 +465,7 @@ struct PreferencesPage:View{
             Section{
                 flag("连接时开启隐私屏",\.privacyScreen,false)
                 flag("断开时锁屏",\.lockAfter,false)
-            }header:{Text("隐私与安全")}footer:{Text("仅对支持相应功能的本人电脑完整桌面生效；远程协助与 Android 被控不启用。")}
+            }header:{Text("隐私与安全")}footer:{Text("仅适用于支持此功能的本人电脑完整桌面。")}
             if device != nil{
                 Section{Button("恢复为全局默认值",role:.destructive){resetConfirmation=true}}
             }else{

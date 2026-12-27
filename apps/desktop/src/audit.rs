@@ -190,7 +190,7 @@ impl FeishuSettings {
             ui.weak("连接的服务器暂不支持飞书通知。");
             return;
         }
-        ui.weak("每次远程会话打开时发送飞书通知（按账号共享）。");
+        ui.weak("同账号共享通知设置");
         let mut change = None;
         ui.horizontal_wrapped(|ui| {
             if modern {

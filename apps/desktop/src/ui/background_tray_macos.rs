@@ -107,7 +107,6 @@ impl Background {
                 }
             }
         }
-        ui.weak("点击菜单栏中的 GDesk 可以重新打开主窗口或退出客户端。");
         background_common::autostart_settings(ui, &mut self.autostart)?;
         Ok(())
     }
