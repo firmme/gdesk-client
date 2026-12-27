@@ -2,6 +2,16 @@ package fun.gblg.udphole;
 
 public final class GestureMotionTest {
     public static void main(String[] args) {
+        // Original portrait desktop spans y=950..1850; keyboard starts at
+        // 1740: move just 110 px, rather than recentering in 1740 px.
+        assert GestureMotion.keyboardOffset(.5f,900,1740,2800)==420f;
+        // No overlap: preserve original top (no forced recentering).
+        assert GestureMotion.keyboardOffset(.5f,600,2200,2800)==300f;
+        // Landscape/tall canvas remains unscaled, bottom touches keyboard.
+        assert GestureMotion.keyboardOffset(.5f,1260,600,1260)==-330f;
+        // Floating/no IME has exactly the previous scale/offset.
+        assert GestureMotion.keyboardOffset(.25f,1200,900,900)==GestureMotion.offset(.25f,1200,900);
+
         for(int rate=1;rate<=100;rate++) assert GestureMotion.bitrateAt(GestureMotion.bitratePosition(rate))==rate : rate;
         assert GestureMotion.bitrateAt(500)==10 && GestureMotion.bitrateAt(800)==30;
         assert Math.abs(GestureMotion.nativePixelZoom(1920,1080,1920,1080,1080,2400)*.5625f-1)<.001f;

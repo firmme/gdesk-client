@@ -314,6 +314,7 @@ public final class Main extends Activity {
     private String sentVideoMode = "";
     private String delay = "", issue = "";
     private float zoom = 1, offsetX, offsetY, centerX=.5f, centerY=.5f;
+    private float keyboardPanY=Float.NaN;
     private TextView restoreFitHint;
     private boolean manuallyZoomed,portraitAutoCover,autoCoverApplied,pixelExact;
     private int activeDensityChoice=-1;
@@ -3327,7 +3328,7 @@ public final class Main extends Activity {
         }
         getWindow().setSoftInputMode(active ? WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
                 : WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        if(!active) remote.setPadding(0,0,0,0);
+        if(!active) {remote.setPadding(0,0,0,0);keyboardPanY=Float.NaN;}
         ((View)remote.getParent()).requestApplyInsets();
     }
 
@@ -3347,6 +3348,27 @@ public final class Main extends Activity {
         keyboard.systemImeVisibility(visible);
     }
 
+    // Some OEMs do not dispatch a useful typed IME inset with ADJUST_NOTHING.
+    // A floating keyboard has zero edge occlusion; only a large bottom gap
+    // while the phone editor is open counts as a docked keyboard.
+    private void applyModernIme(View root,WindowInsets i) {
+        android.graphics.Insets ime=i.getInsets(WindowInsets.Type.ime());
+        boolean visible=i.isVisible(WindowInsets.Type.ime());
+        int left=Math.max(0,ime.left-root.getPaddingLeft()),top=Math.max(0,ime.top-root.getPaddingTop());
+        int right=Math.max(0,ime.right-root.getPaddingRight()),bottom=Math.max(0,ime.bottom-root.getPaddingBottom());
+        if(bottom==0 && keyboard!=null && keyboard.isShown() && keyboard.phoneIme()) {
+            root.getWindowVisibleDisplayFrame(legacyVisibleFrame);
+            root.getLocationOnScreen(legacyRootOnScreen);
+            int gap=Math.max(0,legacyRootOnScreen[1]+root.getHeight()-legacyVisibleFrame.bottom-root.getPaddingBottom());
+            if(gap>dp(50)){bottom=gap;visible=true;}
+        }
+        if(remote.getPaddingLeft()!=left || remote.getPaddingTop()!=top || remote.getPaddingRight()!=right || remote.getPaddingBottom()!=bottom) {
+            if(remote.getPaddingBottom()!=bottom) keyboardPanY=Float.NaN;
+            remote.setPadding(left,top,right,bottom);
+        }
+        if(keyboard!=null)keyboard.systemImeVisibility(visible);
+    }
+
     private void anchorReading() {
         // In trackpad mode a tap clicks the pointer, even when it would
         // otherwise be outside the newly magnified viewport.
@@ -3359,6 +3381,7 @@ public final class Main extends Activity {
         manuallyZoomed=false;
         zoom=1;
         centerX=centerY=.5f;
+        keyboardPanY=Float.NaN;
         fit();
     }
 
@@ -3393,14 +3416,8 @@ public final class Main extends Activity {
                         right=cut==null?0:cut.getSafeInsetRight(), bottom=cut==null?0:cut.getSafeInsetBottom();
                 v.setPadding(left,top,right,bottom);
                 if(android.os.Build.VERSION.SDK_INT>=30) {
-                    android.graphics.Insets ime=i.getInsets(WindowInsets.Type.ime());
-                    boolean visible=i.isVisible(WindowInsets.Type.ime());
-                    // Insets measure occlusion from the window edge. A floating
-                    // IME can be visible with zero occupied pixels.
-                    remote.setPadding(Math.max(0,ime.left-left),Math.max(0,ime.top-top),
-                            Math.max(0,ime.right-right),Math.max(0,ime.bottom-bottom));
-                    keyboard.systemImeVisibility(visible);
-                    if(!visible && i.isVisible(WindowInsets.Type.navigationBars())) v.post(this::immersive);
+                    applyModernIme(v,i);
+                    if(!i.isVisible(WindowInsets.Type.ime()) && i.isVisible(WindowInsets.Type.navigationBars())) v.post(this::immersive);
                 } else {
                     applyLegacyIme(v,i);
                 }
@@ -3493,9 +3510,12 @@ public final class Main extends Activity {
         sessionMenu();
         keyboard=new RemoteKeyboard(this);
         remote.addView(keyboard,new LinearLayout.LayoutParams(-1,-2));
-        if(android.os.Build.VERSION.SDK_INT<30) root.getViewTreeObserver().addOnGlobalLayoutListener(()->{
+        root.getViewTreeObserver().addOnGlobalLayoutListener(()->{
             WindowInsets i=root.getRootWindowInsets();
-            if(remoteInsets && i!=null) applyLegacyIme(root,i);
+            if(remoteInsets && i!=null) {
+                if(android.os.Build.VERSION.SDK_INT>=30) applyModernIme(root,i);
+                else applyLegacyIme(root,i);
+            }
         });
         stage.addOnLayoutChangeListener((v,l,t,r,b,ol,ot,or,ob) -> {
             if(r-l!=or-ol || b-t!=ob-ot) {
@@ -3584,7 +3604,9 @@ public final class Main extends Activity {
         else if(singleApp)zoom=Math.min(zoom,Math.max(defaultTouchZoom(sw,canvas),GestureMotion.maxZoom(displayWidth,displayHeight,sw,canvas)));
         int w=Math.round(displayWidth*scale*zoom), h=Math.round(displayHeight*scale*zoom);
         offsetX=GestureMotion.offset(centerX,w,sw);
-        offsetY=GestureMotion.offset(centerY,h,sh);
+        if(canvas<=sh)keyboardPanY=Float.NaN;
+        offsetY=canvas>sh && Float.isFinite(keyboardPanY) && h>sh
+                ?GestureMotion.clampOffset(keyboardPanY,h,sh):GestureMotion.keyboardOffset(centerY,h,sh,canvas);
         FrameLayout.LayoutParams layout=(FrameLayout.LayoutParams)video.getLayoutParams();
         if(layout.width!=w || layout.height!=h || layout.gravity!=Gravity.CENTER) {
             layout.width=w;
@@ -3604,7 +3626,11 @@ public final class Main extends Activity {
         float scale=GestureMotion.fitScale(displayWidth,displayHeight,stage.getWidth(),canvasHeight(stage.getHeight()));
         if(scale<=0) return;
         if(changeX) centerX=GestureMotion.center(x,Math.round(displayWidth*scale*zoom),stage.getWidth());
-        if(changeY) centerY=GestureMotion.center(y,Math.round(displayHeight*scale*zoom),stage.getHeight());
+        if(changeY) {
+            int contentHeight=Math.round(displayHeight*scale*zoom),visible=stage.getHeight();
+            if(canvasHeight(visible)>visible && contentHeight>visible) keyboardPanY=GestureMotion.clampOffset(y,contentHeight,visible);
+            else centerY=GestureMotion.center(y,contentHeight,visible);
+        }
         fit();
     }
 
@@ -4687,7 +4713,8 @@ public final class Main extends Activity {
             removeCallbacks(edgePan);
         }
         private void revealRelativePointer(float previousX,float previousY) {
-            if(pointer.direct || zoom<=1 || (pointer.x==previousX && pointer.y==previousY)) return;
+            if(pointer.direct || (video.getWidth()<=stage.getWidth() && video.getHeight()<=stage.getHeight())
+                    || (pointer.x==previousX && pointer.y==previousY)) return;
             float nx=GestureMotion.revealOffset(pointer.x,video.getWidth(),stage.getWidth(),offsetX,dp(12));
             float ny=GestureMotion.revealOffset(pointer.y,video.getHeight(),stage.getHeight(),offsetY,dp(12));
             if(nx!=offsetX || ny!=offsetY)

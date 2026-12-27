@@ -157,6 +157,19 @@ final class GestureMotion {
         return clampOffset((.5f-center)*content,content,viewport);
     }
 
+    // Keep the original full-canvas scale and position. Move only the part
+    // that would be obscured by a docked keyboard, including wide landscape
+    // and tall app canvases. Offset is relative to the *visible* stage center.
+    static float keyboardOffset(float center,float content,float visible,float full) {
+        if(full<=visible || visible<=0 || content<=0) return offset(center,content,visible);
+        float top=(full-content)/2+offset(center,content,full);
+        float overlap=Math.max(0,top+content-visible);
+        top-=Math.min(full-visible,overlap);
+        if(content<=visible) top=Math.max(0,Math.min(visible-content,top));
+        else top=Math.max(visible-content,Math.min(0,top));
+        return top-(visible-content)/2;
+    }
+
     static float center(float offset,float content,float viewport) {
         if(content<=0) return .5f;
         return .5f-clampOffset(offset,content,viewport)/content;

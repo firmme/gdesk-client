@@ -1134,7 +1134,21 @@ void uh_app_input_text(int32_t pid, uint64_t started, const uint16_t *text, size
 }
 
 bool gd_desktop_input_text(const uint16_t *text, size_t len, int64_t tag) {
-    return CGPreflightPostEventAccess() && post_input_text(0, text, len, tag);
+    @autoreleasepool {
+        if (!CGPreflightPostEventAccess() || uh_app_desktop_state() != 1) return false;
+        // A Dock revealed by pointer hover can intercept HID Unicode events
+        // while the ordinary foreground app still owns the caret. Route the
+        // committed string to the *current* active regular app, never to a
+        // remembered window or PID. Physical keys and system UI retain HID.
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        pid_t pid = front.processIdentifier;
+        if (pid > 0 && front.active && !front.terminated &&
+            front.activationPolicy == NSApplicationActivationPolicyRegular &&
+            NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier == pid) {
+            return post_input_text(pid, text, len, tag);
+        }
+        return post_input_text(0, text, len, tag);
+    }
 }
 
 void uh_app_input_scroll(int32_t pid, uint64_t started, double x, double y,
