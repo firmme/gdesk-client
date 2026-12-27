@@ -2569,36 +2569,22 @@ impl App {
                                     }
                                     computer(ui, r.left_center() + vec2(29., 0.), 36., group);
                                     let text = p.with_clip_rect(body.shrink(4.));
+                                    let controller = d.controller_only() && !local;
+                                    let y = if controller { -10. } else { 0. };
+                                    let color = if available { positive(ui) } else { muted(ui) };
+                                    text.circle_filled(body.left_center() + vec2(53., y), 3.5, color);
                                     text.text(
-                                        body.left_center() + vec2(53., -10.),
+                                        body.left_center() + vec2(64., y),
                                         egui::Align2::LEFT_CENTER,
                                         &d.name,
                                         egui::FontId::proportional(16.),
                                         ink(ui),
                                     );
-                                    let color = if available { positive(ui) } else { muted(ui) };
-                                    text.circle_filled(
-                                        body.left_center() + vec2(57., 12.),
-                                        3.5,
-                                        color,
-                                    );
-                                    text.text(
-                                        body.left_center() + vec2(67., 12.),
-                                        egui::Align2::LEFT_CENTER,
-                                        if d.controller_only() {
-                                            if available {
-                                                "仅主控 · 在线"
-                                            } else {
-                                                "仅主控 · 离线"
-                                            }
-                                        } else if available {
-                                            "在线"
-                                        } else {
-                                            "离线"
-                                        },
-                                        egui::FontId::proportional(13.),
-                                        color,
-                                    );
+                                    if controller {
+                                        text.text(body.left_center() + vec2(64., 12.),
+                                            egui::Align2::LEFT_CENTER, "仅主控",
+                                            egui::FontId::proportional(13.), muted(ui));
+                                    }
                                     let mut action = ui.new_child(
                                         egui::UiBuilder::new()
                                             .id_salt(("connect", id))

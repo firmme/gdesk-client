@@ -167,7 +167,8 @@ struct DeviceListPage:View{
                 }.buttonStyle(.plain).disabled(d.host==nil || d.local || !store.isLoggedIn)
                 NavigationLink{DeviceDetails(deviceID:d.id)}label:{VStack(alignment:.leading,spacing:4){
                     Text(d.name).font(.headline)
-                    Text(d.local ? (d.online ? "本设备 · 在线 · 仅主控":"本设备 · 未连接") : d.host != nil ? "可远程连接" : d.online ? "仅主控端" : "离线").font(.caption).foregroundStyle(.secondary)
+                    if d.host?.isAndroidHost == true{Text("需对方确认").font(.caption).foregroundStyle(.secondary)}
+                    else if (d.local || d.peers.allSatisfy(\.isController)) && !d.online{Text("未连接").font(.caption).foregroundStyle(.secondary)}
                 }.frame(maxWidth:.infinity,alignment:.leading)}
             }}
         }}

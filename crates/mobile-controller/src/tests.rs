@@ -952,6 +952,66 @@ async fn hot_switch_keeps_android_on_one_connection_and_resumes_desktop() -> Res
 }
 
 #[tokio::test]
+async fn catalog_picker_launches_and_hot_switches_app_in_one_connection() -> Result<()> {
+    let (_server, _client, host, viewer) = pair().await?;
+    let (actions_tx, actions) = mpsc::channel(16);
+    let request = (1u64 << 63) | 5;
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    let seen = Cell::new(0);
+    let on_event = |s: &str, _: &[u8]| -> Result<()> {
+        if s.starts_with("screens ") && seen.get() == 0 {
+            actions_tx.try_send(format!("list-windows {request}"))?;
+        } else if let Some(data) = s.strip_prefix(&format!("picker {request} ")) {
+            let packet: Value = serde_json::from_str(data)?;
+            ensure!(packet["Catalog"][0]["id"] == first);
+            actions_tx.try_send(format!("switch-app {}", json!({"app_launch":first,"viewport":{"width":720,"height":1280}})))?;
+        } else if let Some(data) = s.strip_prefix("app-ready ") {
+            let ready: Value = serde_json::from_str(data)?;
+            seen.set(seen.get()+1);
+            if seen.get()==1 {
+                ensure!(ready["catalog_switch"]==true);
+                actions_tx.try_send(format!("switch-app {}", json!({"app_launch":second,"viewport":{"width":720,"height":1280}})))?;
+            }else{
+                ensure!(ready["title"]=="Second" && ready["epoch"]==2);
+            }
+        }
+        Ok(())
+    };
+    let driver = async {
+        let (mut tx, mut rx) = host.accept_bi().await?;
+        read(&mut rx).await?;
+        write(&mut tx, r#"{"screens":[],"hot_switch":true}"#).await?;
+        let mut query=host.accept_uni().await?;
+        ensure!(query.read_u64().await?==request);
+        let mut catalog=host.open_uni().await?;
+        catalog.write_u64(request).await?;
+        write(&mut catalog,&json!({"Catalog":[{"id":first,"name":"First"}]}).to_string()).await?;
+        catalog.finish()?;
+        ensure!(read(&mut rx).await?=="Release");
+        ensure!(read(&mut rx).await?["ParkForApp"].is_object());
+        write(&mut tx,r#"{"AppParked":true}"#).await?;
+        let (mut tx, mut rx)=host.accept_bi().await?;
+        let hello=read(&mut rx).await?;
+        ensure!(hello["catalog"]["id"]==first && hello["viewport"]["height"]==1280);
+        let ready=json!({"single_app":1,"title":"First","interactive":true,"hot_switch":true,"catalog_switch":true});
+        write(&mut tx,&ready.to_string()).await?;
+        let change=read(&mut rx).await?;
+        ensure!(change["SwitchApp"]["id"]==second && change["SwitchApp"]["viewport"]["width"]==720);
+        let next=json!({"single_app":1,"title":"Second","interactive":true,"hot_switch":true,"catalog_switch":true});
+        write(&mut tx,&json!({"AppChanged":[next,2]}).to_string()).await?;
+        write(&mut tx,r#"{"AppEnded":true}"#).await?;
+        let (_,mut rx)=host.accept_bi().await?;
+        ensure!(read(&mut rx).await?.get("single_app").is_none() && seen.get()==2);
+        Ok::<_,anyhow::Error>(())
+    };
+    tokio::select! {
+        res=control(&viewer,actions,json!({"size":2}),&on_event,true)=>{res?;bail!("unexpected disconnect")},
+        res=timeout(Duration::from_secs(5),driver)=>res?,
+    }
+}
+
+#[tokio::test]
 async fn closed_app_ends_session_even_without_a_video_stream() -> Result<()> {
     let (_server, _client, host, viewer) = pair().await?;
     let (_tx, actions) = mpsc::channel(16);

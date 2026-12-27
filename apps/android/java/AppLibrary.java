@@ -324,61 +324,7 @@ final class AppLibrary {
             JSONObject window=windows.optJSONObject(i);
             if(window==null)continue;
             final int index=i;
-            String title=clean(window.optString("title"));
-            if(title.isEmpty())title="无标题窗口";
-            String size=window.optLong("width")+" × "+window.optLong("height");
-            boolean previous=lastWindow!=0 && lastPid!=0
-                    && window.optLong("id")==lastWindow && window.optLong("pid")==lastPid;
-            if(previous)size="上次所选 · "+size;
-            LinearLayout card=host.column();
-            card.setPadding(host.dp(5),host.dp(5),host.dp(5),host.dp(3));
-            host.style(card,previous?0xff235698:0xff2a384b,12);
-            card.setTooltipText(title+" · "+size);
-            card.setFocusable(true);
-            card.setContentDescription(title+"，"+size);
-            card.setOnClickListener(v->{sheet.dialog.dismiss();select.accept(index);});
-            FrameLayout previewFrame=new FrameLayout(host);
-            previewFrame.setBackground(host.shape(0xff151e2c,8));
-            card.addView(previewFrame,new LinearLayout.LayoutParams(-1,0,1));
-            Bitmap preview=decodePng(window.optString("preview_png"),96*1024,128,80);
-            ImageView illustration=preview==null?glyph(window,Symbol.Kind.WINDOWS):new ImageView(host);
-            if(preview!=null)illustration.setImageBitmap(preview);
-            else if(illustration.getColorFilter()!=null)illustration.setColorFilter(0xffa0b5d0);
-            illustration.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            int extent=preview==null?host.dp(28):-1;
-            previewFrame.addView(illustration,new FrameLayout.LayoutParams(extent,extent,Gravity.CENTER));
-            LinearLayout details=host.row(card);
-            details.setPadding(0,host.dp(4),0,0);
-            ImageView appIcon=glyph(window,Symbol.Kind.WINDOWS);
-            details.addView(appIcon,host.dp(18),host.dp(18));
-            thumbnails.put(windowKey(window),item->{
-                Bitmap image=decodePng(item.optString("preview_png"),96*1024,128,80);
-                Bitmap badge=icon(item);
-                if(badge!=null){
-                    appIcon.clearColorFilter();
-                    appIcon.setImageBitmap(badge);
-                }
-                if(image!=null || badge!=null){
-                    illustration.clearColorFilter();
-                    illustration.setImageBitmap(image!=null?image:badge);
-                    if(image!=null)illustration.setLayoutParams(new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
-                }
-            });
-            TextView heading=host.label(details,title,13,Color.WHITE);
-            heading.setSingleLine();
-            heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            heading.setPadding(host.dp(6),0,0,0);
-            heading.setLayoutParams(new LinearLayout.LayoutParams(0,host.dp(24),1));
-            if(previous) {
-                TextView tag=new TextView(host);
-                tag.setText("上次");tag.setTextSize(10);tag.setTextColor(Color.WHITE);
-                tag.setPadding(host.dp(5),host.dp(2),host.dp(5),host.dp(2));
-                tag.setBackground(host.shape(0xe32f71cf,6));
-                previewFrame.addView(tag,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START));
-            }
-            details.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-
-            card.setTag(title.toLowerCase(Locale.ROOT));
+            LinearLayout card=windowCard(window,lastWindow,lastPid,()->{sheet.dialog.dismiss();select.accept(index);});
             cards.add(card);
             grid.addView(card);
         }
@@ -398,6 +344,193 @@ final class AppLibrary {
         sheet.dialog.setOnDismissListener(d->thumbnails.clear());
         sheet.show(cancel);
         return sheet.dialog;
+    }
+
+    private LinearLayout windowCard(JSONObject window,long lastWindow,long lastPid,Runnable select){
+        String title=clean(window.optString("title"));
+        if(title.isEmpty())title="无标题窗口";
+        String size=window.optLong("width")+" × "+window.optLong("height");
+        boolean previous=lastWindow!=0 && lastPid!=0
+                && window.optLong("id")==lastWindow && window.optLong("pid")==lastPid;
+        if(previous)size="上次所选 · "+size;
+        LinearLayout card=host.column();
+        card.setPadding(host.dp(5),host.dp(5),host.dp(5),host.dp(3));
+        host.style(card,previous?0xff235698:0xff2a384b,12);
+        card.setTooltipText(title+" · "+size);
+        card.setFocusable(true);
+        card.setContentDescription(title+"，"+size);
+        card.setOnClickListener(v->select.run());
+        FrameLayout previewFrame=new FrameLayout(host);
+        previewFrame.setBackground(host.shape(0xff151e2c,8));
+        card.addView(previewFrame,new LinearLayout.LayoutParams(-1,0,1));
+        Bitmap preview=decodePng(window.optString("preview_png"),96*1024,128,80);
+        ImageView illustration=preview==null?glyph(window,Symbol.Kind.WINDOWS):new ImageView(host);
+        if(preview!=null)illustration.setImageBitmap(preview);
+        else if(illustration.getColorFilter()!=null)illustration.setColorFilter(0xffa0b5d0);
+        illustration.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        int extent=preview==null?host.dp(28):-1;
+        previewFrame.addView(illustration,new FrameLayout.LayoutParams(extent,extent,Gravity.CENTER));
+        LinearLayout details=host.row(card);
+        details.setPadding(0,host.dp(4),0,0);
+        ImageView appIcon=glyph(window,Symbol.Kind.WINDOWS);
+        details.addView(appIcon,host.dp(18),host.dp(18));
+        thumbnails.put(windowKey(window),item->{
+            Bitmap image=decodePng(item.optString("preview_png"),96*1024,128,80);
+            Bitmap badge=icon(item);
+            if(badge!=null){
+                appIcon.clearColorFilter();
+                appIcon.setImageBitmap(badge);
+            }
+            if(image!=null || badge!=null){
+                illustration.clearColorFilter();
+                illustration.setImageBitmap(image!=null?image:badge);
+                if(image!=null)illustration.setLayoutParams(new FrameLayout.LayoutParams(-1,-1,Gravity.CENTER));
+            }
+        });
+        TextView heading=host.label(details,title,13,Color.WHITE);
+        heading.setSingleLine();
+        heading.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        heading.setPadding(host.dp(6),0,0,0);
+        heading.setLayoutParams(new LinearLayout.LayoutParams(0,host.dp(24),1));
+        if(previous) {
+            TextView tag=new TextView(host);
+            tag.setText("上次");tag.setTextSize(10);tag.setTextColor(Color.WHITE);
+            tag.setPadding(host.dp(5),host.dp(2),host.dp(5),host.dp(2));
+            tag.setBackground(host.shape(0xe32f71cf,6));
+            previewFrame.addView(tag,new FrameLayout.LayoutParams(-2,-2,Gravity.TOP|Gravity.START));
+        }
+        details.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+
+        card.setTag(title.toLowerCase(Locale.ROOT));
+        return card;
+    }
+
+    // One dialog remains open through both catalog requests and asynchronous
+    // window art. Switching tabs invalidates the previous wire request, not
+    // the remote desktop or the user's viewport.
+    final class HotPicker {
+        final Sheet sheet;
+        final EditText search;
+        final Button[] tabs;
+        final Consumer<Boolean> request;
+        final Consumer<JSONObject> selectWindow,selectApp;
+        final long lastWindow,lastPid;
+        final Map<String,JSONObject> art=new HashMap<>();
+        JSONArray rows;
+        boolean apps,loading;
+        String problem="";
+        int limit=PAGE;
+        HotPicker(long lastWindow,long lastPid,Consumer<Boolean> request,
+                  Consumer<JSONObject> selectWindow,Consumer<JSONObject> selectApp,
+                  Runnable cancel,Runnable desktop){
+            this.lastWindow=lastWindow;this.lastPid=lastPid;this.request=request;
+            this.selectWindow=selectWindow;this.selectApp=selectApp;
+            sheet=new Sheet(host,"切换应用","",true);
+            sheet.windowGrid=true;
+            sheet.header.removeAllViews();
+            sheet.shell.setPadding(host.dp(10),host.dp(10),host.dp(10),host.dp(10));
+            LinearLayout top=host.row(sheet.header);
+            search=new EditText(host);
+            search.setSingleLine(true);
+            search.setTextSize(14);
+            search.setPadding(host.dp(12),0,host.dp(8),0);
+            search.setBackground(host.shape(0xff121c2c,12));
+            search.setHintTextColor(0xffa0b5d0);
+            search.setTextColor(Color.WHITE);
+            top.addView(search,new LinearLayout.LayoutParams(0,host.dp(42),1));
+            if(desktop!=null)pickerAction(top,"完整桌面",desktop);
+            pickerAction(top,"关闭",cancel);
+            tabs=host.segments(sheet.header,new String[]{"窗口","APP 列表"},0,true,n->{
+                if((n==1)!=apps)request.accept(n==1);
+            });
+            search.addTextChangedListener(new TextWatcher(){
+                public void beforeTextChanged(CharSequence s,int start,int count,int after){}
+                public void onTextChanged(CharSequence s,int start,int before,int count){
+                    limit=PAGE;render();sheet.scroll.scrollTo(0,0);
+                }
+                public void afterTextChanged(Editable s){}
+            });
+            sheet.dialog.setOnDismissListener(d->{thumbnails.clear();art.clear();});
+            sheet.show(cancel);
+        }
+        Dialog dialog(){return sheet.dialog;}
+        void dismiss(){sheet.dialog.dismiss();}
+        void load(boolean apps){
+            this.apps=apps;loading=true;rows=null;problem="";limit=PAGE;
+            art.clear();thumbnails.clear();
+            host.selectSegment(tabs,apps?1:0,true);
+            search.setHint(apps?"搜索应用":"搜索窗口");
+            search.setContentDescription(apps?"搜索应用":"搜索窗口");
+            search.setText("");render();sheet.scroll.scrollTo(0,0);
+        }
+        void result(JSONArray data){
+            loading=false;problem="";rows=data;limit=PAGE;render();
+        }
+        void fail(String text){loading=false;problem=text;rows=null;render();}
+        void addArt(JSONArray items){
+            if(apps || rows==null)return;
+            // Only keep art for the bounded, current authenticated window list.
+            Set<String> allowed=new HashSet<>();
+            for(int i=0;i<rows.length();i++){
+                JSONObject row=rows.optJSONObject(i);
+                if(row!=null)allowed.add(windowKey(row));
+            }
+            for(int i=0;i<items.length();i++){
+                JSONObject item=items.optJSONObject(i);
+                if(item!=null && allowed.contains(windowKey(item)))art.put(windowKey(item),item);
+            }
+            updateArt(items);
+        }
+        private void render(){
+            sheet.body.removeAllViews();thumbnails.clear();
+            if(loading){
+                LinearLayout row=host.row(sheet.body);
+                ProgressBar spin=new ProgressBar(host);row.addView(spin,host.dp(24),host.dp(24));
+                TextView text=host.label(row,apps?"正在获取 APP 列表…":"正在获取窗口…",14,0xffb8c7dd);
+                text.setPadding(host.dp(8),0,0,0);return;
+            }
+            if(!problem.isEmpty()){
+                host.label(sheet.body,problem,14,0xffb8c7dd);
+                pickerAction(host.row(sheet.body),"重试",()->request.accept(apps));return;
+            }
+            if(rows==null)return;
+            String q=search.getText().toString().trim().toLowerCase(Locale.ROOT);
+            Grid grid=new Grid(apps?92:104,apps?88:108,apps?5:7);
+            sheet.body.addView(grid,-1,-2);
+            int matched=0;Set<String> ids=new HashSet<>();
+            int cap=apps?Math.min(MAX_SCAN,rows.length()):Math.min(128,rows.length());
+            for(int i=0;i<cap;i++){
+                JSONObject item=rows.optJSONObject(i);if(item==null)continue;
+                String title=clean(item.optString(apps?"name":"title"));
+                if(apps){
+                    String id=item.optString("id");
+                    if(!id.matches("[a-f0-9]{64}") || title.isEmpty() || !ids.add(id))continue;
+                }else if(title.isEmpty())title="无标题窗口";
+                if(!title.toLowerCase(Locale.ROOT).contains(q))continue;
+                if(++matched>limit && apps)continue;
+                if(apps){
+                    LinearLayout cell=host.column();cell.setGravity(Gravity.CENTER);
+                    host.style(cell,0xff2a384b,12);
+                    cell.setFocusable(true);cell.setContentDescription(title);
+                    cell.setOnClickListener(v->selectApp.accept(item));
+                    ImageView badge=glyph(item,Symbol.Kind.WINDOWS);
+                    if(badge.getColorFilter()!=null)badge.setColorFilter(0xffa0b5d0);
+                    cell.addView(badge,host.dp(30),host.dp(30));
+                    TextView name=host.label(cell,title,12,Color.WHITE);
+                    name.setGravity(Gravity.CENTER);name.setMaxLines(2);
+                    name.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                    name.setPadding(host.dp(4),host.dp(4),host.dp(4),0);
+                    name.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                    grid.addView(cell);
+                }else{
+                    grid.addView(windowCard(item,lastWindow,lastPid,()->selectWindow.accept(item)));
+                    JSONObject cached=art.get(windowKey(item));
+                    if(cached!=null){Consumer<JSONObject> apply=thumbnails.get(windowKey(item));if(apply!=null)apply.accept(cached);}
+                }
+            }
+            if(matched==0)host.label(sheet.body,apps?"没有匹配的 APP":"没有匹配的窗口",14,0xffb8c7dd);
+            else if(apps && matched>limit){pickerAction(host.row(sheet.body),"显示更多",()->{limit+=PAGE;render();});}
+        }
     }
 
     static Dialog choices(Main host,String title,String hint,String[] items,int current,boolean dark,IntConsumer select,Runnable cancel){

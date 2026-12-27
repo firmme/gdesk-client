@@ -202,8 +202,10 @@ public final class Main extends Activity {
     private LinearLayout tools;
     private final AndroidHostController androidPeer = new AndroidHostController();
     private boolean viewOnly, mac, paused, blocked, hasFrame, waitingCopy;
-    private boolean hotSwitch, pickerPending;
+    private boolean hotSwitch, pickerPending, pickerShowingApps, appCatalogSwitch;
     private long pickerId;
+    private AppLibrary.HotPicker hotPicker;
+    private String pendingPickerLaunch;
     private Button sessionWindows;
     private final java.util.ArrayList<String> recentWindows=new java.util.ArrayList<>();
     private boolean singleApp, appInteractive, appTextInput, appFocusRecovery, appOpened;
@@ -1044,19 +1046,15 @@ public final class Main extends Activity {
                 Artwork.Platform.from(role,mobile && d.isNull("machine"),service || (mobile && !d.isNull("machine")));
         String form=hardware.isEmpty()?name.toLowerCase(java.util.Locale.ROOT):hardware;
         cover.addView(new Artwork(this,devicePlatform,machine,form));
-        TextView badge=new TextView(this);
-        badge.setText(local?"本机":online?"在线":"离线");
-        badge.setTextSize(10);
-        badge.setTextColor(Color.WHITE);
-        badge.setBackground(shape(0x990e1724,12));
-        badge.setPadding(dp(6),dp(2),dp(7),dp(2));
-        android.graphics.drawable.GradientDrawable dot=shape(online?0xff30eb87:0xffced6df,5);
-        dot.setSize(dp(6),dp(6));
-        badge.setCompoundDrawablesWithIntrinsicBounds(dot,null,null,null);
-        badge.setCompoundDrawablePadding(dp(4));
-        FrameLayout.LayoutParams tag=new FrameLayout.LayoutParams(-2,-2);
-        tag.setMargins(dp(6),dp(5),0,0);
-        cover.addView(badge,tag);
+        // Section headings already express normal / offline availability.
+        // A subtle dot retains per-device presence (also in the local and
+        // controller-only sections) without repeating a text badge.
+        View dot=new View(this);
+        dot.setBackground(shape(online?0xff30df87:0xffaeb9c7,6));
+        dot.setContentDescription(online?"在线":"离线");
+        FrameLayout.LayoutParams tag=new FrameLayout.LayoutParams(dp(9),dp(9),Gravity.TOP|Gravity.START);
+        tag.setMargins(dp(8),dp(8),0,0);
+        cover.addView(dot,tag);
         LinearLayout body=column();
         grow(body);
         box.addView(body);
@@ -1075,7 +1073,7 @@ public final class Main extends Activity {
         }
         Artwork.Icon deviceIcon=Artwork.deviceIcon(devicePlatform,form);
         detail.addView(new Artwork(this,deviceIcon,SUB),dp(22),dp(22));
-        String meta=platform+(mobile?" · 仅主控":AndroidHostController.hostRole(role)?" · 协助需确认":service?" · 服务":"");
+        String meta=platform+(AndroidHostController.hostRole(role)?" · 协助需确认":service?" · 服务":"");
         if(prefs.contains("speed"+key)) meta+=" · "+prefs.getString("speed"+key,"").split("  ")[0];
         TextView caption=label(detail,"  "+meta,11,SUB);
         caption.setSingleLine();
@@ -1661,50 +1659,80 @@ public final class Main extends Activity {
 
     private void openWindowPicker() {
         if(!hotSwitch || peer==null || viewOnly || parkingApp || !accountReady || !foreground
-                || privacyPending || lockPending || pickerPending)return;
-        releaseHardwareKeys();
-        pad.release();
-        keyboard.close();
-        pickerPending=true;
-        final long request=++pickerId;
-        command(session,"list-windows "+request);
+                || privacyPending || lockPending || hotPicker!=null)return;
+        releaseHardwareKeys();pad.release();keyboard.close();
+        hotPicker=appLibrary.new HotPicker(selectedWindow,selectedPid,this::requestPicker,
+                this::switchWindow,this::switchCatalogApplication,this::endPicker,
+                singleApp?()->switchWindow(null):null);
+        dialog=hotPicker.dialog();
+        requestPicker(false);
+    }
+
+    private void requestPicker(boolean apps){
+        if(hotPicker==null || peer==null || !hotSwitch || viewOnly || parkingApp || !foreground)return;
+        pickerId=PickerRequest.next(pickerId,apps);
+        pickerShowingApps=apps;pickerPending=true;
+        final long request=pickerId,current=session;
+        hotPicker.load(apps);
+        if(apps && singleApp && !appCatalogSwitch){
+            pickerPending=false;
+            hotPicker.fail("被控端暂不支持单应用之间启动 APP，请更新被控端。");return;
+        }
+        command(session,"list-windows "+PickerRequest.wire(request));
         sessionTimer.postDelayed(()->{
-            if(pickerPending && request==pickerId){
-                pickerPending=false;
-                pickerId++;
-                toast("获取窗口超时");
+            if(session==current && hotPicker!=null && pickerPending && request==pickerId){
+                pickerPending=false;pickerId=PickerRequest.next(pickerId,false);
+                hotPicker.fail(apps?"获取 APP 列表超时，请重试。":"获取窗口超时，请重试。");
             }
-        },8000);
+        },apps?12000:8000);
     }
 
+    private void closeHotPicker(){
+        pickerPending=pickerShowingApps=false;
+        pickerId=PickerRequest.next(pickerId,false);
+        if(hotPicker!=null){
+            AppLibrary.HotPicker closing=hotPicker;hotPicker=null;
+            if(dialog==closing.dialog())dialog=null;
+            closing.dismiss();
+        }
+    }
     private void endPicker(){
-        pickerPending=false;
-        pickerId++;
-        command(session,"list-windows 0");
+        closeHotPicker();
+        if(peer!=null)command(session,"list-windows 0");
     }
 
+    private boolean canHotSwitch(boolean returningToDesktop){
+        return hotSwitch && peer!=null && accountReady && foreground && resumed
+                && (!viewOnly || returningToDesktop) && !parkingApp && !privacyPending && !lockPending;
+    }
+    private void beginHotSwitch(){
+        releaseHardwareKeys();pad.release();keyboard.close();
+        returnWatch=viewOnly;parkingApp=true;switchingViewport=appViewport();
+        foldRail();
+    }
     private void switchWindow(JSONObject window){
         endPicker();
-        if(!hotSwitch || peer==null || !accountReady || !foreground || !resumed || parkingApp)return;
-        releaseHardwareKeys();
-        pad.release();
-        keyboard.close();
-        returnWatch=viewOnly;
-        parkingApp=true;
+        if(!canHotSwitch(window==null))return;
+        beginHotSwitch();
+        pendingPickerLaunch=window==null?null:"";
         String choice="null";
         if(window!=null){
-            selectedWindow=window.optLong("id");
-            selectedPid=window.optLong("pid");
+            selectedWindow=window.optLong("id");selectedPid=window.optLong("pid");
             String key=selectedPid+":"+selectedWindow;
-            recentWindows.remove(key);
-            recentWindows.add(0,key);
+            recentWindows.remove(key);recentWindows.add(0,key);
             if(recentWindows.size()>128)recentWindows.remove(128);
             choice="{\"id\":"+selectedWindow+",\"pid\":"+selectedPid+"}";
         }
-        switchingViewport=appViewport();
         command(session,"switch-window {\"selection\":"+choice+",\"viewport\":"+switchingViewport
                 +",\"privacy\":"+privacyActive+",\"lock_after\":"+lockActive+"}");
-        foldRail();
+    }
+    private void switchCatalogApplication(JSONObject entry){
+        String app=entry.optString("id");
+        if(!canHotSwitch(false) || !pickerShowingApps || pickerPending || hotPicker==null
+                || !app.matches("[a-f0-9]{64}") || (singleApp && !appCatalogSwitch))return;
+        endPicker();beginHotSwitch();pendingPickerLaunch=app;
+        command(session,"switch-app {\"app_launch\":"+JSONObject.quote(app)+",\"viewport\":"+switchingViewport
+                +",\"privacy\":"+privacyActive+",\"lock_after\":"+lockActive+"}");
     }
 
     private void confirmAppHandoff(boolean back) {
@@ -3450,6 +3478,7 @@ public final class Main extends Activity {
     }
 
     @Override protected void onStop() {
+        if(hotPicker!=null)endPicker();
         foreground = false;
         backgroundedAt=android.os.SystemClock.elapsedRealtime();
         sessionTimer.removeCallbacks(refreshStats);
@@ -3547,8 +3576,8 @@ public final class Main extends Activity {
         listening=false;
         assistCode=null;
         crossAssistRequest=false;
-        hotSwitch=pickerPending=false;
-        pickerId++;
+        hotSwitch=appCatalogSwitch=false;
+        closeHotPicker();pendingPickerLaunch=null;
         recentWindows.clear();
         singleApp=appInteractive=appTextInput=appCatalogScan=appOpened=appFocusRecovery=false;
         appAccount=selectedWindow=selectedPid=nextRecoveryAt=appFrameEpoch=minimumAppEpoch=videoGeneration=0;
@@ -4041,6 +4070,7 @@ public final class Main extends Activity {
             return;
         }
         if(s.equals("app-unlocked") || s.equals("app-unlock-desktop")){
+            if(hotPicker!=null)endPicker();
             if(dialog!=null){dialog.dismiss();dialog=null;}
             if(!singleApp || peer==null || user!=appAccount || !accountReady || !foreground){
                 restart(true);
@@ -4065,15 +4095,18 @@ public final class Main extends Activity {
         }
         if(s.startsWith("picker ")){
             String[] parts=s.split(" ",3);
-            if(Long.parseLong(parts[1])!=pickerId || !hotSwitch || !foreground)return;
+            if(parts.length!=3 || !PickerRequest.matches(pickerId,parts[1]) || hotPicker==null
+                    || !hotSwitch || !foreground)return;
             if(parts[2].equals("\"Unavailable\"")){
-                endPicker();
-                toast("请确认被控端桌面已解锁");
-                return;
+                pickerPending=false;hotPicker.fail(pickerShowingApps
+                        ?"暂时无法获取 APP 列表，请确认被控端已解锁并更新。":"请确认被控端桌面已解锁");return;
             }
             JSONObject data=new JSONObject(parts[2]);
-            JSONArray list=data.optJSONArray("Windows");
-            if(list!=null && pickerPending){
+            JSONArray list=data.optJSONArray("Windows"),catalog=data.optJSONArray("Catalog");
+            if(pickerShowingApps){
+                if(catalog!=null && pickerPending){pickerPending=false;hotPicker.result(catalog);}
+                else if(list!=null && pickerPending){pickerPending=false;hotPicker.fail("被控端版本不支持 APP 列表，请更新后重试。");}
+            }else if(list!=null && pickerPending){
                 pickerPending=false;
                 java.util.ArrayList<JSONObject> rows=new java.util.ArrayList<>();
                 for(int i=0;i<list.length();i++)rows.add(list.getJSONObject(i));
@@ -4081,27 +4114,25 @@ public final class Main extends Activity {
                     int n=recentWindows.indexOf(w.optLong("pid")+":"+w.optLong("id"));
                     return n<0?Integer.MAX_VALUE:n;
                 }));
-                final long request=pickerId;
-                dialog=appLibrary.windowPicker(new JSONArray(rows),selectedWindow,selectedPid,index->{
-                    if(session==id && pickerId==request)switchWindow(rows.get(index));
-                },this::endPicker,singleApp?()->switchWindow(null):null);
-            }else if(data.has("Art"))appLibrary.updateArt(data.getJSONArray("Art"));
+                hotPicker.result(new JSONArray(rows));
+            }else if(!pickerShowingApps && data.has("Art"))hotPicker.addArt(data.getJSONArray("Art"));
             return;
         }
         if(s.startsWith("switch-failed ")){
+            pendingPickerLaunch=null;
             toast("未能切换到单应用，正在返回完整桌面。"+s.substring("switch-failed ".length()));
             return;
         }
         if(s.equals("switch-denied")){
+            pendingPickerLaunch=null;
             switchingViewport="";
             parkingApp=false;
             toast("窗口或桌面已不可用，请重新选择");
             return;
         }
         if(s.equals("hot-app") || s.equals("hot-desktop")){
+            closeHotPicker();
             if(dialog!=null){dialog.dismiss();dialog=null;}
-            pickerPending=false;
-            pickerId++;
             releaseHardwareKeys();
             pad.release();
             keyboard.close();
@@ -4110,6 +4141,8 @@ public final class Main extends Activity {
             mediaRecoveryAttempts=0;
             coverVideo();
             singleApp=s.equals("hot-app");
+            if(!singleApp)pendingPickerLaunch=null;
+            appCatalogSwitch=false;
             remoteCursor="Default";nativeCursor=false;
             appAccount=singleApp?user:0;
             ownerDesktop=!singleApp;
@@ -4202,6 +4235,12 @@ public final class Main extends Activity {
             if(!singleApp || peer==null) return;
             JSONObject info=new JSONObject(s.substring("app-ready ".length()));
             hotSwitch=info.optBoolean("hot_switch");
+            appCatalogSwitch=info.optBoolean("catalog_switch");
+            if(pendingPickerLaunch!=null){
+                appLaunch=pendingPickerLaunch;
+                if(!appLaunch.isEmpty())selectedWindow=selectedPid=0;
+                pendingPickerLaunch=null;
+            }
             parkingApp=false;
             if(appOpened){
                 pad.release();
