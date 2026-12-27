@@ -765,11 +765,48 @@ impl AppLayout {
                     self.keep_visible_on_output(root);
                 }
             }
+            // Windows' normal restored frame has invisible resize margins.
+            // A native maximize uses the real destination work area and avoids
+            // leaving narrow wallpaper strips on a dedicated virtual display.
+            self.maximize_on_owned_output(root,viewport);
             self.visible = refresh_root(root).map(|w| (w.x, w.y, w.width, w.height));
         }
         if let Some(saved) = &mut self.saved {
             saved.expected = read_placement(root);
         }
+    }
+
+    fn maximize_on_owned_output(&mut self,root:&Window,viewport:protocol::app_window::Viewport) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        if !self.has_virtual_output() || !self.on_owned_output(root) || self.detached
+            || !default_desktop() || !root_is_live(root) {return;}
+        let hwnd=root.id as usize as HWND;
+        let style=unsafe{GetWindowLongW(hwnd,GWL_STYLE)} as u32;
+        if !can_native_maximize(style,unsafe{IsWindowEnabled(hwnd)}!=0) {return;}
+        if unsafe{IsZoomed(hwnd)}!=0 {return;}
+        let Some(before)=self.before_mutation(root) else{return;};
+        if !self.track_mutation(root,before){return;}
+        unsafe{ShowWindowAsync(hwnd,SW_MAXIMIZE);}
+        // Wait for the target's native max state *on the owned output*. A
+        // slow/special application remains supported by the existing fit path.
+        for _ in 0..18 {
+            std::thread::sleep(Duration::from_millis(15));
+            if !root_is_live(root){return;}
+            if unsafe{IsZoomed(hwnd)}!=0 && self.on_owned_output(root) && self.app_screen().is_some(){
+                if let Some(saved)=self.saved.as_mut(){saved.expected=read_placement(root);}
+                return;
+            }
+        }
+        // A shell/app that maximizes to another display is not a valid
+        // dedicated virtual screen. Revert the attempted max state and fit.
+        if unsafe{IsZoomed(hwnd)}!=0 {
+            unsafe{ShowWindowAsync(hwnd,SW_RESTORE);}
+            self.settle(root,&before);
+        }
+        if let Some(saved)=self.saved.as_mut(){saved.expected=read_placement(root);}
+        self.fit_once(root,viewport);
+        self.keep_visible_on_output(root);
     }
 
     fn keep_visible_on_output(&mut self, root: &Window) {
@@ -934,6 +971,20 @@ impl AppLayout {
     }
 }
 
+fn can_native_maximize(style:u32,enabled:bool)->bool{
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_MAXIMIZEBOX,WS_THICKFRAME};
+    enabled && style&WS_MAXIMIZEBOX!=0 && style&WS_THICKFRAME!=0
+}
+
+#[test]
+fn maximize_only_resizable_enabled_windows(){
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WS_MAXIMIZEBOX,WS_THICKFRAME};
+    assert!(can_native_maximize(WS_MAXIMIZEBOX|WS_THICKFRAME,true));
+    assert!(!can_native_maximize(WS_MAXIMIZEBOX,true));
+    assert!(!can_native_maximize(WS_THICKFRAME,true));
+    assert!(!can_native_maximize(WS_MAXIMIZEBOX|WS_THICKFRAME,false));
+}
+
 fn physical_fallback_pixels(root:&Window, viewport:protocol::app_window::Viewport)->Option<[u32;2]> {
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITORINFO, MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
     let _dpi=PhysicalDpi::enter().ok()?;
@@ -1021,6 +1072,11 @@ fn native_real_ipad_chrome_virtual() -> Result<()> {
             let output=layout.app_screen();
             println!("REAL Chrome iPad viewport={:?} virtual={} window={}x{} dpi={} screen={:?}",v.physical(),layout.has_virtual_output(),current.width,current.height,window_dpi(&current),output.map(|s|(s.width,s.height,s.view)));
             ensure!(current.width>1100 && current.height>760,"Virtual display fallback still too blurry");
+            if layout.has_virtual_output(){
+                ensure!(layout.placed_on_app_screen(&root),"Chrome not on owned virtual output");
+                ensure!(unsafe{windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(root.id as usize as HWND)}!=0,
+                    "Resizable Chrome was not natively maximized on the virtual screen");
+            }
         }
     }
     ensure!(read_placement(&root).is_some_and(|p|placement_matches(&placement,&p)),"Chrome placement was not restored");

@@ -2957,7 +2957,18 @@ async fn viewer_phases(
         let app_window = p.lock().unwrap().app_window;
         if app_window {
             anyhow::ensure!(owner_desktop, "远程应用：仅支持同一账号的设备。");
-            app::view(c, p, rx).await?;
+            if let Err(error)=app::view(c,p,rx).await {
+                let parked=p.lock().unwrap().app_parked;
+                if parked && c.close_reason().is_none() && !error.is::<AppDesktopUnavailable>() {
+                    let message=format!("已返回远程桌面：{}",error.to_string().chars().filter(|c|!c.is_control()).take(180).collect::<String>());
+                    {
+                        let mut panel=p.lock().unwrap();
+                        panel.resume_desktop();
+                        panel.switch_notice=Some((Instant::now(),message));
+                    }
+                    while rx.try_recv().is_ok(){}
+                }else{return Err(error);}
+            }
             let panel = p.lock().unwrap();
             if panel.app_window { return Ok(()); }
             anyhow::ensure!(panel.app_switch_intent.is_none() || !panel.view_only, "远程应用：仅观看模式不能远程解锁。");

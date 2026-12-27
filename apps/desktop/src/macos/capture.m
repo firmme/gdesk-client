@@ -558,13 +558,38 @@ typedef struct {
     bool changed, detached;
 } UHAppLayout;
 
+// WindowServer can apply a move/resize after the AX call returns. Accept
+// late geometry only during this one owned layout transaction and never
+// take control of a window moved off an established virtual display.
+bool gd_layout_reconcile_pending(CGDirectDisplayID display, CGWindowID wid, pid_t pid,
+                                 uint64_t started, UHAppLayout *layout, bool initial) {
+    @autoreleasepool {
+        if (!started || uh_app_process_start(pid) != started || !gd_extended(display)) return false;
+        if (!layout->changed) return !layout->detached;
+        CGRect cg, ax;
+        if (!uh_layout_rect(wid,pid,&cg)) return false;
+        bool owned = CGRectIntersectsRect(CGDisplayBounds(display),cg);
+        if (!owned && !(initial && CGRectIntersectsRect(layout->original,cg))) return false;
+        id element=gd_window_element(wid,pid,&ax);
+        if (!element || uh_app_process_start(pid)!=started) return false;
+        layout->applied=ax;
+        layout->detached=false;
+        return true;
+    }
+}
+
 bool gd_layout_virtual_resize(void *display_handle, CGDirectDisplayID display,
                               CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *layout,
                               uint32_t width, uint32_t height, uint32_t dpi) {
     CGRect before, after;
     if (!layout->changed || layout->detached || !started || uh_app_process_start(pid) != started ||
-        !uh_layout_rect(wid, pid, &before) || !uh_input_same_rect(before, layout->applied) ||
+        !uh_layout_rect(wid, pid, &before) ||
         !CGRectIntersectsRect(CGDisplayBounds(display), before)) return false;
+    // Synchronize the AX rectangle instead of comparing it to CG bounds (the
+    // two include different decorations on some real application windows).
+    CGRect ax;
+    if (!gd_window_element(wid,pid,&ax)) return false;
+    layout->applied=ax;
     bool resized = gd_virtual_resize(display_handle, display, width, height, dpi);
     // A display mode becomes visible before AppKit finishes clamping the
     // window. Wait for the new frame before checking for manual moves.
@@ -583,7 +608,8 @@ bool gd_layout_virtual_resize(void *display_handle, CGDirectDisplayID display,
     // Refresh only the last applied rect, never the pre-session original.
     if (uh_app_desktop_state() == 1 && uh_app_process_start(pid) == started &&
         uh_layout_rect(wid, pid, &after) && CGRectIntersectsRect(CGDisplayBounds(display), after)) {
-        layout->applied = after;
+        CGRect axAfter;
+        layout->applied = gd_window_element(wid,pid,&axAfter) ? axAfter : after;
         return resized;
     }
     return false;
@@ -632,7 +658,10 @@ static CGRect uh_virtual_work_area(CGDirectDisplayID display) {
 bool gd_window_restore(CGWindowID wid, pid_t pid, uint64_t started, const CGRect *saved,
                        uint32_t display, bool minimized) {
     @autoreleasepool {
-        if (uh_app_process_start(pid) != started || uh_app_window_presence(wid,pid) == 0) return true;
+        int presence=uh_app_window_presence(wid,pid);
+        uint64_t live=uh_app_process_start(pid);
+        if (presence==0 || (live && live!=started)) return true;
+        if (!live || !started || live!=started) return false;
         CGRect frame, wanted = *saved;
         id element = gd_window_element(wid,pid,&frame);
         if (!element || uh_app_process_start(pid) != started) return false;
@@ -646,15 +675,15 @@ bool gd_window_restore(CGWindowID wid, pid_t pid, uint64_t started, const CGRect
         bool wasMinimized = [uh_input_ax(window,kAXMinimizedAttribute) boolValue];
         if (wasMinimized && (!minimized || !uh_input_same_rect(frame,wanted)))
             AXUIElementSetAttributeValue(window,kAXMinimizedAttribute,kCFBooleanFalse);
-        for (int attempt=0; attempt<8 && !uh_input_same_rect(frame,wanted); attempt++) {
+        for (int attempt=0; attempt<16 && !uh_input_same_rect(frame,wanted); attempt++) {
             if (uh_app_process_start(pid) != started || uh_app_desktop_state()!=1) return false;
             id size = CFBridgingRelease(AXValueCreate(kAXValueCGSizeType,&wanted.size));
             id pos = CFBridgingRelease(AXValueCreate(kAXValueCGPointType,&wanted.origin));
             if (!size || !pos) return false;
-            AXUIElementSetAttributeValue(window,kAXSizeAttribute,(__bridge CFTypeRef)size);
             AXUIElementSetAttributeValue(window,kAXPositionAttribute,(__bridge CFTypeRef)pos);
             AXUIElementSetAttributeValue(window,kAXSizeAttribute,(__bridge CFTypeRef)size);
-            usleep(15000);
+            AXUIElementSetAttributeValue(window,kAXPositionAttribute,(__bridge CFTypeRef)pos);
+            usleep(25000);
             if (!uh_ax_rect(window,&frame)) return false;
         }
         if (minimized && ![uh_input_ax(window,kAXMinimizedAttribute) boolValue] &&
@@ -808,6 +837,8 @@ void uh_layout_window(CGWindowID wid, pid_t pid, uint64_t started, UHAppLayout *
             usleep(8000);
             CGRect actual;
             if (uh_layout_rect(wid, pid, &actual) && !uh_input_same_rect(frame, actual)) {
+                CGRect measured;
+                if (uh_ax_rect(window,&measured)) actual=measured;
                 bool stable = layout->changed && uh_input_same_rect(layout->applied, actual);
                 layout->applied = actual;
                 layout->changed = true;
@@ -1217,14 +1248,9 @@ bool gd_virtual_contains(CGDirectDisplayID display, CGWindowID wid, pid_t pid) {
     }
 }
 
-void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, size_t height, int fps,
-                      CGDirectDisplayID display, bool cursor) {
+static void uh_start_window_attempt(UHOutput *output, CGWindowID id, pid_t pid, size_t width, size_t height, int fps,
+                      CGDirectDisplayID display, bool cursor, int attempts) {
     @autoreleasepool {
-        UHOutput *output = [UHOutput new];
-        output.context = context;
-        output.width = width;
-        output.height = height;
-        output.windowOnly = YES;
         [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
             completionHandler:^(SCShareableContent *content, NSError *error) {
             @synchronized(output) {
@@ -1238,22 +1264,31 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                         }
                     }
                 }
-                if (!target || !uh_window_still_valid(id, pid, target.frame.size)) {
-                    uh_capture_error(output.context, error);
+                // A newly moved document can be missing or have stale geometry
+                // in the SCK catalog. The owned screen is safe only when the
+                // exact live CG window is wholly inside that same display.
+                SCDisplay *screen = nil;
+                if (display && !error) for (SCDisplay *d in content.displays)
+                    if (d.displayID == display) { screen=d; break; }
+                bool valid = display
+                    ? !error && screen && gd_virtual_contains(display,id,pid)
+                        && CGRectEqualToRect(screen.frame,CGDisplayBounds(display))
+                    : target && uh_window_still_valid(id,pid,target.frame.size);
+                if (!valid) {
+                    if (attempts>0 && uh_app_desktop_state()==1 && uh_app_window_presence(id,pid)!=0) {
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,120*NSEC_PER_MSEC),
+                            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
+                                @synchronized(output){if(output.stopped)return;}
+                                uh_start_window_attempt(output,id,pid,width,height,fps,display,cursor,attempts-1);
+                            });
+                    } else uh_capture_error(output.context,error);
                     return;
                 }
-                CGSize initial = target.frame.size;
+                CGSize initial = target ? target.frame.size : CGSizeZero;
                 SCContentFilter *filter = nil;
                 SCStreamConfiguration *cfg = [SCStreamConfiguration new];
-                CGRect frame = target.frame;
                 CGRect screenFrame = CGRectZero;
                 if (display) {
-                    SCDisplay *screen = nil;
-                    for (SCDisplay *d in content.displays) if (d.displayID == display) screen = d;
-                    if (!screen || !gd_extended(display) || !CGRectContainsRect(screen.frame, frame)) {
-                        uh_failure(output.context);
-                        return;
-                    }
                     screenFrame = CGDisplayBounds(display);
                     // Capture the desktop composition of this dedicated screen, not the host's main screen.
                     filter = [[SCContentFilter alloc] initWithDisplay:screen excludingWindows:@[]];
@@ -1286,27 +1321,38 @@ void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, siz
                 __weak UHOutput *weakOutput = output;
                 dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
                     200 * NSEC_PER_MSEC, 25 * NSEC_PER_MSEC);
+                __block int misses=0;
                 dispatch_source_set_event_handler(timer, ^{
                     @autoreleasepool {
                         UHOutput *out = weakOutput;
                         bool valid = display
                             ? gd_extended(display) && uh_app_desktop_state() == 1 &&
                                 CGRectEqualToRect(screenFrame, CGDisplayBounds(display))
+                                && gd_virtual_contains(display,id,pid)
                             : uh_window_still_valid(id, pid, initial);
-                        if (out && !out.windowInvalid && !valid) {
-                            [out invalidateWindow];
-                        }
+                        if(valid)misses=0;else misses++;
+                        // Don't keep streaming an empty owned display after the
+                        // root disappears. Brief Space/DPI relayout is allowed.
+                        if (out && !out.windowInvalid && misses>=3) [out invalidateWindow];
                     }
                 });
                 dispatch_resume(timer);
                 [stream startCaptureWithCompletionHandler:^(NSError *err) {
-                    if (err) {
-                        output.windowInvalid = YES;
-                        uh_capture_error(output.context, err);
+                    if (err) @synchronized(output) {
+                        if (!output.stopped) {output.windowInvalid = YES;uh_capture_error(output.context, err);}
                     }
                 }];
             }
         }];
+    }
+}
+
+void *uh_start_window(void *context, CGWindowID id, pid_t pid, size_t width, size_t height, int fps,
+                      CGDirectDisplayID display, bool cursor) {
+    @autoreleasepool {
+        UHOutput *output=[UHOutput new];
+        output.context=context;output.width=width;output.height=height;output.windowOnly=YES;
+        uh_start_window_attempt(output,id,pid,width,height,fps,display,cursor,5);
         return (__bridge_retained void *)output;
     }
 }

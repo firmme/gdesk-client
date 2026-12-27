@@ -258,7 +258,12 @@ async fn native_real_chrome_acceptance() -> Result<()> {
     let root=find().await?;
     let started=unsafe{uh_app_process_start(pid as i32)};
     let mut original=[0.;4];let mut original_display=0;let mut minimized=false;
-    anyhow::ensure!(unsafe{gd_window_snapshot(root.id as _,pid as _,started,&mut original,&mut original_display,&mut minimized)},"cannot snapshot real Chrome placement");
+    let mut snapshot_ok=false;
+    for _ in 0..30 {
+        if unsafe{gd_window_snapshot(root.id as _,pid as _,started,&mut original,&mut original_display,&mut minimized)}{snapshot_ok=true;break;}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::ensure!(snapshot_ok,"cannot snapshot real Chrome placement: desktop={:?}",app_desktop_state());
     println!("REAL Chrome initial size {}x{}; active displays {}",root.width,root.height,before.len());
     // iPhone 17 at the automatic 200% remote display scale.
     let portrait=Viewport { width:603, height:1311, width_px:Some(1206), height_px:Some(2622), density_dpi:Some(320) };
@@ -315,6 +320,91 @@ async fn native_real_chrome_acceptance() -> Result<()> {
     }
     anyhow::ensure!(restored,"real Chrome original window dimensions or active topology not restored");
     println!("REAL Chrome original position, dimensions, display identity and exact display topology restored");
+    drop(child);
+    Ok(())
+}
+
+// Two real Chrome document windows from a disposable profile, repeated hot
+// switches on one virtual display. Validate the visible content (not merely
+// a nonempty wallpaper frame) and exact restoration after each switch.
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires authorized acceptance app and real Chrome"]
+async fn native_real_chrome_hot_switch_roundtrip() -> Result<()> {
+    use core_graphics::display::CGDisplay;
+    anyhow::ensure!(crate::service::accessibility(),"Acceptance app Accessibility not granted");
+    anyhow::ensure!(crate::service::screen_access(),"Acceptance app Screen Recording not granted");
+    let mut before=CGDisplay::active_displays().map_err(|e|anyhow::anyhow!("display error {e}"))?;before.sort();
+    let temp=tempfile::tempdir()?;
+    let profile_path=temp.path().join("profile");
+    let a=temp.path().join("a.html");let b=temp.path().join("b.html");
+    std::fs::write(&a,"<!doctype html><title>GDesk Hot A</title><style>html,body{margin:0;width:100%;height:100%;background:#00ff00}</style>")?;
+    std::fs::write(&b,"<!doctype html><title>GDesk Hot B</title><style>html,body{margin:0;width:100%;height:100%;background:#ff00ff}</style>")?;
+    let launch=|path:&std::path::Path| {
+        let mut cmd=Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+        cmd.arg(format!("--user-data-dir={}",profile_path.display())).args(["--no-first-run","--no-default-browser-check","--disable-background-networking","--new-window"]).arg(format!("file://{}",path.display())).kill_on_drop(true).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        cmd.spawn()
+    };
+    let child=launch(&a)?;
+    let pid=child.id().ok_or_else(||anyhow::anyhow!("Chrome pid unavailable"))?;
+    async fn find(pid:u32,title:&str)->Result<protocol::app_window::AppWindow>{
+        for _ in 0..70{
+            if let Some(w)=app_windows().await?.into_iter().find(|w|w.pid==pid&&w.title.contains(title)){return Ok(w)}
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("real Chrome document unavailable: {title}")
+    }
+    let first=find(pid,"GDesk Hot A").await?;
+    let _second=launch(&b)?;
+    let second=find(pid,"GDesk Hot B").await?;
+    let started=unsafe{uh_app_process_start(pid as i32)};
+    async fn snapshot(id:u32,pid:i32,started:u64)->Result<Placement>{
+        for _ in 0..30 {
+            if let Some(p)=Placement::read(id,pid,started){return Ok(p)}
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("snapshot unavailable: window={id}, process identity valid={}, desktop={:?}",started!=0,app_desktop_state())
+    }
+    let original_a=snapshot(first.id as u32,pid as i32,started).await?;
+    let original_b=snapshot(second.id as u32,pid as i32,started).await?;
+    let v=Viewport::logical(1000,720);
+    let mut layout=AppLayout::new(&first,Some(v));
+    let display=layout.display();anyhow::ensure!(display!=0,"virtual display unavailable");
+    for attempt in 0..8 {
+        let (target,original,is_green)=if attempt%2==0{(&first,&original_a,true)}else{(&second,&original_b,false)};
+        if attempt>0{layout.retarget(target);}
+        let active=layout.prepare(true,Some(v)).await?;
+        anyhow::ensure!(layout.display()==display && unsafe{gd_virtual_contains(display,active.id as _,pid as _)},"wrong display on switch {attempt}");
+        let [sw,sh]=layout.screen_size();
+        let w=640usize;let h=(640*sh as usize/sw as usize).max(2)&!1;
+        let (frames,mut rx)=watch::channel((Instant::now(),Arc::new(Vec::new())));
+        let (failed,mut error)=watch::channel(None);
+        let output=Box::new(Output{probe:None,size:(w,h),color:ColorMode::True,frames,failed,verified:Default::default(),audio:None,scratch:Mutex::new(Vec::new())});
+        let stream=Stream(unsafe{uh_start_window(Box::into_raw(output).cast(),active.id as _,pid as _,w,h,30,display,false)});
+        timeout(Duration::from_secs(5),async{
+            loop{
+                tokio::select!{
+                    _=error.changed()=>anyhow::bail!("SCK failed during switch {attempt}"),
+                    res=rx.changed()=>res?,
+                }
+                let packet=rx.borrow();
+                if packet.1.len()!=w*h*3/2{continue}
+                // Green and magenta have opposite NV12 chroma in the center.
+                let at=w*h+(h/4)*w+(w/2&!1);
+                let (u,v)=(packet.1[at],packet.1[at+1]);
+                if (is_green && u<100&&v<100)||(!is_green&&u>150&&v>150){return Ok::<_,anyhow::Error>(());}
+            }
+        }).await??;
+        drop(stream);
+        anyhow::ensure!(layout.restore(),"layout restore failed on switch {attempt}");
+        let restored=Placement::read(target.id as u32,pid as i32,started).ok_or_else(||anyhow::anyhow!("window vanished after switch"))?;
+        anyhow::ensure!(restored.display==original.display&&restored.minimized==original.minimized&&restored.original.iter().zip(original.original).all(|(a,b)|(a-b).abs()<=1.),"window did not return to original layout after switch {attempt}");
+        println!("REAL Chrome hot switch {}/8 correct-color frame and exact placement restored",attempt+1);
+    }
+    drop(layout);
+    let mut after=CGDisplay::active_displays().map_err(|e|anyhow::anyhow!("display error {e}"))?;after.sort();
+    // WindowServer can remove a virtual screen asynchronously.
+    for _ in 0..30 {if after==before{break;}tokio::time::sleep(Duration::from_millis(100)).await;after=CGDisplay::active_displays().map_err(|e|anyhow::anyhow!("display error {e}"))?;after.sort();}
+    anyhow::ensure!(after==before,"virtual output not removed");
     drop(child);
     Ok(())
 }

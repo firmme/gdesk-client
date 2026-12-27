@@ -1246,13 +1246,27 @@ async fn host_scoped(
             root.clone(), original).await;
         // The capture thread/stream and held input have gone away. Roll back
         // just this window, keeping the session display for the next target.
+        #[cfg(windows)]
         tokio::task::block_in_place(|| layout.restore());
+        #[cfg(target_os = "macos")]
+        if !tokio::task::block_in_place(|| layout.restore()) {
+            tokio::task::block_in_place(|| drop(layout));
+            let error=CatalogError{error:"窗口恢复未完成，已释放专用虚拟屏".into(),desktop_state:None};
+            if !session.started{return reply_error(tx,error).await;}
+            if !hot_switch || c.close_reason().is_some(){anyhow::bail!("{}",error.error);}
+            write(&mut tx,&Reply::SwitchRejected).await?;
+            return app_window_ended(&mut tx).await;
+        }
         match result {
             Ok(Some(next)) => {
                 root = next;
                 session.epoch = session.epoch.checked_add(1).ok_or_else(|| anyhow::anyhow!("Window generation exhausted"))?;
                 #[cfg(target_os = "macos")]
-                layout.retarget(&root);
+                if layout.display()==0 {
+                    // A rollback may need to destroy the previous display.
+                    // Only create a new one after its old window is restored.
+                    layout=mac::AppLayout::new(&root,session.viewport);
+                } else { layout.retarget(&root); }
             }
             result => {
                 tokio::task::block_in_place(|| drop(layout));
@@ -1328,6 +1342,7 @@ async fn stream_target(
         let (delay, mut samples) = watch::channel(0u64);
         let decoded = AtomicU64::new(0);
         let captured = AtomicBool::new(false);
+        let first_progress_deadline=Instant::now()+Duration::from_secs(8)+(c.rtt()*4).min(Duration::from_secs(3));
         // Stop the old SCK stream before changing AX geometry. No input from
         // this generation can reach the new one before its first decode ACK.
         let previous_viewport = sizes.applied;
@@ -1422,6 +1437,12 @@ async fn stream_target(
                         if let Some(size) = sizes.take() { break (false, Some(size)); }
                         let presented = decoded.load(Ordering::Acquire) == epoch;
                         if presented { failures = 0; }
+                        else if Instant::now() >= first_progress_deadline {
+                            if failures>=2 { anyhow::bail!("远程应用没有收到首帧，已恢复原窗口布局"); }
+                            failures+=1;
+                            eprintln!("GDesk: app first-frame stalled, restarting scoped capture");
+                            break (false,None);
+                        }
                         let denied = !presented || !tokio::task::block_in_place(|| layout.activation_ready() && scoped.foreground());
                         if denied && scoped.held() { scoped.release(); }
                         if keyboard_probe(&mut clicked, denied)

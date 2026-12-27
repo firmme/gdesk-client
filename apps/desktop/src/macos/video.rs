@@ -77,6 +77,8 @@ unsafe extern "C" {
     fn uh_app_window_presence(id: u32, pid: i32) -> i32;
     fn gd_virtual_resize(handle: *mut std::ffi::c_void, display: u32, width: u32, height: u32, dpi: u32) -> bool;
     fn gd_virtual_create(width: u32, height: u32, dpi: u32, display: *mut u32, reason: *mut i32) -> *mut std::ffi::c_void;
+    fn gd_layout_reconcile_pending(display: u32, window: u32, pid: i32, started: u64,
+        state: *mut LayoutState, initial: bool) -> bool;
     fn gd_layout_virtual_resize(handle: *mut std::ffi::c_void, display: u32,
         window: u32, pid: i32, started: u64, state: *mut LayoutState, width: u32, height: u32,
         dpi: u32) -> bool;
@@ -439,13 +441,13 @@ impl Placement {
         }).then_some(p)
     }
 
-    fn restore(self) -> bool {
+    fn restore(&self) -> bool {
         unsafe { gd_window_restore(self.id, self.pid, self.started, &self.original, self.display, self.minimized) }
     }
 }
 
 pub(crate) fn recover_layouts() -> bool {
-    crate::layout_journal::recover("mac-window", Placement::restore)
+    crate::layout_journal::recover("mac-window", |placement:Placement| placement.restore())
 }
 
 pub(super) struct AppLayout {
@@ -456,6 +458,7 @@ pub(super) struct AppLayout {
     mode: (u32, u32, u32),
     minimum_width: u32,
     awaiting_focus: bool,
+    committed: bool,
     initial: (u32, u32),
     id: u32,
     pid: i32,
@@ -541,6 +544,7 @@ impl AppLayout {
             creation_error,
             minimum_width: 0,
             awaiting_focus: true,
+            committed: false,
             initial,
             id: target.id as u32, pid, started,
             state: LayoutState::default(),
@@ -614,6 +618,12 @@ impl AppLayout {
             let lease = crate::layout_journal::Lease::save("mac-window", &original)?;
             self.saved = Some((original, lease));
         }
+        if self.state.changed {
+            let reconciled=tokio::task::block_in_place(|| unsafe {
+                gd_layout_reconcile_pending(display,self.id,self.pid,self.started,&mut self.state,!self.committed)
+            });
+            anyhow::ensure!(reconciled,"远程应用已离开专用虚拟屏，正在恢复原窗口布局");
+        }
         let fallback = if display != 0 && !self.state.changed { self.initial } else { (0, 0) };
         let viewport = viewport.filter(|v| v.valid());
         let (w, h) = viewport.map_or(fallback, |v| phone_size(v, self.minimum_width));
@@ -678,8 +688,9 @@ impl AppLayout {
         // Activation can block the target's main thread on the system
         // input method. Give an unmodified window time to service AX.
         // Never keep moving a window once it has detached or been resized.
-        let move_deadline = Instant::now() + Duration::from_secs(3);
-        for _ in 0..8 {
+        let move_deadline = Instant::now() + Duration::from_secs(4);
+        let mut settled=0usize;
+        for _ in 0..12 {
             if app_desktop_state() != DesktopState::Ready { break; }
             if let Ok(windows) = matching_windows(self.id).await
                 && let Some(window) = windows.into_iter().find(|window|
@@ -687,48 +698,54 @@ impl AppLayout {
                 && self.started != 0 && unsafe { uh_app_process_start(self.pid) } == self.started
             {
                 if self.screen.is_some() && !unsafe { gd_virtual_contains(display, self.id, self.pid) } {
-                    let attempts = if initial && !self.state.changed { 6 } else { 2 };
-                    if !self.state.detached && layout_retries < attempts && Instant::now() < move_deadline {
+                    settled=0;
+                    let attempts = if !self.committed { 6 } else { 2 };
+                    if layout_retries < attempts && Instant::now() < move_deadline {
                         layout_retries += 1;
                         tokio::time::sleep(Duration::from_millis(80 * layout_retries)).await;
                         if app_desktop_state() != DesktopState::Ready || self.window_missing() { break; }
                         let initial_screen = self.screen.as_ref().filter(|_| !self.state.changed)
                             .map_or(std::ptr::null_mut(), |screen| screen.handle);
                         tokio::task::block_in_place(|| unsafe {
-                            uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                                false, false, w.max(self.mode.0), h.max(self.mode.1), display, initial_screen, self.mode.2);
+                            if gd_layout_reconcile_pending(display,self.id,self.pid,self.started,&mut self.state,!self.committed) {
+                                uh_layout_window(self.id, self.pid, self.started, &mut self.state,
+                                    false, false, w.max(self.mode.0), h.max(self.mode.1), display, initial_screen, self.mode.2);
+                            }
                         });
                         continue;
                     }
                     // The app may be fixed-size, or AX may have resized it but
                     // refused the move. Restore our partial change before retrying.
-                    if self.state.changed && !self.state.detached {
-                        tokio::task::block_in_place(|| unsafe {
-                            uh_layout_window(self.id, self.pid, self.started, &mut self.state,
-                                false, true, 0, 0, 0, std::ptr::null_mut(), self.mode.2);
-                        });
-                    }
                     anyhow::bail!("所选窗口无法移入专用虚拟屏；可改用远程桌面");
                 }
                 let [sw, sh] = self.screen_size();
                 if window.width <= sw && window.height <= sh {
+                    settled+=1;
+                    if settled<2 {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        continue;
+                    }
                     // Moving onto another display can undo the initial AXRaise.
                     // Re-activate only on an explicit selection/recovery, never
                     // in the steady-state focus loop or after a local user click.
                     if activate && display != 0 {
                         self.awaiting_focus = true;
-                        tokio::task::block_in_place(|| {
-                            if !self.activation_ready() {
-                                unsafe { gd_activate_scoped_window(self.id, self.pid, self.started); }
-                            }
-                        });
+                        // Only during an explicit activation: allow the app to
+                        // finish crossing displays and becoming frontmost.
+                        for attempt in 0..3 {
+                            if tokio::task::block_in_place(|| self.activation_ready()) {break;}
+                            tokio::task::block_in_place(|| unsafe { gd_activate_scoped_window(self.id,self.pid,self.started); });
+                            tokio::time::sleep(Duration::from_millis(80*(attempt+1))).await;
+                        }
                         // A slow or denied activation must not expose the full
                         // desktop. Capture the verified window and let the
                         // normal Blocked / AppRecoverFocus path handle input.
                     }
+                    self.committed=true;
                     return Ok(window);
                 }
             }
+            settled=0;
             tokio::time::sleep(Duration::from_millis(150)).await;
         }
         anyhow::bail!("远程应用：所选 Mac 窗口已不可用，请重新选择。")
@@ -747,12 +764,34 @@ impl AppLayout {
         self.started = unsafe { uh_app_process_start(self.pid) };
         self.minimum_width = 0;
         self.awaiting_focus = true;
+        self.committed = false;
     }
 
-    pub(super) fn restore(&mut self) {
-        if let Some((original, lease)) = self.saved.take()
-            && original.restore() { lease.clear(); }
-        self.state = LayoutState::default();
+    pub(super) fn restore(&mut self) -> bool {
+        let Some((original,lease))=self.saved.take() else {
+            self.state=LayoutState::default();self.committed=false;return true;
+        };
+        for attempt in 0..3 {
+            if original.restore() {
+                lease.clear();self.state=LayoutState::default();self.committed=false;return true;
+            }
+            std::thread::sleep(Duration::from_millis(70*(attempt+1)));
+        }
+        // A failed previous-window rollback cannot be ignored while reusing
+        // that virtual screen. Destroy only this owned output; WindowServer
+        // can put the window back on a real monitor, then retry the journal.
+        eprintln!("GDesk: app layout rollback delayed; releasing owned display before retry");
+        drop(self.screen.take());
+        for attempt in 0..4 {
+            std::thread::sleep(Duration::from_millis(90*(attempt+1)));
+            if original.restore() {
+                lease.clear();self.state=LayoutState::default();self.committed=false;return true;
+            }
+        }
+        // Keep the lease/record alive for a final Drop attempt and subsequent
+        // orphan recovery. Never start the next target with this failed lease.
+        self.saved=Some((original,lease));
+        false
     }
 }
 
