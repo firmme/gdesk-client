@@ -50,6 +50,7 @@ pub enum Action {
     AndroidNavigation(protocol::AndroidNavigation),
     AndroidText(String),
     AppRecoverFocus,
+    InputFocus(u64, u64), // request id, capture epoch (0 for desktop)
     SwitchWindow(Option<protocol::app_window::Selection>),
     SwitchApp { id: String, viewport: Option<protocol::app_window::Viewport> },
     #[serde(skip)]

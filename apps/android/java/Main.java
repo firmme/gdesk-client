@@ -314,7 +314,44 @@ public final class Main extends Activity {
     private String sentVideoMode = "";
     private String delay = "", issue = "";
     private float zoom = 1, offsetX, offsetY, centerX=.5f, centerY=.5f;
-    private float keyboardPanY=Float.NaN;
+    private float keyboardPanY=Float.NaN,focusPanX=Float.NaN,focusPanY=Float.NaN;
+    private float[] remoteFocusRect;
+    private boolean focusDirty;
+    private int focusMisses;
+    private long focusRequest,focusGeneration,focusEpoch,focusSession;
+    private int focusStageWidth,focusStageHeight,focusContentWidth,focusContentHeight;
+    private final Runnable focusPoll=new Runnable() {
+        @Override public void run(){
+            if(keyboard==null || !keyboard.isShown() || !keyboard.phoneIme())return;
+            if(androidPeer.desktop() && imeDeliveryReady()){
+                focusGeneration=videoGeneration;focusEpoch=singleApp?appFrameEpoch:0;focusSession=session;
+                command(session,"focus-query "+Long.toUnsignedString(++focusRequest));
+            }
+            stage.postDelayed(this,650);
+        }
+    };
+    private void clearRemoteFocus(){
+        remoteFocusRect=null;focusPanX=focusPanY=Float.NaN;focusDirty=false;focusMisses=0;focusSession=0;
+    }
+    private void receiveRemoteFocus(JSONObject value){
+        if(keyboard==null || !keyboard.isShown() || !keyboard.phoneIme() ||
+                focusSession!=session || focusGeneration!=videoGeneration ||
+                focusEpoch!=(singleApp?appFrameEpoch:0) ||
+                value.optLong("id",-1)!=focusRequest || value.optLong("epoch",-1)!=focusEpoch)return;
+        JSONArray a=value.optJSONArray("rect");float[] next=null;
+        if(a!=null && a.length()==4){
+            next=new float[4];
+            for(int i=0;i<4;i++)next[i]=(float)(a.optDouble(i,Double.NaN)/65535d);
+            if(!(next[0]>=0 && next[1]>=0 && next[2]<=1 && next[3]<=1 &&
+                    next[2]>next[0] && next[3]>next[1]))next=null;
+        }
+        focusMisses=next==null?Math.min(2,focusMisses+1):0;
+        if(next==null && remoteFocusRect!=null && focusMisses<2)return;
+        if(java.util.Arrays.equals(remoteFocusRect,next))return;
+        remoteFocusRect=next;focusDirty=true;
+        if(next==null)focusPanX=focusPanY=Float.NaN;
+        fit();
+    }
     private TextView restoreFitHint;
     private boolean manuallyZoomed,portraitAutoCover,autoCoverApplied,pixelExact;
     private int activeDensityChoice=-1;
@@ -3294,10 +3331,17 @@ public final class Main extends Activity {
         }
         if(singleApp && page==0) page=appTextInput?3:2;
         placeKeyboard(page!=0 && page!=3 && prefs.getBoolean("floatingKeyboard",false));
+        clearRemoteFocus();
+        stage.removeCallbacks(focusPoll);
         keyboard.open(mac,page);
+        if(keyboard.phoneIme())stage.post(focusPoll);
     }
 
     void keyboardClosed() {
+        stage.removeCallbacks(focusPoll);
+        clearRemoteFocus();
+        keyboardPanY=Float.NaN;
+        fit();
         foldRail();
         immersive();
     }
@@ -3328,7 +3372,7 @@ public final class Main extends Activity {
         }
         getWindow().setSoftInputMode(active ? WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
                 : WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
-        if(!active) {remote.setPadding(0,0,0,0);keyboardPanY=Float.NaN;}
+        if(!active) {remote.setPadding(0,0,0,0);keyboardPanY=Float.NaN;clearRemoteFocus();stage.removeCallbacks(focusPoll);}
         ((View)remote.getParent()).requestApplyInsets();
     }
 
@@ -3381,7 +3425,7 @@ public final class Main extends Activity {
         manuallyZoomed=false;
         zoom=1;
         centerX=centerY=.5f;
-        keyboardPanY=Float.NaN;
+        keyboardPanY=Float.NaN;focusPanX=focusPanY=Float.NaN;
         fit();
     }
 
@@ -3607,6 +3651,18 @@ public final class Main extends Activity {
         if(canvas<=sh)keyboardPanY=Float.NaN;
         offsetY=canvas>sh && Float.isFinite(keyboardPanY) && h>sh
                 ?GestureMotion.clampOffset(keyboardPanY,h,sh):GestureMotion.keyboardOffset(centerY,h,sh,canvas);
+        if(remoteFocusRect!=null && keyboard.isShown() && keyboard.phoneIme() &&
+                focusGeneration==videoGeneration && focusEpoch==(singleApp?appFrameEpoch:0)) {
+            if(focusStageWidth!=sw || focusStageHeight!=sh || focusContentWidth!=w || focusContentHeight!=h){
+                focusPanX=focusPanY=Float.NaN;
+                focusStageWidth=sw;focusStageHeight=sh;focusContentWidth=w;focusContentHeight=h;
+            }
+            float originalX=GestureMotion.offset(centerX,w,sw);
+            float originalY=(canvas-sh)/2f+GestureMotion.offset(centerY,h,canvas);
+            if(focusDirty || !Float.isFinite(focusPanX))focusPanX=GestureMotion.focusOffset(remoteFocusRect[0],remoteFocusRect[2],w,sw,originalX,Float.isFinite(focusPanX)?focusPanX:originalX,dp(12));
+            if(focusDirty || !Float.isFinite(focusPanY))focusPanY=GestureMotion.focusOffset(remoteFocusRect[1],remoteFocusRect[3],h,sh,originalY,Float.isFinite(focusPanY)?focusPanY:originalY,dp(12));
+            focusDirty=false;offsetX=focusPanX;offsetY=focusPanY;
+        }
         FrameLayout.LayoutParams layout=(FrameLayout.LayoutParams)video.getLayoutParams();
         if(layout.width!=w || layout.height!=h || layout.gravity!=Gravity.CENTER) {
             layout.width=w;
@@ -3625,6 +3681,14 @@ public final class Main extends Activity {
         zoom=nextZoom;
         float scale=GestureMotion.fitScale(displayWidth,displayHeight,stage.getWidth(),canvasHeight(stage.getHeight()));
         if(scale<=0) return;
+        if(remoteFocusRect!=null && keyboard.isShown() && keyboard.phoneIme()){
+            int cw=Math.round(displayWidth*scale*zoom),ch=Math.round(displayHeight*scale*zoom);
+            int sw=stage.getWidth(),sh=stage.getHeight();
+            if(changeX)focusPanX=GestureMotion.clampOffset(x,cw,sw);
+            if(changeY)focusPanY=GestureMotion.clampOffset(y,ch,sh);
+            focusStageWidth=sw;focusStageHeight=sh;focusContentWidth=cw;focusContentHeight=ch;
+            fit();return;
+        }
         if(changeX) centerX=GestureMotion.center(x,Math.round(displayWidth*scale*zoom),stage.getWidth());
         if(changeY) {
             int contentHeight=Math.round(displayHeight*scale*zoom),visible=stage.getHeight();
@@ -4096,6 +4160,7 @@ public final class Main extends Activity {
                     frameAreaHeight=parts.length>=11?Integer.parseInt(parts[9]):0;
                     frameDensity=parts.length>=11?Integer.parseInt(parts[10]):0;
                     appFrameEpoch=0;
+                    clearRemoteFocus();
                     videoGeneration=generation;
                     nativeCursor=false;
                     keyboard.stopRepeat();
@@ -4550,6 +4615,7 @@ public final class Main extends Activity {
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));
+            if(v.optJSONObject("InputFocus")!=null){receiveRemoteFocus(v.optJSONObject("InputFocus"));return;}
             if(v.optJSONObject("DisplayOptions")!=null)showScreenModes(v.optJSONObject("DisplayOptions"));
             if(androidPeer.android() && v.has("AndroidAccess")) {
                 androidPeer.status(v.optString("AndroidAccess","view"));

@@ -2,6 +2,12 @@ package fun.gblg.udphole;
 
 public final class GestureMotionTest {
     public static void main(String[] args) {
+        // Visible focus must preserve the original pan, even if the picture
+        // extends behind the keyboard. A hidden focus moves only as needed.
+        assert GestureMotion.focusOffset(.1f,.2f,1000,600,200,200,12)==200;
+        assert Math.abs(GestureMotion.focusOffset(.8f,.9f,1000,600,200,200,12)+112)<.01f;
+        assert GestureMotion.focusOffset(.1f,.2f,1000,600,0,0,12)>0;
+        assert GestureMotion.focusOffset(.1f,.2f,400,600,100,100,12)==100;
         // Original portrait desktop spans y=950..1850; keyboard starts at
         // 1740: move just 110 px, rather than recentering in 1740 px.
         assert GestureMotion.keyboardOffset(.5f,900,1740,2800)==420f;

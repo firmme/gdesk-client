@@ -18,6 +18,9 @@ import QuartzCore
     var zoom:CGFloat{engine.camera.zoom}
     var pan:CGSize{engine.camera.pan}
     private var systemKeyboardOcclusion:CGFloat=0,computerKeyboardOcclusion:CGFloat=0
+    private var focusedRect:CGRect?
+    private var focusGeneration:UInt64?
+    var queryInputFocus:()->Void = {}
     private var cameraPublishQueued=false
     @Published var kind = KeyboardKind.system
     @Published private(set) var showing = false
@@ -80,6 +83,7 @@ import QuartzCore
         let value=height.isFinite ? max(0,height):0
         if systemKeyboardOcclusion != value{
             systemKeyboardOcclusion=value;updateKeyboardOcclusion()
+            if value>0 {queryInputFocus()} else {focusedRect=nil;focusGeneration=nil}
         }
     }
     func setComputerKeyboardOcclusion(_ height:CGFloat){
@@ -93,10 +97,25 @@ import QuartzCore
         let oldHeight=engine.camera.bottomOcclusion
         engine.setKeyboardOcclusion(max(systemKeyboardOcclusion,computerKeyboardOcclusion),preserveInputAnchor:systemKeyboardOcclusion>0)
         if oldHeight != engine.camera.bottomOcclusion{
+            if systemKeyboardOcclusion>0,let rect=focusedRect{
+                engine.revealInputFocus(rect,initial:true)
+            }
             let c=engine.camera
             DeskQATrace.event("layout stage=\(c.stage) before=\(before) after=\(c.rect) keyboardTop=\(c.visibleBottom)")
         }
     }
+    func applyInputFocus(_ focus:DeskInputFocus?) {
+        guard showing,kind == .system,let focus else{return}
+        guard let rect=focus.rect else {
+            if focusedRect != nil {focusedRect=nil;focusGeneration=nil;engine.fallbackInputFocus()}
+            return
+        }
+        let initial=focusedRect == nil || focusGeneration != focus.generation
+        if !initial && focusedRect==rect{return}
+        focusGeneration=focus.generation;focusedRect=rect
+        engine.revealInputFocus(rect,initial:initial)
+    }
+    func clearInputFocus(){focusedRect=nil;focusGeneration=nil;engine.finishFloatingFocus()}
     func releaseAll() {
         tapWork?.cancel(); tapWork = nil
         engine.release(); capsInjected.removeAll();capsSuppressed.removeAll(); if !modifiers.isEmpty { modifiers.removeAll() }

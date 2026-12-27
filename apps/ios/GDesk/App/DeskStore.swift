@@ -23,8 +23,17 @@ enum DeskConnection { case idle, connecting, online, offline }
         try? h.seekToEnd();try? h.write(contentsOf:line)
     }
 }
+struct DeskInputFocus:Equatable {
+    let id:UInt64,generation:UInt64
+    let rect:CGRect?
+}
 @MainActor
 final class DeskStore: ObservableObject {
+    @Published private(set) var inputFocus:DeskInputFocus?
+    private var focusRequest:UInt64=0
+    private var focusMisses=0
+    private var focusPending:(id:UInt64,generation:UInt64,epoch:UInt64,session:UUID)?
+
     @Published private(set) var connection:DeskConnection = .idle
     @Published private(set) var localID=""
     @Published private(set) var peers=[DeskPeer]()
@@ -606,6 +615,13 @@ final class DeskStore: ObservableObject {
         return current != 0 && transport.command(current,value)
     }
     private func sendJSON(_ object:[String:Any])->Bool {DeskWire.json(object).map{cmd($0)} ?? false}
+    func requestInputFocus(){
+        guard inputEnabled,let s=session,s.android==nil,!s.lockedDesktop,let video=s.video else{return}
+        focusRequest &+= 1
+        if focusRequest==0{focusRequest=1}
+        if cmd("focus-query \(focusRequest)") {focusPending=(focusRequest,video.gen,video.epoch,s.id)}
+    }
+    func clearInputFocus(){focusPending=nil;inputFocus=nil;focusMisses=0}
     func input(_ command:String) {
         guard let active=session,foreground else{return}
         if let android=active.android {
@@ -1280,6 +1296,26 @@ final class DeskStore: ObservableObject {
             }
             if status["AndroidAccess"] != nil,session?.android != nil{
                 session?.android?.receive(status["AndroidAccess"] as? String)
+            }
+            if let raw=status["InputFocus"] as? [String:Any],let pending=focusPending,
+               let id=(raw["id"] as? NSNumber)?.uint64Value,id==pending.id,
+               let epoch=(raw["epoch"] as? NSNumber)?.uint64Value,epoch==pending.epoch,
+               let current=session,current.id==pending.session,current.video?.gen==pending.generation {
+                var rect:CGRect?
+                if let values=raw["rect"] as? [NSNumber],values.count==4 {
+                    let a=values.map{$0.doubleValue/65535}
+                    if a.allSatisfy({$0.isFinite && $0>=0 && $0<=1}) && a[2]>a[0] && a[3]>a[1] {
+                        rect=CGRect(x:a[0],y:a[1],width:a[2]-a[0],height:a[3]-a[1])
+                    }
+                }
+                focusPending=nil
+                focusMisses=rect==nil ? min(2,focusMisses+1):0
+                // A single slow/unavailable accessibility reply is not a
+                // good reason to jump away from an already revealed field.
+                if rect == nil && inputFocus?.rect != nil && focusMisses<2 {return}
+                if inputFocus?.generation != pending.generation || inputFocus?.rect != rect {
+                    inputFocus=DeskInputFocus(id:id,generation:pending.generation,rect:rect)
+                }
             }
             if let raw=status["Cursor"] as? String,let shape=DeskRemoteCursor(rawValue:raw){session?.remoteCursor=shape}
             if let b=status["Blocked"] as? Bool{session?.blocked=b}

@@ -42,6 +42,8 @@ pub struct Hello<T> {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keyboard_hints: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_focus_hints: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hot_switch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
@@ -114,6 +116,7 @@ impl<T> Hello<T> {
             viewport: None,
             wait_for_unlock: false,
             keyboard_hints: false,
+            input_focus_hints: false,
             hot_switch: false,
             selection: None,
         }

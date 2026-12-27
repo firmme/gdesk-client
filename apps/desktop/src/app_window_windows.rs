@@ -1209,6 +1209,56 @@ pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
     allows_scoped_input(target, target, at)
 }
 
+// Read-only global physical pixel geometry. Verify the same foreground
+// root before and after UI Automation. Prefer the caret (a tiny target),
+// then the focused editable control, without reading its value.
+pub(crate) fn input_focus_rect()->Option<[f64;4]> {
+    use windows::Win32::{System::Com::{CoInitializeEx,CoUninitialize,CoCreateInstance,CLSCTX_INPROC_SERVER,COINIT_MULTITHREADED},
+        UI::Accessibility::{CUIAutomation,IUIAutomation,IUIAutomationValuePattern,UIA_ValuePatternId,UIA_EditControlTypeId,UIA_ComboBoxControlTypeId}};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo,GUITHREADINFO};
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    if !default_desktop(){return None}
+    let _dpi=PhysicalDpi::enter().ok()?;
+    let hwnd=unsafe{GetForegroundWindow()};
+    if hwnd.is_null(){return None}
+    let to_rect=|l:i32,t:i32,r:i32,b:i32| {
+        let w=(i64::from(r)-i64::from(l)) as f64;
+        let h=(i64::from(b)-i64::from(t)) as f64;
+        (h>0. && w>=0.).then_some([f64::from(l),f64::from(t),w.max(1.),h])
+    };
+    let caret=unsafe{
+        let mut info=GUITHREADINFO{cbSize:size_of_val(&GUITHREADINFO::default()) as u32,..Default::default()};
+        if GetGUIThreadInfo(0,&mut info)!=0 && !info.hwndCaret.is_null()
+            && GetAncestor(info.hwndCaret,GA_ROOT)==hwnd {
+            let mut l=POINT{x:info.rcCaret.left,y:info.rcCaret.top};
+            let mut r=POINT{x:info.rcCaret.right,y:info.rcCaret.bottom};
+            if ClientToScreen(info.hwndCaret,&mut l)!=0 && ClientToScreen(info.hwndCaret,&mut r)!=0 {to_rect(l.x,l.y,r.x,r.y)}else{None}
+        }else{None}
+    };
+    let automation=(||unsafe{
+        CoInitializeEx(None,COINIT_MULTITHREADED).ok().ok()?;
+        struct Com;impl Drop for Com{fn drop(&mut self){unsafe{CoUninitialize()}}}
+        let _com=Com;
+        let uia:IUIAutomation=CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER).ok()?;
+        let el=uia.GetFocusedElement().ok()?;
+        if !el.CurrentHasKeyboardFocus().ok()?.as_bool() || !el.CurrentIsEnabled().ok()?.as_bool() {return None}
+        // Secure inputs carry no focus metadata.
+        if el.CurrentIsPassword().ok()?.as_bool(){return Some(None)}
+        let native=el.CurrentNativeWindowHandle().ok()?;
+        if native.0!=0 && GetAncestor(native.0 as HWND,GA_ROOT)!=hwnd {return None}
+        let kind=el.CurrentControlType().ok()?;
+        let editable=kind==UIA_EditControlTypeId || kind==UIA_ComboBoxControlTypeId
+            || el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId).ok()
+                .and_then(|p|p.CurrentIsReadOnly().ok()).is_some_and(|v|!v.as_bool());
+        if !editable && caret.is_none(){return Some(None)}
+        let field=el.CurrentBoundingRectangle().ok().and_then(|r|to_rect(r.left,r.top,r.right,r.bottom));
+        Some(caret.or(field))
+    })();
+    if !default_desktop() || unsafe{GetForegroundWindow()}!=hwnd{return None}
+    // UIA unavailable: a real caret is still a useful geometry-only fallback.
+    automation.unwrap_or(caret)
+}
+
 pub fn text_focused(root: &Window, target: &Window) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
     let mut info = GUITHREADINFO::default();

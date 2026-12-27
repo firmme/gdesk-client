@@ -170,6 +170,24 @@ final class GestureMotion {
         return top-(visible-content)/2;
     }
 
+    // Reveal only the focused bounds, preserving the original full-canvas
+    // placement when possible. Translation is relative to the visible center.
+    static float focusOffset(float lo,float hi,float content,float visible,float original,float current,float margin) {
+        if(content<=0 || visible<=0 || lo<0 || hi>1 || hi<=lo)return current;
+        float top=(visible-content)/2+current;
+        float a=top+lo*content,b=top+hi*content;
+        margin=Math.max(0,Math.min(margin,visible/6));
+        if(b-a>visible-2*margin) {
+            if(b<margin)top+=margin-b;
+            else if(a>visible-margin)top+=visible-margin-a;
+        } else if(a<0)top+=margin-a;
+        else if(b>visible)top+=visible-margin-b;
+        float natural=(visible-content)/2+original;
+        float min=Math.min(natural,Math.min(0,visible-content));
+        float max=Math.max(natural,Math.max(0,visible-content));
+        return Math.max(min,Math.min(max,top))-(visible-content)/2;
+    }
+
     static float center(float offset,float content,float viewport) {
         if(content<=0) return .5f;
         return .5f-clampOffset(offset,content,viewport)/content;

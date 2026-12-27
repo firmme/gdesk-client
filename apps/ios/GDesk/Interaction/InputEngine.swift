@@ -91,6 +91,20 @@ final class GDeskInputEngine {
             changed()
         }
     }
+    func revealInputFocus(_ focus:CGRect,initial:Bool){
+        if camera.revealInputFocus(focus,initial:initial) {
+            if !touches.isEmpty || !buttonSources.isEmpty {release()}
+            lastTap=nil;coast = .zero
+            changed()
+        }
+    }
+    func fallbackInputFocus(){
+        if camera.fallbackInputFocus(keeping:wire.singleApp && camera.stage.height>camera.stage.width ? cursor:nil){
+            if !touches.isEmpty || !buttonSources.isEmpty {release()}
+            lastTap=nil;coast = .zero;changed()
+        }
+    }
+    func finishFloatingFocus(){if camera.finishFloatingFocus(){changed()}}
     func setMode(_ value:GDeskPointerMode) { if value != mode { release(); mode = value } }
     private func action(_ raw:String) {
         guard enabled, let s = wire.scope(raw) else { return }; send(s)

@@ -289,6 +289,13 @@ impl WindowInput {
         self.virtual_input = (display != 0).then(|| VirtualInput::new(display));
     }
 
+    pub(in crate::video) fn focus_bounds(&self)->impl std::future::Future<Output=Option<[u16;4]>>+Send+'static {
+        let (pid,started,id,display)=(self.pid,self.started,self.id,self.display);
+        async move {
+            super::super::focus_follow::bounded(move||super::super::focus_follow::mac(pid,started,id,display)).await
+        }
+    }
+
     pub(in crate::video) fn text_focused(&self) -> bool {
         if self.display != 0 {
             return unsafe {

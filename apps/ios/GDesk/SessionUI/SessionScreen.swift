@@ -139,7 +139,19 @@ struct SessionScreen:View {
                     .onChange(of:store.inputEnabled){_,enabled in
                         if enabled && s.lockedDesktop && !input.showing {input.floating=false;input.choose(.computer)}
                     }
-                    .onChange(of:s.video?.gen){_,_ in input.releaseAll()}
+                    .onChange(of:s.video?.gen){_,_ in input.releaseAll();input.clearInputFocus();store.clearInputFocus()}
+                    .onChange(of:store.inputFocus){_,focus in input.applyInputFocus(focus)}
+                    .task(id:input.showing && input.kind == .system && store.inputEnabled){
+                        if input.showing && input.kind == .system && store.inputEnabled {
+                            input.queryInputFocus={store.requestInputFocus()}
+                            while !Task.isCancelled {
+                                store.requestInputFocus()
+                                try? await Task.sleep(nanoseconds:650_000_000)
+                            }
+                        } else {
+                            input.queryInputFocus={};input.clearInputFocus();store.clearInputFocus()
+                        }
+                    }
                 }
                 .padding(EdgeInsets(top:content.top,leading:content.left,bottom:content.bottom,trailing:content.right))
                 // Chrome overlays only its actual buttons. It does not change

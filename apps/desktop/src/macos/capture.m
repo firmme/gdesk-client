@@ -1045,6 +1045,62 @@ static bool uh_input_focus_matches(pid_t pid, CGRect expected, const CGPoint *po
     return true;
 }
 
+int32_t gd_virtual_key_target(CGDirectDisplayID display);
+// Accessibility position/size and caret bounds only. Do not read field text.
+bool gd_input_focus_rect(pid_t pid, uint64_t started, uint32_t window, uint32_t display, double out[8]) {
+    @autoreleasepool {
+        if (!out || !AXIsProcessTrusted()) return false;
+        NSRunningApplication *front = NSWorkspace.sharedWorkspace.frontmostApplication;
+        if (!front) return false;
+        pid_t expected = pid ? pid : front.processIdentifier;
+        uint64_t identity = started ? started : uh_app_process_start(expected);
+        if (!identity || uh_app_process_start(expected) != identity) return false;
+        if (!display && front.processIdentifier != expected) return false;
+        if (display && pid && gd_virtual_key_target(display) != expected) return false;
+        id app = CFBridgingRelease(AXUIElementCreateApplication(expected));
+        if (!app) return false;
+        AXUIElementRef appAX = (__bridge AXUIElementRef)app;
+        AXUIElementSetMessagingTimeout(appAX, 0.08f);
+        id focus = uh_input_ax(appAX, kAXFocusedUIElementAttribute);
+        if (!uh_input_ax_type(focus)) return false;
+        AXUIElementRef field = (__bridge AXUIElementRef)focus;
+        if ([uh_input_ax(field,kAXSubroleAttribute) isEqual:(__bridge NSString *)kAXSecureTextFieldSubrole]) return false;
+        id role = uh_input_ax(field,kAXRoleAttribute);
+        if (!([role isEqual:@"AXTextField"] || [role isEqual:@"AXTextArea"] ||
+              [role isEqual:@"AXComboBox"] || [uh_input_ax(field,CFSTR("AXEditable")) boolValue])) return false;
+        CGRect rect=CGRectNull;
+        id selection=uh_input_ax(field,kAXSelectedTextRangeAttribute);
+        if (selection && CFGetTypeID((__bridge CFTypeRef)selection)==AXValueGetTypeID()) {
+            CFTypeRef value=NULL;
+            if (AXUIElementCopyParameterizedAttributeValue(field,kAXBoundsForRangeParameterizedAttribute,(__bridge CFTypeRef)selection,&value)==kAXErrorSuccess && value) {
+                if (CFGetTypeID(value)==AXValueGetTypeID()) AXValueGetValue((AXValueRef)value,kAXValueCGRectType,&rect);
+                CFRelease(value);
+                if (!CGRectIsNull(rect) && rect.size.width==0) rect.size.width=1;
+            }
+        }
+        if (CGRectIsNull(rect) || CGRectIsEmpty(rect)) {
+            if (!uh_ax_rect(field,&rect)) return false;
+        }
+        CGRect bounds=CGRectNull;
+        if (display) bounds=CGDisplayBounds(display);
+        else if (window) {
+            NSArray *rows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow,window));
+            for (NSDictionary *row in rows) {
+                if ([row[(__bridge NSString *)kCGWindowNumber] unsignedIntValue]==window &&
+                    [row[(__bridge NSString *)kCGWindowOwnerPID] intValue]==expected &&
+                    uh_input_rect(row,&bounds)) break;
+            }
+        }
+        if (CGRectIsNull(bounds) || CGRectIsEmpty(bounds) || CGRectIsInfinite(rect)) return false;
+        if (uh_app_process_start(expected)!=identity || ![uh_input_ax(appAX,kAXFocusedUIElementAttribute) isEqual:focus]) return false;
+        if ((!pid || !display) && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier!=expected) return false;
+        if (pid && display && gd_virtual_key_target(display)!=expected) return false;
+        double values[8]={rect.origin.x,rect.origin.y,rect.size.width,rect.size.height,bounds.origin.x,bounds.origin.y,bounds.size.width,bounds.size.height};
+        memcpy(out,values,sizeof(values));
+        return true;
+    }
+}
+
 bool gd_text_focused(pid_t pid, uint64_t started) {
     @autoreleasepool {
         if (!started || uh_app_process_start(pid) != started || !AXIsProcessTrusted()) return false;

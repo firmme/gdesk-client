@@ -152,7 +152,7 @@ impl ControllerTx {
             });
         }
         if command == "clip-cancel" {self.transfer_cancel.send_modify(|v|*v=v.wrapping_add(1));return Ok(());}
-        if command.starts_with("repeat-key ") && self.tx.capacity() <= self.tx.max_capacity()-4 { return Err(SubmitError::Full); }
+        if (command.starts_with("repeat-key ") || command.starts_with("focus-query ")) && self.tx.capacity() <= self.tx.max_capacity()-4 { return Err(SubmitError::Full); }
         if lossy_input(&command) && self.tx.capacity()<=self.tx.max_capacity()-MAX_QUEUED_MOTION {return Err(SubmitError::Full);}
         self.tx.try_send(command).map_err(|e| match e {
             mpsc::error::TrySendError::Closed(_)=>SubmitError::Closed,
@@ -928,6 +928,7 @@ async fn control_phase(
         hello["clipboard_bulk"] = json!(!unlock);
         hello["enhanced"] = json!(true);
         hello["capture_issues"] = json!(true);
+        hello["input_focus_hints"] = json!(owner_desktop && !unlock);
         write(&mut tx, &hello.to_string()).await?;
         let mut screens = timeout(Duration::from_secs(70), read(&mut rx)).await??;
         if screens["android_host"] == true {
@@ -957,6 +958,7 @@ async fn control_phase(
     };
     let selected = Cell::new(None);
     let app_epoch = Cell::new(0u64);
+    let focus_supported=Cell::new(false);
     let parking = Cell::new(false);
     let target = RefCell::new(None);
     let picker = window_picker::receive(c, |id, update| {
@@ -1022,6 +1024,12 @@ async fn control_phase(
                 continue;
             }
             if parking.get() { continue; }
+            if let Some(raw)=s.strip_prefix("focus-query ") {
+                if focus_supported.get() && !android && !unlock && interactive && let Ok(id)=raw.parse::<u64>() && id!=0 {
+                    write(&mut tx,&json!({"InputFocus":[id,app_epoch.get()]}).to_string()).await?;
+                }
+                continue;
+            }
             if let Some(raw) = s.strip_prefix("app-viewport ") {
                 if single_app && viewport_updates
                     && let Ok(size) = serde_json::from_str::<protocol::app_window::Viewport>(raw)
@@ -1144,9 +1152,13 @@ async fn control_phase(
                 }
                 if v == "SwitchRejected" { event("switch-denied", &[])?; continue; }
             }
+            if v.get("InputFocusSupported")==Some(&Value::Bool(true)) {
+                focus_supported.set(true);
+                continue;
+            }
             if v.is_object()
                 && (!single_app
-                    || ["Delay", "Blocked", "Paused", "CaptureIssue", "AppKeyboard", "Cursor"]
+                    || ["Delay", "Blocked", "Paused", "CaptureIssue", "AppKeyboard", "Cursor", "InputFocus"]
                         .iter()
                         .any(|key| v.get(*key).is_some()))
             {
@@ -1378,6 +1390,7 @@ async fn negotiate_app(
     let opening = hello.choose_on_open || selection.is_some();
     hello.viewport = viewport;
     hello.keyboard_hints = true;
+    hello.input_focus_hints = true;
     hello.focus_recovery = true;
     hello.wait_for_unlock = allow_unlock;
     let mut packet = app_catalog_request(tx, rx, hello).await?;

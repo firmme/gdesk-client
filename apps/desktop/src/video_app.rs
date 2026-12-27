@@ -945,7 +945,7 @@ pub(crate) async fn host_inner(
         let root = selected.clone();
         #[cfg(target_os = "macos")]
         let root = target.clone();
-        return host_scoped(c, p, tx, input, root, mode, viewport, hello.keyboard_hints, hello.hot_switch).await;
+        return host_scoped(c, p, tx, input, root, mode, viewport, hello.keyboard_hints, hello.hot_switch, hello.input_focus_hints).await;
     }
     #[cfg(target_os = "macos")]
     let captured = std::sync::atomic::AtomicBool::new(false);
@@ -1210,6 +1210,7 @@ async fn resolve_catalog_window(id:String) -> Result<Root> {
 struct ScopedSession {
     hot_switch: bool,
     keyboard_hints: bool,
+    input_focus_hints: bool,
     started: bool,
     epoch: u64,
     viewport: Option<Viewport>,
@@ -1226,6 +1227,7 @@ impl ScopedSession {
         } else {
             write(tx, &ready).await?;
             self.started = true;
+            if self.input_focus_hints {write(tx,&Reply::InputFocusSupported(true)).await?;}
         }
         Ok(())
     }
@@ -1233,9 +1235,9 @@ impl ScopedSession {
 
 async fn host_scoped(
     c: &Connection, p: &PanelRef, mut tx: quinn::SendStream, input: quinn::RecvStream,
-    mut root: Root, original: Settings, viewport: Option<Viewport>, keyboard_hints: bool, hot_switch: bool,
+    mut root: Root, original: Settings, viewport: Option<Viewport>, keyboard_hints: bool, hot_switch: bool, input_focus_hints: bool,
 ) -> Result<()> {
-    let mut session = ScopedSession { hot_switch, keyboard_hints, started: false, epoch: 1, viewport, mode: original, audio: Default::default() };
+    let mut session = ScopedSession { hot_switch, keyboard_hints, input_focus_hints, started: false, epoch: 1, viewport, mode: original, audio: Default::default() };
     // Keep partial control packets across target changes. Never restart an
     // epoch on this stream, even when a resize and a switch arrive together.
     let mut actions = std::pin::pin!(futures_util::stream::unfold(
@@ -1356,8 +1358,13 @@ async fn stream_target(
             let video = mac::capture_window(c, mode, active.id, active.pid,
                 ColorMode::True, mode.rate, &delay, &captured, Some(&decoded), display);
             tokio::pin!(video);
+            let mut focus_probe=super::focus_follow::Probe::default();
             loop {
                 tokio::select! {
+                    mut hint=focus_probe.next()=>{
+                        if blocked || !captured.load(Ordering::Acquire){hint.rect=None;}
+                        write(tx,&Reply::InputFocus(hint)).await?;
+                    }
                     _ = cursor_tick.tick(), if !blocked && mode.cursor_updates && !mode.target_cursor => {
                         if let Some(shape)=cursor.poll(){write(tx,&Reply::Cursor(shape)).await?;}
                     }
@@ -1413,6 +1420,13 @@ async fn stream_target(
                         Action::AppRecoverFocus if last_recovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
                             last_recovery = Some(Instant::now());
                             break (true, None);
+                        }
+                        Action::InputFocus(id, requested_epoch) => {
+                            if session.input_focus_hints && id != 0 && requested_epoch == epoch {
+                                if !blocked && captured.load(Ordering::Acquire) {
+                                    focus_probe.start(id,epoch,scoped.focus_bounds());
+                                }else{write(tx,&Reply::InputFocus(super::focus_follow::Reply{id,epoch,rect:None})).await?;}
+                            }
                         }
                         Action::AppScoped { epoch: received, action }
                             if scoped_action(epoch, decoded.load(Ordering::Acquire), blocked, received, &action) => {
@@ -1622,9 +1636,16 @@ async fn stream_target(
     focus.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut report = tokio::time::interval(Duration::from_millis(300));
     report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut focus_probe=super::focus_follow::Probe::default();
     loop {
         let mut recover = false;
         tokio::select! {
+            mut hint=focus_probe.next()=>{
+                if hint.epoch==epoch {
+                    if blocked || decoded.load(Ordering::Acquire)!=epoch{hint.rect=None;}
+                    write(tx,&Reply::InputFocus(hint)).await?;
+                }
+            }
             result = async { video.as_mut().unwrap().await }, if video.is_some() => {
                 video = None;
                 if let Err(error) = result {
@@ -1685,6 +1706,14 @@ async fn stream_target(
                 Action::AppRecoverFocus if last_recovery.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) => {
                     last_recovery = Some(Instant::now());
                     recover = true;
+                }
+                Action::InputFocus(id, requested_epoch) => {
+                    if session.input_focus_hints && id != 0 && requested_epoch == epoch {
+                        if !blocked && decoded.load(Ordering::Acquire)==epoch && let Some(current)=scoped.as_ref(){
+                            focus_probe.start(id,epoch,current.focus_bounds(&root));
+                        }else{write(tx,&Reply::InputFocus(super::focus_follow::Reply{id,epoch,rect:None})).await?;}
+                    }
+                    continue;
                 }
                 Action::AppScoped { epoch: received, action }
                     if scoped_action(epoch, decoded.load(Ordering::Acquire), blocked, received, &action) => {
@@ -1878,6 +1907,23 @@ impl WindowInput {
             |s| (s.x + s.view[0] as i32, s.y + s.view[1] as i32, s.view[2], s.view[3]),
         );
         position.pixel(Display { index: 0, x, y, w: w as i32, h: h as i32 })
+    }
+
+    fn focus_bounds(&self, root:&crate::app_window_windows::Window)->impl std::future::Future<Output=Option<[u16;4]>>+Send+'static {
+        use crate::app_window_windows as w;
+        let root=root.clone();let target=self.target.clone();let screen=self.screen;
+        super::focus_follow::bounded(move||{
+            let current=if let Some(screen)=screen {
+                if !w::allows_screen_input(screen,None){return None}
+                w::scoped_foreground(&root)?
+            }else{target};
+            if !w::allows_scoped_input(&root,&current,None){return None}
+            let bounds=if let Some(s)=screen {
+                [f64::from(s.x)+f64::from(s.view[0]),f64::from(s.y)+f64::from(s.view[1]),f64::from(s.view[2]),f64::from(s.view[3])]
+            }else{[f64::from(current.x),f64::from(current.y),f64::from(current.width),f64::from(current.height)]};
+            let rect=w::input_focus_rect()?;
+            w::allows_scoped_input(&root,&current,None).then(||super::focus_follow::normalize(rect,bounds)).flatten()
+        })
     }
 
     fn apply(&mut self, action: Action) -> bool {

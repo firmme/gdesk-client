@@ -136,6 +136,7 @@ struct GDeskCamera {
     private(set) var layout=GDeskCanvasLayout.fit
     private(set) var bottomOcclusion:CGFloat=0
     private var preKeyboardPan:CGSize?
+    private var preFloatingFocusPan:CGSize?
     private var keepKeyboardAnchor=false
     private(set) var userAdjustedZoom=false
     var zoom: CGFloat = 1
@@ -189,7 +190,7 @@ struct GDeskCamera {
         self.stage=stage;self.source=source;self.raster=nextRaster;self.pointScale=nextScale
         bottomOcclusion=min(max(0,bottomOcclusion),max(0,stage.height-1))
         if retained && !(pixelChanged && !userAdjustedZoom){constrain()}
-        else{preKeyboardPan=nil;reset()}
+        else{preKeyboardPan=nil;preFloatingFocusPan=nil;reset()}
     }
     mutating func setLayout(_ value:GDeskCanvasLayout){
         if layout != value{layout=value;reset()}
@@ -198,7 +199,7 @@ struct GDeskCamera {
     var needsDefaultFit:Bool{layout == .fillHeight || (userAdjustedZoom && abs(zoom-preferredZoom)>0.005)}
     mutating func restoreDefaultFit(){if layout != .pixel{layout = .fit};reset()}
     private mutating func reset(){
-        zoom=preferredZoom;pan = .zero;userAdjustedZoom=false
+        zoom=preferredZoom;pan = .zero;userAdjustedZoom=false;preFloatingFocusPan=nil
         if bottomOcclusion>0{preKeyboardPan = .zero}
         constrain()
     }
@@ -216,12 +217,17 @@ struct GDeskCamera {
     private var panLimits:(CGFloat,CGFloat,CGFloat){
         let r=rect
         let lx=max(0,(r.width-stage.width)/2)
-        guard r.height>visibleBottom else{return(lx,0,0)}
         let base=verticalBase(r.height)
-        // Permit the original top margin while a tall app's active input is
-        // visible. Bottom alignment would crop the title and first text line.
-        let top=keepKeyboardAnchor && bottomOcclusion>0 ? max(0,(stage.height-r.height)/2):0
-        return(lx,visibleBottom-r.height-base,top-base)
+        if keepKeyboardAnchor && bottomOcclusion>0 {
+            let original=(stage.height-r.height)/2+(preKeyboardPan?.height ?? 0)
+            let bottom=visibleBottom-r.height
+            // Also allow the pre-keyboard transform when the focused edit
+            // is already visible, even if another part of the picture
+            // overlaps the keyboard.
+            return(lx,min(original,bottom)-base,max(max(0,original),bottom)-base)
+        }
+        guard r.height>visibleBottom else{return(lx,0,0)}
+        return(lx,visibleBottom-r.height-base,-base)
     }
     mutating func constrain() {
         guard rect.width>0,rect.height>0 else{pan = .zero;return}
@@ -233,7 +239,7 @@ struct GDeskCamera {
         let next=min(max(0,points),max(0,stage.height-1))
         if next==bottomOcclusion{return}
         let before=rect
-        if bottomOcclusion==0 && next>0{preKeyboardPan=pan}
+        if bottomOcclusion==0 && next>0{preKeyboardPan=preFloatingFocusPan ?? pan;preFloatingFocusPan=nil}
         if next==0,let saved=preKeyboardPan{pan=saved;preKeyboardPan=nil}
         bottomOcclusion=next
         keepKeyboardAnchor=next>0 && anchor != nil && before.height>visibleBottom
@@ -250,6 +256,58 @@ struct GDeskCamera {
         // are actually covered by the docked keyboard.
         constrain()
     }
+    // Focus rectangles are normalized to the original captured image.
+    // No change to zoom, stage, remote DPI or negotiated viewport.
+    @discardableResult mutating func revealInputFocus(_ focus:CGRect, initial:Bool)->Bool {
+        guard rect.width>0,rect.height>0,visibleBottom>1,
+              focus.minX.isFinite,focus.minY.isFinite,
+              focus.maxX<=1,focus.maxY<=1,focus.minX>=0,focus.minY>=0,
+              focus.width>0,focus.height>0 else{return false}
+        let previous=pan
+        if initial && bottomOcclusion==0 && preFloatingFocusPan==nil{preFloatingFocusPan=pan}
+        if bottomOcclusion>0 {
+            keepKeyboardAnchor=true
+            if initial,let saved=preKeyboardPan {
+                let h=rect.height
+                pan.width=saved.width
+                pan.height=(stage.height-h)/2+saved.height-verticalBase(h)
+                constrain()
+            }
+        }
+        let r=rect
+        let x0=r.minX+focus.minX*r.width,x1=r.minX+focus.maxX*r.width
+        let y0=r.minY+focus.minY*r.height,y1=r.minY+focus.maxY*r.height
+        func delta(_ lo:CGFloat,_ hi:CGFloat,_ visible:CGFloat)->CGFloat{
+            let margin=min(12,visible/6)
+            if hi-lo>visible-2*margin {
+                if hi<margin{return margin-hi}
+                if lo>visible-margin{return visible-margin-lo}
+                return 0
+            }
+            if lo<0{return margin-lo}
+            if hi>visible{return visible-margin-hi}
+            return 0
+        }
+        pan.width+=delta(x0,x1,stage.width)
+        pan.height+=delta(y0,y1,visibleBottom)
+        constrain()
+        return pan != previous
+    }
+
+    @discardableResult mutating func fallbackInputFocus(keeping anchor:CGPoint?)->Bool {
+        let before=rect,occlusion=bottomOcclusion
+        if occlusion>0 {
+            setBottomOcclusion(0)
+            setBottomOcclusion(occlusion,keeping:anchor)
+        }else{_ = finishFloatingFocus()}
+        return before != rect
+    }
+    @discardableResult mutating func finishFloatingFocus()->Bool{
+        guard let saved=preFloatingFocusPan else{return false}
+        let before=pan;preFloatingFocusPan=nil;pan=saved;constrain()
+        return pan != before
+    }
+
     /// True only when a user drags a relative virtual cursor. Absolute taps and
     /// physical pointers use normalized() without modifying the camera.
     @discardableResult mutating func reveal(_ point:CGPoint)->Bool {

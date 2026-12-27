@@ -373,6 +373,24 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             camera.setBottomOcclusion(0)
             assertThat(camera.rect==before)
         }
+        test("remote input focus reveals only hidden bounds and restores prior camera") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:400,height:800),source:CGSize(width:800,height:1600))
+            let prior=camera.rect
+            camera.setBottomOcclusion(300)
+            _=camera.revealInputFocus(CGRect(x:0.1,y:0.1,width:0.3,height:0.1),initial:true)
+            assertThat(camera.rect==prior)
+            _=camera.revealInputFocus(CGRect(x:0.1,y:0.85,width:0.3,height:0.1),initial:false)
+            assertThat(camera.projected(pt(0.4,0.95)).y<=camera.visibleBottom && camera.rect.size==prior.size)
+            camera.setBottomOcclusion(0)
+            assertThat(camera.rect==prior)
+            camera.zoom=2
+            let zoomed=camera.rect
+            _=camera.revealInputFocus(CGRect(x:0.9,y:0.85,width:0.05,height:0.1),initial:true)
+            assertThat(camera.rect != zoomed && camera.zoom==2)
+            _=camera.finishFloatingFocus()
+            assertThat(camera.rect==zoomed)
+        }
         test("full-height single app and landscape image move their bottom to the keyboard without shrinking") {
             for (stage,source) in [(CGSize(width:780,height:402),CGSize(width:1560,height:804)),(CGSize(width:402,height:778),CGSize(width:1206,height:2334))] {
                 var camera=GDeskCamera()

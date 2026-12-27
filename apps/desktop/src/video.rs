@@ -25,6 +25,8 @@ mod drag_test;
 mod mac;
 #[path = "video_app.rs"]
 pub(crate) mod app;
+#[path = "focus_follow.rs"]
+mod focus_follow;
 use app::app_desktop_state;
 pub(crate) use app::{AppDesktopUnavailable, scan_app_catalog};
 use protocol::app_window::DesktopState;
@@ -77,6 +79,8 @@ enum Reply {
     DesktopState(DesktopState),
     AppParked(bool),
     AppKeyboard(u64),
+    InputFocusSupported(bool),
+    InputFocus(focus_follow::Reply),
     AppEnded(bool),
     AppChanged(protocol::app_window::Ready, u64),
     SwitchRejected,
@@ -224,6 +228,8 @@ struct VideoHello {
     app_handoff: bool,
     #[serde(default)]
     sas_feedback: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    input_focus_hints: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -3027,6 +3033,7 @@ async fn viewer_phases(
                 desktop_status: false,
                 app_handoff: owner_desktop,
                 sas_feedback: true,
+                input_focus_hints: false,
             },
         )
         .await?;
@@ -3291,7 +3298,7 @@ async fn viewer_phases(
                         };
                         if let Some((ctx,id)) = repaint { ctx.request_repaint_of(id); }
                     }
-                    Reply::AppChanged(..) | Reply::SwitchRejected | Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) | Reply::AppEnded(_) => {}
+                    Reply::AppChanged(..) | Reply::SwitchRejected | Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) | Reply::AppEnded(_) | Reply::InputFocusSupported(_) | Reply::InputFocus(_) => {}
                 }
             }
         };
@@ -3490,6 +3497,8 @@ async fn host_phases(
         } else {
             write(&mut tx, &names).await?;
         }
+        let focus_hints = hello.input_focus_hints && owner_desktop && !hello.desktop_state;
+        if focus_hints { write(&mut tx, &Reply::InputFocusSupported(true)).await?; }
         crate::audit::opened(p).await;
         let (worker, mut blocked_rx, mut cursor_rx) = InputWorker::spawn();
         let (delay, mut samples) = watch::channel(0u64);
@@ -3652,6 +3661,7 @@ async fn host_phases(
                 }
             };
             let commands = async {
+                let mut focus_probe=focus_follow::Probe::default();
                 loop {
                     if let Some(operation) = &mut enabling {
                         let result: Result<crate::privacy_screen::Guard> = operation.await;
@@ -3674,6 +3684,11 @@ async fn host_phases(
                     let action = loop {
                         let pos = tokio::select! {
                             a=actions.next()=>break a.unwrap()?,
+                            mut hint=focus_probe.next()=>{
+                                if paused || app_desktop_state()!=DesktopState::Ready {hint.rect=None;}
+                                write(&mut tx,&Reply::InputFocus(hint)).await?;
+                                continue;
+                            }
                             _=cursor_tick.tick(),if !paused && mode.cursor_updates=>{
                                 worker.send(InputCmd::PollCursor);
                                 continue;
@@ -3975,6 +3990,13 @@ async fn host_phases(
                                 .or_else(|| outputs.iter().copied().find(|d| d.index == i));
                             if let Some(s) = target {
                                 return Ok(Some((mode, s, color)));
+                            }
+                        }
+                        Action::InputFocus(id, requested_epoch) => {
+                            if focus_hints && id != 0 && requested_epoch == 0 {
+                                if app_desktop_state() == DesktopState::Ready {
+                                    focus_probe.start(id,0,focus_follow::desktop(screen));
+                                } else {write(&mut tx,&Reply::InputFocus(focus_follow::Reply{id,epoch:0,rect:None})).await?;}
                             }
                         }
                         Action::AppText(text) => {
@@ -4643,6 +4665,7 @@ mod tests {
                 desktop_status: false,
                 app_handoff: true,
                 sas_feedback: true,
+                input_focus_hints: false,
             }).await?;
             assert!(matches!(read::<Screens>(&mut receive).await?, Screens::Enhanced { app_handoff: true, .. }));
             loop {
