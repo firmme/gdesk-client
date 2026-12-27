@@ -45,6 +45,7 @@ fn keycode(vk: u16) -> Option<u16> {
         40 => 125,
         46 => 117,
         91 => 55,
+        107 => 69, // numeric keypad plus
         186 => 41,
         187 => 24,
         188 => 43,
@@ -303,6 +304,8 @@ fn ansi_key_positions() {
     assert_eq!(keycode(13), Some(36));
     assert_eq!(keycode(17), Some(59));
     assert_eq!(keycode(91), Some(55));
+    assert_eq!(keycode(186), Some(41));
+    assert_eq!(keycode(107), Some(69));
     assert_eq!(keycode(0xffff), None);
 }
 

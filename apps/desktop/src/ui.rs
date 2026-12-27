@@ -673,6 +673,9 @@ struct View {
     prefs: shortcuts::Preferences,
     blocked_modifiers: [bool; 4],
     held: std::collections::HashSet<u16>,
+    // Keep the down-event VK associated with its physical key until key-up.
+    // Shift can be released before a punctuation key, changing its logical name.
+    held_physical: HashMap<Key, u16>,
     #[cfg(windows)]
     hook_failed: bool,
     seq: u64,
@@ -1563,8 +1566,11 @@ impl View {
         }
     }
     fn release_input(&mut self, ui: &egui::Ui, p: &Panel) {
+        self.release_input_with_shortcuts(ui,p,false);
+    }
+    fn release_input_with_shortcuts(&mut self, ui: &egui::Ui, p: &Panel, _keep_shortcuts:bool) {
         #[cfg(windows)]
-        self.routing.disable();
+        if !_keep_shortcuts { self.routing.disable(); }
         if self.focused || self.game.grabbed {
             send(p, Action::Release);
             if !self.game.grabbed {
@@ -1590,6 +1596,7 @@ impl View {
 
         self.buttons = [false; 5];
         self.held.clear();
+        self.held_physical.clear();
     }
 
     fn profile(&self, p: &Panel) -> preferences::Profile {
@@ -1780,7 +1787,7 @@ impl View {
                         ui.horizontal(|ui| {
                             for (v, label) in [
                                 (Policy::Local, "始终本地"),
-                                (Policy::Full, "仅全屏发远端"),
+                                (Policy::Full, "全屏/最大化发远端"),
                                 (Policy::Remote, "始终发远端"),
                             ] {
                                 if ui.selectable_value(&mut self.prefs.policy, v, label).changed() {
@@ -3101,9 +3108,29 @@ impl View {
             p.paste_ready = None;
             self.deferred_chord = None;
         }
+        // Hovering the toolbar must not make OS-level keyboard shortcuts
+        // escape to the main machine while this fullscreen desktop has focus.
+        // An opened menu/selector or lost focus still releases all routing.
+        let shortcut_active = focus && !menu_open && !self.app_switch_bar_active
+            && !p.video.paused && !p.video.blocked && !self.view_only && !p.app_window && !p.android_host
+            && !exited && !released && !toggle;
         if !active {
-            self.release_input(ui, p);
+            self.release_input_with_shortcuts(ui,p,shortcut_active);
         }
+        #[cfg(windows)]
+        let shortcut_full = full || ui.input(|i| i.viewport().maximized == Some(true));
+        #[cfg(windows)]
+        if shortcut_active {
+            // A clipboard chord queued just before toolbar hover still goes
+            // to the remote desktop. New chords while hovering bypass UI-only
+            // clipboard scheduling rather than being silently discarded.
+            if !active {
+                for key in &win_clipboard_keys {
+                    send_clipboard_chord(p,ClipboardChord::primary(*key,true),self.modifiers);
+                }
+            }
+            self.hook_failed = !self.routing.enable(p,self.prefs,shortcut_full,self.modifiers[..3].try_into().unwrap(),active && self.focused);
+        } else { self.routing.disable(); }
         if self.view_only {
             ui.colored_label(Color32::LIGHT_GRAY, if p.app_window {
                 "仅观看 · 此窗口的远程输入已停用"
@@ -3422,6 +3449,7 @@ impl View {
         ui.input(|i| {
             let now = Instant::now();
             self.paste_gesture.observe(i.modifiers, now);
+            let inherited_modifiers = self.blocked_modifiers;
             for (idx, (vk, v)) in [
                 (16, i.modifiers.shift),
                 (17, i.modifiers.ctrl),
@@ -3613,12 +3641,13 @@ impl View {
                     }
                     Key {
                         key,
+                        physical_key,
                         pressed,
                         repeat,
                         modifiers,
-                        ..
                     } => {
-                        let code = vk(*key);
+                        let code = physical_key.and_then(|k| self.held_physical.get(&k).copied())
+                            .or_else(|| event_vk(*key, *physical_key));
                         // macOS Control+V reaches us as a raw Key event rather than
                         // egui Paste. Only a Windows target treats it as clipboard paste.
                         if local_mac && !p.mac_host && *key == egui::Key::V {
@@ -3663,10 +3692,21 @@ impl View {
                                     continue;
                                 }
                                 self.held.insert(vk);
-                            } else if !self.held.remove(&vk) {
-                                continue;
+                                if let Some(physical) = physical_key {self.held_physical.insert(*physical, vk);}
+                            } else {
+                                if let Some(physical) = physical_key {self.held_physical.remove(physical);}
+                                else {self.held_physical.retain(|_, held| *held != vk);}
+                                if !self.held.remove(&vk) {continue;}
                             }
-                            send(p, Action::Key(vk, *pressed))
+                            // A full Shift+; press/release may be coalesced into
+                            // a frame whose final modifiers are already clear.
+                            // Honor the actual key event, then restore the frame
+                            // modifiers (also used by the clipboard paths).
+                            let mut event_mods = [modifiers.shift, modifiers.ctrl, modifiers.alt,
+                                modifiers.mac_cmd && !p.app_window];
+                            for idx in 0..4 { if inherited_modifiers[idx] { event_mods[idx]=false; } }
+                            emit_key_with_modifiers(vk, *pressed, event_mods, self.modifiers,
+                                |key,down| send(p, Action::Key(key,down)));
                         }
                     }
                     _ => {}
@@ -3689,8 +3729,8 @@ impl View {
             p.clip_copy.notice = Some(("本机剪贴板同步未开启，请在「剪贴板」开启同步".into(), Instant::now()));
         }
         #[cfg(windows)]
-        if !p.app_window {
-            self.hook_failed = !self.routing.enable(p, self.prefs, full, self.modifiers[..3].try_into().unwrap());
+        if shortcut_active {
+            self.hook_failed = !self.routing.enable(p, self.prefs, shortcut_full, self.modifiers[..3].try_into().unwrap(), true);
         }
     }
 }
@@ -4070,20 +4110,70 @@ fn vk(k: Key) -> Option<u16> {
         Key::Comma => 188,
         Key::Period => 190,
         Key::Minus => 189,
-        Key::Slash => 191,
-        Key::Semicolon => 186,
-        Key::Equals => 187,
-        Key::Backslash => 220,
-        Key::OpenBracket => 219,
-        Key::CloseBracket => 221,
+        Key::Slash | Key::Questionmark => 191,
+        Key::Semicolon | Key::Colon => 186,
+        Key::Equals | Key::Plus => 187,
+        Key::Backslash | Key::Pipe => 220,
+        Key::OpenBracket | Key::OpenCurlyBracket => 219,
+        Key::CloseBracket | Key::CloseCurlyBracket => 221,
+        Key::Exclamationmark => 49,
         Key::Quote => 222,
         Key::Backtick => 192,
         _ => 111 + n.strip_prefix('F')?.parse::<u16>().ok()?,
     })
 }
+// Keep logical keyboard layout/shortcut semantics. Egui can report Colon
+// instead of Semicolon or Plus instead of Equals; both aliases map to the
+// corresponding OEM key. Use the physical key as a fallback when necessary
+// and separately retain it for matching key-up. NumpadAdd is a distinct key.
+fn event_vk(key: Key, physical: Option<Key>) -> Option<u16> {
+    if physical == Some(Key::Plus) { return Some(107); } // egui maps NumpadAdd to Plus
+    vk(key).or_else(|| physical.and_then(vk))
+}
+
+fn emit_key_with_modifiers(key:u16, pressed:bool, event:[bool;4], frame:[bool;4],
+                           mut emit:impl FnMut(u16,bool)) {
+    for (i,modifier) in MODIFIERS.into_iter().enumerate() {
+        if event[i] != frame[i] { emit(modifier,event[i]); }
+    }
+    emit(key,pressed);
+    for (i,modifier) in MODIFIERS.into_iter().enumerate().rev() {
+        if event[i] != frame[i] { emit(modifier,frame[i]); }
+    }
+}
+
 #[cfg(test)]
 mod game_tests {
     use super::*;
+
+    #[test]
+    fn shifted_punctuation_uses_physical_key_and_named_fallback() {
+        for (logical,physical,code) in [
+            (Key::Colon,Key::Semicolon,186), (Key::Questionmark,Key::Slash,191),
+            (Key::Pipe,Key::Backslash,220), (Key::OpenCurlyBracket,Key::OpenBracket,219),
+            (Key::CloseCurlyBracket,Key::CloseBracket,221), (Key::Plus,Key::Equals,187),
+            (Key::Exclamationmark,Key::Num1,49),
+        ] {
+            assert_eq!(event_vk(logical,Some(physical)),Some(code));
+            assert_eq!(event_vk(logical,None),Some(code));
+            assert_eq!(event_vk(physical,Some(physical)),Some(code));
+        }
+        assert_eq!(event_vk(Key::Plus,Some(Key::Plus)),Some(107));
+        // Logical letters remain layout-aware (e.g. Dvorak or AZERTY).
+        assert_eq!(event_vk(Key::A,Some(Key::Q)),Some(65));
+        assert_eq!(event_vk(Key::Colon,Some(Key::Period)),Some(186));
+    }
+    #[test]
+    fn quick_shift_semicolon_keeps_event_shift_even_if_frame_is_unshifted() {
+        let mut actions=Vec::new();
+        let vk=event_vk(Key::Colon,Some(Key::Semicolon)).unwrap();
+        emit_key_with_modifiers(vk,true,[true,false,false,false],[false;4],|k,d|actions.push((k,d)));
+        emit_key_with_modifiers(vk,false,[false;4],[false;4],|k,d|actions.push((k,d)));
+        assert_eq!(actions,[(16,true),(186,true),(16,false),(186,false)]);
+        actions.clear();
+        emit_key_with_modifiers(vk,true,[true,false,false,false],[true,false,false,false],|k,d|actions.push((k,d)));
+        assert_eq!(actions,[(186,true)]);
+    }
 
     #[test]
     fn clipboard_physical_chords_keep_ctrl_and_meta_distinct() {
