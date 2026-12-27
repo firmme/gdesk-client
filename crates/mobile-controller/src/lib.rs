@@ -531,7 +531,7 @@ async fn outbound(
     );
     let c = &link.conn;
     event(
-        &format!("path {}", link.path.split_whitespace().next().unwrap_or("")),
+        &format!("path {}", net::PathBadge::from_remote(c.remote_address()).label()),
         &[],
     )?;
     let work = async {

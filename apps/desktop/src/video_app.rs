@@ -340,7 +340,7 @@ pub(super) async fn view(
         panel.video.blocked = ready.focus_recovery;
         panel.view_only = !ready.interactive || panel.profile.watch;
         panel.video.started = Some(Instant::now());
-        panel.video.relay = c.remote_address().ip().is_loopback();
+        panel.video.path = crate::net::PathBadge::from_remote(c.remote_address());
         panel.video.mode = mode;
         panel.video.rtt = c.rtt();
         !panel.view_only

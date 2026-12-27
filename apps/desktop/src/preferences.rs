@@ -209,7 +209,7 @@ impl RouteChoice {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "自动选择",
-            Self::Direct => "仅直连",
+            Self::Direct => "仅 LAN/P2P",
             Self::Relay => "仅中继",
         }
     }

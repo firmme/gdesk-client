@@ -3314,7 +3314,7 @@ impl View {
             ui.painter().text(
                 badge.center(),
                 egui::Align2::CENTER_CENTER,
-                if p.video.relay { "中继" } else { "直连" },
+                p.video.path.label(),
                 egui::FontId::proportional(12.),
                 Color32::WHITE,
             );
@@ -4019,7 +4019,7 @@ fn draw_status(ui: &egui::Ui, rect: egui::Rect, status: &video::Status) {
     };
     let fields = [
         format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60),
-        if status.relay { "中继" } else { "直连" }.to_owned(),
+        status.path.label().to_owned(),
         format!("{:.0} fps", status.fps),
         rate,
         format!("{} ms", status.rtt.as_millis()),

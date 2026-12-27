@@ -10,6 +10,53 @@ pub struct Link {
     _v6: Option<Endpoint>,
     _bridges: JoinSet<Result<()>>,
 }
+/// Classify the established QUIC peer, not the configured route or a NAT hint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PathBadge {
+    #[default]
+    Connecting,
+    Lan,
+    P2p,
+    Relay,
+}
+impl PathBadge {
+    pub(crate) fn from_remote(addr: SocketAddr) -> Self {
+        match addr.ip().to_canonical() {
+            ip if ip.is_loopback() => Self::Relay,
+            IpAddr::V4(ip) if ip.is_private() => Self::Lan,
+            // ULA and link-local IPv6 are local routes; global IPv6 is P2P.
+            IpAddr::V6(ip) if ip.is_unique_local() || ip.is_unicast_link_local() => Self::Lan,
+            _ => Self::P2p,
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "连接中",
+            Self::Lan => "LAN",
+            Self::P2p => "P2P",
+            Self::Relay => "中继",
+        }
+    }
+}
+#[test]
+fn established_path_badges_distinguish_lan_p2p_and_relay() {
+    for (addr, expected) in [
+        ("192.168.11.177:49572", "LAN"),
+        ("10.1.2.3:4000", "LAN"),
+        ("[::ffff:192.168.11.137]:51821", "LAN"),
+        ("[fd00::1]:51821", "LAN"),
+        ("[fe80::1]:51821", "LAN"),
+        ("1.2.3.4:51821", "P2P"),
+        ("[2001:4860::1]:51821", "P2P"),
+        ("127.0.0.1:51821", "中继"),
+        ("[::1]:51821", "中继"),
+        ("[::ffff:127.0.0.1]:51821", "中继"),
+    ] {
+        assert_eq!(PathBadge::from_remote(addr.parse().unwrap()).label(), expected, "{addr}");
+    }
+    assert_eq!(PathBadge::default().label(), "连接中");
+}
+
 impl Drop for Link {
     fn drop(&mut self) {
         self.conn.close(0u32.into(), b"stop")

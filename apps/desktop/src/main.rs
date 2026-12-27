@@ -1179,9 +1179,7 @@ async fn session(
                 match link.path.split(' ').next() {
                     Some("udp") => "UDP 中继",
                     Some("ws") => "WebSocket 中继",
-                    Some("IPv6") => "IPv6 直连",
-                    Some("LAN") => "局域网直连",
-                    _ => "直连",
+                    _ => net::PathBadge::from_remote(link.conn.remote_address()).label(),
                 }
             ),
         );

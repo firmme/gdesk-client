@@ -38,7 +38,7 @@ pub type Captured = (Instant, Arc<Vec<u8>>);
 #[derive(Default)]
 pub struct Status {
     pub started: Option<Instant>,
-    pub relay: bool,
+    pub path: crate::net::PathBadge,
     pub mode: Settings,
     pub actual: Settings,
     pub paused: bool,
@@ -2754,6 +2754,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                 let mut panel = p.lock().unwrap();
 
                 panel.video.mbps = bytes as f64 * 8e-6 / elapsed;
+                panel.video.path = crate::net::PathBadge::from_remote(c.remote_address());
                 panel.video.rtt = c.rtt();
                 panel.info = format!(
                     "{w} × {h}   {}   {:.1} FPS   {:.2} Mbps   RTT {} ms",
@@ -3046,7 +3047,7 @@ async fn viewer_phases(
             };
             if panel.app_switch_intent.is_none() { panel.apply_clipboard_preference(); }
             panel.video.started = Some(Instant::now());
-            panel.video.relay = c.remote_address().ip().is_loopback();
+            panel.video.path = crate::net::PathBadge::from_remote(c.remote_address());
             panel.video.mode = mode;
             panel.video.rtt = c.rtt();
         }
