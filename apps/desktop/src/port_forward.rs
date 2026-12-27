@@ -1239,7 +1239,7 @@ mod tests {
             kind: Kind::Tcp,
             key: Arc::new(SigningKey::generate(&mut rand::rngs::OsRng)),
             out: mpsc::channel(4).0,
-            route: String::new(), lan_fast: false,
+            route: String::new(), lan_fast: false, lan_preferred: None,
         };
 
         let host_req = make_req(false);
@@ -1514,7 +1514,7 @@ mod tests {
             kind: Kind::Tcp,
             key: Arc::new(SigningKey::generate(&mut rand::rngs::OsRng)),
             out: mpsc::channel(4).0,
-            route: String::new(), lan_fast: false,
+            route: String::new(), lan_fast: false, lan_preferred: None,
         };
         let panel = PanelRef::default();
         let cp = panel.clone();

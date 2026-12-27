@@ -184,6 +184,7 @@ pub struct Request {
     pub out: mpsc::Sender<Msg>,
     pub route: String,
     pub lan_fast: bool,
+    pub lan_preferred: Option<std::net::Ipv4Addr>,
 }
 
 /// Check only local interface addresses. No discovery broadcast, external
@@ -228,8 +229,10 @@ async fn fast_lan(r:&Request,rx:&mut mpsc::Receiver<Msg>,state:&Shared)->Result<
     let Some(Msg::LanOffer{sid,cert,addresses:peer_addrs,sig})=rx.recv().await else {anyhow::bail!("LAN 候选交换失败")};
     anyhow::ensure!(sid==r.sid,"LAN 会话不匹配");
     verify(&r.peer,&proof(&stage,&cert,&peer_addrs),&sig)?;
-    let targets=fast_lan_targets(&addresses,&peer_addrs);
-    note(state,format!("LAN 快线候选 {targets:?}，交换 {} ms",started.elapsed().as_millis()));
+    let mut targets=fast_lan_targets(&addresses,&peer_addrs);
+    let preferred=r.lan_preferred.filter(|ip|targets.iter().any(|a|a.ip()==IpAddr::V4(*ip)));
+    targets.sort_by_key(|a|preferred.is_some_and(|ip|a.ip()!=IpAddr::V4(ip)));
+    if !r.sid.starts_with("probe-"){note(state,format!("LAN 快线候选 {targets:?}，交换 {} ms",started.elapsed().as_millis()));}
     let mut link=None;
     if !targets.is_empty() {
         // Both signed offers contain current private addresses, not a cached
@@ -257,7 +260,8 @@ async fn fast_lan(r:&Request,rx:&mut mpsc::Receiver<Msg>,state:&Shared)->Result<
         if r.caller {
             for addr in targets.iter().copied() {
                 let e=ep.clone();let (key,sid,peer)=(r.key.clone(),r.sid.clone(),r.peer.clone());
-                tries.spawn(async move{authenticate(e.connect(addr,"peer.local")?.await?,true,key,sid,peer).await});
+                let defer=preferred.is_some_and(|ip|addr.ip()!=IpAddr::V4(ip));
+                tries.spawn(async move{if defer{tokio::time::sleep(Duration::from_millis(30)).await;}authenticate(e.connect(addr,"peer.local")?.await?,true,key,sid,peer).await});
             }
         }
         let attempt=async {
@@ -293,12 +297,47 @@ async fn fast_lan(r:&Request,rx:&mut mpsc::Receiver<Msg>,state:&Shared)->Result<
     let Some(Msg::LanResult{sid,ok})=rx.recv().await else {anyhow::bail!("LAN 验证确认失败")};
     anyhow::ensure!(sid==r.sid,"LAN 会话不匹配");
     if ok && link.is_some(){
-        note(state,format!("LAN 快线已认证，耗时 {} ms",started.elapsed().as_millis()));
+        if !r.sid.starts_with("probe-"){note(state,format!("LAN 快线已认证，耗时 {} ms",started.elapsed().as_millis()));}
         return Ok(link);
     }
-    note(state,format!("LAN 快线不可用，{} ms 后走正常选路",started.elapsed().as_millis()));
+    if !r.sid.starts_with("probe-"){note(state,format!("LAN 快线不可用，{} ms 后走正常选路",started.elapsed().as_millis()));}
     Ok(None)
 }
+/// A probe only authenticates a short-lived LAN transport and releases it.
+/// It does not create a remote session, request screen capture or wake a host.
+#[derive(Default)]
+pub struct ProbeTasks {
+    tasks: std::collections::HashMap<String,(mpsc::Sender<Msg>,tokio::task::JoinHandle<()>)>,
+}
+impl ProbeTasks {
+    pub fn clear(&mut self) {
+        for (_,(_,task)) in self.tasks.drain(){task.abort();}
+    }
+    pub fn start(&mut self,sid:String,peer:String,caller:bool,key:Arc<SigningKey>,out:mpsc::Sender<Msg>) {
+        self.tasks.retain(|_,(_,t)|!t.is_finished());
+        if self.tasks.len()>=1 || !sid.starts_with("probe-") || sid.len()>128
+            || peer.len()!=64 || !peer.bytes().all(|b|b.is_ascii_hexdigit())
+            || peer==hex::encode(key.verifying_key()) {return}
+        let (tx,mut rx)=mpsc::channel(8);
+        let request=Request{sid:sid.clone(),peer,caller,key,out:out.clone(),ticket:String::new(),
+            kind:Kind::Benchmark,route:"auto".into(),lan_fast:true,lan_preferred:None};
+        let id=sid.clone();
+        let task=tokio::spawn(async move {
+            let state=Shared::default();
+            let ip=match timeout(Duration::from_secs(3),fast_lan(&request,&mut rx,&state)).await {
+                Ok(Ok(Some(link)))=>match link.conn.remote_address().ip().to_canonical(){IpAddr::V4(ip)=>Some(ip),_=>None},
+                _=>None
+            };
+            let _=out.send(Msg::LanProbeDone{sid:id,peer_ip:ip}).await;
+        });
+        self.tasks.insert(sid,(tx,task));
+    }
+    pub fn deliver(&self,sid:&str,msg:Msg)->bool {
+        if let Some((tx,_))=self.tasks.get(sid){let _=tx.try_send(msg);true}else{false}
+    }
+}
+impl Drop for ProbeTasks {fn drop(&mut self){self.clear();}}
+
 pub async fn connect(r: &Request, rx: &mut mpsc::Receiver<Msg>, state: &Shared) -> Result<Link> {
     let start=Instant::now();
     if r.lan_fast {
@@ -831,7 +870,7 @@ mod fast_lan_tests {
     use tokio::io::{AsyncReadExt,AsyncWriteExt};
     fn req(key:Arc<SigningKey>,peer:&SigningKey,caller:bool,out:mpsc::Sender<Msg>,route:&str)->Request {
         Request {sid:"lan-fast-test".into(),peer:hex::encode(peer.verifying_key()),ticket:"test-only".into(),
-            caller,kind:Kind::Desktop,key,out,route:route.into(),lan_fast:true}
+            caller,kind:Kind::Desktop,key,out,route:route.into(),lan_fast:true,lan_preferred:None}
     }
     #[test]
     fn private_hints_exclude_public_and_mismatched_subnets() {
@@ -920,4 +959,85 @@ mod fast_lan_tests {
         }
         Ok(())
     }
+    #[tokio::test]
+    #[ignore="explicit two-machine fixture against isolated coordinator"]
+    async fn lan_probe_real_coordinator_client()->Result<()> {
+        let url=std::env::var("GDESK_PROBE_QA_URL")?;
+        let caller=std::env::var("GDESK_LAN_QA_ROLE").as_deref()==Ok("caller");
+        let a=Arc::new(SigningKey::from_bytes(&[41;32]));let b=Arc::new(SigningKey::from_bytes(&[42;32]));
+        let (key,peer)=if caller{(a,b)}else{(b,a)};
+        let peer=hex::encode(peer.verifying_key());
+        let name=if caller{"probe-caller"}else{"probe-host"};
+        let (mut ws,_)=connect_async(&url).await?;
+        let frame=ws.next().await.context("challenge")??;
+        let Msg::Challenge(nonce)=serde_json::from_str::<Msg>(frame.to_text()?)? else {anyhow::bail!("missing challenge")};
+        ensure!(supports_lan_probe(&nonce));
+        let hello=Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&hello_proof(&nonce,name)),version:1,
+            app_version:None,form_factor:None,assistance:false,cross_assist:false,controller_roster:true,desktop_presence:false,
+            lan_hints:Some(local_lan_ips()),lan_probe:true};
+        ws.send(Message::Text(serde_json::to_string(&hello)?.into())).await?;
+        let (out,mut outgoing)=mpsc::channel(32);
+        let mut probes=ProbeTasks::default();
+        let mut beat=tokio::time::interval(Duration::from_secs(1));
+        let mut started:Option<Instant>=None;
+        let mut probe_ip=None;
+        let mut confirmed_at=None;
+        let mut actual:Option<(String,mpsc::Sender<Msg>,tokio::task::JoinHandle<Result<Link>>,Instant)>=None;
+        let result=timeout(Duration::from_secs(30),async{
+            loop {
+                tokio::select! {
+                    _=beat.tick()=>{
+                        ws.send(Message::Text(serde_json::to_string(&Msg::Ping)?.into())).await?;
+                        if caller&&confirmed_at.is_some_and(|t:Instant|t.elapsed()>Duration::from_millis(350))&&actual.is_none(){
+                            confirmed_at=None;
+                            ws.send(Message::Text(serde_json::to_string(&Msg::Open{peer:peer.clone(),kind:Kind::Benchmark})?.into())).await?;
+                        }
+                    }
+                    Some(m)=outgoing.recv()=>{
+                        if let Msg::LanProbeDone{peer_ip,..}=&m {
+                            ensure!(peer_ip.is_some(),"actual authenticated LAN probe failed");
+                            probe_ip=*peer_ip;
+                            eprintln!("LAN QA {} background probe {} ms; verified {peer_ip:?}",name,started.context("probe start")?.elapsed().as_millis());
+                            confirmed_at=Some(Instant::now());
+                        }
+                        if matches!(&m,Msg::LanResult{..}){eprintln!("QA {} sending {m:?}",name);}
+                        ws.send(Message::Text(serde_json::to_string(&m)?.into())).await?;
+                    }
+                    frame=ws.next()=>{
+                        let frame=frame.context("coordinator closed")??;
+                        let m=serde_json::from_str::<Msg>(frame.to_text()?)?;
+                        match m {
+                            Msg::LanProbe{sid,peer:p,caller:c}=>{
+                                ensure!(p==peer&&started.is_none());started=Some(Instant::now());
+                                probes.start(sid,p,c,key.clone(),out.clone());
+                            }
+                            Msg::Prepare{sid,peer:p,caller:c,kind,ticket,lan_fast,lan_preferred,..}=>{
+                                ensure!(p==peer&&c==caller&&lan_fast&&lan_preferred==probe_ip&&probe_ip.is_some());
+                                let request=Request{sid:sid.clone(),peer:p,caller:c,kind,ticket,key:key.clone(),out:out.clone(),route:"auto".into(),lan_fast,lan_preferred};
+                                let (tx,mut rx)=mpsc::channel(16);let t=Instant::now();
+                                let task=tokio::spawn(async move{fast_lan(&request,&mut rx,&Shared::default()).await?.context("preferred LAN failed")});
+                                actual=Some((sid,tx,task,t));
+                            }
+                            m@Msg::LanOffer{..}|m@Msg::LanResult{..}=>{
+                                let sid=match &m{Msg::LanOffer{sid,..}|Msg::LanResult{sid,..}=>sid.clone(),_=>unreachable!()};
+                                if sid.starts_with("probe-"){probes.deliver(&sid,m);}else if let Some((_,tx,_,_))=&actual{if matches!(&m,Msg::LanResult{..}){eprintln!("QA {} got {m:?}",name);}tx.send(m).await?;}
+                            }
+                            Msg::Error(e)=>anyhow::bail!("{e}"),
+                            _=>{}
+                        }
+                    }
+                    result=async{(&mut actual.as_mut().unwrap().2).await},if actual.is_some()=>{
+                        let link=result??;let (sid,_,_,t)=actual.take().unwrap();
+                        eprintln!("LAN QA {} preferred route established {} ms; RTT {} ms",name,t.elapsed().as_millis(),link.conn.rtt().as_millis());
+                        ensure!(Some(link.conn.remote_address().ip())==probe_ip.map(IpAddr::V4));
+                        tokio::time::sleep(Duration::from_millis(1000)).await;
+                        ws.send(Message::Text(serde_json::to_string(&Msg::Closed(sid))?.into())).await?;
+                        return Ok::<(),anyhow::Error>(())
+                    }
+                }
+            }
+        }).await??;
+        Ok(result)
+    }
+
 }

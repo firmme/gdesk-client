@@ -740,6 +740,7 @@ async fn run(
     let mut perms_supported = false;
     let mut lan_supported=false;
     let mut lan_hints=Vec::new();
+    let mut probes=net::ProbeTasks::default();
     let mut next_lan_check=Instant::now();
     loop {
         let m = tokio::select! {
@@ -748,7 +749,7 @@ async fn run(
             if lan_supported && Instant::now()>=next_lan_check {
                 next_lan_check=Instant::now()+Duration::from_secs(9);
                 let current=net::local_lan_ips();
-                if current!=lan_hints {lan_hints=current;Msg::LanHints(lan_hints.clone())}else{Msg::Ping}
+                if current!=lan_hints {probes.clear();lan_hints=current;Msg::LanHints(lan_hints.clone())}else{Msg::Ping}
             }else{Msg::Ping}
         }
         Some(m)=cmd.recv()=>m,
@@ -781,12 +782,13 @@ async fn run(
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
             v.cross_assist_supported = supports_cross_assist(&nonce);
-            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,lan_hints:lan_supported.then(||lan_hints.clone()),cross_assist:!interactive_admin() && !diag}
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,lan_hints:lan_supported.then(||lan_hints.clone()),lan_probe:supports_lan_probe(&nonce)&&!diag&&!interactive_admin(),cross_assist:!interactive_admin() && !diag}
         },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
             if v.account_ready || v.user!=user {v.awaiting_pin=false;v.auth_error.clear();}
             if v.user != user {
+                probes.clear();
                 v.audit.records=None;
                 v.audit.feishu_configured=None;
                 v.audit.feishu_prefs=None;
@@ -864,7 +866,12 @@ async fn run(
         #[cfg(target_os="macos")]
         {Msg::AccountStatus}
         },
-        Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only,lan_fast}=>{
+        Msg::LanProbe{sid,peer,caller}=>{
+            let allowed={let v=state.lock().unwrap();v.user.is_some()&&v.peers.iter().any(|d|d.id==peer&&d.online)&&matches!(v.preferences.route(&peer).wire(),"auto"|"direct")};
+            if allowed&&!diag&&!interactive_admin(){probes.start(sid,peer,caller,key.clone(),out.clone());}
+            continue
+        }
+        Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only,lan_fast,lan_preferred}=>{
         let cross_valid = !confirm_only || (kind == Kind::Assist
             && !interactive_admin() && !diag
             && {
@@ -888,7 +895,7 @@ async fn run(
         let route=std::env::var("UH_ROUTE").unwrap_or_else(|_| {
             if caller {state.lock().unwrap().preferences.route(&peer).wire().into()} else {"auto".into()}
         });
-        let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route,lan_fast};
+        let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route,lan_fast,lan_preferred};
         let (cancel,stop)=tokio::sync::oneshot::channel();
         handles.insert(sid.clone(),(tx,r.peer.clone(),confirm_only));
         {
@@ -1006,6 +1013,7 @@ async fn run(
             continue
         }
         m@Msg::Route{..}|m@Msg::LanOffer{..}|m@Msg::LanResult{..}|m@Msg::Start(_)=>{let sid=match &m{Msg::Start(s)|Msg::Route{sid:s,..}|Msg::LanOffer{sid:s,..}|Msg::LanResult{sid:s,..}=>s,_=>unreachable!()};
+        if sid.starts_with("probe-"){probes.deliver(sid,m.clone());continue}
         if let Some((ch,_,_))=handles.get(sid){let _=ch.try_send(m);}continue}
         Msg::Conflict{peer,affected}=>{
             let mut v=state.lock().unwrap();

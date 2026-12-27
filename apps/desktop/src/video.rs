@@ -4329,7 +4329,7 @@ mod tests {
         let (out, _hub) = mpsc::channel(4);
         let request = crate::net::Request {
             sid: "assist-test".into(), peer: "partner".into(), caller: true,
-            kind: protocol::Kind::Assist, route: String::new(), lan_fast: false, ticket: String::new(),
+            kind: protocol::Kind::Assist, route: String::new(), lan_fast: false, lan_preferred: None, ticket: String::new(),
             key: Arc::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])), out,
         };
         let state = Shared::default();

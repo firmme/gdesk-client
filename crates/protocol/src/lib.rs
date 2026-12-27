@@ -55,6 +55,8 @@ pub const FEATURE_PERMS_MARKER: &str = "audit1:feishu2:perms1:";
 pub const CROSS_ASSIST_MARKER: &str = "audit1:feishu2:perms1:assist2:";
 pub const DESKTOP_PRESENCE_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:";
 pub const LAN_FAST_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:lan1:";
+pub const LAN_PROBE_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:lan1:probe1:";
+pub fn supports_lan_probe(challenge: &str) -> bool { challenge.starts_with(LAN_PROBE_MARKER) }
 pub fn supports_lan_fast(challenge: &str) -> bool { challenge.starts_with(LAN_FAST_MARKER) }
 /// Ephemeral interface hints only; never authorize a connection using an address.
 pub fn clean_lan_hints(mut ips: Vec<std::net::Ipv4Addr>) -> Vec<std::net::Ipv4Addr> {
@@ -324,6 +326,8 @@ pub enum Msg {
         desktop_presence: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lan_hints: Option<Vec<std::net::Ipv4Addr>>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        lan_probe: bool,
     },
     PairService(String),
     ClaimService(String),
@@ -369,9 +373,14 @@ pub enum Msg {
         confirm_only: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         lan_fast: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan_preferred: Option<std::net::Ipv4Addr>,
     },
     /// Replaced only when local interface addresses change.
     LanHints(Vec<std::net::Ipv4Addr>),
+    /// Background transport verification only; never creates an application session.
+    LanProbe { sid: String, peer: String, caller: bool },
+    LanProbeDone { sid: String, peer_ip: Option<std::net::Ipv4Addr> },
     LanOffer { sid: String, cert: String, addresses: Vec<std::net::SocketAddr>, sig: String },
     LanResult { sid: String, ok: bool },
     Route {
