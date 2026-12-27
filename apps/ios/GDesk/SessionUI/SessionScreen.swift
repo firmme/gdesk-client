@@ -484,7 +484,7 @@ private struct SessionControls:View {
                 }
             }
             Section("诊断与安全"){
-                if s.android == nil && s.ownerDesktop && !s.app {
+                if s.android == nil && s.ownerDesktop && !s.app && s.windowsHost {
                     Picker("Windows GPU 编码",selection:Binding(get:{store.preferences.effective(s.preferencesKey).effectiveNativeGPU},set:store.setNativeGPU)){
                         ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
                     }.accessibilityIdentifier("session.nativeGPU")

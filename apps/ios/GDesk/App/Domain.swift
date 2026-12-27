@@ -86,6 +86,7 @@ struct DeskPeer: Decodable, Identifiable, Hashable {
     let permissions:DeskFeaturePermissions?
     let controllerOnly: Bool?
     var isAndroidHost:Bool { role == "android-host" && controllerOnly != true }
+    var isWindowsHost:Bool { !isController && ["svc","host","windows"].contains(role ?? "") }
     var isController:Bool {
         if ["ios","android","mobile"].contains(role ?? ""){return true}
         return controllerOnly ?? ["ctrl","win","ui"].contains(role ?? "")
@@ -554,6 +555,7 @@ struct DeskSession: Identifiable {
     var displayOptions:[UInt32:DeskDisplayOptions]=[:]
     var remoteCursor:DeskRemoteCursor = .arrow
     var nativeCursor=false
+    var windowsHost=false
     var mac = false, hotSwitch = false, catalogSwitch = false, initialSecurityApplied=false, app = false, blocked = false, paused = false, parking = false
     var lockedDesktop=false
     var appInteractive = false, text = false, viewportUpdates = false, recover = false, liveAppMode = false

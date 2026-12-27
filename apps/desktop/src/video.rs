@@ -85,14 +85,14 @@ enum Reply {
 
 /// Read back native display modes on demand; never guess choices from the video tier.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-struct DisplayOptions {
-    index: u32,
-    current: Option<[u32; 3]>,
+pub(crate) struct DisplayOptions {
+    pub index: u32,
+    pub current: Option<[u32; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    initial: Option<[u32; 3]>,
-    modes: Vec<[u32; 3]>,
+    pub initial: Option<[u32; 3]>,
+    pub modes: Vec<[u32; 3]>,
     #[serde(default)]
-    message: Option<String>,
+    pub message: Option<String>,
 }
 impl DisplayOptions {
     fn unavailable(index:u32, message:&str) -> Self {
@@ -3013,6 +3013,13 @@ async fn viewer_phases(
                 panel.android_grant.reply(actual);
                 panel.view_only = !panel.android_grant.controls();
             }
+            panel.display_options_supported = false;
+            panel.display_options.clear();
+            panel.display_requests.clear();
+            // Prefer negotiated platform information over the coordinator's
+            // legacy role hints. Unknown targets do not expose Windows-only settings.
+            if android { panel.windows_host = false; }
+            else if let Some(mac) = raw.get("mac").and_then(|v| v.as_bool()) { panel.windows_host = !mac; }
             panel.screens = match serde_json::from_value::<Screens>(raw)? {
                 Screens::Legacy(names) => names,
                 Screens::Enhanced {
@@ -3028,7 +3035,7 @@ async fn viewer_phases(
                     app_handoff,
                     desktop_text_input: _,
                     hot_switch,
-                    display_options: _,
+                    display_options,
                     audio_playback,
                 } => {
                     panel.audio_playback = !android && audio_playback;
@@ -3040,11 +3047,13 @@ async fn viewer_phases(
                     panel.clip_copy.offers = panel.clip_bulk && clipboard_changes;
                     panel.enhanced = true;
                     panel.mac_host = mac;
+                    panel.display_options_supported = !android && owner_desktop && display_options;
                     panel.privacy_screen_supported = owner_desktop && privacy_screen_supported;
                     panel.privacy_screen_allowed = owner_desktop && privacy_screen_allowed;
                     screens
                 }
             };
+            panel.selected_screen = panel.screens.first().map(|s| s.0);
             if panel.app_switch_intent.is_none() { panel.apply_clipboard_preference(); }
             panel.video.started = Some(Instant::now());
             panel.video.path = crate::net::PathBadge::from_remote(c.remote_address());
@@ -3113,7 +3122,7 @@ async fn viewer_phases(
                     tail = None;
                 }
                 if !owner_desktop
-                    && matches!(a, Action::PrivacyScreen(_) | Action::LockOnDisconnect(_))
+                    && matches!(a, Action::PrivacyScreen(_) | Action::LockOnDisconnect(_) | Action::DisplayOptions(_) | Action::SetDisplayMode { .. })
                 {
                     continue;
                 }
@@ -3241,7 +3250,15 @@ async fn viewer_phases(
                             return Ok::<(), anyhow::Error>(());
                         }
                     }
-                    Reply::DisplayOptions(_) | Reply::AppChanged(..) | Reply::SwitchRejected | Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) | Reply::AppEnded(_) => {}
+                    Reply::DisplayOptions(options) => {
+                        let repaint = {
+                            let mut panel = p.lock().unwrap();
+                            panel.record_display_options(options);
+                            panel.repaint.clone()
+                        };
+                        if let Some((ctx,id)) = repaint { ctx.request_repaint_of(id); }
+                    }
+                    Reply::AppChanged(..) | Reply::SwitchRejected | Reply::PrivacyScreen(_) | Reply::LockOnDisconnect(_) | Reply::DesktopState(_) | Reply::AppParked(_) | Reply::AppKeyboard(_) | Reply::AppEnded(_) => {}
                 }
             }
         };

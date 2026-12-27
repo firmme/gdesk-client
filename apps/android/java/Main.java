@@ -63,6 +63,7 @@ public final class Main extends Activity {
     private volatile boolean foreground;
     private long backgroundedAt;
     private boolean ready;
+    private boolean windowsHost;
     private boolean retryOpening,homePortraitPending;
     private int lastPhysicalOrientation=-1;
     private android.view.OrientationEventListener homePortraitListener;
@@ -363,7 +364,7 @@ public final class Main extends Activity {
 
     private void useGlobalConnectionDefaults(String key) {
         SharedPreferences.Editor edit=prefs.edit();
-        for(String field:new String[]{"quality","bitrate","bitrateMbps","resolution","matchRemoteDisplay","displayDensity","direct","appDirect","pixelExact","color","route","syncClipboard","sound","sound_both","performanceHUD","rawCursor"})
+        for(String field:new String[]{"quality","bitrate","bitrateMbps","resolution","matchRemoteDisplay","displayDensity","direct","appDirect","pixelExact","color","route","syncClipboard","sound","sound_both","performanceHUD","rawCursor","nativeGPU","nativeGPUPolicy"})
             edit.remove(field+key);
         edit.apply();
     }
@@ -963,6 +964,15 @@ public final class Main extends Activity {
             renderConnectionDefaults(scroll.getScrollY());
         });
         defaultToggle(behavior,Symbol.Kind.DISPLAY,"性能浮窗","performanceHUD",SWITCHES,false);
+        profileAction(behavior,Symbol.Kind.REFRESH,"重置会话默认偏好","",()->{
+            new android.app.AlertDialog.Builder(this).setTitle("重置会话默认偏好？")
+                .setMessage("恢复全局默认值，保留账号、设备和设备专属设置。")
+                .setNegativeButton("取消",null).setPositiveButton("重置",(d,n)->{
+                    SharedPreferences.Editor edit=prefs.edit();
+                    for(String key:prefs.getAll().keySet())if(key.startsWith(CONNECTION_DEFAULTS))edit.remove(key);
+                    edit.apply();renderConnectionDefaults(scroll.getScrollY());
+                }).show();
+        });
         if(position>0) scroll.post(()->{ if(inDetail && guidePanel.isShown()) scroll.scrollTo(0,position); });
     }
 
@@ -1319,6 +1329,10 @@ public final class Main extends Activity {
             prefs.edit().putInt("displayDensity"+key,n).apply();
             refresh.run();
         });
+        if(!androidTarget && ("svc".equals(device.optString("role")) || "host".equals(device.optString("role")) || "windows".equals(device.optString("role"))))
+            externalDeviceChoice(body,Symbol.Kind.DISPLAY,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(key),n->{
+                prefs.edit().putInt("nativeGPUPolicy"+key,n).apply();refresh.run();
+            });
         profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","",()->{
             useGlobalConnectionDefaults(key);
             refresh.run();
@@ -1978,12 +1992,14 @@ public final class Main extends Activity {
         metrics = new SessionMetrics();
         route = delay = issue = "";
         mediaEnabled = mediaBulk = mediaBusy = mediaDiscard = mediaPreparing = paused = blocked = hasFrame = mac = waitingCopy = false;
-        boolean androidTarget=false;
+        boolean androidTarget=false;windowsHost=false;
         for(int i=0;i<peers.length();i++) {
             JSONObject device=peers.optJSONObject(i);
             if(device!=null && key.equals(device.optString("id"))) {
                 androidTarget=AndroidHostController.hostRole(device.optString("role"));
                 mac=Artwork.Platform.from(device.optString("role"),false,false)==Artwork.Platform.MAC;
+                String role=device.optString("role");
+                windowsHost=!androidTarget && ("svc".equals(role)||"host".equals(role)||"windows".equals(role));
                 break;
             }
         }
@@ -2139,7 +2155,7 @@ public final class Main extends Activity {
         boolean unknown=!androidPeer.desktop() && !androidPeer.android();
         if(!androidPeer.screens(androidHeader,mode)) return;
         if(androidPeer.android()) {
-            ownerDesktop=hotSwitch=listening=matchRemoteDisplay=false;
+            ownerDesktop=hotSwitch=listening=matchRemoteDisplay=windowsHost=false;
             if(unknown) pad.pointer.direct=connectionToggle(peer,"direct",true);
         } else if(unknown) {
             // A host role learned after the first frame must not rotate the controller.
@@ -2505,7 +2521,7 @@ public final class Main extends Activity {
     private void updatePerformanceHUD(){
         if(performanceHUD==null)return;
         boolean enabled=peer!=null && connectionToggle(peer,"performanceHUD",false);
-        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUChoice!=null){nativeGPUChoice.setText("Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)]);nativeGPUChoice.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
+        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUChoice!=null){nativeGPUChoice.setText("Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)]);nativeGPUChoice.setVisibility(windowsHost && androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
         performanceHUD.setVisibility(enabled?View.VISIBLE:View.GONE);
         sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
     }
@@ -2864,7 +2880,7 @@ public final class Main extends Activity {
             prefs.edit().putBoolean("performanceHUD"+peer,on).apply();updatePerformanceHUD();
         });
         nativeGPUChoice=sessionRow(bar,"Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)],Symbol.Kind.DISPLAY,()->{
-            if(peer==null)return;
+            if(peer==null || !windowsHost || singleApp)return;
             final String target=peer;
             dialog=new android.app.AlertDialog.Builder(this)
                 .setTitle("Windows GPU 编码")
@@ -2874,7 +2890,7 @@ public final class Main extends Activity {
                     if(target.equals(peer)){updatePerformanceHUD();applyVideoMode();}
                 }).setNegativeButton("取消",null).show();
         });
-        nativeGPUChoice.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);
+        nativeGPUChoice.setVisibility(windowsHost && androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);
         statistics=label(bar,"正在统计视频…",12,MUTED);
         refreshScreen=sessionRow(bar,"刷新画面",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
         blackScreenHelp=sessionRow(bar,"黑屏帮助",Symbol.Kind.HELP,()->dialog=new android.app.AlertDialog.Builder(this)
@@ -3728,6 +3744,7 @@ public final class Main extends Activity {
         clearStagedClipboard();
         ready = false;
         peer = null;
+        windowsHost=false;
         androidPeer.begin(false,true,false); // discard all grants before a new connection
         viewOnly=true;
         requested=false;
@@ -4423,7 +4440,8 @@ public final class Main extends Activity {
                 hotSwitch=ownerDesktop && obj.optBoolean("hot_switch");
                 screens=obj.getJSONArray("screens");
                 screenModeCapability=ownerDesktop && obj.optBoolean("display_options");
-                mac=obj.optBoolean("mac");
+                if(obj.has("mac")){mac=obj.optBoolean("mac");windowsHost=androidPeer.desktop() && !mac;}
+                if(!androidPeer.desktop())windowsHost=false;
                 desktopTextInput=obj.optBoolean("desktop_text_input");
                 mediaBulk=androidPeer.desktop() && desktopApp==null && obj.optBoolean("clipboard_bulk");
                 mediaEnabled=mediaBulk || (androidPeer.desktop() && obj.optBoolean("clip_files"));

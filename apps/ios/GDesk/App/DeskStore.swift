@@ -689,7 +689,9 @@ final class DeskStore: ObservableObject {
         s.requestedWindows=windows;s.initialApp=appLaunch != nil;s.appLaunch=appLaunch
         // Initial app Ready has no platform field; canonical Mac host role is "mac".
         // A later desktop Screens response provides the negotiated platform.
-        s.mac=peers.first(where:{$0.id==target})?.role == "mac"
+        let targetPeer=peers.first(where:{$0.id==target})
+        s.mac=targetPeer?.role == "mac"
+        s.windowsHost=targetPeer?.isWindowsHost == true
         if s.initialApp{s.app=true;s.status="正在获取应用显示区域…"}
         sharedFiles=[];viewport=nil;lastViewport=nil;viewportMetrics=nil;lastSentMode=nil
         activeDisplayDensity=p.displayDensity ?? .automatic
@@ -770,7 +772,7 @@ final class DeskStore: ObservableObject {
         if applyMode(p.filling(preferences.effective(s.preferencesKey))){persist(p,device:s.preferencesKey)}
         else{show("画面设置请求未送出。")}
     }
-    func setNativeGPU(_ policy:DeskNativeGPUPolicy){changeMode(forNextApp:true){$0.nativeGPUPolicy=policy;$0.nativeGPU=policy == .experimental}}
+    func setNativeGPU(_ policy:DeskNativeGPUPolicy){guard session?.windowsHost == true,session?.app == false,session?.android == nil else{return};changeMode(forNextApp:true){$0.nativeGPUPolicy=policy;$0.nativeGPU=policy == .experimental}}
     func setRawCursor(_ enabled:Bool){changeMode(forNextApp:true){$0.rawCursor=enabled}}
     func setBitrate(_ rate:DeskBitrate){changeMode(forNextApp:true){$0.bitrate=rate}}
     func setPixelExact(_ enabled:Bool){
@@ -1202,7 +1204,7 @@ final class DeskStore: ObservableObject {
                 var state=active.android ?? DeskAndroidSessionAccess(active.requestedAndroid ?? .view)
                 if info?.android_host==true { state.handshake(info?.android_access) }
                 session?.android=state
-                session?.viewOnly=false;session?.audio=false;session?.mac=false;session?.hotSwitch=false
+                session?.viewOnly=false;session?.audio=false;session?.mac=false;session?.windowsHost=false;session?.hotSwitch=false
                 session?.text=info?.android_host==true && info?.desktop_text_input==true
                 if active.android==nil{session?.direct=preferences.overrides[active.preferencesKey]?.direct ?? true}
                 session?.clipBulk=false;session?.clipLegacy=false;session?.privacyAllowed=false;session?.lockAllowed=false
@@ -1210,7 +1212,8 @@ final class DeskStore: ObservableObject {
                 if info?.android_host != true{session?.status="安卓端未确认共享权限，请更新对端后重连。"}
                 break
             }
-            session?.mac=info?.mac ?? false;session?.hotSwitch=active.kind == .desktop && (info?.hot_switch ?? false)
+            if let mac=info?.mac{session?.mac=mac;session?.windowsHost = !mac}
+            session?.hotSwitch=active.kind == .desktop && (info?.hot_switch ?? false)
             DeskQATrace.event("screens mac=\(info?.mac ?? false) text=\(info?.desktop_text_input ?? false)")
             session?.text=info?.desktop_text_input ?? false;session?.clipBulk=info?.clipboard_bulk ?? false
             session?.clipLegacy=info?.clip_files ?? false

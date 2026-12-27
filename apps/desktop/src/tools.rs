@@ -122,6 +122,9 @@ impl Panel {
         self.direct_window = None;
         self.remote_desktop_state = None;
         self.selected_screen = None;
+        self.display_options_supported = false;
+        self.display_options.clear();
+        self.display_requests.clear();
         self.switching = true;
         self.awaiting_switch = false;
         self.frame = None;
@@ -185,6 +188,7 @@ pub struct Panel {
     pub clip_request: Option<crate::clipboard::Request>,
     pub enhanced: bool,
     pub mac_host: bool,
+    pub windows_host: bool,
     pub android_host: bool,
     pub android_grant: protocol::AndroidGrant,
     pub view_only: bool,
@@ -209,6 +213,9 @@ pub struct Panel {
     pub info: String,
     pub screens: Vec<(u32, String)>,
     pub selected_screen: Option<u32>,
+    pub display_options_supported: bool,
+    pub display_options: std::collections::BTreeMap<u32, crate::video::DisplayOptions>,
+    pub display_requests: std::collections::BTreeMap<u32, std::time::Instant>,
     pub owner_desktop: bool,
     pub privacy_screen_supported: bool,
     pub privacy_screen_allowed: bool,
@@ -219,6 +226,12 @@ pub struct Panel {
     pub remote_desktop_state: Option<protocol::app_window::DesktopState>,
 }
 impl Panel {
+    pub(crate) fn record_display_options(&mut self,options:crate::video::DisplayOptions)->bool {
+        if !self.display_options_supported || !self.screens.iter().any(|s|s.0==options.index){return false;}
+        self.display_requests.remove(&options.index);
+        self.display_options.insert(options.index,options);
+        true
+    }
     /// The hub local session kind (not a peer capability bit) is set only after
     /// the consent/code flow. Clipboard sharing never grants the owner-only controls.
     pub(crate) fn can_share_clipboard(&self) -> bool {
@@ -366,6 +379,10 @@ pub async fn run(
         if r.caller && r.kind.is_desktop() {
             let mut model = state.lock().unwrap();
             panel.android_host = model.peers.iter().any(|d| d.id == r.peer && d.is_android_host());
+            if let Some(target) = model.peers.iter().find(|d| d.id == r.peer) {
+                panel.mac_host = target.role.as_deref() == Some("mac");
+                panel.windows_host = matches!(target.role.as_deref(), Some("svc" | "host" | "windows")) && !panel.android_host;
+            }
             if model.android_control_sessions.remove(&r.sid) {
                 panel.android_grant.request(protocol::AndroidAccess::Control);
             }

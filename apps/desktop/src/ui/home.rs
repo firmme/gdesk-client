@@ -695,14 +695,16 @@ fn connection_profile_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
     });
 }
 
-fn connection_video_controls(ui:&mut egui::Ui,mode:&mut video::Settings,android:bool){
+fn connection_video_controls(ui:&mut egui::Ui,mode:&mut video::Settings,android:bool,windows:bool){
     ui.label("传输分辨率");super::resolution_controls(ui,mode);
     ui.label("帧率");super::fps_controls(ui,&mut mode.fps);
     super::bitrate_control(ui,"connection-bitrate",&mut mode.rate);
-    if !android{super::codec_controls(ui,&mut mode.hevc);super::native_gpu_controls(ui,mode);}
+    if !android{super::codec_controls(ui,&mut mode.hevc);}
+    if windows && !android {super::native_gpu_controls(ui,mode);}
 }
 
 fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, android: bool) {
+    let windows=model.peers.iter().any(|d|d.id==peer && matches!(d.role.as_deref(),Some("svc"|"host"|"windows")));
     egui::CollapsingHeader::new("连接设置")
         .id_salt(("device-connection-settings", peer))
         .show(ui, |ui| {
@@ -736,7 +738,7 @@ fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, 
             }
             ui.separator();
             ui.label("传输画质");
-            connection_video_controls(ui, &mut video, android);
+            connection_video_controls(ui, &mut video, android, windows);
             if !android {
                 ui.separator();
                 connection_profile_controls(ui, &mut profile);
@@ -1542,7 +1544,7 @@ impl App {
             p.mode = (!auto).then(video::Settings::default);
         }
         if let Some(mode) = &mut p.mode {
-            connection_video_controls(ui, mode, false);
+            connection_video_controls(ui, mode, false, true);
         }
         if ui.button("重置连接默认偏好").on_hover_text("只恢复全局连接偏好，不删除设备覆盖和账号。").clicked(){p=preferences::Profile::default();route=preferences::RouteChoice::default();}
         if p != m.preferences.defaults || route != m.preferences.default_route {
