@@ -173,6 +173,45 @@ fn route_choice_only_allows_its_selected_transport() {
     assert!(accepts_path("auto", true) && accepts_path("auto", false));
 }
 
+// The signed Route candidates describe both ends of the same session. A
+// matching private /24 or public gateway is a hint, not proof of LAN access:
+// overlapping RFC1918 networks and carrier NAT can also match. Prefer LAN
+// briefly, but retain every normal fallback and authenticate every path.
+const LAN_HEAD_START_MS: u64 = 350;
+// Older peers still retry coordinated handshakes after 420ms. Keep a
+// shorter preference window until both ends advertise the extended timing.
+const LAN_LEGACY_HEAD_START_MS: u64 = 150;
+const LAN_PRIORITY_CAP: &str = "lan-priority-v1.peer.local";
+fn lan_priority_delay(hint: u64, peer_cert: &[u8]) -> u64 {
+    if peer_cert.windows(LAN_PRIORITY_CAP.len()).any(|b| b == LAN_PRIORITY_CAP.as_bytes()) {
+        hint
+    } else {
+        hint.min(LAN_LEGACY_HEAD_START_MS)
+    }
+}
+fn lan_candidate(a: SocketAddr) -> bool {
+    matches!(a.ip(), IpAddr::V4(ip) if ip.is_private() && punch::usable_ipv4(ip))
+        && a.port() != 0
+}
+fn lan_head_start(route: &str, local: &[SocketAddr], peer: &[SocketAddr]) -> u64 {
+    if !matches!(route, "auto" | "direct") {
+        return 0;
+    }
+    let same_private_subnet = local.iter().copied().filter(|a| lan_candidate(*a)).any(|a| {
+        peer.iter().copied().filter(|b| lan_candidate(*b)).any(|b| {
+            match (a.ip(), b.ip()) {
+                (IpAddr::V4(a), IpAddr::V4(b)) => a.octets()[..3] == b.octets()[..3],
+                _ => false,
+            }
+        })
+    });
+    let same_gateway = (local.iter().copied().any(lan_candidate)
+        || peer.iter().copied().any(lan_candidate))
+        && local.iter().copied().filter(|a| punch::public(*a)).any(|a|
+            peer.iter().copied().any(|b| punch::public(b) && a.ip() == b.ip()));
+    if same_private_subnet || same_gateway { LAN_HEAD_START_MS } else { 0 }
+}
+
 async fn connect_round(
     r: &Request,
     rx: &mut mpsc::Receiver<Msg>,
@@ -228,7 +267,7 @@ async fn connect_round(
         && observed_ip.is_some()
         && (!own_changed || punch::split_mapping(&addresses))
         && r.kind != Kind::Assist;
-    let mut names = vec!["peer.local".to_owned()];
+    let mut names = vec!["peer.local".to_owned(), LAN_PRIORITY_CAP.to_owned()];
     if can_direct && mapping_host.is_some() {
         names.push(mapping::CAP.into());
     }
@@ -266,6 +305,7 @@ async fn connect_round(
         r.caller
     };
     let peer_der = hex::decode(&cert)?;
+    let lan_delay = lan_priority_delay(lan_head_start(&r.route, &local, &addresses), &peer_der);
     let coordinated = can_direct
         && mapping_host.is_some()
         && mapping::capable(&peer_der)
@@ -368,21 +408,13 @@ async fn connect_round(
         .map(|d| d.0)
         .filter(|a| punch::public(*a))
         .collect();
-    // Behind the same gateway, give the already started LAN handshake a
-    // short head start over NAT hairpinning. Public-only runs have no LAN path.
-    let public_delay = if dests.iter().any(|d| d.1 == "LAN")
-        && public
-            .iter()
-            .any(|p| local.iter().any(|a| a.ip() == p.ip()))
-    {
-        25
-    } else {
-        0
-    };
-    note(
-        state,
-        format!("对端候选 {public:?} 本端发起公网握手 {dial_public}"),
-    );
+    // Prefer a proven LAN handshake over NAT hairpin, external IPv6 and
+    // relay candidates. Apply the same absolute deadline to both outgoing
+    // and incoming non-LAN authentication, even with an older peer.
+    let peer_candidates: Vec<_> = dests.iter().map(|d| d.0).collect();
+    note(state, format!("本端 LAN 候选 {:?}；对端 LAN 候选 {:?}，优先窗口 {lan_delay} ms；公网候选 {public:?}，本端发起公网握手 {dial_public}",
+        local.iter().copied().filter(|a| lan_candidate(*a)).collect::<Vec<_>>(),
+        peer_candidates.iter().copied().filter(|a| lan_candidate(*a)).collect::<Vec<_>>()));
     let (socket, checks) = punch::wrap(sock)?;
     let mut ep = Endpoint::new_with_abstract_socket(
         Default::default(),
@@ -397,7 +429,7 @@ async fn connect_round(
             dests.push((
                 local.local_addr()?,
                 name,
-                if r.route == "auto" { delay } else { 0 },
+                if r.route == "auto" { delay + lan_delay } else { 0 },
             ));
             bridges.spawn(bridge(
                 local,
@@ -407,6 +439,7 @@ async fn connect_round(
             ));
         }
     }
+    let lan_deadline = tokio::time::Instant::now() + Duration::from_millis(lan_delay);
     let mut tasks = JoinSet::new();
     let mut dialing = std::collections::HashSet::new();
     let mut dial = |a: SocketAddr, delay: u64, tasks: &mut JoinSet<Result<Connection>>| {
@@ -421,7 +454,9 @@ async fn connect_round(
         .clone();
         let (key, sid, peer) = (r.key.clone(), r.sid.clone(), r.peer.clone());
         tasks.spawn(async move {
-            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let start = tokio::time::Instant::now() + Duration::from_millis(delay);
+            let start = if lan_candidate(a) { start } else { start.max(lan_deadline) };
+            tokio::time::sleep_until(start).await;
             authenticate(
                 endpoint.connect(a, "peer.local")?.await?,
                 true,
@@ -445,7 +480,7 @@ async fn connect_round(
     let mut legacy = r.caller && !coordinated;
     // Leave time for the authenticated return check and the QUIC/TLS flight
     // on mobile links, even if one side found the binding earlier.
-    let retry = tokio::time::sleep(Duration::from_millis(if rendezvous { 1400 } else { 420 }));
+    let retry = tokio::time::sleep(Duration::from_millis(lan_delay + if rendezvous { 1400 } else { 420 }));
     tokio::pin!(retry);
     loop {
         tokio::select! {
@@ -453,7 +488,7 @@ async fn connect_round(
             ()=&mut checks,if !public.is_empty()=>{},
             Some(src)=learned.recv()=>{
                 note(state,format!("认证应答 {src}"));
-                if dial_public{dial(src,public_delay,&mut tasks);}
+                if dial_public{dial(src,0,&mut tasks);}
             },
             _=&mut fallback,if legacy=>{
                 legacy=false;
@@ -464,7 +499,11 @@ async fn connect_round(
                 if r.caller && (!punch::public(address)||!public.iter().any(|p|p.ip()==address.ip())){incoming.ignore();continue}
                 if !accepts_path(&r.route, address.ip().is_loopback()) || r.route=="public"&&!punch::public(address){incoming.ignore();continue}
                 let(key,sid,peer)=(r.key.clone(),r.sid.clone(),r.peer.clone());
-                tasks.spawn(async move{authenticate(incoming.await?,false,key,sid,peer).await});
+                tasks.spawn(async move{
+                    let conn = incoming.await?;
+                    if !lan_candidate(address) { tokio::time::sleep_until(lan_deadline).await; }
+                    authenticate(conn,false,key,sid,peer).await
+                });
             }
             Some(res) = tasks.join_next(), if !tasks.is_empty() => {
                 let Ok(Ok(conn)) = res else { continue };
@@ -479,6 +518,45 @@ async fn connect_round(
                 return Ok(Some(Link { conn, path: format!("{path} {addr}"), _ep: ep, _v6: v6, _bridges: bridges }));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lan_priority_tests {
+    use super::*;
+    fn addrs(values: &[&str]) -> Vec<SocketAddr> {
+        values.iter().map(|v| v.parse().unwrap()).collect()
+    }
+    #[test]
+    fn same_subnet_is_preferred_even_when_public_mappings_differ() {
+        let a = addrs(&["192.168.11.137:1000", "1.2.3.4:2000"]);
+        let b = addrs(&["192.168.11.154:1001", "5.6.7.8:2001"]);
+        assert_eq!(lan_head_start("auto", &a, &b), LAN_HEAD_START_MS);
+        assert_eq!(lan_head_start("auto", &b, &a), LAN_HEAD_START_MS);
+    }
+    #[test]
+    fn symmetric_same_gateway_hairpin_even_if_one_private_candidate_is_missing() {
+        let a = addrs(&["192.168.11.137:1000", "1.2.3.4:2000"]);
+        let b = addrs(&["1.2.3.4:2001"]);
+        assert_eq!(lan_head_start("auto", &a, &b), LAN_HEAD_START_MS);
+        assert_eq!(lan_head_start("auto", &b, &a), LAN_HEAD_START_MS);
+    }
+    #[test]
+    fn older_peers_keep_enough_time_for_their_existing_retry_deadline() {
+        assert_eq!(lan_priority_delay(LAN_HEAD_START_MS, b"peer.local"), LAN_LEGACY_HEAD_START_MS);
+        assert_eq!(lan_priority_delay(LAN_HEAD_START_MS, LAN_PRIORITY_CAP.as_bytes()), LAN_HEAD_START_MS);
+        assert_eq!(lan_priority_delay(0, LAN_PRIORITY_CAP.as_bytes()), 0);
+    }
+    #[test]
+    fn cross_network_and_forced_transports_keep_previous_timing() {
+        let a = addrs(&["192.168.11.137:1000", "1.2.3.4:2000"]);
+        let b = addrs(&["192.168.15.154:1001", "5.6.7.8:2001"]);
+        assert_eq!(lan_head_start("auto", &a, &b), 0);
+        let b = addrs(&["192.168.11.154:1001", "1.2.3.4:2001"]);
+        for route in ["public", "udp", "ws", "relay"] {
+            assert_eq!(lan_head_start(route, &a, &b), 0);
+        }
+        assert_eq!(lan_head_start("direct", &a, &b), LAN_HEAD_START_MS);
     }
 }
 
