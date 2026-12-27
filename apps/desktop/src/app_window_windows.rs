@@ -463,12 +463,27 @@ impl PlacementRecord {
     }
 
     fn restore(&self) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed;
         let Ok(_dpi) = PhysicalDpi::enter() else { return false };
         let root = Window { id: self.id, pid: self.pid, thread: self.thread, process_start: self.start,
             title: String::new(), width: 0, height: 0, x: 0, y: 0 };
         let original = self.placement();
+        let hwnd=self.id as usize as HWND;
+        // A maximized HWND may not follow rcNormalPosition back across a
+        // per-monitor DPI boundary until it leaves the maximized state.
+        // Restore first, then set the exact original show state/rectangle.
+        if let Some(current)=read_placement(&root) {
+            if !placement_matches(&current,&original) && unsafe{IsZoomed(hwnd)}!=0 {
+                unsafe{ShowWindowAsync(hwnd,SW_RESTORE);}
+                for _ in 0..30 {
+                    if !root_is_live(&root){return true;}
+                    if unsafe{IsZoomed(hwnd)}==0{break;}
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
         let mut stable = 0;
-        for attempt in 0..60 {
+        for attempt in 0..120 {
             let Some(current) = read_placement(&root) else {
                 return process_start(self.pid) != Some(self.start)
                     || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindow(self.id as usize as HWND) } == 0;
@@ -695,7 +710,7 @@ impl AppLayout {
             if inadequate_virtual {
                 eprintln!("GDesk: virtual display has insufficient pixels; using native window capture");
             }
-            self.restore();
+            if !self.restore(){return;}
             self.virtual_screen = None;
             drop(self.own_output.take());
             self.virtual_initialized = false;
@@ -721,7 +736,7 @@ impl AppLayout {
                 self.work_area=old_work;
                 // Do not move an application to a failed or unverified mode.
                 if self.app_screen().is_none(){
-                    self.restore();
+                    if !self.restore(){return;}
                     drop(self.own_output.take());
                     self.virtual_initialized=false;
                     self.virtual_screen=None;
@@ -1048,7 +1063,16 @@ fn native_real_ipad_chrome_fallback() -> Result<()> {
         ensure!(current.width>1100 && current.height>760,"Actual Chrome still too small");
         ensure!(current.width.abs_diff((current.height as u64*2360/1640) as u32)<20,"Actual Chrome aspect mismatch");
     }
-    ensure!(read_placement(&root).is_some_and(|p|placement_matches(&placement,&p)),"Chrome placement was not restored");
+    let mut restored=false;
+    for _ in 0..30{
+        if read_placement(&root).is_some_and(|p|placement_matches(&placement,&p)){restored=true;break;}
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !restored {
+        let r=placement.rcNormalPosition;
+        let current=read_placement(&root).map(|p| (p.showCmd,[p.rcNormalPosition.left,p.rcNormalPosition.top,p.rcNormalPosition.right,p.rcNormalPosition.bottom]));
+        anyhow::bail!("Chrome placement was not restored: original={:?}, actual={current:?}",(placement.showCmd,[r.left,r.top,r.right,r.bottom]));
+    }
     Ok(())
 }
 #[test]
@@ -1079,7 +1103,16 @@ fn native_real_ipad_chrome_virtual() -> Result<()> {
             }
         }
     }
-    ensure!(read_placement(&root).is_some_and(|p|placement_matches(&placement,&p)),"Chrome placement was not restored");
+    let mut restored=false;
+    for _ in 0..30{
+        if read_placement(&root).is_some_and(|p|placement_matches(&placement,&p)){restored=true;break;}
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if !restored {
+        let r=placement.rcNormalPosition;
+        let current=read_placement(&root).map(|p| (p.showCmd,[p.rcNormalPosition.left,p.rcNormalPosition.top,p.rcNormalPosition.right,p.rcNormalPosition.bottom]));
+        anyhow::bail!("Chrome placement was not restored: original={:?}, actual={current:?}",(placement.showCmd,[r.left,r.top,r.right,r.bottom]));
+    }
     Ok(())
 }
 #[test]
@@ -1089,11 +1122,20 @@ fn owned_virtual_output_fills_work_area_not_double_aspect_fit() {
     assert_ne!(window_fit_size(viewport,[1080,2300],false),[1080,2300]);
 }
 impl Drop for AppLayout {
-    fn drop(&mut self) { self.restore(); }
+    fn drop(&mut self) {
+        // The display topology can move the window again after the first
+        // rollback. On final teardown verify the saved state once more
+        // after the dedicated display is gone, before clearing its lease.
+        if let Some(saved)=self.saved.take(){
+            let _=saved.original.restore();
+            drop(self.own_output.take());
+            if saved.original.restore(){saved.lease.clear();}
+        }
+    }
 }
 
 impl AppLayout {
-    pub fn restore(&mut self) {
+    pub fn restore(&mut self) -> bool {
         self.detached = false;
         self.visible = None;
         self.work_area = None;
@@ -1101,9 +1143,15 @@ impl AppLayout {
             // The next window may fit the original phone-sized mode again.
             output.invalidate_fit();
         }
-        let Some(saved) = self.saved.take() else { return };
-        if saved.original.restore() { saved.lease.clear(); }
-        // own_output drops after restoring the window, including early exits.
+        let Some(saved) = self.saved.take() else { return true };
+        if saved.original.restore() { saved.lease.clear(); return true; }
+        // When the display and DPI change races the original placement,
+        // release only our owned output and retry on the settled desktop.
+        self.virtual_screen=None;
+        self.virtual_initialized=false;
+        drop(self.own_output.take());
+        std::thread::sleep(Duration::from_millis(150));
+        if saved.original.restore(){saved.lease.clear();true}else{self.saved=Some(saved);false}
     }
 }
 

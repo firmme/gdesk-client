@@ -1246,10 +1246,12 @@ async fn host_scoped(
             root.clone(), original).await;
         // The capture thread/stream and held input have gone away. Roll back
         // just this window, keeping the session display for the next target.
+        // Final teardown owns the saved placement until the virtual output is released.
         #[cfg(windows)]
-        tokio::task::block_in_place(|| layout.restore());
+        let needs_rollback=matches!(&result,Ok(Some(_)));
         #[cfg(target_os = "macos")]
-        if !tokio::task::block_in_place(|| layout.restore()) {
+        let needs_rollback=true;
+        if needs_rollback && !tokio::task::block_in_place(|| layout.restore()) {
             tokio::task::block_in_place(|| drop(layout));
             let error=CatalogError{error:"窗口恢复未完成，已释放专用虚拟屏".into(),desktop_state:None};
             if !session.started{return reply_error(tx,error).await;}
