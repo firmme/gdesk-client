@@ -465,3 +465,73 @@ async fn real_window_layout_diagnosis()->Result<()> {
     }
     Ok(())
 }
+
+/// The real installed test document is moved to an owned virtual screen.
+/// Exercise exactly the same scoped pointer input used by remote clients.
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+#[ignore="requires an authorized real test document and writes three screenshots to a QA directory"]
+async fn real_single_app_dock_autohide()->Result<()> {
+    let title=std::env::var("GDESK_REAL_WINDOW_QA_TITLE")?;
+    let title2=std::env::var("GDESK_REAL_WINDOW_QA_TITLE2")?;
+    let out=std::path::PathBuf::from(std::env::var("GDESK_DOCK_QA_DIR")?);
+    std::fs::create_dir_all(&out)?;
+    let all=app_windows().await?;
+    let first=all.iter().find(|w|w.title.contains(&title)).cloned().ok_or_else(||anyhow::anyhow!("first actual test document not found"))?;
+    let second=all.iter().find(|w|w.title.contains(&title2)).cloned().ok_or_else(||anyhow::anyhow!("second actual test document not found"))?;
+    let original=dock::read();
+    let topology=CGDisplay::active_displays().unwrap();
+    let viewport=Some(Viewport::logical(630,1348));
+    let mut layout=AppLayout::new(&first,viewport);
+    let active=layout.prepare_selected(&first,viewport).await?;
+    let display=layout.display();
+    anyhow::ensure!(dock::read()==Some(true),"Dock must be auto-hidden for the virtual display");
+    let mut input=WindowInput::new(&active);input.set_display(display);
+    anyhow::ensure!(input.foreground(),"real app did not activate");
+    let screen=CGDisplay::new(display).bounds();
+    let capture=|name:&str|->Result<()> {
+        let p=out.join(format!("{name}.png"));
+        let status=std::process::Command::new("/usr/sbin/screencapture").args(["-x","-D","2"]).arg(&p).status()?;
+        anyhow::ensure!(status.success(),"screencapture failed");
+        let image=image::open(p)?;
+        anyhow::ensure!((image.width() as f64/screen.size.width-image.height() as f64/screen.size.height).abs()<0.05,"capture is not the owned virtual display");
+        Ok(())
+    };
+    let pos=|seq,y|Position{seq,relative:false,x:32768,y};
+    input.apply(Action::Move(pos(1,32768)));
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    capture("center-before")?;
+    for n in 2..=16 {
+        input.apply(Action::Move(pos(n,65535)));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    capture("edge-dock-shown")?;
+    input.apply(Action::Move(pos(17,32768)));
+    tokio::time::sleep(Duration::from_millis(1400)).await;
+    capture("center-after")?;
+    let before=image::open(out.join("center-before.png"))?.to_rgb8();
+    let shown=image::open(out.join("edge-dock-shown.png"))?.to_rgb8();
+    let after=image::open(out.join("center-after.png"))?.to_rgb8();
+    let delta=|a:&image::RgbImage,b:&image::RgbImage|->f64 {
+        let mut sum=0u64;let mut n=0u64;
+        for y in a.height()*85/100..a.height(){for x in 0..a.width(){
+            for c in 0..3{sum+=u64::from(a.get_pixel(x,y)[c].abs_diff(b.get_pixel(x,y)[c]));n+=1}
+        }}
+        sum as f64/n as f64
+    };
+    let appearance=delta(&before,&shown);let recovery=delta(&before,&after);
+    eprintln!("Dock screenshot bottom-zone difference: appeared={appearance:.2}, after moving away={recovery:.2}");
+    anyhow::ensure!(appearance>2.0 && recovery<appearance*0.35,"Dock did not visibly appear and disappear as expected");
+    drop(input);
+    // Hot-switch keeps the same virtual display and must not pulse Dock prefs.
+    anyhow::ensure!(layout.restore(),"first document restore failed");
+    anyhow::ensure!(dock::read()==Some(true),"Dock lease released during hot switch");
+    layout.retarget(&second);layout.prepare_selected(&second,viewport).await?;
+    anyhow::ensure!(layout.display()==display && dock::read()==Some(true),"hot switch did not reuse Dock lease");
+    anyhow::ensure!(layout.restore(),"second document restore failed");
+    drop(layout);
+    anyhow::ensure!(dock::read()==original,"Dock preference not restored after session exit");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    anyhow::ensure!(CGDisplay::active_displays().unwrap()==topology,"display topology not restored");
+    Ok(())
+}

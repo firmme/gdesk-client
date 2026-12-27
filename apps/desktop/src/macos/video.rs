@@ -3,6 +3,8 @@ use core_graphics::display::CGDisplay;
 
 #[path = "input.rs"]
 mod input;
+#[path = "dock.rs"]
+mod dock;
 #[path = "cursor.rs"]
 pub(super) mod cursor;
 pub(super) use input::WindowInput;
@@ -420,6 +422,8 @@ struct LayoutState {
 struct VirtualDisplay {
     handle: *mut std::ffi::c_void,
     id: u32,
+    // Release the global Dock lease only when this owned display is gone.
+    _dock: Option<dock::AutoHide>,
 }
 
 // An opaque retained reference, never messaged by Rust. One session owns it.
@@ -453,7 +457,8 @@ impl Placement {
 }
 
 pub(crate) fn recover_layouts() -> bool {
-    crate::layout_journal::recover("mac-window", |placement:Placement| placement.restore() || placement.returned_to_physical(0))
+    let windows=crate::layout_journal::recover("mac-window", |placement:Placement| placement.restore() || placement.returned_to_physical(0));
+    dock::recover() && windows
 }
 
 pub(super) struct AppLayout {
@@ -551,7 +556,7 @@ impl AppLayout {
         Self {
             initial_placement,
             saved: None,
-            screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id }),
+            screen: (!handle.is_null()).then(|| VirtualDisplay { handle, id, _dock:Some(tokio::task::block_in_place(dock::AutoHide::acquire)) }),
             mode,
             creation_error,
             minimum_width: 0,
@@ -1129,7 +1134,7 @@ mod tests {
         let mut reason = 0;
         let handle = unsafe { gd_virtual_create(390, 800, 440, &mut id, &mut reason) };
         assert!(!handle.is_null(), "macOS did not provide an extended display (reason={reason})");
-        let screen = VirtualDisplay { handle, id };
+        let screen = VirtualDisplay { handle, id, _dock:None };
         assert_ne!(id, main);
         let size = CGDisplay::new(id).bounds().size;
         assert_eq!((size.width, size.height), (390.0, 800.0));
@@ -1150,7 +1155,7 @@ mod tests {
             let (mut id, mut reason) = (0, 0);
             let handle = unsafe { gd_virtual_create(390, 800, 440, &mut id, &mut reason) };
             assert!(!handle.is_null(), "creation failed: {reason}");
-            let _screen = VirtualDisplay { handle, id };
+            let _screen = VirtualDisplay { handle, id, _dock:None };
             assert!(CGDisplay::active_displays().unwrap().contains(&id));
             // Bypass Drop to model a hard termination.
             std::process::exit(77);

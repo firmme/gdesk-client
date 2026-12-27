@@ -43,6 +43,26 @@ uint8_t uh_app_desktop_state(void) {
     }
 }
 
+// Dock auto-hide is a per-user system preference, not a per-display API.
+// Use the same native keyboard shortcut as the user, without restarting Dock
+// or writing unrelated preferences. The Rust lease journals the old value.
+int32_t gd_dock_autohide(void) {
+    @autoreleasepool {
+        CFStringRef domain=CFSTR("com.apple.dock");
+        if (!CFPreferencesAppSynchronize(domain)) return -1;
+        CFPropertyListRef value=CFPreferencesCopyAppValue(CFSTR("autohide"),domain);
+        if (!value) return 0; // macOS default: Dock stays visible.
+        int32_t mode=-1;
+        if (CFGetTypeID(value)==CFBooleanGetTypeID()) mode=CFBooleanGetValue(value)?1:0;
+        else if (CFGetTypeID(value)==CFNumberGetTypeID()) {
+            int v=0;
+            if (CFNumberGetValue(value,kCFNumberIntType,&v) && (v==0||v==1)) mode=v;
+        }
+        CFRelease(value);
+        return mode;
+    }
+}
+
 // Coalesce workspace and display wake events. The observer never captures
 // pixels or changes TCC: the next GUI tick checks login, grant and display.
 extern void gd_screen_check_did_wake(void);
