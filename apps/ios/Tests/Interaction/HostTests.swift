@@ -358,6 +358,21 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             camera.setBottomOcclusion(0)
             assertThat(camera.rect==before)
         }
+        test("portrait single app IME keeps already visible input and top text instead of clipping them") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:414,height:900),source:CGSize(width:876,height:1356))
+            let before=camera.rect
+            camera.setBottomOcclusion(371,keeping:pt(0.5,0.34))
+            assertThat(camera.rect==before)
+            assertThat(camera.projected(pt(0.5,0.34)).y<camera.visibleBottom)
+            camera.setBottomOcclusion(0)
+            assertThat(camera.rect==before)
+            camera.setBottomOcclusion(371,keeping:pt(0.5,0.9))
+            assertThat(camera.rect.minY<before.minY && camera.rect.size==before.size)
+            assertThat(camera.projected(pt(0.5,0.9)).y<=camera.visibleBottom)
+            camera.setBottomOcclusion(0)
+            assertThat(camera.rect==before)
+        }
         test("full-height single app and landscape image move their bottom to the keyboard without shrinking") {
             for (stage,source) in [(CGSize(width:780,height:402),CGSize(width:1560,height:804)),(CGSize(width:402,height:778),CGSize(width:1206,height:2334))] {
                 var camera=GDeskCamera()

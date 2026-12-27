@@ -80,9 +80,9 @@ final class GDeskInputEngine {
         camera.restoreDefaultFit();lastTap=nil;coast = .zero
         changed()
     }
-    func setKeyboardOcclusion(_ points:CGFloat){
+    func setKeyboardOcclusion(_ points:CGFloat,preserveInputAnchor:Bool=false){
         let previous=camera.bottomOcclusion
-        camera.setBottomOcclusion(points)
+        camera.setBottomOcclusion(points,keeping:preserveInputAnchor && wire.singleApp && camera.stage.height>camera.stage.width ? cursor:nil)
         if previous != camera.bottomOcclusion{
             // No wire resize. The same projected coordinates are used by Metal and input.
             // Cancel an in-progress gesture across the local coordinate change.

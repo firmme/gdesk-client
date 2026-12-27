@@ -91,7 +91,7 @@ import QuartzCore
     fileprivate func updateKeyboardOcclusion(){
         let before=engine.camera.rect
         let oldHeight=engine.camera.bottomOcclusion
-        engine.setKeyboardOcclusion(max(systemKeyboardOcclusion,computerKeyboardOcclusion))
+        engine.setKeyboardOcclusion(max(systemKeyboardOcclusion,computerKeyboardOcclusion),preserveInputAnchor:systemKeyboardOcclusion>0)
         if oldHeight != engine.camera.bottomOcclusion{
             let c=engine.camera
             DeskQATrace.event("layout stage=\(c.stage) before=\(before) after=\(c.rect) keyboardTop=\(c.visibleBottom)")

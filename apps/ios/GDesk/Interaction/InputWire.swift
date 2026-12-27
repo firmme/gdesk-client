@@ -136,6 +136,7 @@ struct GDeskCamera {
     private(set) var layout=GDeskCanvasLayout.fit
     private(set) var bottomOcclusion:CGFloat=0
     private var preKeyboardPan:CGSize?
+    private var keepKeyboardAnchor=false
     private(set) var userAdjustedZoom=false
     var zoom: CGFloat = 1
     var pan = CGSize.zero
@@ -217,20 +218,34 @@ struct GDeskCamera {
         let lx=max(0,(r.width-stage.width)/2)
         guard r.height>visibleBottom else{return(lx,0,0)}
         let base=verticalBase(r.height)
-        return(lx,visibleBottom-r.height-base,-base)
+        // Permit the original top margin while a tall app's active input is
+        // visible. Bottom alignment would crop the title and first text line.
+        let top=keepKeyboardAnchor && bottomOcclusion>0 ? max(0,(stage.height-r.height)/2):0
+        return(lx,visibleBottom-r.height-base,top-base)
     }
     mutating func constrain() {
         guard rect.width>0,rect.height>0 else{pan = .zero;return}
         let (lx,loY,hiY)=panLimits
         pan.width=max(-lx,min(lx,pan.width));pan.height=max(loY,min(hiY,pan.height))
     }
-    mutating func setBottomOcclusion(_ points:CGFloat){
+    mutating func setBottomOcclusion(_ points:CGFloat,keeping anchor:CGPoint?=nil){
         guard points.isFinite else{return}
         let next=min(max(0,points),max(0,stage.height-1))
         if next==bottomOcclusion{return}
+        let before=rect
         if bottomOcclusion==0 && next>0{preKeyboardPan=pan}
         if next==0,let saved=preKeyboardPan{pan=saved;preKeyboardPan=nil}
         bottomOcclusion=next
+        keepKeyboardAnchor=next>0 && anchor != nil && before.height>visibleBottom
+        if keepKeyboardAnchor,let anchor,anchor.y.isFinite {
+            // If the whole portrait app cannot fit above the IME without
+            // scaling, keep the last interaction visible and move the
+            // original camera only as far as required. Preserve top content
+            // if the active input was already in the visible region.
+            let margin=min(24,visibleBottom/4)
+            let desired=min(before.minY,visibleBottom-margin-before.height*min(1,max(0,anchor.y)))
+            pan.height=desired-verticalBase(before.height)
+        }
         // No resize or double translation; rect adjusts only pixels that
         // are actually covered by the docked keyboard.
         constrain()

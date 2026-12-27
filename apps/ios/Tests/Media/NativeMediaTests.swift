@@ -322,11 +322,18 @@ final class NativeMediaTests: XCTestCase {
             XCTAssertEqual(input.cameraPresentation.stage,stage)
             let imeHeight=input.engine.camera.bottomOcclusion
             if imeHeight>20 {
-                if rect.maxY<=input.engine.camera.visibleBottom+0.5{XCTAssertEqual(input.cameraPresentation.rect.midY,rect.midY,accuracy:0.5)}
-                else{XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY)}
+                let visible=input.engine.camera.visibleBottom
+                let keepAnchor=store.session?.app == true && stage.height>stage.width && rect.height>visible
+                if keepAnchor {
+                    XCTAssertLessThanOrEqual(input.engine.camera.projected(input.engine.cursor).y,visible+0.5)
+                    XCTAssertLessThanOrEqual(input.cameraPresentation.rect.minY,rect.minY+0.5)
+                }else{
+                    if rect.maxY<=visible+0.5{XCTAssertEqual(input.cameraPresentation.rect.midY,rect.midY,accuracy:0.5)}
+                    else{XCTAssertLessThan(input.cameraPresentation.rect.midY,rect.midY)}
+                    XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,visible+0.5)
+                }
                 XCTAssertEqual(input.cameraPresentation.rect.width,rect.width,accuracy:0.5)
-            XCTAssertEqual(input.cameraPresentation.rect.height,rect.height,accuracy:0.5)
-            XCTAssertLessThanOrEqual(input.cameraPresentation.rect.maxY,input.engine.camera.visibleBottom+0.5)
+                XCTAssertEqual(input.cameraPresentation.rect.height,rect.height,accuracy:0.5)
             }else{
                 XCTAssertEqual(input.cameraPresentation.rect,rect,"Undocked/hardware IME should not reserve fictitious space")
             }
