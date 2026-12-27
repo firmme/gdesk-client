@@ -30,8 +30,14 @@ final class DirectInput extends EditText {
         setInputType(InputType.TYPE_CLASS_TEXT);
         setImeOptions(EditorInfo.IME_ACTION_NONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI |
                 EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        setAlpha(0);
+        // A normal-sized editor anchor is kept behind the remote canvas.
+        // Keep it opaque to the input framework but draw no local field/text.
+        setTextColor(android.graphics.Color.TRANSPARENT);
+        setHintTextColor(android.graphics.Color.TRANSPARENT);
+        setBackgroundColor(android.graphics.Color.TRANSPARENT);
+        setCursorVisible(false);
         setFocusableInTouchMode(true);
+        setClickable(false);
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         setPadding(0,0,0,0);
         setImportantForAutofill(IMPORTANT_FOR_AUTOFILL_NO);
@@ -155,6 +161,17 @@ final class DirectInput extends EditText {
                 return dispatchKeyEvent(event);
             }
         };
+    }
+
+    @Override public boolean onTouchEvent(android.view.MotionEvent event) { return false; }
+
+    @Override public boolean onKeyPreIme(int code,KeyEvent event) {
+        if(android.os.Build.VERSION.SDK_INT<30 && code==KeyEvent.KEYCODE_BACK
+                && event.getAction()==KeyEvent.ACTION_UP && !event.isCanceled() && hasFocus()) {
+            host.closePhoneKeyboard();
+            return true;
+        }
+        return super.onKeyPreIme(code,event);
     }
 
     @Override public boolean onKeyDown(int code,KeyEvent event) {

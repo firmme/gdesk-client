@@ -14,3 +14,20 @@ On the existing iQOO → MacBook single-app session, Android reported `mInputSho
 ## Verification
 
 GUI7: Java source compiled against Android API 35; `ImeOpenRecoveryTest`, `ImeCommitTest`, `GestureMotionTest` passed with assertions enabled. Signed Android release-format APK built, original certificate checked by build script. The device's existing session remained open and was not overwritten during candidate preparation. Real-device candidate regression pending installation.
+
+
+## Real-device follow-up: first recovery candidate vs. input-anchor candidate
+
+The recovery-only APK (1c4ed874…; installed 22:02:51) reproduced the original fault immediately on a real TextEdit single-app session. The newly generated editor ID changed from 1 to 2, confirming the automatic retry executed, but the IME source still measured one pixel. The new system-input-method menu entry appeared and opened the Android picker. Switching to Sogou and back while Sogou was actually displayed restored WeChat to 1062px. Another related bug was identified: the system still reported a served connection to a DirectInput editor without the actual view focus; typing did not reach TextEdit until re-selecting the phone IME. Thus retrying alone is insufficient.
+
+The second candidate removes the 1×1 alpha-zero proxy and supplies a normal 160×48dp editor (525×158 physical pixels on the test device), transparent drawing only, behind the video/pointer stack without reserving layout space. The editor is explicitly detached on close, and transient window focus loss during the picker is not mistaken for deliberate dismissal. Recovery remains bounded.
+
+Second candidate (SHA256 e39bf521f572ef22a484ac9d40f4a42f0c2e9aa6a3af47d955db0def2309c344; installed 22:10:21), actual iQOO → MacBook Air with WeChat Keyboard:
+
+- Ordinary desktop first open plus 5 close/reopen cycles: 6/6. Second GDesk cold process restart: first open 1/1.
+- Real TextEdit single-app first open plus 5 close/reopen cycles: 6/6. System IME switch to Sogou and restore WeChat, then reopen: 1/1.
+- All 14 successful opens: actual IME source `[0,1738][1260,2800]` (1062px), a focused 525×158 `DirectInput`, no one-pixel recurrence or fresh retry editor required. Explicit close reported hidden. No viewport changes were caused by adding editor geometry.
+- Actual keyboard taps and Chinese candidate selection in the real TextEdit document wrote `ok` and `你好`; desktop-mode taps also wrote `他`. Verified through the dedicated test document, not a mock text field. Touching the remote editor with IME open retained local editor focus.
+- Both candidate builds passed Android 35 Java compilation, IME recovery/Unicode/viewport regression tests and original APK signing verification. The final candidate remains installed, original WeChat IME restored, remote test session disconnected. No formal release.
+
+The A/B observation supports the old tiny transparent editor and stale focus state as major app-side compatibility risks. It does not establish a universal third-party IME root cause, and rare recurrence/floating keyboard variants still need longer field observation.

@@ -66,7 +66,7 @@ final class RemoteKeyboard extends LinearLayout {
             } catch(RuntimeException | LinkageError ignored) { /* optional OEM data */ }
         }
         boolean started=page==3?direct.imeActivity()!=imeActivityAtOpen:field.length()>0;
-        ImeOpenRecovery.Action action=imeRecovery.check(visible,coverage,started);
+        ImeOpenRecovery.Action action=imeRecovery.check(visible && editor().hasFocus(),coverage,started);
         if(action==ImeOpenRecovery.Action.RETRY) {
             // Some IMEs (including WeChat Keyboard on OriginOS) report visible
             // with a one-pixel window. A fresh editor and explicit show request
@@ -139,13 +139,22 @@ final class RemoteKeyboard extends LinearLayout {
     // soft keyboard is still open. The intentional recovery hide is not a
     // user dismissal. A zero-inset floating keyboard remains valid.
     void systemImeVisibility(boolean visible,int coverage) {
-        if(getVisibility()!=VISIBLE || !phoneIme() || recoveringIme)return;
+        if(getVisibility()!=VISIBLE || !phoneIme() || recoveringIme || !hasWindowFocus())return;
         imeCoverage=visible?coverage:0;
         if(visible) {
             sawSystemIme=true;
             awaitingIme=false;
             if(coverage!=1) imeRecoveryFailed=false;
         } else if(sawSystemIme) dismiss(false);
+    }
+
+    void hostFocusRegained() {
+        if(!isShown() || !phoneIme() || recoveringIme || !hasWindowFocus())return;
+        // A system IME picker or popup can temporarily remove window focus
+        // and report hidden insets. That is not an intentional keyboard close.
+        WindowInsets i=getRootWindowInsets();
+        boolean hidden=android.os.Build.VERSION.SDK_INT>=30 && i!=null && !i.isVisible(WindowInsets.Type.ime());
+        if(!editor().hasFocus() || (hidden && (sawSystemIme || awaitingIme))) openIme(true);
     }
 
     @Override public boolean dispatchKeyEventPreIme(KeyEvent event) {
@@ -162,7 +171,7 @@ final class RemoteKeyboard extends LinearLayout {
         field.requestFocus();
         if(!field.hasFocus()) return;
         InputMethodManager manager=host.getSystemService(InputMethodManager.class);
-        // The one-pixel editor is reused. Some IMEs retain the old connection
+        // The invisible editor is reused. Some IMEs retain the old connection
         // after hide/reattach; its generation was invalidated on close. Give
         // every newly opened page a fresh InputConnection, even if an early
         // visibility callback already reported that the keyboard is visible.
@@ -225,10 +234,7 @@ final class RemoteKeyboard extends LinearLayout {
         DirectInput input=new DirectInput(host);
         input.setId(View.generateViewId());
         input.setTextSize(15);
-        input.setTextColor(Color.WHITE);
-        input.setHintTextColor(DIM);
-        input.setBackground(host.shape(KEY,9));
-        input.setPadding(dp(10),0,dp(10),0);
+        input.setPadding(0,0,0,0);
         return input;
     }
 
@@ -321,9 +327,10 @@ final class RemoteKeyboard extends LinearLayout {
         removeCallbacks(showIme);
         removeCallbacks(retryIme);
         removeCallbacks(checkImeOpen);
+        if(requestHide)host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
         direct.reset();
         editor().clearFocus();
-        if(requestHide)host.getSystemService(InputMethodManager.class).hideSoftInputFromWindow(getWindowToken(),0);
+        if(direct.getParent() instanceof ViewGroup)((ViewGroup)direct.getParent()).removeView(direct);
     }
 
     void close() { imeRecoveryFailed=false; dismiss(true); }
@@ -369,7 +376,7 @@ final class RemoteKeyboard extends LinearLayout {
         if(phoneIme()) {
             EditText field=editor();
             if(field.getParent()!=null) ((ViewGroup)field.getParent()).removeView(field);
-            if(page==3) body.addView(field,new LayoutParams(1,1));
+            if(page==3) host.attachDirectEditor(direct);
             else {
                 LinearLayout line=host.row(body);
                 line.addView(field,new LayoutParams(0,dp(44),3));

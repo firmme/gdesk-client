@@ -3285,6 +3285,17 @@ public final class Main extends Activity {
         menu.show();
     }
 
+    void attachDirectEditor(DirectInput editor) {
+        if(editor.getParent()==stage)return;
+        if(editor.getParent() instanceof ViewGroup)((ViewGroup)editor.getParent()).removeView(editor);
+        // Real editor geometry, behind video/pointer, outside the keyboard
+        // deck's measured height. The editor never consumes remote space.
+        FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(dp(160),dp(48),Gravity.TOP|Gravity.LEFT);
+        stage.addView(editor,0,lp);
+    }
+
+    void closePhoneKeyboard() { if(keyboard!=null && keyboard.phoneIme()) keyboard.close(); }
+
     private void placeKeyboard(boolean floating) {
         if(keyboard.floating()==floating) return;
         ((ViewGroup)keyboard.getParent()).removeView(keyboard);
@@ -3829,7 +3840,11 @@ public final class Main extends Activity {
     @Override public void onWindowFocusChanged(boolean focus) {
         super.onWindowFocusChanged(focus);
         if (!focus) { pasteIntent.cancel(); releaseHardwareKeys(); if(pad!=null) pad.release(); }
-        if (focus && remote!=null && remote.isShown()) { immersive(); maybeOpenLockKeyboard(); }
+        if (focus && remote!=null && remote.isShown()) {
+            immersive();
+            if(keyboard!=null)keyboard.hostFocusRegained();
+            maybeOpenLockKeyboard();
+        }
     }
     @Override public void onBackPressed() {
         if (switchingApp!=null) {clearAppHandoff(); return;}
