@@ -535,3 +535,116 @@ async fn real_single_app_dock_autohide()->Result<()> {
     anyhow::ensure!(CGDisplay::active_displays().unwrap()==topology,"display topology not restored");
     Ok(())
 }
+
+/// Same silicon, same real browser, same backing pixels and encoder. Keep the
+/// temporary virtual monitor connected in all rounds (even the physical ones)
+/// so the WindowServer topology and background display count remain constant.
+#[tokio::test(flavor="multi_thread",worker_threads=4)]
+#[ignore="interactive same-host physical/virtual benchmark, requires real Chrome, TCC and a native QA scroll helper"]
+async fn real_matched_physical_virtual_capture_ab()->Result<()> {
+    use core_graphics::display::CGDisplay;
+    anyhow::ensure!(crate::service::accessibility()&&crate::service::screen_access(),"native permissions unavailable");
+    let physical=CGDisplay::main().id;
+    let p_mode=CGDisplay::new(physical).display_mode().ok_or_else(||anyhow::anyhow!("physical mode missing"))?;
+    let (w,h)=(p_mode.width() as u32,p_mode.height() as u32);
+    let (pw,ph)=(p_mode.pixel_width() as u32,p_mode.pixel_height() as u32);
+    anyhow::ensure!(pw==2*w&&ph==2*h,"matching test requires 2x physical mode");
+    let temp=tempfile::tempdir()?;
+    let mut browser=Command::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome");
+    browser.arg(format!("--user-data-dir={}",temp.path().join("profile").display()))
+        .args(["--no-first-run","--no-default-browser-check","--disable-extensions","--new-window","https://www.apple.com.cn/mac/"])
+        .kill_on_drop(true).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let child=browser.spawn()?;let pid=child.id().unwrap();
+    let target=timeout(Duration::from_secs(22),async {
+        loop {
+            if let Some(window)=app_windows().await?.into_iter().find(|win|win.pid==pid && win.title.to_lowercase().contains("mac")){return Ok::<_,anyhow::Error>(window)}
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }).await??;
+    eprintln!("AB actual Chrome page title={}",target.title);
+    let started=unsafe{uh_app_process_start(pid as i32)};
+    tokio::task::block_in_place(||unsafe{gd_activate_scoped_window(target.id as u32,pid as i32,started);});
+    let original=timeout(Duration::from_secs(12),async{loop{if let Some(p)=Placement::read(target.id as u32,pid as i32,started){break p;}tokio::time::sleep(Duration::from_millis(160)).await;}}).await.map_err(|_|anyhow::anyhow!("browser AX snapshot unavailable"))?;
+    let mut v=0;let mut reason=0;
+    let handle=tokio::task::block_in_place(||unsafe{gd_virtual_create(w,h,220,&mut v,&mut reason)});
+    anyhow::ensure!(!handle.is_null(),"could not create matched virtual display {reason}");
+    let _screen=VirtualDisplay{handle,id:v,_dock:None};
+    // WindowServer can return a nil CGDisplayMode inside its owning process,
+    // while a separate process (as in the actual headless-owner architecture)
+    // sees the real HiDPI mode. Verify independently before fixing both streams
+    // to that exact shared backing size.
+    let probe_helper=std::env::var("GDESK_AB_MODE_PROBE")?;
+    let probe=std::process::Command::new(probe_helper).arg(v.to_string()).output()?;
+    let observed=String::from_utf8_lossy(&probe.stdout);
+    anyhow::ensure!(probe.status.success()&&observed.contains(&format!("id={v} {w}x{h} points {pw}x{ph} backing")),"virtual display did not advertise identical mode: {observed}");
+    eprintln!("AB independently verified virtual: {observed}");
+    let real=displays()?.into_iter().find(|d|d.index==physical).unwrap();
+    let virtual_display=displays()?.into_iter().find(|d|d.index==v).unwrap();
+    eprintln!("AB matched logical={w}x{h}, backing={pw}x{ph}, physical={physical},virtual={v}");
+    tokio::time::sleep(Duration::from_secs(3)).await; // real webpage warmup before first recorded trial
+    let secs=std::env::var("GDESK_AB_ROUND_SECONDS").ok().and_then(|s|s.parse::<u64>().ok()).unwrap_or(30).clamp(10,60);
+    let scroll=std::env::var("GDESK_AB_SCROLL_HELPER")?;
+    let mut reports=Vec::new();
+    for (label,screen) in [("A1-physical",real),("B1-virtual",virtual_display),("B2-virtual",virtual_display),("A2-physical",real)] {
+        let wanted=[screen.x as f64+10.,screen.y as f64+40.,w as f64-20.,h as f64-112.];
+        tokio::task::block_in_place(||unsafe{gd_activate_scoped_window(target.id as u32,pid as i32,started);});
+        let placed=tokio::task::block_in_place(||unsafe{gd_window_restore(target.id as u32,pid as i32,started,&wanted,screen.index,false)});
+        anyhow::ensure!(placed,"{label} could not place exact matched browser rectangle");
+        let current=Placement::read(target.id as u32,pid as i32,started).ok_or_else(||anyhow::anyhow!("window disappeared"))?;
+        anyhow::ensure!(current.display==screen.index&&current.original.iter().zip(wanted).all(|(a,b)|(a-b).abs()<1.),"{label} browser geometry differed {:#?}",current.original);
+        tokio::task::block_in_place(||unsafe{gd_activate_scoped_window(target.id as u32,pid as i32,started);});
+        // Reset actual Chrome scrollbar using the platform's ordinary shortcut.
+        let (keys,_,_)=InputWorker::spawn();
+        for (key,down) in [(91,true),(38,true),(38,false),(91,false)]{keys.send(InputCmd::Action(Action::Key(key,down)));tokio::time::sleep(Duration::from_millis(25)).await;}
+        drop(keys);
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let mode=Settings{size:11,fps:30,rate:10,hevc:true,fit:Some(Fit::viewport([pw,ph])),source_size:Some([w,h]),..Default::default()};
+        let (ow,oh,_,_)=profile(mode);let (_a,_b,client,host)=crate::tests::pair().await?;
+        let panel=PanelRef::default();let (delay,mut ack)=watch::channel(0u64);
+        let check=async {
+            timeout(Duration::from_secs(12),async{ack.changed().await}).await??;
+            // Wait for the first complete native decoded frame before scrolling.
+            timeout(Duration::from_secs(5),async{loop{if panel.lock().unwrap().decoded>0{break}tokio::time::sleep(Duration::from_millis(10)).await;}}).await?;
+            let scroll_child=Command::new(&scroll).args([format!("{}",screen.x as f64+w as f64*0.55),format!("{}",screen.y as f64+h as f64*0.55),secs.to_string()]).kill_on_drop(true).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
+            let start=Instant::now();let initial=panel.lock().unwrap().decoded;let mut last=initial;
+            let mut last_frame=None;let mut ack_ms=Vec::new();let mut gaps=Vec::new();let mut signatures=0u64;let mut signature=None;
+            let mut tick=tokio::time::interval(Duration::from_millis(4));tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut mbps=Vec::new();let mut next_stat=Instant::now();
+            while start.elapsed()<Duration::from_secs(secs){
+                tokio::select!{
+                    result=ack.changed()=>{result?;ack_ms.push(*ack.borrow_and_update() as f64);}
+                    _=tick.tick()=>{
+                        let p=panel.lock().unwrap();
+                        if p.decoded!=last {
+                            if let Some(f)=p.frame.as_ref(){
+                                anyhow::ensure!(f.size==[ow,oh],"encoded dimensions changed during trial");
+                                if let Some(previous)=last_frame {gaps.push(f.decoded_at.duration_since(previous).as_secs_f64()*1000.);}
+                                last_frame=Some(f.decoded_at);
+                                // Sample actual decoded luma to distinguish visible content changes from idle duplicates.
+                                let mut hash=0u64;for y in (32..oh-32).step_by((oh/32).max(1)){for x in (32..ow-32).step_by((ow/32).max(1)){hash=hash.wrapping_mul(1099511628211)^u64::from(f.data[y*ow+x]);}}
+                                if signature!=Some(hash){signatures+=1;signature=Some(hash);}
+                            }
+                            last=p.decoded;
+                        }
+                        if Instant::now()>=next_stat {mbps.push(p.video.mbps);next_stat=Instant::now()+Duration::from_secs(1);}
+                    }
+                }
+            }
+            drop(scroll_child);
+            let p=panel.lock().unwrap();let count=p.decoded-initial;let elapsed=start.elapsed().as_secs_f64();
+            anyhow::ensure!(!p.video.software,"decoder fell back to software; not a matched test");
+            anyhow::ensure!(count>30 && signatures>20,"actual webpage did not visibly change enough: {count}/{signatures}");
+            let pct=|xs:&mut Vec<f64>,p:f64|->f64{xs.sort_by(|a,b|a.total_cmp(b));if xs.is_empty(){0.}else{xs[((xs.len()-1)as f64*p) as usize]}};
+            let ack50=pct(&mut ack_ms,0.5);let ack95=pct(&mut ack_ms,0.95);let gap95=pct(&mut gaps,0.95);let maxgap=pct(&mut gaps,1.);let rate50=pct(&mut mbps,0.5);
+            let report=format!("AB_RESULT {label} decoded={} changed={} elapsed={:.2} fps={:.2} ack_p50={:.1} ack_p95={:.1} gap_p95={:.1} maxgap={:.1} mbps_p50={:.2} ack_samples={}",count,signatures,elapsed,count as f64/elapsed,ack50,ack95,gap95,maxgap,rate50,ack_ms.len());
+            eprintln!("{report}");Ok::<_,anyhow::Error>(report)
+        };
+        eprintln!("AB_BEGIN {label} {}x{} H265 30fps 10Mbps",ow,oh);
+        let report=tokio::select!{r=capture(&host,mode,screen,ColorMode::True,&delay,None)=>{r?;anyhow::bail!("capture ended before benchmark")},r=super::render(&client,&panel)=>{r?;anyhow::bail!("decoder ended before benchmark")},r=timeout(Duration::from_secs(secs+22),check)=>r??};
+        reports.push(report);
+        drop(client);drop(host);tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    anyhow::ensure!(tokio::task::block_in_place(||original.restore()),"failed to restore test browser placement");
+    drop(child);eprintln!("AB COMPLETE {} trials",reports.len());
+    Ok(())
+}
