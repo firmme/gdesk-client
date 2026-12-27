@@ -2210,6 +2210,7 @@ async fn encode_observed(
             break;
         };
         let enc = encoder.as_str();
+        if cfg!(test) && std::env::var("GDESK_DISPLAY_WAKE_TRACE").as_deref()==Ok("1"){eprintln!("WAKE_ENCODER {enc}");}
         let hevc = enc.starts_with("hevc_") || enc == "libx265";
         let bufsize_kbps = encoder_bufsize_kbps(enc, rate, lan);
         let mut cmd = ffmpeg()?;
@@ -2322,6 +2323,7 @@ async fn encode_observed(
             "nut",
             "pipe:1",
         ]);
+        let encoder_started=Instant::now();
         let mut child = cmd.spawn()?;
         drop(cmd);
         crate::trace("encoder-start-mbps", rate as u64);
@@ -2347,10 +2349,13 @@ async fn encode_observed(
         let mut stalled = false;
         let timed_out = &mut stalled;
         let feed = async move {
-            let startup = tokio::time::Instant::now() + first_budget;
-            if mode.app_media && rx.borrow().1.is_empty() {
-                timeout(first_budget, rx.changed()).await??;
+            if rx.borrow().1.is_empty() {
+                timeout(Duration::from_secs(6),async{
+                    while rx.borrow().1.is_empty(){rx.changed().await?;}
+                    Ok::<(),anyhow::Error>(())
+                }).await??;
             }
+            let startup = tokio::time::Instant::now() + first_budget;
             // AMF and FFmpeg VideoToolbox can withhold the last packet until the
             // next input. A single repeat drains an isolated image, including
             // the IDR and the final position of a drag. No periodic idle feed.
@@ -2367,7 +2372,7 @@ async fn encode_observed(
                 let repeat = if first {
                     false
                 } else {
-                    let room = pending.len() < window.limit(c.rtt(), interval) + usize::from(needs_drain);
+                    let room = pending.len() < window.limit(c.rtt(), interval) + usize::from(needs_drain || !primed);
                     tokio::select! {
                         biased;
                         result=ack.read_u8(),if !pending.is_empty()=>{
@@ -2385,8 +2390,11 @@ async fn encode_observed(
                             if !primed && let (Some(out), Some(epoch)) = (decoded_epoch, mode.app_epoch) {
                                 out.store(epoch, std::sync::atomic::Ordering::Release);
                             }
+                            if !primed {
+                                crate::trace("first-decode-ack-ms",tokio::time::Instant::now().saturating_duration_since(startup-first_budget).as_millis() as u64);
+                            }
                             primed=true;
-                            if pending.is_empty() { drain = None; }
+                            if pending.is_empty() || !needs_drain { drain = None; }
                             // The reverse path of the decode ACK is approximated by half the RTT.
                             delay.send_replace(elapsed.saturating_sub(c.rtt()/2).as_millis() as u64);
                             continue;
@@ -2404,14 +2412,12 @@ async fn encode_observed(
                     (None, drain.take().unwrap())
                 } else {
                     let (stamp, frame) = rx.borrow_and_update().clone();
-                    if needs_drain {
+                    if needs_drain || (!primed && enc!="libx264" && enc!="libx265") {
                         drain = Some(frame.clone());
                         drain_at = tokio::time::Instant::now()
-                            + if primed {
-                                interval + Duration::from_millis(4)
-                            } else {
-                                Duration::ZERO
-                            };
+                            + if primed {interval+Duration::from_millis(4)}
+                              else if needs_drain {Duration::ZERO}
+                              else {Duration::from_millis(90)};
                     }
                     (Some(stamp), frame)
                 };
@@ -2447,9 +2453,19 @@ async fn encode_observed(
                 }
             }
         };
+        let forward=async {
+            if cfg!(test) && std::env::var("GDESK_DISPLAY_WAKE_TRACE").as_deref()==Ok("1"){
+                let mut first=vec![0u8;65536];
+                let n=output.read(&mut first).await?;
+                eprintln!("WAKE_ENCODE_BYTES ms={} n={}",encoder_started.elapsed().as_millis(),n);
+                if n==0{return Ok(0u64);}
+                stream.0.write_all(&first[..n]).await?;
+            }
+            tokio::io::copy(&mut output,&mut stream.0).await
+        };
         tokio::select! {
             res = feed => { if c.close_reason().is_some() {return res;} },
-            res = tokio::io::copy(&mut output, &mut stream.0) => {
+            res = forward => {
                 if c.close_reason().is_some() {
                     res?;
                 }
@@ -2691,6 +2707,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
             Err(e) => return Err(e),
         };
         let (w, h, fps, _) = profile(mode);
+        if cfg!(test) && std::env::var("GDESK_DISPLAY_WAKE_TRACE").as_deref()==Ok("1"){eprintln!("WAKE_DECODER hevc={}",mode.hevc);}
         let (software, source_size) = {
             let mut panel = p.lock().unwrap();
             panel.video.delay_ms = None;
@@ -2699,6 +2716,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                 source_geometry(mode, &panel.screens, panel.selected_screen),
             )
         };
+        let decoder_started=Instant::now();
         let (mut stdout, out) = frame_pipe()?;
         let mut child = ffmpeg()?
             .stdout(out)
@@ -2754,7 +2772,10 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
                         *last_packet.lock().unwrap() = Instant::now();
                         crate::trace("rx", n as u64);
                         received.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
-                        received_total.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        let previous=received_total.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+                        if previous==0 && cfg!(test) && std::env::var("GDESK_DISPLAY_WAKE_TRACE").as_deref()==Ok("1") {
+                            eprintln!("WAKE_RX_BYTES ms={} n={}",decoder_started.elapsed().as_millis(),n);
+                        }
                         if stdin.write_all(&buf[..n]).await.is_err() {
                             stdin_broken.store(true, std::sync::atomic::Ordering::Release);
                             break;
@@ -2798,7 +2819,10 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
             while let Ok(pair) = read_frame(stdout, bytes).await {
                 (stdout, bytes) = pair;
                 let decoded_at = Instant::now();
-                decoded_this_stream.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let previous=decoded_this_stream.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if previous==0 && cfg!(test) && std::env::var("GDESK_DISPLAY_WAKE_TRACE").as_deref()==Ok("1"){
+                    eprintln!("WAKE_RENDER_FRAME ms={}",decoder_started.elapsed().as_millis());
+                }
                 crate::trace("decode", 0);
                 if !software
                     && health.observe(last_packet.lock().unwrap().elapsed(), fps)
@@ -3360,6 +3384,12 @@ async fn viewer_phases(
 async fn host_phases(
     c: &Connection, p: &PanelRef, state: &Shared, owner_desktop: bool,
 ) -> Result<()> {
+    #[cfg(target_os="macos")]
+    let woke_sleeping_display=owner_desktop && core_graphics::display::CGDisplay::main().is_asleep();
+    #[cfg(target_os="macos")]
+    let wake_codec=std::sync::atomic::AtomicBool::new(woke_sleeping_display);
+    #[cfg(target_os="macos")]
+    let early_display_power=if woke_sleeping_display{crate::power::Awake::request(true)}else{None};
     let mut sound = crate::audio::HostAudio::default();
     struct DisconnectLockGuard {
         state: Shared,
@@ -3435,8 +3465,17 @@ async fn host_phases(
         let handoff = owner_desktop && hello.enhanced && hello.app_handoff
             && app::supports_same_connection();
         let mut mode = hello.mode.desktop_request()?;
+        #[cfg(target_os="macos")]
+        if !mode.hevc {wake_codec.store(false,std::sync::atomic::Ordering::Relaxed);}
+        #[cfg(target_os="macos")]
+        let display_power=if early_display_power.is_none(){crate::power::Awake::request(true)}else{None};
+        #[cfg(windows)]
         let display_power = crate::power::Awake::request(true);
-        if display_power.is_none() {
+        #[cfg(target_os="macos")]
+        let awake=display_power.is_some() || early_display_power.is_some();
+        #[cfg(windows)]
+        let awake=display_power.is_some();
+        if !awake {
             eprintln!("无法请求显示器保持唤醒");
         }
         crate::headless::prepare(if owner_desktop { mode.monitor } else { None }).await;
@@ -3597,12 +3636,32 @@ async fn host_phases(
                 // grabbers and ScreenCaptureKit are tied to the original source.
                 let follows_desktop = std::sync::atomic::AtomicBool::new(false);
                 let mode = mode.for_screen(screen);
+                #[cfg(target_os="macos")]
+                let wake_compat=wake_codec.load(std::sync::atomic::Ordering::Relaxed) && mode.hevc;
+                #[cfg(target_os="macos")]
+                let mode=if wake_compat {Settings{hevc:false,..mode}}else{mode};
+                #[cfg(target_os="macos")]
+                let mut wake_ack=delay.subscribe();
                 let changed = async {
+                    #[cfg(target_os="macos")]
+                    let mut wake_delivered=false;
                     let mut failures = 0;
                     let mut geometry_tick = 0u8;
                     loop {
                         tokio::time::sleep(Duration::from_millis(100)).await;
                         let current = input_name();
+                        #[cfg(target_os="macos")]
+                        if wake_compat {
+                            if wake_ack.has_changed().unwrap_or(false){wake_delivered=true;wake_ack.borrow_and_update();}
+                            // After a real H.264 picture has arrived, return to
+                            // the user's requested HEVC once the ordinary
+                            // desktop is ready. A lock screen remains H.264
+                            // until the user unlocks normally. No re-dial.
+                            if wake_delivered && app_desktop_state()==DesktopState::Ready {
+                                wake_codec.store(false,std::sync::atomic::Ordering::Relaxed);
+                                break None;
+                            }
+                        }
                         failures = if current.is_err() { failures + 1 } else { 0 };
                         if needs_restart(
                             current.as_ref().ok() == Some(&desktop),
@@ -3946,6 +4005,8 @@ async fn host_phases(
                         Action::Refresh => return Ok(Some((mode, screen, color))),
                         Action::Mode(m) => {
                             let next = m.desktop_request()?;
+                            #[cfg(target_os="macos")]
+                            if next.hevc!=mode.hevc {wake_codec.store(false,std::sync::atomic::Ordering::Relaxed);}
                             if owner_desktop && next.monitor != mode.monitor && next.monitor.is_some() {
                                 crate::headless::prepare(next.monitor).await;
                             }
@@ -4268,7 +4329,7 @@ mod tests {
         let (out, _hub) = mpsc::channel(4);
         let request = crate::net::Request {
             sid: "assist-test".into(), peer: "partner".into(), caller: true,
-            kind: protocol::Kind::Assist, route: String::new(), ticket: String::new(),
+            kind: protocol::Kind::Assist, route: String::new(), lan_fast: false, ticket: String::new(),
             key: Arc::new(ed25519_dalek::SigningKey::from_bytes(&[7; 32])), out,
         };
         let state = Shared::default();
@@ -4798,6 +4859,71 @@ mod tests {
             assert_ne!(events[1].Anonymous.ki.dwFlags & KEYEVENTF_KEYUP, 0);
         }
     }
+    #[cfg(target_os="macos")]
+    #[tokio::test(flavor="multi_thread",worker_threads=2)]
+    #[ignore="explicit MacBook display-sleep QA; real physical display and permitted ScreenCaptureKit"]
+    async fn mac_real_display_wake_first_frame()->Result<()> {
+        use core_graphics::display::CGDisplay;
+        // Keep the computer reachable, not the display. Never unlock or enter
+        // credentials. Sample decoded luminance only, no screenshots saved.
+        let _system=crate::power::Awake::request(false);
+        let display=CGDisplay::main();
+        let rounds=std::env::var("GDESK_DISPLAY_WAKE_ROUNDS").ok().and_then(|s|s.parse::<usize>().ok()).unwrap_or(1).clamp(1,4);
+        for n in 0..rounds {
+            let sleeping=std::env::var("GDESK_DISPLAY_WAKE_CASE").as_deref()==Ok("sleep");
+            if sleeping && !display.is_asleep(){
+                anyhow::ensure!(tokio::process::Command::new("/usr/bin/pmset").arg("displaysleepnow").status().await?.success(),"display sleep command failed");
+                timeout(Duration::from_secs(8),async{while !display.is_asleep(){tokio::time::sleep(Duration::from_millis(30)).await;}}).await?;
+            }else if !sleeping && display.is_asleep(){
+                let _wake=crate::power::Awake::request(true);
+                timeout(Duration::from_secs(6),async{while display.is_asleep(){tokio::time::sleep(Duration::from_millis(30)).await;}}).await?;
+            }
+            let was_asleep=display.is_asleep();
+            let (_a,_b,viewer,host)=crate::tests::pair().await?;
+            let host_panel=PanelRef::default();host_panel.lock().unwrap().owner_desktop=true;
+            let view_panel=PanelRef::default();let state=Shared::default();let (_tx,mut rx)=mpsc::unbounded_channel();
+            let t=Instant::now();
+            let start_state=app_desktop_state();
+            let driver=async {
+                let (mut send,mut recv)=viewer.open_bi().await?;
+                let hevc=std::env::var("GDESK_DISPLAY_WAKE_CODEC").as_deref()!=Ok("h264");
+                let mode=Settings{fps:30,hevc,..Settings::default()}.preset(5);
+                write(&mut send,&VideoHello{
+                    headless_native:false,android_access:None,mode,capture_issues:true,enhanced:true,
+                    clipboard_bulk:false,clipboard_copy_gesture:false,clipboard_changes:false,privacy_screen:false,
+                    lock_on_disconnect_ack:false,desktop_state:false,desktop_status:true,app_handoff:false,
+                    sas_feedback:false,input_focus_hints:false
+                }).await?;
+                let _:Screens=read(&mut recv).await?;
+                let screens_ms=t.elapsed().as_millis();
+                let mut first=None;let mut awake=None;let mut bright=None;
+                let limit=tokio::time::Instant::now()+Duration::from_secs(12);
+                while tokio::time::Instant::now()<limit {
+                    if awake.is_none()&&!display.is_asleep(){awake=Some(t.elapsed().as_millis());}
+                    if let Some(frame)=view_panel.lock().unwrap().frame.as_ref(){
+                        first.get_or_insert(t.elapsed().as_millis());
+                        let [w,h]=frame.size;
+                        let sample=frame.data[..w*h].iter().step_by(64);
+                        if sample.clone().any(|&x|x>24){bright=Some(t.elapsed().as_millis());break;}
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                eprintln!("WAKE_QA trial={} initial_asleep={} initial_state={:?} screens_ms={} awake_ms={:?} first_ms={:?} nonblack_ms={:?}",
+                    n+1,was_asleep,start_state,screens_ms,awake,first,bright);
+                anyhow::ensure!(first.is_some(),"no actual decoded frame within 12 seconds");
+                Ok::<_,anyhow::Error>(())
+            };
+            tokio::select!{
+                result=run(false,&host,&host_panel,&mut rx,&state,"mac-display-wake-qa")=>{result?;anyhow::bail!("host ended before frame")},
+                result=render(&viewer,&view_panel)=>{result?;anyhow::bail!("viewer ended before frame")},
+                result=driver=>result?,
+            }
+            viewer.close(0u32.into(),b"qa finished");
+            tokio::time::sleep(Duration::from_millis(650)).await;
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "macos")]
     #[tokio::test]
     #[ignore = "requires screen recording permission, an active HiDPI display and FFmpeg"]

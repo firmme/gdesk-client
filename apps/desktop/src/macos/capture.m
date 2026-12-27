@@ -173,8 +173,11 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
     if (!CMSampleBufferDataIsReady(sample)) return;
-    if (_windowOnly || _permissionProbe) {
-        if (self.windowInvalid || type != SCStreamOutputTypeScreen) return;
+    if ((_windowOnly || _permissionProbe) && (self.windowInvalid || type != SCStreamOutputTypeScreen)) return;
+    // SCK also reports idle, blank and suspended buffers for full displays,
+    // especially around display sleep and the lock screen. They are not
+    // complete images and must not prime a new video generation.
+    if (type == SCStreamOutputTypeScreen) {
         CFArrayRef array = CMSampleBufferGetSampleAttachmentsArray(sample, false);
         if (!array || CFArrayGetCount(array) == 0) return;
         NSDictionary *attachment = (__bridge NSDictionary *)CFArrayGetValueAtIndex(array, 0);
@@ -225,6 +228,13 @@ static void uh_start_with_content(UHOutput *output, uint32_t display, size_t wid
         SCDisplay *target = nil;
         for (SCDisplay *d in snapshot.displays) {
             if (d.displayID == display) target = d;
+        }
+        if (!snapErr && !target && attempt == 0) {
+            [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+                completionHandler:^(SCShareableContent *content, NSError *error) {
+                    uh_start_with_content(output, display, width, height, fps, cursor, audio, content, error, 1);
+                }];
+            return;
         }
         if (snapErr || !target) { uh_capture_error(output.context, snapErr); return; }
         NSSet<NSNumber *> *excludedIds = nil;
@@ -298,7 +308,10 @@ void *uh_start(void *context, uint32_t display, size_t width, size_t height,
         @synchronized(uh_privacy_lock()) {
             [uh_active_outputs() addObject:output];
         }
-        [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:NO
+        // Full-display capture needs the display and privacy overlay IDs,
+        // not a list of every hidden/minimized window. A missing required
+        // exclusion still retries the complete snapshot in the helper.
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES
           completionHandler:^(SCShareableContent *content, NSError *error) {
             uh_start_with_content(output, display, width, height, fps, cursor, audio, content, error, 0);
         }];

@@ -54,6 +54,17 @@ pub const FEISHU_TOGGLE_MARKER: &str = "audit1:feishu2:";
 pub const FEATURE_PERMS_MARKER: &str = "audit1:feishu2:perms1:";
 pub const CROSS_ASSIST_MARKER: &str = "audit1:feishu2:perms1:assist2:";
 pub const DESKTOP_PRESENCE_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:";
+pub const LAN_FAST_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:lan1:";
+pub fn supports_lan_fast(challenge: &str) -> bool { challenge.starts_with(LAN_FAST_MARKER) }
+/// Ephemeral interface hints only; never authorize a connection using an address.
+pub fn clean_lan_hints(mut ips: Vec<std::net::Ipv4Addr>) -> Vec<std::net::Ipv4Addr> {
+    ips.retain(|ip| ip.is_private());
+    ips.sort_unstable(); ips.dedup(); ips.truncate(12); ips
+}
+pub fn same_lan_hint(a: &[std::net::Ipv4Addr], b: &[std::net::Ipv4Addr]) -> bool {
+    a.iter().any(|x| x.is_private() && b.iter().any(|y|
+        y.is_private() && x.octets()[..3] == y.octets()[..3]))
+}
 pub fn supports_desktop_presence(challenge: &str) -> bool {
     challenge.starts_with(DESKTOP_PRESENCE_MARKER)
 }
@@ -311,6 +322,8 @@ pub enum Msg {
         controller_roster: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         desktop_presence: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lan_hints: Option<Vec<std::net::Ipv4Addr>>,
     },
     PairService(String),
     ClaimService(String),
@@ -354,7 +367,13 @@ pub enum Msg {
         ticket: String,
         #[serde(default, skip_serializing_if = "is_false")]
         confirm_only: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        lan_fast: bool,
     },
+    /// Replaced only when local interface addresses change.
+    LanHints(Vec<std::net::Ipv4Addr>),
+    LanOffer { sid: String, cert: String, addresses: Vec<std::net::SocketAddr>, sig: String },
+    LanResult { sid: String, ok: bool },
     Route {
         sid: String,
         cert: String,

@@ -371,7 +371,7 @@ async fn mobile_registration_authenticates_host_role_and_rejects_unentitled_prep
             ticket: "not-a-production-ticket".into(),
             kind,
             caller: false,
-            confirm_only,
+            confirm_only, lan_fast:false,
         };
         send!(Msg::Peers(vec![]));
         ensure!(matches!(recv!(), Msg::AccountStatus));

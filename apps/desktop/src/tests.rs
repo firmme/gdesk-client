@@ -198,7 +198,7 @@ async fn remote_close_while_waiting_for_desktop() -> Result<()> {
         kind: Kind::Desktop,
         key: Arc::new(SigningKey::generate(&mut rand::rngs::OsRng)),
         out: mpsc::channel(1).0,
-        route: String::new(),
+        route: String::new(), lan_fast: false,
     };
     let close = async {
         let _stream = d.accept_bi().await?;

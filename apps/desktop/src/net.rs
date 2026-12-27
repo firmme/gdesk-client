@@ -183,10 +183,133 @@ pub struct Request {
     pub key: Arc<SigningKey>,
     pub out: mpsc::Sender<Msg>,
     pub route: String,
+    pub lan_fast: bool,
+}
+
+/// Check only local interface addresses. No discovery broadcast, external
+/// probing or remembered NAT port; the coordinator plans which account peers
+/// are likely on the same LAN before a session is requested.
+pub fn local_lan_ips() -> Vec<std::net::Ipv4Addr> {
+    clean_lan_hints(if_addrs::get_if_addrs().unwrap_or_default().into_iter().filter_map(|a| {
+        if a.name.to_lowercase().contains("tailscale") {return None;}
+        match a.ip() { IpAddr::V4(ip) if punch::usable_ipv4(ip) && ip.is_private()=>Some(ip), _=>None }
+    }).collect())
+}
+const FAST_LAN_BUDGET: Duration = Duration::from_millis(400);
+fn fast_lan_targets(local:&[SocketAddr],remote:&[SocketAddr])->Vec<SocketAddr> {
+    remote.iter().copied().filter(|b|lan_candidate(*b) && local.iter().any(|a|
+        matches!((a.ip(),b.ip()),(IpAddr::V4(a),IpAddr::V4(b)) if a.is_private() && a.octets()[..3]==b.octets()[..3])))
+        .take(12).collect()
+}
+// Negotiate a LAN-only phase on upgraded same-account peers. The separate
+// offer and result envelopes keep late fast-phase messages entirely out of
+// the existing NAT handshake. Both endpoints must agree before either uses
+// the socket; a false hint, firewall or changed network just takes the old path.
+async fn fast_lan(r:&Request,rx:&mut mpsc::Receiver<Msg>,state:&Shared)->Result<Option<Link>> {
+    let started=Instant::now();
+    let mut ips=if matches!(r.route.as_str(),"auto"|"direct"){local_lan_ips()}else{vec![]};
+    // Binding the one known LAN interface prevents a VPN/default-route
+    // source selection from capturing a local QUIC socket.
+    let bind=if ips.len()==1{SocketAddr::new(ips[0].into(),0)}else{"0.0.0.0:0".parse()?};
+    let sock=match UdpSocket::bind(bind).await{
+        Ok(sock)=>sock,
+        Err(_) if ips.len()==1=>{ips.clear();UdpSocket::bind("0.0.0.0:0").await?},
+        Err(e)=>return Err(e.into())
+    };
+    let port=sock.local_addr()?.port();
+    let addresses:Vec<SocketAddr>=ips.into_iter().map(|ip|SocketAddr::new(ip.into(),port)).collect();
+    let cert=rcgen::generate_simple_self_signed(["peer.local".to_owned()])?;
+    let der=cert.cert.der().clone();
+    let private=cert.key_pair.serialize_der();
+    let encoded=hex::encode(&der);
+    let stage=format!("lan/{}",r.sid);
+    r.out.send(Msg::LanOffer{sid:r.sid.clone(),cert:encoded.clone(),addresses:addresses.clone(),
+        sig:sign(&r.key,&proof(&stage,&encoded,&addresses))}).await?;
+    let Some(Msg::LanOffer{sid,cert,addresses:peer_addrs,sig})=rx.recv().await else {anyhow::bail!("LAN 候选交换失败")};
+    anyhow::ensure!(sid==r.sid,"LAN 会话不匹配");
+    verify(&r.peer,&proof(&stage,&cert,&peer_addrs),&sig)?;
+    let targets=fast_lan_targets(&addresses,&peer_addrs);
+    note(state,format!("LAN 快线候选 {targets:?}，交换 {} ms",started.elapsed().as_millis()));
+    let mut link=None;
+    if !targets.is_empty() {
+        // Both signed offers contain current private addresses, not a cached
+        // port. Even on a matching subnet we require mutual TLS-bound proof.
+        let mut roots=rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(hex::decode(cert)?))?;
+        let mut cfg=quinn::TransportConfig::default();
+        cfg.keep_alive_interval(Some(Duration::from_secs(2)))
+            .max_idle_timeout(Some(Duration::from_secs(8).try_into()?)).mtu_discovery_config(None);
+        let cfg=Arc::new(cfg);
+        let mut server=quinn::ServerConfig::with_single_cert(vec![der],PrivatePkcs8KeyDer::from(private).into())?;
+        server.transport_config(cfg.clone());
+        let mut client=quinn::ClientConfig::with_root_certificates(Arc::new(roots))?;
+        client.transport_config(cfg);
+        // Open local UDP filtering state on both ends, just as the existing
+        // direct rendezvous does. A signed candidate is only a destination
+        // hint; the subsequent TLS and key-binding proof authorize the link.
+        let probe=sign(&r.key,&format!("lan-punch/1/{}",r.sid));
+        for addr in &targets{let _=sock.send_to(probe.as_bytes(),addr).await;}
+        let (socket,_checks)=punch::wrap(sock)?;
+        let mut ep=Endpoint::new_with_abstract_socket(Default::default(),Some(server),socket,Arc::new(quinn::TokioRuntime))?;
+        ep.set_default_client_config(client);
+        #[cfg(test)] eprintln!("LAN endpoint caller={} ready at {}ms",r.caller,started.elapsed().as_millis());
+        let mut tries=JoinSet::new();
+        if r.caller {
+            for addr in targets.iter().copied() {
+                let e=ep.clone();let (key,sid,peer)=(r.key.clone(),r.sid.clone(),r.peer.clone());
+                tries.spawn(async move{authenticate(e.connect(addr,"peer.local")?.await?,true,key,sid,peer).await});
+            }
+        }
+        let attempt=async {
+            loop {
+                tokio::select!{
+                    incoming=ep.accept(),if !r.caller && tries.len()<12=>{
+                        let Some(incoming)=incoming else {return None};
+                        #[cfg(test)] eprintln!("LAN incoming {} at {}ms",incoming.remote_address(),started.elapsed().as_millis());
+                        if !targets.iter().any(|a|a.ip()==incoming.remote_address().ip()){
+                            #[cfg(test)] eprintln!("fast LAN ignored unexpected source {}",incoming.remote_address());
+                            incoming.ignore();continue
+                        }
+                        let (key,sid,peer)=(r.key.clone(),r.sid.clone(),r.peer.clone());
+                        tries.spawn(async move{authenticate(incoming.await?,false,key,sid,peer).await});
+                    }
+                    tried=tries.join_next(),if !tries.is_empty()=>{
+                        match tried {
+                            Some(Ok(Ok(c)))=>return Some(c),
+                            Some(Ok(Err(e)))=>{#[cfg(test)] eprintln!("LAN fast candidate failed: {e:#}"); let _=e;},
+                            _=>{}
+                        }
+                        if r.caller && tries.is_empty(){return None}
+                    }
+                }
+            }
+        };
+        if let Ok(Some(conn))=timeout(FAST_LAN_BUDGET,attempt).await {
+            let path=format!("LAN {}",conn.remote_address());
+            link=Some(Link{conn,path,_ep:ep,_v6:None,_bridges:JoinSet::new()});
+        }
+    }
+    r.out.send(Msg::LanResult{sid:r.sid.clone(),ok:link.is_some()}).await?;
+    let Some(Msg::LanResult{sid,ok})=rx.recv().await else {anyhow::bail!("LAN 验证确认失败")};
+    anyhow::ensure!(sid==r.sid,"LAN 会话不匹配");
+    if ok && link.is_some(){
+        note(state,format!("LAN 快线已认证，耗时 {} ms",started.elapsed().as_millis()));
+        return Ok(link);
+    }
+    note(state,format!("LAN 快线不可用，{} ms 后走正常选路",started.elapsed().as_millis()));
+    Ok(None)
 }
 pub async fn connect(r: &Request, rx: &mut mpsc::Receiver<Msg>, state: &Shared) -> Result<Link> {
+    let start=Instant::now();
+    if r.lan_fast {
+        if let Some(link)=fast_lan(r,rx,state).await? {
+            note(state,format!("传输建立 {} ms",start.elapsed().as_millis()));
+            return Ok(link);
+        }
+    }
     for round in 1..=3 {
         if let Some(link) = connect_round(r, rx, state, round).await? {
+            note(state,format!("传输建立 {} ms",start.elapsed().as_millis()));
             return Ok(link);
         }
         note(state, format!("第 {round} 轮未直连，更新候选"));
@@ -352,7 +475,7 @@ async fn connect_round(
         r.caller
     };
     let peer_der = hex::decode(&cert)?;
-    let lan_delay = lan_priority_delay(lan_head_start(&r.route, &local, &addresses), &peer_der);
+    let lan_delay = if r.lan_fast {0} else {lan_priority_delay(lan_head_start(&r.route, &local, &addresses), &peer_der)};
     let coordinated = can_direct
         && mapping_host.is_some()
         && mapping::capable(&peer_der)
@@ -697,6 +820,104 @@ mod ipv6_relay_tests {
             }
         })
         .await??;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod fast_lan_tests {
+    use super::*;
+    use anyhow::{Context,ensure};
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    fn req(key:Arc<SigningKey>,peer:&SigningKey,caller:bool,out:mpsc::Sender<Msg>,route:&str)->Request {
+        Request {sid:"lan-fast-test".into(),peer:hex::encode(peer.verifying_key()),ticket:"test-only".into(),
+            caller,kind:Kind::Desktop,key,out,route:route.into(),lan_fast:true}
+    }
+    #[test]
+    fn private_hints_exclude_public_and_mismatched_subnets() {
+        let a=["192.168.11.177:1000","10.12.2.1:1000"].map(|a|a.parse().unwrap());
+        let b=["192.168.11.137:2000","192.168.15.1:2000","8.8.8.8:2000","10.12.2.1:0"].map(|a|a.parse().unwrap());
+        assert_eq!(fast_lan_targets(&a,&b),["192.168.11.137:2000".parse().unwrap()]);
+    }
+    #[tokio::test]
+    async fn fast_lan_declined_by_forced_relay_never_dials() -> Result<()> {
+        let a=Arc::new(SigningKey::from_bytes(&[41;32]));let b=Arc::new(SigningKey::from_bytes(&[42;32]));
+        let (aout,mut bin)=mpsc::channel(8);let (bout,mut ain)=mpsc::channel(8);
+        let ra=req(a.clone(),&b,true,aout,"relay");let rb=req(b.clone(),&a,false,bout,"auto");
+        let sa=Shared::default();let sb=Shared::default();
+        let (x,y)=timeout(Duration::from_secs(2),async {tokio::try_join!(
+            fast_lan(&ra,&mut ain,&sa),fast_lan(&rb,&mut bin,&sb))}).await??;
+        assert!(x.is_none() && y.is_none());
+        Ok(())
+    }
+    #[tokio::test]
+    #[cfg_attr(target_os="macos",ignore="private self-route may be filtered; verify with fast_lan_real_two_machine instead")]
+    async fn fast_lan_real_private_interface_authenticated() -> Result<()> {
+        // Runs an actual QUIC/TLS exchange via this machine's actual LAN IP.
+        if local_lan_ips().is_empty(){return Ok(())}
+        let a=Arc::new(SigningKey::from_bytes(&[41;32]));let b=Arc::new(SigningKey::from_bytes(&[42;32]));
+        let mut timing=vec![];
+        for _ in 0..5 {
+            let (aout,mut bin)=mpsc::channel(8);let (bout,mut ain)=mpsc::channel(8);
+            let ra=req(a.clone(),&b,true,aout,"auto");let rb=req(b.clone(),&a,false,bout,"auto");
+            let sa=Shared::default();let sb=Shared::default();let start=Instant::now();
+            let (x,y)=timeout(Duration::from_secs(2),async {tokio::try_join!(
+                fast_lan(&ra,&mut ain,&sa),fast_lan(&rb,&mut bin,&sb))}).await??;
+            let (x,y)=(x.context("caller fast LAN")?,y.context("host fast LAN")?);
+            assert!(lan_candidate(x.conn.remote_address())&&lan_candidate(y.conn.remote_address()));
+            timing.push(start.elapsed().as_millis());
+            let (sent,recv)=tokio::try_join!(async{let mut tx=x.conn.open_uni().await?;tx.write_all(b"real LAN").await?;tx.finish()?;Ok::<_,anyhow::Error>(())},
+                async{let mut rx=y.conn.accept_uni().await?;Ok::<_,anyhow::Error>(rx.read_to_end(64).await?)})?;
+            assert_eq!(sent,());assert_eq!(recv,b"real LAN");
+        }
+        eprintln!("five real local-interface authenticated connections: {timing:?} ms");
+        Ok(())
+    }
+    #[tokio::test]
+    #[ignore="two explicitly supplied LAN fixture endpoints; no production service"]
+    async fn fast_lan_real_two_machine() -> Result<()> {
+        let endpoint:SocketAddr=std::env::var("GDESK_LAN_QA_ADDR")?.parse()?;
+        ensure!(lan_candidate(endpoint));
+        let caller=std::env::var("GDESK_LAN_QA_ROLE").as_deref()==Ok("caller");
+        let signal_client=if std::env::var("GDESK_LAN_QA_SIGNAL_REVERSE").as_deref()==Ok("1"){!caller}else{caller};
+        let listener=if signal_client{None}else{Some(tokio::net::TcpListener::bind(endpoint).await?)};
+        let a=Arc::new(SigningKey::from_bytes(&[41;32]));let b=Arc::new(SigningKey::from_bytes(&[42;32]));
+        let (key,peer)=if caller{(a,b)}else{(b,a)};
+        for _ in 0..5 {
+            let socket=if let Some(listener)=&listener{timeout(Duration::from_secs(45),listener.accept()).await??.0}else{timeout(Duration::from_secs(8),tokio::net::TcpStream::connect(endpoint)).await??};
+            let (mut read,mut write)=socket.into_split();
+            let (out,mut outgoing)=mpsc::channel::<Msg>(8);let (incoming,mut input)=mpsc::channel(8);
+            let pump_out=tokio::spawn(async move {
+                while let Some(m)=outgoing.recv().await {
+                    let raw=serde_json::to_vec(&m)?;
+                    write.write_u32(raw.len() as u32).await?;write.write_all(&raw).await?;
+                }
+                Ok::<(),anyhow::Error>(())
+            });
+            let pump_in=tokio::spawn(async move {
+                loop {
+                    let n=read.read_u32().await? as usize;ensure!(n<=32768);
+                    let mut raw=vec![0;n];read.read_exact(&mut raw).await?;
+                    if incoming.send(serde_json::from_slice(&raw)?).await.is_err(){break;}
+                }
+                Ok::<(),anyhow::Error>(())
+            });
+            let request=req(key.clone(),&peer,caller,out,"auto");let state=Shared::default();let t=Instant::now();
+            let result=timeout(Duration::from_secs(4),fast_lan(&request,&mut input,&state)).await??;
+            let link=result.context("real LAN fast path failed")?;
+            eprintln!("LAN_QA kind={} transport_ms={} rtt_ms={}",if caller{"caller"}else{"host"},t.elapsed().as_millis(),link.conn.rtt().as_millis());
+            if caller {
+                let (mut tx,mut rx)=link.conn.open_bi().await?;
+                tx.write_all(b"real peer").await?;tx.finish()?;
+                ensure!(rx.read_to_end(32).await?==b"ok");
+            }else{
+                let (mut tx,mut rx)=link.conn.accept_bi().await?;
+                ensure!(rx.read_to_end(32).await?==b"real peer");
+                tx.write_all(b"ok").await?;tx.finish()?;
+                let _=tx.stopped().await;
+            }
+            pump_in.abort();pump_out.abort();
+        }
         Ok(())
     }
 }

@@ -300,6 +300,9 @@ async fn coordinate(
     let mut android_hosts = std::collections::HashSet::new();
     let mut cross_supported = false;
     let mut presence_supported = false;
+    let mut lan_supported=false;
+    let mut lan_hints=Vec::new();
+    let mut next_lan_check=Instant::now();
     let mut desktop_presence = std::collections::HashMap::<String, String>::new();
     let mut requested_confirm_only = false;
     let mut pending = None;
@@ -309,7 +312,14 @@ async fn coordinate(
     let mut sid = String::new();
     loop {
         let msg = tokio::select! {
-            _=tick.tick()=>{ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping},
+            _=tick.tick()=>{
+                ensure!(last.elapsed().as_secs()<12,"协调服务超时");
+                if lan_supported && Instant::now()>=next_lan_check {
+                    next_lan_check=Instant::now()+Duration::from_secs(9);
+                    let current=net::local_lan_ips();
+                    if current!=lan_hints {lan_hints=current;Msg::LanHints(lan_hints.clone())}else{Msg::Ping}
+                }else{Msg::Ping}
+            },
             cmd=cmd.recv()=>{
                 let Some(cmd)=cmd else{return Ok(())};
                 if let Some(provider)=cmd.strip_prefix("login ").or_else(||cmd.strip_prefix("delete ")) {
@@ -419,8 +429,10 @@ async fn coordinate(
                         if perms_supported {event("permsSupported",&[])?;}
                         cross_supported=supports_cross_assist(&nonce);
                         presence_supported=supports_desktop_presence(&nonce);
+                        lan_supported=supports_lan_fast(&nonce);
+                        lan_hints=net::local_lan_ips();
                         if cross_supported {event("crossAssistSupported",&[])?;}
-                        Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&hello_proof(&nonce,name)),version:1,app_version:Some(version.into()),form_factor:form_factor.map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,cross_assist:true}
+                        Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&hello_proof(&nonce,name)),version:1,app_version:Some(version.into()),form_factor:form_factor.map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,lan_hints:lan_supported.then(||lan_hints.clone()),cross_assist:true}
                     },
                     Msg::ConnectionAudit{records,feishu_configured}=>{
                         if audit_supported {event(&format!("connection-audit {}",json!({"records":records,"feishu":feishu_configured})),&[])?;}
@@ -496,26 +508,26 @@ async fn coordinate(
                             Msg::AccountStatus
                         }else{continue}
                     },
-                    Msg::Prepare{sid:id,peer,ticket,kind,caller:true,confirm_only} if kind==requested_kind
+                    Msg::Prepare{sid:id,peer,ticket,kind,caller:true,confirm_only,lan_fast} if kind==requested_kind
                         && session.is_none() && confirm_only==requested_confirm_only
                         && requested.as_ref().is_some_and(|expected| {
                             if confirm_only && expected.len()==12 { expected.eq_ignore_ascii_case(&blake3::hash(peer.as_bytes()).to_hex()[..12]) }
                             else { expected == &peer }
                         }) => {
                         sid=id.clone();
-                        let request=net::Request{sid:id,peer,ticket,kind,caller:true,key:key.clone(),out:out.clone(),route:route_mode.clone()};
+                        let request=net::Request{sid:id,peer,ticket,kind,caller:true,key:key.clone(),out:out.clone(),route:route_mode.clone(),lan_fast};
                         let (sender,receiver)=mpsc::channel(16); route=Some(sender);
                         session=Some(Box::pin(outbound(request,receiver,actions.take().unwrap(),mode.take(),event,confirm_only,cancel_bulk.clone(),observed.clone())));
                         continue
                     }
-                    Msg::Prepare{sid:id,peer,ticket,kind,caller:false,confirm_only}
+                    Msg::Prepare{sid:id,peer,ticket,kind,caller:false,confirm_only,lan_fast}
                         if !id.is_empty() && id.len()<=128 && peer.len()==64 && peer.bytes().all(|b|b.is_ascii_hexdigit())
                         && session.is_none() && requested.is_none() && peer!=hex::encode(key.verifying_key())
                         && android_host::inbound_allowed(host.is_some(),app_account.is_some(),online.contains_key(&peer),cross_supported,kind,confirm_only) => {
                         let (sender,receiver)=mpsc::channel(16); route=Some(sender);sid=id.clone();
                         let label=online.get(&peer).cloned().unwrap_or_else(||"GDesk".into());
                         incoming=Some((peer.clone(),kind==Kind::Desktop));
-                        #[allow(unused_mut)] let mut request=net::Request{sid:id,peer,ticket,kind,caller:false,key:key.clone(),out:out.clone(),route:"auto".into()};
+                        #[allow(unused_mut)] let mut request=net::Request{sid:id,peer,ticket,kind,caller:false,key:key.clone(),out:out.clone(),route:"auto".into(),lan_fast};
                         #[cfg(test)] if url==format!("{URL}/v1/ws"){request.route="ws".into();}
                         session=Some(Box::pin(android_host::inbound(request,receiver,label,host.as_ref().unwrap().clone(),event,observed.clone())));
                         continue
@@ -530,8 +542,8 @@ async fn coordinate(
                     }
                     Msg::DesktopDisconnected(id) if id==sid=>bail!("{}",protocol::DESKTOP_DISCONNECT_STATUS),
                     Msg::Stop(id) if id==sid=>bail!("会话已结束"),
-                    m@Msg::Route{..}|m@Msg::Start(_)=>{
-                        if matches!(&m,Msg::Route{sid:s,..}|Msg::Start(s) if *s==sid) && let Some(route)=&route{let _ = route.try_send(m);}
+                    m@Msg::Route{..}|m@Msg::LanOffer{..}|m@Msg::LanResult{..}|m@Msg::Start(_)=>{
+                        if matches!(&m,Msg::Route{sid:s,..}|Msg::LanOffer{sid:s,..}|Msg::LanResult{sid:s,..}|Msg::Start(s) if *s==sid) && let Some(route)=&route{let _ = route.try_send(m);}
                         continue
                     }
                     Msg::Error(e)=>bail!("{e}"),

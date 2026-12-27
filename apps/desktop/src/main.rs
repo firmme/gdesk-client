@@ -738,9 +738,19 @@ async fn run(
     let mut audit_supported = false;
     let mut feishu_toggle_supported = false;
     let mut perms_supported = false;
+    let mut lan_supported=false;
+    let mut lan_hints=Vec::new();
+    let mut next_lan_check=Instant::now();
     loop {
         let m = tokio::select! {
-        _=tick.tick()=>{anyhow::ensure!(last.elapsed().as_secs()<12,"协调服务超时");Msg::Ping}
+        _=tick.tick()=>{
+            anyhow::ensure!(last.elapsed().as_secs()<12,"协调服务超时");
+            if lan_supported && Instant::now()>=next_lan_check {
+                next_lan_check=Instant::now()+Duration::from_secs(9);
+                let current=net::local_lan_ips();
+                if current!=lan_hints {lan_hints=current;Msg::LanHints(lan_hints.clone())}else{Msg::Ping}
+            }else{Msg::Ping}
+        }
         Some(m)=cmd.recv()=>m,
         Some(m)=outgoing.recv()=>m,
         Some(_)=tasks.0.join_next()=>continue,
@@ -761,6 +771,8 @@ async fn run(
         last=Instant::now();
         match serde_json::from_str::<Msg>(&t)?{
         Msg::Challenge(nonce)=>{
+            lan_supported=supports_lan_fast(&nonce);
+            lan_hints=net::local_lan_ips();
             audit_supported = supports_connection_audit(&nonce);
             feishu_toggle_supported = supports_feishu_toggle(&nonce);
             perms_supported = supports_feature_permissions(&nonce);
@@ -769,7 +781,7 @@ async fn run(
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
             v.cross_assist_supported = supports_cross_assist(&nonce);
-            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,cross_assist:!interactive_admin() && !diag}
+            Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,lan_hints:lan_supported.then(||lan_hints.clone()),cross_assist:!interactive_admin() && !diag}
         },
         Msg::Account{user,providers}=>{
             let mut v=state.lock().unwrap();
@@ -852,7 +864,7 @@ async fn run(
         #[cfg(target_os="macos")]
         {Msg::AccountStatus}
         },
-        Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only}=>{
+        Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only,lan_fast}=>{
         let cross_valid = !confirm_only || (kind == Kind::Assist
             && !interactive_admin() && !diag
             && {
@@ -876,7 +888,7 @@ async fn run(
         let route=std::env::var("UH_ROUTE").unwrap_or_else(|_| {
             if caller {state.lock().unwrap().preferences.route(&peer).wire().into()} else {"auto".into()}
         });
-        let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route};
+        let r=net::Request{sid:sid.clone(),peer,ticket,kind,caller,key:key.clone(),out:out.clone(),route,lan_fast};
         let (cancel,stop)=tokio::sync::oneshot::channel();
         handles.insert(sid.clone(),(tx,r.peer.clone(),confirm_only));
         {
@@ -993,7 +1005,7 @@ async fn run(
             peer_stopped(state,&sid);
             continue
         }
-        m@Msg::Route{..}|m@Msg::Start(_)=>{let sid=match &m{Msg::Start(s)|Msg::Route{sid:s,..}=>s,_=>unreachable!()};
+        m@Msg::Route{..}|m@Msg::LanOffer{..}|m@Msg::LanResult{..}|m@Msg::Start(_)=>{let sid=match &m{Msg::Start(s)|Msg::Route{sid:s,..}|Msg::LanOffer{sid:s,..}|Msg::LanResult{sid:s,..}=>s,_=>unreachable!()};
         if let Some((ch,_,_))=handles.get(sid){let _=ch.try_send(m);}continue}
         Msg::Conflict{peer,affected}=>{
             let mut v=state.lock().unwrap();

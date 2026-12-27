@@ -351,7 +351,7 @@ mod tests {
             kind: Kind::Tcp,
             key: Arc::new(SigningKey::generate(&mut rand::rngs::OsRng)),
             out: mpsc::channel(1).0,
-            route: String::new(),
+            route: String::new(), lan_fast: false,
         };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = listener.local_addr()?.port();

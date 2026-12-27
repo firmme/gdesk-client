@@ -300,11 +300,13 @@ pub(super) async fn capture(
 ) -> Result<()> {
     // Prefer independent shape delivery for capable controllers; SCK remains
     // the explicit raw path and the compatibility fallback.
+    let wake_start=Instant::now();
     let mode = cursor::desktop_mode(mode).await;
     let _live = LiveIntent::new();
     let _lane = STREAM_LANE.read().await;
     let (w, h, fps, max) = profile(mode);
-    let (frames, mut rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+    let (frames, rx) = watch::channel((Instant::now(), Arc::new(Vec::new())));
+    let mut first_frame=rx.clone();
     let (failed, mut errors) = watch::channel(None);
     let sound = audio.is_some();
     let ctx = Box::new(Output {
@@ -333,7 +335,19 @@ pub(super) async fn capture(
         biased;
         _=errors.changed()=>Err(capture_error(*errors.borrow(), "屏幕采集中断")),
         result=async{
-            timeout(Duration::from_secs(6),rx.changed()).await??;
+            timeout(Duration::from_secs(6),async{
+                while first_frame.borrow().1.is_empty(){first_frame.changed().await?;}
+                Ok::<(),anyhow::Error>(())
+            }).await??;
+            if cfg!(test) && std::env::var("GDESK_DISPLAY_WAKE_TRACE").as_deref()==Ok("1"){
+                eprintln!("WAKE_RAW ms={} asleep={}",wake_start.elapsed().as_millis(),core_graphics::display::CGDisplay::new(screen.index).is_asleep());
+            }
+            std::future::pending::<Result<()>>().await
+        }=>result,
+        result=async{
+            // Start the encoder/decoder processes while ScreenCaptureKit
+            // wakes and delivers its first real frame, instead of serializing
+            // three expensive cold-start phases.
             // Keep SCStream continuously alive across bitrate adaptations so
             // rate adjustments only restart the encoder, never ScreenCaptureKit.
             let mut rate = max;
