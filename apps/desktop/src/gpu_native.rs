@@ -82,6 +82,7 @@ struct Encoder {
     output: MFT_OUTPUT_STREAM_INFO,
     need: usize,
     rate_probe: Option<super::native_rate::RateProbe>,
+    trim_intel_padding: bool,
     first_output: bool,
     frame_size: u64,
 }
@@ -196,6 +197,8 @@ unsafe fn encoder(
                 output: info,
                 need: 0,
                 rate_probe: super::native_rate::RateProbe::new(desc.VendorId, fps, rate),
+                trim_intel_padding: desc.VendorId == 0x8086
+                    && std::env::var("GDESK_NATIVE_TRIM_PADDING").as_deref() != Ok("0"),
                 first_output: true,
                 frame_size: ((w as u64) << 32) | h as u64,
             })
@@ -265,7 +268,7 @@ unsafe fn output(
         None
     };
     b.Unlock()?;
-    let bytes = out.ok_or_else(|| anyhow::anyhow!("invalid compressed output"))?;
+    let mut bytes = out.ok_or_else(|| anyhow::anyhow!("invalid compressed output"))?;
     anyhow::ensure!(
         bytes.starts_with(&[0, 0, 1]) || bytes.starts_with(&[0, 0, 0, 1]),
         "MFT output is not Annex B"
@@ -288,6 +291,12 @@ unsafe fn output(
             "native-amd-mean-bps",
             if applied.is_ok() { bps as u64 } else { 0 },
         );
+    }
+    crate::trace("native-encoded-bytes", bytes.len() as u64);
+    if enc.trim_intel_padding {
+        let kept = super::native_mux::without_excess_trailing_zeros(&bytes).len();
+        crate::trace("native-padding-bytes", (bytes.len() - kept) as u64);
+        bytes.truncate(kept);
     }
     // Don't drop encoded P frames. A full queue retires the stream, allowing a
     // caller to restart with a fresh IDR or fall back to the existing path.
@@ -708,6 +717,7 @@ pub(super) async fn stream(
                     anyhow::ensure!(age < budget,"native encoded frame stale");
                     let available = if primed && outstanding.is_empty() {budget-age} else {remaining.min(budget-age)};
                     timeout(available,s.0.write_all(&bytes)).await??;
+                    crate::trace("native-wire-bytes", bytes.len() as u64);
                     crate::trace("native-write-us",sent.elapsed().as_micros() as u64);
                     outstanding.push_back((frame.captured, sent, frame.credit));
                 }

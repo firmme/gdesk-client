@@ -4,6 +4,27 @@
 use crate::host_nut::Mux;
 use anyhow::{Result, ensure};
 
+/// In an Annex B access unit, a long, unescaped run of zero bytes after
+/// the last NAL is trailing_zero_8bits (H.264 Annex B.1), not coded
+/// pixels. Intel's CBR MFT sometimes pads each picture to its nominal size
+/// this way. Keep up to two trailing zeros conservatively; never remove
+/// any nonzero byte, start code, emulation-prevention byte or internal
+/// NAL payload. A non-Annex-B or malformed sample stays unchanged.
+pub(super) fn without_excess_trailing_zeros(au: &[u8]) -> &[u8] {
+    if !au.ends_with(&[0, 0, 0]) {
+        return au;
+    }
+    let prefix = if au.starts_with(&[0, 0, 0, 1]) { 4 }
+        else if au.starts_with(&[0, 0, 1]) { 3 }
+        else { return au };
+    // Require a nonzero payload byte after the first NAL header.
+    let Some(last) = au.iter().rposition(|&b| b != 0) else { return au };
+    if last <= prefix {
+        return au;
+    }
+    &au[..last + 3]
+}
+
 #[derive(Default)]
 pub(super) struct NativeMux(Option<Mux>);
 
@@ -69,6 +90,69 @@ impl NativeMux {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annex_b_padding_is_removed_without_touching_payload() {
+        let picture = [0,0,0,1,0x65,0x42,0,0,3,0,0,3,0x80];
+        let mut padded = picture.to_vec();
+        padded.resize(picture.len() + 20_000, 0);
+        let trimmed = without_excess_trailing_zeros(&padded);
+        assert_eq!(&trimmed[..picture.len()], &picture);
+        assert_eq!(&trimmed[picture.len()..], &[0,0]);
+        assert_eq!(without_excess_trailing_zeros(trimmed), trimmed);
+        let mut other = vec![0,0,1,0x61,0x53,0,0,0,1,0x06,0x80,0,0,0,0,0];
+        let expected = other[..13].to_vec();
+        assert_eq!(without_excess_trailing_zeros(&other), expected);
+        other.resize(32,0);
+        assert_eq!(without_excess_trailing_zeros(&other), expected);
+        for invalid in [&[0,0,1,0x65,0,0,0,0][..],&[1,2,3,0,0,0,0][..],&[0;8][..],&[0,0,1,0x61,0x80,0,0][..]] {
+            assert_eq!(without_excess_trailing_zeros(invalid), invalid);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires FFmpeg with libx264 and H264 decoding"]
+    fn annex_b_trim_preserves_decoded_frame_md5() {
+        use std::{io::Write, process::{Command, Stdio}};
+        let ffmpeg = std::env::var_os("GDESK_TEST_FFMPEG").unwrap_or_else(|| "ffmpeg".into());
+        // Codec correctness fixture only, not a performance benchmark.
+        let encoded = Command::new(&ffmpeg).args([
+            "-v","error","-f","lavfi","-i","testsrc2=size=320x180:rate=30",
+            "-frames:v","8","-c:v","libx264","-preset","ultrafast","-tune","zerolatency",
+            "-x264-params","aud=1:keyint=8","-f","h264","pipe:1",
+        ]).output().unwrap();
+        assert!(encoded.status.success(), "{}", String::from_utf8_lossy(&encoded.stderr));
+        let raw = encoded.stdout;
+        let mut starts = vec![0];
+        for i in 0..raw.len().saturating_sub(3) {
+            if raw[i..i+3] == [0,0,1] && raw[i+3] & 31 == 9 {
+                let start = if i > 0 && raw[i-1] == 0 { i-1 } else { i };
+                if start > 0 { starts.push(start); }
+            }
+        }
+        starts.push(raw.len());
+        assert!(starts.len() >= 8);
+        let mut padded = Vec::new();
+        let mut trimmed = Vec::new();
+        for range in starts.windows(2) {
+            let mut au = raw[range[0]..range[1]].to_vec();
+            au.resize(au.len()+20_000, 0);
+            padded.extend_from_slice(&au);
+            trimmed.extend_from_slice(without_excess_trailing_zeros(&au));
+        }
+        assert!(padded.len() > trimmed.len() + 100_000);
+        let decode = |data: &[u8]| {
+            let mut child = Command::new(&ffmpeg).args([
+                "-v","error","-f","h264","-i","pipe:0","-an","-f","framemd5","pipe:1",
+            ]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+            child.stdin.take().unwrap().write_all(data).unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            result.stdout
+        };
+        assert_eq!(decode(&raw), decode(&padded));
+        assert_eq!(decode(&raw), decode(&trimmed));
+    }
 
     #[tokio::test]
     async fn isolated_idr_and_final_p_are_immediately_readable() {
