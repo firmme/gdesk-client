@@ -41,6 +41,7 @@ New-Item -ItemType Directory -Force "$work/lib/arm64-v8a","$work/classes","$root
 Push-Location $root
 try {
     cargo rustc --locked --release --target aarch64-linux-android -p gdesk-android --lib -- -C link-arg=-Wl,-z,max-page-size=16384
+    if ($LASTEXITCODE -ne 0) { throw "Android Rust compilation failed" }
     Copy-Item target/aarch64-linux-android/release/libgdesk_android.so "$work/lib/arm64-v8a/"
     Set-Location $work
     $sources=(Get-ChildItem "$PSScriptRoot/java/*.java").FullName
