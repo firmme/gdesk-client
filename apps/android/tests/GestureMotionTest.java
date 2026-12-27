@@ -11,6 +11,7 @@ public final class GestureMotionTest {
         // Even a visible focus must not let the keyboard cover pixels when
         // the full image fits by moving it up without changing scale.
         assert GestureMotion.focusOffset(.1f,.2f,400,600,230,230,12)==100;
+        assert GestureMotion.focusOffset(.05f,.95f,1000,600,200,-200,12)==-200;
         // Original portrait desktop spans y=950..1850; keyboard starts at
         // 1740: move just 110 px, rather than recentering in 1740 px.
         assert GestureMotion.keyboardOffset(.5f,900,1740,2800)==420f;

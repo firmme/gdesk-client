@@ -1209,6 +1209,62 @@ pub fn allows_input(target: &Window, at: Option<(i32, i32)>) -> bool {
     allows_scoped_input(target, target, at)
 }
 
+// Modern WinUI/RichEdit and browser editors may not expose a Win32
+// caret. Ask UIA for the active text range's geometry only; never GetText,
+// GetValue, Select or ScrollIntoView. Moving endpoints of a range object
+// is a read-only local selection of geometry, not an edit to the document.
+fn uia_caret_rect(element:&windows::Win32::UI::Accessibility::IUIAutomationElement)->Option<[f64;4]> {
+    use windows::Win32::{Foundation::BOOL,UI::Accessibility::{
+        IUIAutomationTextPattern2,IUIAutomationTextPattern,IUIAutomationTextRange,
+        UIA_TextPattern2Id,UIA_TextPatternId,TextPatternRangeEndpoint_Start,TextPatternRangeEndpoint_End,TextUnit_Character},
+        System::{Com::SAFEARRAY,Ole::{SafeArrayDestroy,SafeArrayGetDim,SafeArrayGetElemsize,SafeArrayGetLBound,SafeArrayGetUBound,SafeArrayGetElement,SafeArrayGetVartype},Variant::VT_R8}};
+    fn bounds(range:&IUIAutomationTextRange,last:bool)->Option<[f64;4]> {
+        unsafe {
+            let a=range.GetBoundingRectangles().ok()?;
+            if a.is_null(){return None}
+            struct Array(*mut SAFEARRAY);
+            impl Drop for Array {fn drop(&mut self){let _=unsafe{SafeArrayDestroy(self.0)};}}
+            let _guard=Array(a);
+            if SafeArrayGetDim(a)!=1 || SafeArrayGetElemsize(a)!=8
+                || SafeArrayGetVartype(a).is_ok_and(|t|t!=VT_R8){return None}
+            let lo=SafeArrayGetLBound(a,1).ok()?;
+            let hi=SafeArrayGetUBound(a,1).ok()?;
+            let n=i64::from(hi)-i64::from(lo)+1;
+            if n<4 || n%4!=0 || n>1024{return None}
+            let start=if last{hi-3}else{lo};
+            let mut r=[0f64;4];
+            for (i,x) in r.iter_mut().enumerate(){
+                SafeArrayGetElement(a,&(start+i as i32),(x as *mut f64).cast()).ok()?;
+            }
+            if !r.iter().all(|v|v.is_finite()) || r[2]<0. || r[3]<=0.{return None}
+            r[2]=r[2].max(1.);
+            Some(r)
+        }
+    }
+    unsafe {
+        let range=element.GetCurrentPatternAs::<IUIAutomationTextPattern2>(UIA_TextPattern2Id).ok()
+            .and_then(|pattern|{let mut active=BOOL(0);let r=pattern.GetCaretRange(&mut active).ok()?;active.as_bool().then_some(r)})
+            .or_else(||{
+                let pattern=element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId).ok()?;
+                let ranges=pattern.GetSelection().ok()?;
+                if ranges.Length().ok()?!=1{return None}
+                let r=ranges.GetElement(0).ok()?;
+                // Collapse the range object to the end without changing the actual selection.
+                r.MoveEndpointByRange(TextPatternRangeEndpoint_Start,&r,TextPatternRangeEndpoint_End).ok()?;
+                Some(r)
+            })?;
+        if let Some(r)=bounds(&range,false){return Some(r)}
+        // Some providers return no rectangles for a degenerate caret. Ask
+        // for the adjacent character's bounds, never its text.
+        let prev=range.Clone().ok()?;
+        if prev.MoveEndpointByUnit(TextPatternRangeEndpoint_Start,TextUnit_Character,-1).ok().is_some_and(|n|n<0)
+            && let Some(r)=bounds(&prev,true){return Some(r)}
+        let next=range.Clone().ok()?;
+        if next.MoveEndpointByUnit(TextPatternRangeEndpoint_End,TextUnit_Character,1).ok().is_some_and(|n|n>0){return bounds(&next,false)}
+        None
+    }
+}
+
 // Read-only global physical pixel geometry. Verify the same foreground
 // root before and after UI Automation. Prefer the caret (a tiny target),
 // then the focused editable control, without reading its value.
@@ -1252,7 +1308,8 @@ pub(crate) fn input_focus_rect()->Option<[f64;4]> {
                 .and_then(|p|p.CurrentIsReadOnly().ok()).is_some_and(|v|!v.as_bool());
         if !editable && caret.is_none(){return Some(None)}
         let field=el.CurrentBoundingRectangle().ok().and_then(|r|to_rect(r.left,r.top,r.right,r.bottom));
-        Some(caret.or(field))
+        let focused=caret.or_else(||uia_caret_rect(&el)).or(field);
+        Some(focused)
     })();
     if !default_desktop() || unsafe{GetForegroundWindow()}!=hwnd{return None}
     // UIA unavailable: a real caret is still a useful geometry-only fallback.

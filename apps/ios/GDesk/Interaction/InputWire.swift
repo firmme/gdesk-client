@@ -270,7 +270,13 @@ struct GDeskCamera {
             keepKeyboardAnchor=h>visibleBottom
             if initial,let saved=preKeyboardPan {
                 pan.width=saved.width
-                pan.height=keepKeyboardAnchor ? (stage.height-h)/2+saved.height-verticalBase(h):0
+                if !keepKeyboardAnchor {pan.height=0}
+                else if focus.height*h <= max(0,visibleBottom-24) {
+                    pan.height=(stage.height-h)/2+saved.height-verticalBase(h)
+                }
+                // A broad editable-area bound is not a precise caret. Keep
+                // ordinary keyboard avoidance rather than exposing less of
+                // a large editor when the actual insertion point is unknown.
             }
             // Only prioritize the focused crop if the image is really taller
             // than the available height. Otherwise ordinary avoidance keeps

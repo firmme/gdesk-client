@@ -3662,7 +3662,11 @@ public final class Main extends Activity {
             float originalX=GestureMotion.offset(centerX,w,sw);
             float originalY=(canvas-sh)/2f+GestureMotion.offset(centerY,h,canvas);
             if(focusDirty || !Float.isFinite(focusPanX))focusPanX=GestureMotion.focusOffset(remoteFocusRect[0],remoteFocusRect[2],w,sw,originalX,Float.isFinite(focusPanX)?focusPanX:originalX,dp(12));
-            if(focusDirty || !Float.isFinite(focusPanY))focusPanY=GestureMotion.focusOffset(remoteFocusRect[1],remoteFocusRect[3],h,sh,originalY,Float.isFinite(focusPanY)?focusPanY:originalY,dp(12));
+            if(focusDirty || !Float.isFinite(focusPanY)){
+                boolean broad=(remoteFocusRect[3]-remoteFocusRect[1])*h>Math.max(0,sh-dp(24));
+                float baseY=broad?offsetY:(Float.isFinite(focusPanY)?focusPanY:originalY);
+                focusPanY=GestureMotion.focusOffset(remoteFocusRect[1],remoteFocusRect[3],h,sh,originalY,baseY,dp(12));
+            }
             focusDirty=false;offsetX=focusPanX;offsetY=focusPanY;
         }
         FrameLayout.LayoutParams layout=(FrameLayout.LayoutParams)video.getLayoutParams();

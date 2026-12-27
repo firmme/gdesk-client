@@ -383,6 +383,14 @@ private func close(_ a:CGFloat,_ b:CGFloat)->Bool { abs(a-b)<0.0001 }
             camera.setBottomOcclusion(0)
             assertThat(camera.rect==before)
         }
+        test("a broad editor bound keeps ordinary keyboard avoidance without a precise caret") {
+            var camera=GDeskCamera()
+            camera.configure(stage:CGSize(width:400,height:800),source:CGSize(width:800,height:1600))
+            camera.setBottomOcclusion(300)
+            let fallback=camera.rect
+            _=camera.revealInputFocus(CGRect(x:0,y:0.05,width:1,height:0.9),initial:true)
+            assertThat(camera.rect==fallback)
+        }
         test("remote input focus reveals only hidden bounds and restores prior camera") {
             var camera=GDeskCamera()
             camera.configure(stage:CGSize(width:400,height:800),source:CGSize(width:800,height:1600))
