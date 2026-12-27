@@ -1,6 +1,6 @@
 //! Native hardware-only Windows candidate. The DXGI source, VPP and encoder
-//! own a single D3D11 device. Raw images never cross the CPU boundary. Until
-//! lifecycle/quality/cross-device acceptance, the desktop path is opt-in only.
+//! own a single D3D11 device. Raw images never cross the CPU boundary.
+//! Automatic selection is Intel-only; other vendors require explicit opt-in.
 //! The existing capture pipeline is the automatic compatibility fallback.
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
@@ -321,6 +321,13 @@ unsafe fn output(
     Ok(())
 }
 
+pub(super) fn output_vendor(index: u32) -> Result<u32> {
+    let (adapter, _, _) = crate::dxgi::enumerate_output(index)?;
+    let mut desc = Dxgi::DXGI_ADAPTER_DESC1::default();
+    unsafe { adapter.GetDesc1(&mut desc)?; }
+    Ok(desc.VendorId)
+}
+
 pub(super) fn run(
     screen: Display,
     mode: Settings,
@@ -339,6 +346,13 @@ pub(super) fn run(
         crate::desktop::sync_thread_desktop(&mut desk)?;
         let _mf = Mf::start()?;
         let (adapter, display_output, desc) = crate::dxgi::enumerate_output(screen.index)?;
+        // Recheck the adapter selected by the actual capture worker, not the
+        // list of installed GPUs. A display can move between GPUs on hotplug.
+        if mode.native_gpu_policy == Some(super::NativeGpuPolicy::AutoIntel) {
+            let mut ad = Dxgi::DXGI_ADAPTER_DESC1::default();
+            adapter.GetDesc1(&mut ad)?;
+            anyhow::ensure!(ad.VendorId == 0x8086, "automatic native encoding requires Intel display output");
+        }
         let r = desc.DesktopCoordinates;
         if (r.left, r.top, r.right - r.left, r.bottom - r.top)
             != (screen.x, screen.y, screen.w, screen.h)

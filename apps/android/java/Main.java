@@ -117,7 +117,8 @@ public final class Main extends Activity {
     private final Runnable retryExpiry = this::endDesktopRetry;
     private volatile SessionMetrics metrics = new SessionMetrics();
     private TextView statistics,performanceHUD;
-    private android.widget.Switch performanceHUDToggle, nativeGPUToggle;
+    private android.widget.Switch performanceHUDToggle;
+    private Button nativeGPUChoice;
     private boolean syncingPerformanceHUD;
     private final Runnable refreshStats = new Runnable() {
         @Override public void run() {
@@ -185,6 +186,8 @@ public final class Main extends Activity {
     private static final String[] COLOR_IDS = {"True", "High", "Indexed", "Gray"};
     private static final String[] INPUT_MODES = {"鼠标指针", "屏幕触控"};
     private static final String[] SWITCHES = {"关闭", "开启"};
+    private static final String[] NATIVE_GPU_CHOICES = {"自动（Intel）", "兼容", "实验"};
+    private static final String[] NATIVE_GPU_WIRE = {"auto_intel", "compatible", "experimental"};
     private static final String CONNECTION_DEFAULTS = "connectionDefault.";
     private SharedPreferences prefs;
     private JSONArray peers = new JSONArray(), screens = new JSONArray();
@@ -272,6 +275,14 @@ public final class Main extends Activity {
         return key==null ? value : prefs.getBoolean(field+key,value);
     }
 
+    private int nativeGPUChoice(String key) {
+        int global=connectionChoice(null,"nativeGPUPolicy",NATIVE_GPU_CHOICES,connectionToggle(null,"nativeGPU",false)?2:0);
+        if(key==null)return global;
+        int fallback=prefs.getBoolean("nativeGPU"+key,false)?2:global;
+        int selected=prefs.getInt("nativeGPUPolicy"+key,fallback);
+        return selected>=0 && selected<NATIVE_GPU_CHOICES.length?selected:global;
+    }
+
     private int displayDensityChoice(String key) {
         return connectionChoice(key,"displayDensity",DISPLAY_DENSITIES,0);
     }
@@ -349,7 +360,7 @@ public final class Main extends Activity {
         int selectedRate=bitrateLimit(peer);
         if(selectedRate>0)rate=selectedRate;
         String fit=",\"fit\":{\"width\":"+w+",\"height\":"+h+",\"follow_source\":true}";
-        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"native_gpu\":"+connectionToggle(peer,"nativeGPU",false)+",\"cursor_updates\":true,\"relative_input\":false"+fit+monitor+"}";
+        return "{\"size\":"+index+",\"fps\":"+m[1]+",\"rate\":"+rate+",\"hevc\":false,\"native_gpu\":"+(nativeGPUChoice(peer)==2)+",\"native_gpu_policy\":\""+NATIVE_GPU_WIRE[nativeGPUChoice(peer)]+"\",\"cursor_updates\":true,\"relative_input\":false"+fit+monitor+"}";
     }
 
     private void applyVideoMode() {
@@ -893,7 +904,10 @@ public final class Main extends Activity {
         defaultToggle(behavior,Symbol.Kind.SOUND,"远端声音","sound",SWITCHES,true);
         defaultToggle(behavior,Symbol.Kind.SOUND,"被控端同时播放","sound_both",SWITCHES,false);
         defaultToggle(behavior,Symbol.Kind.CLIP,"剪贴板","syncClipboard",SWITCHES,true);
-        defaultToggle(behavior,Symbol.Kind.DISPLAY,"Windows GPU 零拷贝（实验）","nativeGPU",SWITCHES,false);
+        externalDeviceChoice(behavior,Symbol.Kind.DISPLAY,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(null),n->{
+            prefs.edit().putInt(CONNECTION_DEFAULTS+"nativeGPUPolicy",n).apply();
+            renderConnectionDefaults(scroll.getScrollY());
+        });
         defaultToggle(behavior,Symbol.Kind.DISPLAY,"性能浮窗","performanceHUD",SWITCHES,false);
         if(position>0) scroll.post(()->{ if(inDetail && guidePanel.isShown()) scroll.scrollTo(0,position); });
     }
@@ -2348,7 +2362,7 @@ public final class Main extends Activity {
     private void updatePerformanceHUD(){
         if(performanceHUD==null)return;
         boolean enabled=peer!=null && connectionToggle(peer,"performanceHUD",false);
-        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUToggle!=null){nativeGPUToggle.setChecked(peer!=null && connectionToggle(peer,"nativeGPU",false));nativeGPUToggle.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
+        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUChoice!=null){nativeGPUChoice.setText("Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)]);nativeGPUChoice.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
         performanceHUD.setVisibility(enabled?View.VISIBLE:View.GONE);
         sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
     }
@@ -2699,14 +2713,18 @@ public final class Main extends Activity {
             if(syncingPerformanceHUD || peer==null)return;
             prefs.edit().putBoolean("performanceHUD"+peer,on).apply();updatePerformanceHUD();
         });
-        nativeGPUToggle=new android.widget.Switch(this);
-        nativeGPUToggle.setText("Windows GPU 零拷贝（实验）");nativeGPUToggle.setTextColor(Color.WHITE);
-        nativeGPUToggle.setMinHeight(dp(44));nativeGPUToggle.setPadding(dp(8),dp(4),dp(8),dp(4));
-        bar.addView(nativeGPUToggle,new LinearLayout.LayoutParams(-1,-2));nativeGPUToggle.setChecked(peer!=null && connectionToggle(peer,"nativeGPU",false));nativeGPUToggle.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);
-        nativeGPUToggle.setOnCheckedChangeListener((v,on)->{
-            if(syncingPerformanceHUD || peer==null)return;
-            prefs.edit().putBoolean("nativeGPU"+peer,on).apply();applyVideoMode();
+        nativeGPUChoice=sessionRow(bar,"Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)],Symbol.Kind.DISPLAY,()->{
+            if(peer==null)return;
+            final String target=peer;
+            dialog=new android.app.AlertDialog.Builder(this)
+                .setTitle("Windows GPU 编码")
+                .setSingleChoiceItems(NATIVE_GPU_CHOICES,nativeGPUChoice(target),(d,n)->{
+                    prefs.edit().putInt("nativeGPUPolicy"+target,n).apply();
+                    d.dismiss();
+                    if(target.equals(peer)){updatePerformanceHUD();applyVideoMode();}
+                }).setNegativeButton("取消",null).show();
         });
+        nativeGPUChoice.setVisibility(androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);
         statistics=label(bar,"正在统计视频…",12,MUTED);
         refreshScreen=sessionRow(bar,"刷新画面",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
         blackScreenHelp=sessionRow(bar,"黑屏帮助",Symbol.Kind.HELP,()->dialog=new android.app.AlertDialog.Builder(this)

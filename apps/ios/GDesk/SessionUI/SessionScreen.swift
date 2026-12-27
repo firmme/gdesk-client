@@ -471,7 +471,11 @@ private struct SessionControls:View {
                 }
             }
             Section("诊断与安全"){
-                if s.android == nil && s.ownerDesktop && !s.app {Toggle("Windows GPU 零拷贝（实验）",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).nativeGPU == true},set:store.setNativeGPU)).accessibilityIdentifier("session.nativeGPU")}
+                if s.android == nil && s.ownerDesktop && !s.app {
+                    Picker("Windows GPU 编码",selection:Binding(get:{store.preferences.effective(s.preferencesKey).effectiveNativeGPU},set:store.setNativeGPU)){
+                        ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
+                    }.accessibilityIdentifier("session.nativeGPU")
+                }
                 Toggle("性能浮窗",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).performanceHUD == true},set:store.setPerformanceHUD))
                     .accessibilityIdentifier("session.performance.hud.toggle")
                 Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}

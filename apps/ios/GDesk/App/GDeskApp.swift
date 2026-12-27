@@ -441,7 +441,9 @@ struct PreferencesPage:View{
                 Picker("连接线路",selection:pick(\.route,.auto)){
                     ForEach(DeskRoute.allCases){r in Text(r.title).tag(r)}}
                 flag("单应用防遮挡",\.avoidDisplayObstructions,true)
-                flag("Windows GPU 零拷贝（实验）",\.nativeGPU,false).accessibilityIdentifier("preference.nativeGPU")
+                Picker("Windows GPU 编码",selection:pick(\.nativeGPUPolicy,.autoIntel)){
+                    ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
+                }.accessibilityIdentifier("preference.nativeGPU")
                 flag("性能浮窗",\.performanceHUD,false).accessibilityIdentifier("preference.performanceHUD")
             }header:{Text("画面与线路")}footer:{Text("画面布局仅改变本机呈现；匹配本机分辨率才调整远端显示器。")}
             Section("操作与输入"){

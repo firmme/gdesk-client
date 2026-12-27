@@ -146,6 +146,8 @@ struct VideoOverrides {
     hevc: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     target_cursor: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    native_gpu_policy: Option<video::NativeGpuPolicy>,
 }
 
 impl VideoOverrides {
@@ -168,7 +170,8 @@ impl VideoOverrides {
         }
         mode.hevc = self.hevc.unwrap_or(mode.hevc);
         mode.target_cursor = self.target_cursor.unwrap_or(mode.target_cursor);
-        mode
+        let policy = self.native_gpu_policy.unwrap_or(mode.controller_gpu_policy());
+        mode.with_gpu_policy(policy)
     }
 
     fn record(&mut self, before: video::Settings, after: video::Settings) -> bool {
@@ -186,6 +189,10 @@ impl VideoOverrides {
             };
         }
         record!(fps, rate, hevc, target_cursor);
+        if before.controller_gpu_policy() != after.controller_gpu_policy() {
+            self.native_gpu_policy = Some(after.controller_gpu_policy());
+            changed = true;
+        }
         changed
     }
 }
@@ -263,6 +270,7 @@ impl Store {
                     rate: Some(mode.rate),
                     hevc: Some(mode.hevc),
                     target_cursor: Some(mode.target_cursor),
+                    native_gpu_policy: mode.native_gpu_policy.or(mode.native_gpu.then_some(video::NativeGpuPolicy::Experimental)),
                 };
             }
         }
@@ -305,6 +313,7 @@ impl Store {
                 video::Settings::default()
             }
         }));
+        let mode = mode.with_gpu_policy(mode.controller_gpu_policy());
         self.devices
             .get(id)
             .map_or(mode, |edits| edits.video.apply(mode))
@@ -489,6 +498,22 @@ mod tests {
             Some((a, video::Settings { hevc: false, ..a }))
         ));
         assert!(!reload(&store).video_mode("a", false).hevc);
+    }
+
+    #[test]
+    fn gpu_policy_default_and_explicit_off_survive_reload() {
+        use video::NativeGpuPolicy::*;
+        let mut store = Store::default();
+        let profile = store.profile("intel");
+        let mode = store.video_mode("intel", false);
+        assert_eq!(mode.gpu_policy(), AutoIntel);
+        assert!(store.record("intel", profile, profile, Some((mode, mode.with_gpu_policy(Compatible)))));
+        let reloaded = reload(&store);
+        assert_eq!(reloaded.video_mode("intel", false).gpu_policy(), Compatible);
+        assert_eq!(reloaded.video_mode("other", false).gpu_policy(), AutoIntel);
+        store.defaults.mode = Some(mode.with_gpu_policy(Experimental));
+        assert_eq!(reload(&store).video_mode("intel", false).gpu_policy(), Compatible);
+        assert_eq!(reload(&store).video_mode("other", false).gpu_policy(), Experimental);
     }
 
     #[test]

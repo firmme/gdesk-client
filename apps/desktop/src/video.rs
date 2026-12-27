@@ -1498,6 +1498,38 @@ impl Fit {
     }
 }
 
+/// New controllers explicitly negotiate a policy. Older controllers retain
+/// the original opt-in behavior, and older hosts ignore the new field.
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeGpuPolicy {
+    AutoIntel,
+    Compatible,
+    Experimental,
+}
+impl NativeGpuPolicy {
+    pub const ALL: [Self; 3] = [Self::AutoIntel, Self::Compatible, Self::Experimental];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoIntel => "自动（Intel）",
+            Self::Compatible => "兼容",
+            Self::Experimental => "实验",
+        }
+    }
+    pub fn permits(self, vendor: Option<u32>, adapters: &[u32]) -> bool {
+        match self {
+            // A hybrid host may currently use NVENC/AMF even when DXGI
+            // captures an Intel-connected output. Keep that default until
+            // the hybrid hardware itself passes the same A/B acceptance.
+            Self::AutoIntel => vendor == Some(0x8086)
+                && adapters.contains(&0x8086)
+                && !adapters.iter().any(|id| matches!(id, 0x1002 | 0x10de)),
+            Self::Compatible => false,
+            Self::Experimental => true,
+        }
+    }
+}
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     /// Physical width, height and system scale percent.
@@ -1526,6 +1558,8 @@ pub struct Settings {
     /// Explicit client opt-in to native Windows GPU encoding. Unknown old peers ignore it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_gpu: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_gpu_policy: Option<NativeGpuPolicy>,
     #[serde(default)]
     pub cursor_updates: bool,
     #[serde(default)]
@@ -1547,12 +1581,33 @@ impl Default for Settings {
             monitor: None,
             target_cursor: false,
             native_gpu: false,
+            native_gpu_policy: None,
             cursor_updates: true,
             relative_input: true,
         }
     }
 }
 impl Settings {
+    pub fn gpu_policy(self) -> NativeGpuPolicy {
+        self.native_gpu_policy.unwrap_or(if self.native_gpu {
+            NativeGpuPolicy::Experimental
+        } else {
+            NativeGpuPolicy::Compatible
+        })
+    }
+    pub fn controller_gpu_policy(self) -> NativeGpuPolicy {
+        self.native_gpu_policy.unwrap_or(if self.native_gpu {
+            NativeGpuPolicy::Experimental
+        } else {
+            NativeGpuPolicy::AutoIntel
+        })
+    }
+    pub fn with_gpu_policy(mut self, policy: NativeGpuPolicy) -> Self {
+        self.native_gpu_policy = Some(policy);
+        // Only deliberate opt-in can activate a legacy 0.6.17 host.
+        self.native_gpu = policy == NativeGpuPolicy::Experimental;
+        self
+    }
     pub fn relay() -> Self {
         Self {
             size: 2,
@@ -1568,6 +1623,7 @@ impl Settings {
             monitor: None,
             target_cursor: false,
             native_gpu: false,
+            native_gpu_policy: None,
             cursor_updates: true,
             relative_input: true,
         }
@@ -1736,9 +1792,17 @@ async fn capture(
 ) -> Result<bool> {
     let (w, h, fps, max) = profile(mode);
     let mut initial_rate=max;
-    if allow_native {
+    let force_native = mode.native_gpu_policy != Some(NativeGpuPolicy::Compatible)
+        && std::env::var("GDESK_NATIVE_GPU").as_deref() == Ok("1");
+    let policy = if force_native { NativeGpuPolicy::Experimental } else { mode.gpu_policy() };
+    let (vendor, adapters) = if allow_native && policy == NativeGpuPolicy::AutoIntel {
+        (gpu_native::output_vendor(screen.index).ok(), hardware_adapter_vendors())
+    } else {
+        (None, Vec::new())
+    };
+    if allow_native && policy.permits(vendor, &adapters) {
         crate::trace("native-gpu-start",1);
-        // The opt-in native candidate only runs on an authorized ordinary
+        // Native GPU encoding only runs on an authorized ordinary
         // desktop. Any encoder, packetization, transport or GPU failure
         // retires the generation and falls back to the established pipeline.
         // No privacy state is inferred from the encoded stream.
@@ -1746,7 +1810,7 @@ async fn capture(
         // only transport/decoder pressure, never time spent in GPU processing.
         let (downstream, _) = watch::channel(0);
         let result=tokio::select! {
-            res=gpu_native::stream(c, mode, screen, delay, &downstream)=>Some(res),
+            res=gpu_native::stream(c, mode.with_gpu_policy(policy), screen, delay, &downstream)=>Some(res),
             next=adapt(c,max,max,&downstream)=>{initial_rate=next;None},
         };
         match result {
@@ -3435,7 +3499,8 @@ async fn host_phases(
             let mut issue = CaptureIssue::Video;
             #[cfg(windows)]
             let native_candidate = native_gpu_eligible(
-                mode.native_gpu || std::env::var("GDESK_NATIVE_GPU").as_deref()==Ok("1"),
+                mode.gpu_policy() != NativeGpuPolicy::Compatible
+                    || (mode.native_gpu_policy.is_none() && std::env::var("GDESK_NATIVE_GPU").as_deref()==Ok("1")),
                 owner_desktop, native_disabled_for_privacy || privacy_deferred || privacy.guard.is_some() || enabling.is_some(),
                 app_desktop_state()==DesktopState::Ready,is_lan_ip(c.remote_address().ip()),mode,color,
             );
@@ -4820,6 +4885,7 @@ mod tests {
                         monitor: None,
                         target_cursor: hevc,
                         native_gpu: false,
+                        native_gpu_policy: None,
                         cursor_updates: true,
                         relative_input: true,
                     };
@@ -5398,4 +5464,23 @@ fn native_gpu_wire_opt_in_is_backward_compatible(){
     assert!(!serde_json::from_value::<Settings>(v).unwrap().native_gpu);
     let requested=Settings{native_gpu:true,..default};
     assert!(serde_json::from_value::<Settings>(serde_json::to_value(requested).unwrap()).unwrap().native_gpu);
+    assert_eq!(default.gpu_policy(), NativeGpuPolicy::Compatible);
+    assert_eq!(default.controller_gpu_policy(), NativeGpuPolicy::AutoIntel);
+    assert_eq!(requested.gpu_policy(), NativeGpuPolicy::Experimental);
+    let auto = default.with_gpu_policy(NativeGpuPolicy::AutoIntel);
+    let auto_wire = serde_json::to_value(auto).unwrap();
+    assert!(auto_wire.get("native_gpu").is_none());
+    assert_eq!(auto_wire["native_gpu_policy"], "auto_intel");
+    assert_eq!(serde_json::from_value::<Settings>(auto_wire).unwrap().gpu_policy(), NativeGpuPolicy::AutoIntel);
+    assert!(!auto.gpu_policy().permits(None, &[0x8086]));
+    for vendor in [0x1002, 0x10de, 0x1414] {
+        assert!(!auto.gpu_policy().permits(Some(vendor), &[vendor]));
+    }
+    assert!(auto.gpu_policy().permits(Some(0x8086), &[0x8086]));
+    assert!(!auto.gpu_policy().permits(Some(0x8086), &[]));
+    assert!(!auto.gpu_policy().permits(Some(0x8086), &[0x8086,0x10de]));
+    assert!(!auto.gpu_policy().permits(Some(0x8086), &[0x8086,0x1002]));
+    let off = requested.with_gpu_policy(NativeGpuPolicy::Compatible);
+    assert!(!off.native_gpu && !off.gpu_policy().permits(Some(0x8086), &[0x8086]));
+    assert!(requested.gpu_policy().permits(Some(0x1002), &[0x1002]));
 }

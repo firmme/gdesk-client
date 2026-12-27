@@ -1683,7 +1683,7 @@ impl View {
             if !p.android_host {
                 ui.collapsing("高级画质",|ui| {
                     codec_controls(ui,&mut mode.hevc);
-                    ui.checkbox(&mut mode.native_gpu,"Windows GPU 零拷贝（实验）").on_hover_text("适用于支持的 Windows 局域网 H.264 桌面，失败自动回退。");
+                    native_gpu_controls(ui, &mut mode);
                     ui.horizontal_wrapped(|ui| {
                         use tools::ColorMode::*;
                         for color in [True,High,Indexed,Gray] {
@@ -3925,6 +3925,18 @@ pub(super) fn bitrate_control(ui:&mut egui::Ui,salt:&'static str,rate:&mut u32){
         *rate=bitrate_at(pos);ui.ctx().data_mut(|d|d.remove::<(u32,i32)>(id));
     }
 }
+pub(super) fn native_gpu_controls(ui: &mut egui::Ui, mode: &mut video::Settings) {
+    let old = mode.controller_gpu_policy();
+    let mut choice = old;
+    ui.label("Windows GPU 编码");
+    ui.horizontal_wrapped(|ui| {
+        for policy in video::NativeGpuPolicy::ALL {
+            ui.selectable_value(&mut choice, policy, policy.label());
+        }
+    }).response.on_hover_text("自动仅在支持的纯 Intel 局域网 H.264 桌面启用；混合显卡沿用兼容方案。实验可尝试其他显卡，失败自动回退。");
+    if choice != old { *mode = mode.with_gpu_policy(choice); }
+}
+
 pub(super) fn resolution_controls(ui:&mut egui::Ui,mode:&mut video::Settings){
     ui.horizontal_wrapped(|ui| {for &size in video::TARGET_SIZES {let preset=mode.preset(size).with_monitor(mode.monitor);if ui.selectable_label(mode.size==size,resolution_choice(preset)).clicked(){*mode=preset;}}});
 }
