@@ -9,6 +9,7 @@ mod background_tray;
 mod ffmpeg_setup;
 mod home;
 mod session_chrome;
+mod session_aspect;
 #[cfg(all(test, windows))]
 mod session_native_smoke;
 #[cfg(target_os = "macos")]
@@ -631,6 +632,7 @@ struct View {
     ports_hidden: bool,
     viewport_candidate: Option<([u32; 3], Instant)>,
     fitted_window: bool,
+    content_aspect: session_aspect::AspectLock,
     app_window_choice_sent: bool,
     picker_textures: HashMap<(u64, u32, bool), Option<egui::TextureHandle>>,
     app_window_title_set: Option<String>,
@@ -1627,7 +1629,7 @@ impl View {
         }
     }
     fn follow_viewport(&mut self, ui: &egui::Ui, p: &mut Panel) {
-        if p.android_host || p.app_window || p.app_switch_intent.is_some() || !p.profile.match_remote_display || p.video.started.is_none() {
+        if self.content_aspect.enabled() || p.android_host || p.app_window || p.app_switch_intent.is_some() || !p.profile.match_remote_display || p.video.started.is_none() {
             self.viewport_candidate = None;
             return;
         }
@@ -1657,10 +1659,21 @@ impl View {
 
     fn display_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         ui.set_min_width(280.);
-        let mut exact=self.surface.pixel_exact;
-        ui.horizontal(|ui|{ui.selectable_value(&mut exact,true,"1:1");ui.selectable_value(&mut exact,false,"适应屏幕");});
-        self.surface.set_pixel_exact(exact);
-        if exact {
+        let prior=if self.surface.pixel_exact{0}else if self.content_aspect.enabled(){2}else{1};
+        let mut layout=prior;
+        ui.horizontal_wrapped(|ui|{
+            ui.selectable_value(&mut layout,0,"1:1");
+            ui.selectable_value(&mut layout,1,"适应窗口");
+            ui.selectable_value(&mut layout,2,"适应内容").on_hover_text("窗口按当前画面比例缩放，不调整远端显示器");
+        });
+        if layout!=prior{
+            self.surface.set_pixel_exact(layout==0);
+            self.content_aspect.set_enabled(layout==2);
+            self.surface.crop=Default::default();
+            self.fitted_window=true;
+            self.viewport_candidate=None;
+        }
+        if layout==0 {
             if self.surface.native_span.x<0.999 {ui.add(egui::Slider::new(&mut self.surface.pixel_pan.x,0.0..=1.0).show_value(false).text("横向位置"));}
             if self.surface.native_span.y<0.999 {ui.add(egui::Slider::new(&mut self.surface.pixel_pan.y,0.0..=1.0).show_value(false).text("纵向位置"));}
         }
@@ -1673,7 +1686,7 @@ impl View {
                 else if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}
             }
             if p.profile.match_remote_display {
-                if ui.checkbox(&mut p.profile.match_remote_window,"跟随远控窗口大小").changed(){self.viewport_candidate=None;}
+                if ui.add_enabled(!self.content_aspect.enabled(),egui::Checkbox::new(&mut p.profile.match_remote_window,"跟随远控窗口大小")).on_hover_text("适应内容时仅调整本机窗口").changed(){self.viewport_candidate=None;}
                 let old=p.profile.display_density;density_menu(ui,&mut p.profile.display_density);
                 if old!=p.profile.display_density {if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}}
             }
@@ -2656,6 +2669,10 @@ impl View {
             p.app_viewport = Some(size);
             self.app_size_candidate = None;
             self.app_viewport_sent = None;
+        } else if self.content_aspect.enabled() {
+            // Fit-content changes only this viewer. Keep an already created
+            // single-app virtual screen at its current logical dimensions.
+            self.app_size_candidate=None;
         } else if p.hot_switch && !p.switching {
             if let Some((last, since)) = self.app_size_candidate && last == size {
                 if since.elapsed() >= Duration::from_millis(160) && self.app_viewport_sent != Some(size) {
@@ -3340,6 +3357,7 @@ impl View {
             }
         }
         let rect = resp.rect;
+        self.content_aspect.sync(ctx,rect.size());
         if Self::desktop_allows_privacy(p) && let Some(err) = p.privacy_screen_error.as_deref() {
             let text = format!("隐私屏：{err}");
             let galley = ui.painter().layout_no_wrap(

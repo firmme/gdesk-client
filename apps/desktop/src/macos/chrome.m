@@ -110,3 +110,33 @@ void gd_main_titlebar_clearance(float *left, float *right) {
         else *right = fmaxf(*right, NSMaxX(view.bounds)-NSMinX(box)+4);
     }
 }
+
+// Weakly bind the *focused, exact title and content size* viewer on demand.
+// No global AppKit orientation/aspect policy or root-window modification.
+static NSMapTable<NSNumber *, NSWindow *> *gd_viewer_aspects;
+bool gd_set_viewer_aspect(uintptr_t token, const char *title, double width, double height, double aspect) {
+    if (![NSThread isMainThread] || !isfinite(aspect) || aspect <= 0.) return false;
+    if (!gd_viewer_aspects) gd_viewer_aspects = [NSMapTable strongToWeakObjectsMapTable];
+    NSNumber *key = @(token);
+    NSWindow *window = [gd_viewer_aspects objectForKey:key];
+    if (!window && title) {
+        window = NSApp.keyWindow;
+        if (!window || ![window.title isEqualToString:[NSString stringWithUTF8String:title]]) return false;
+        NSSize size = window.contentView.bounds.size;
+        if (fabs(size.width-width)>4. || fabs(size.height-height)>4.) return false;
+        [gd_viewer_aspects setObject:window forKey:key];
+    }
+    if (!window) return false;
+    [window setContentAspectRatio:NSMakeSize(aspect,1.)];
+    return true;
+}
+void gd_clear_viewer_aspect(uintptr_t token) {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ gd_clear_viewer_aspect(token); });
+        return;
+    }
+    NSNumber *key = @(token);
+    NSWindow *window = [gd_viewer_aspects objectForKey:key];
+    if (window) [window setContentAspectRatio:NSZeroSize];
+    [gd_viewer_aspects removeObjectForKey:key];
+}
