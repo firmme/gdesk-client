@@ -333,6 +333,10 @@ fn main() -> Result<()> {
         return headless::helper();
     }
     #[cfg(target_os="macos")]
+    if std::env::args().nth(1).as_deref() == Some("--headless-set-mode") {
+        return headless::set_mode_helper();
+    }
+    #[cfg(target_os="macos")]
     if updates::probe_mode() { return Ok(()); }
     if updates::helper_mode() {
         return Ok(());

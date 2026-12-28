@@ -31,12 +31,15 @@ pub(crate) enum Preset {
 struct Config {
     enabled: bool,
     preset: Preset,
+    // Relative interface zoom for the macOS virtual main display.
+    ui_scale_percent: u16,
 }
 impl Default for Config {
     fn default() -> Self {
         Self {
             enabled: true,
             preset: Preset::Adaptive,
+            ui_scale_percent: 100,
         }
     }
 }
@@ -81,8 +84,51 @@ fn valid(&[w, h, pct]: &[u32; 3]) -> bool {
 
 #[cfg(any(target_os = "macos", test))]
 fn mac_mode([w, h, pct]: [u32; 3]) -> [u32; 3] {
-    let retina = pct >= 150 && w >= 1280 && h >= 960 && w % 2 == 0 && h % 2 == 0;
+    // HiDPI is an orientation-independent logical-size constraint. Avoid
+    // publishing Retina modes smaller than the desktop GUI can use.
+    let retina = pct >= 150 && w.min(h) >= 1050 && w.max(h) >= 1600
+        && w % 2 == 0 && h % 2 == 0;
     if retina { [w / 2, h / 2, 2] } else { [w, h, 1] }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn max_ui_scale(target: [u32; 3]) -> u16 {
+    let [w, h, scale] = mac_mode(target);
+    let (short, long) = if scale == 2 { (525, 800) } else { (480, 640) };
+    ((100 * w.min(h) / short).min(100 * w.max(h) / long).clamp(100, 200) / 5 * 5) as u16
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn min_ui_scale(target: [u32; 3]) -> u16 {
+    let [w, h, scale] = mac_mode(target);
+    // Smaller UI means more backing pixels; only expose values that stay
+    // within the persistent virtual display's pixel/area envelope.
+    (75u16..=100).step_by(5).find(|value| {
+        let zoom = u32::from(*value);
+        let pw = ((w * 100 + zoom / 2) / zoom) * scale;
+        let ph = ((h * 100 + zoom / 2) / zoom) * scale;
+        pw <= 5120 && ph <= 5120 && u64::from(pw) * u64::from(ph) <= 5120 * 2880
+    }).unwrap_or(100)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn mac_ui_target(target: [u32; 3], zoom: u16) -> [u32; 3] {
+    let [w, h, scale] = mac_mode(target);
+    let zoom = u32::from(zoom.clamp(min_ui_scale(target), max_ui_scale(target)));
+    // The chosen preset is the 100% baseline. Increase interface size by
+    // reducing points, not by stretching video or pretending macOS accepts
+    // arbitrary backing scale factors. Preserve the true 1x/2x ratio.
+    let dim = |n: u32| ((n * 100 + zoom / 2) / zoom) * scale;
+    [dim(w), dim(h), if scale == 2 { 200 } else { 100 }]
+}
+
+impl Config {
+    fn target(self, hint: Option<[u32; 3]>) -> [u32; 3] {
+        let target = self.preset.target(hint);
+        #[cfg(target_os = "macos")]
+        let target = mac_ui_target(target, self.ui_scale_percent);
+        target
+    }
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -101,7 +147,7 @@ pub(crate) fn start() {
             let mut manager = platform::Manager::default();
             loop {
                 let config = platform::config();
-                let target = config.preset.target(platform::hint());
+                let target = config.target(platform::hint());
                 let result = manager.poll(config.enabled, target);
                 let status = match result {
                     Ok(value) => {
@@ -135,7 +181,7 @@ pub(crate) async fn prepare(hint: Option<[u32; 3]>) {
             }
         }
         worker.unpark();
-        let target = config.preset.target(platform::hint());
+        let target = config.target(platform::hint());
         for _ in 0..35 {
             if let Some(managed) = platform::ready(target) {
                 ACTIVE.store(managed, Ordering::Release);
@@ -148,7 +194,7 @@ pub(crate) async fn prepare(hint: Option<[u32; 3]>) {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) use platform::helper;
+pub(crate) use platform::{helper, set_mode_helper};
 
 pub(crate) fn settings(ui: &mut eframe::egui::Ui) {
     static CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
@@ -168,6 +214,50 @@ pub(crate) fn settings(ui: &mut eframe::egui::Ui) {
                 }
             });
     });
+    #[cfg(target_os = "macos")]
+    {
+        // Preview without touching WindowServer. Apply exactly once, after
+        // the user has selected the desired logical size.
+        static DRAFT: Mutex<Option<u16>> = Mutex::new(None);
+        let mut draft = DRAFT.lock().unwrap();
+        let preset = next.preset.target(platform::hint());
+        let (min, max) = (min_ui_scale(preset), max_ui_scale(preset));
+        if next.preset != config.preset || !next.enabled { *draft = None; }
+        let saved = next.ui_scale_percent.clamp(min, max);
+        let mut zoom = draft.unwrap_or(saved).clamp(min, max);
+        ui.add_enabled_ui(next.enabled && max > min, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("界面大小");
+                ui.weak("大");
+                // Rightwards means more content, like the macOS Displays UI.
+                let mut position = min + max - zoom;
+                if ui.add(eframe::egui::Slider::new(&mut position, min..=max)
+                    .step_by(5.0).show_value(false)).changed() {
+                    zoom = min + max - position;
+                    *draft = Some(zoom);
+                }
+                ui.weak("小");
+            });
+            ui.horizontal(|ui| {
+                ui.weak(format!("缩放 {}%", zoom));
+                if ui.add_enabled(zoom != 100, eframe::egui::Button::new("恢复默认")).clicked() {
+                    zoom = 100;
+                    *draft = Some(100);
+                }
+                if ui.add_enabled(zoom != saved, eframe::egui::Button::new("取消")).clicked() {
+                    zoom = saved;
+                    *draft = None;
+                }
+                if ui.add_enabled(zoom != saved, eframe::egui::Button::new("应用")).clicked() {
+                    next.ui_scale_percent = zoom;
+                    *draft = None;
+                }
+            });
+        });
+        let [w, h, scale] = mac_mode(mac_ui_target(preset, zoom));
+        ui.weak(format!("{}{} × {} 像素 · {} × {} 点 · {}×",
+            if zoom != saved { "预览：" } else { "目标：" }, w * scale, h * scale, w, h, scale));
+    }
     if next != *config {
         match platform::save_config(next) {
             Ok(()) => {
@@ -212,6 +302,28 @@ mod tests {
         }
         assert_eq!(mac_mode(modes[3]), [1920, 1080, 2]);
         assert_eq!(mac_mode(modes[4]), [2560, 1440, 2]);
+    }
+
+    #[test]
+    fn hidpi_accepts_phone_portrait_and_rejects_too_small_modes() {
+        assert_eq!(mac_mode([1100, 1936, 200]), [550, 968, 2]);
+        assert_eq!(mac_mode([1936, 1100, 200]), [968, 550, 2]);
+        assert_eq!(mac_mode([1048, 1936, 200]), [1048, 1936, 1]);
+    }
+
+    #[test]
+    fn ui_zoom_preserves_real_backing_scale() {
+        let high = [3840, 2160, 200];
+        assert_eq!(mac_ui_target(high, 100), high);
+        assert_eq!(mac_ui_target(high, 150), [2560, 1440, 200]);
+        assert_eq!(mac_ui_target(high, 75), [5120, 2880, 200]);
+        assert_eq!(min_ui_scale([5120, 2880, 200]), 100);
+        assert_eq!(mac_mode(mac_ui_target(high, 200)), [960, 540, 2]);
+        let narrow = [1100, 1936, 200];
+        assert_eq!(max_ui_scale(narrow), 100);
+        assert_eq!(mac_ui_target(narrow, 200), narrow);
+        assert_eq!(mac_ui_target(narrow, 75), [1466, 2582, 200]);
+        assert_eq!(serde_json::from_str::<Config>("{}").unwrap().ui_scale_percent, 100);
     }
 
     #[test]

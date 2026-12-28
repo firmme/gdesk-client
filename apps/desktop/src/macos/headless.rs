@@ -27,6 +27,8 @@ pub(super) fn save_hint(hint: [u32; 3]) -> Result<()> {
 unsafe extern "C" {
     fn gd_headless_probe(w: u32, h: u32, scale: u32) -> i32;
     fn gd_headless_update(enabled: bool, w: u32, h: u32, scale: u32) -> i32;
+    fn gd_headless_set_mode(display: u32, w: u32, h: u32, scale: u32) -> i32;
+    fn gd_headless_actual(out: *mut u32) -> bool;
 }
 
 fn probe(target: [u32; 3]) -> i32 {
@@ -81,9 +83,16 @@ impl Manager {
                 h * scale,
                 scale
             ))),
-            2 => Ok(Some(
-                "虚拟主屏未达到指定像素或缩放，请检查系统兼容性。".into(),
-            )),
+            2 => {
+                let mut actual = [0u32; 4];
+                let read = unsafe { gd_headless_actual(actual.as_mut_ptr()) };
+                Ok(Some(if read {
+                    format!("虚拟主屏尚未达到目标：实际 {} × {} 像素 / {} × {} 点，目标 {} × {} · {}×",
+                        actual[2], actual[3], actual[0], actual[1], w * scale, h * scale, scale)
+                } else {
+                    "虚拟主屏尚未达到目标，等待系统显示模式稳定。".into()
+                }))
+            },
             1 => Ok(None),
             0 => anyhow::bail!("等待 WindowServer 创建虚拟主屏"),
             _ => anyhow::bail!("无法读取显示器配置"),
@@ -117,7 +126,7 @@ pub(crate) fn helper() -> Result<()> {
             seen = Instant::now();
         }
         let config = config();
-        let [w, h, scale] = mac_mode(config.preset.target(hint()));
+        let [w, h, scale] = mac_mode(config.target(hint()));
         let delay = match unsafe { gd_headless_update(config.enabled, w, h, scale) } {
             0 => return Ok(()),
             1 => 0.6,
@@ -135,4 +144,16 @@ pub(crate) fn helper() -> Result<()> {
         // A fresh run loop without sources can return immediately.
         std::thread::sleep(Duration::from_secs_f64(delay).saturating_sub(start.elapsed()));
     }
+}
+
+// A mode transaction process must not own the display. WindowServer can
+// retain the display for tens of seconds when the owner itself sets modes.
+// Native side checks the exact lone GDesk primary identity before mutation.
+pub(crate) fn set_mode_helper() -> Result<()> {
+    let args: Vec<_> = std::env::args().skip(2).collect();
+    anyhow::ensure!(args.len() == 4, "invalid virtual display mode request");
+    let [display, w, h, scale] = [args[0].parse()?, args[1].parse()?, args[2].parse()?, args[3].parse()?];
+    let result = unsafe { gd_headless_set_mode(display, w, h, scale) };
+    anyhow::ensure!(result == 0, "virtual primary mode transaction failed: {result}");
+    Ok(())
 }

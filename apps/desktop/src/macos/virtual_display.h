@@ -72,6 +72,70 @@ static id gd_virtual_settings(uint32_t width, uint32_t height, bool hidpi) {
     return settings;
 }
 
+// Register several valid, same-aspect modes for the persistent headless
+// output. Keep the requested one, list largest first (WindowServer can
+// refuse to publish a display if the first mode is far below its envelope),
+// and avoid ambiguous adjacent 1x/2x widths. Temporary app screens retain
+// the existing, independently verified geometry contract.
+static bool gd_primary_dimensions(uint32_t w, uint32_t h, bool hidpi) {
+    uint32_t scale = hidpi ? 2 : 1;
+    uint64_t pw = (uint64_t)w * scale, ph = (uint64_t)h * scale;
+    return w >= 320 && h >= 240 && pw <= 5120 && ph <= 5120 &&
+        pw * ph <= 5120ull * 2880ull &&
+        (!hidpi || (MIN(w,h) >= 525 && MAX(w,h) >= 800));
+}
+
+static NSArray<NSValue *> *gd_primary_sizes(uint32_t width, uint32_t height, bool hidpi) {
+    if (!gd_primary_dimensions(width, height, hidpi)) return @[];
+    NSMutableArray<NSValue *> *sizes = [NSMutableArray arrayWithObject:
+        [NSValue valueWithSize:NSMakeSize(width,height)]];
+    double scale = hidpi ? 2. : 1.;
+    double maxRatio = MIN(2., MIN(5120./scale/MAX(width,height),
+        sqrt((5120.*2880.)/(scale*scale*width*height))));
+    // A modest mode table avoids over-registering modes. All candidates
+    // follow the requested aspect and chosen backing scale.
+    const double levels[] = {1., .9, .8, .75, .667, .6, .5};
+    for (unsigned n=0; n<sizeof(levels)/sizeof(levels[0]); ++n) {
+        uint32_t w = (uint32_t)floor(width * maxRatio * levels[n]);
+        uint32_t h = (uint32_t)floor(height * maxRatio * levels[n]);
+        if (!gd_primary_dimensions(w,h,hidpi)) continue;
+        bool duplicate = false;
+        for (NSValue *value in sizes) {
+            NSSize other = value.sizeValue;
+            uint32_t ow=(uint32_t)other.width, oh=(uint32_t)other.height;
+            // Do not publish the known problematic 2x-minus-one collision.
+            if ((w==ow && h==oh) || (hidpi &&
+                (w==2*ow-1 || ow==2*w-1 || h==2*oh-1 || oh==2*h-1))) {
+                duplicate=true; break;
+            }
+        }
+        if (!duplicate) [sizes addObject:[NSValue valueWithSize:NSMakeSize(w,h)]];
+    }
+    [sizes sortUsingComparator:^NSComparisonResult(NSValue *a, NSValue *b) {
+        NSSize x=a.sizeValue,y=b.sizeValue;
+        double ax=x.width*x.height,ay=y.width*y.height;
+        return ax>ay ? NSOrderedAscending : ax<ay ? NSOrderedDescending : NSOrderedSame;
+    }];
+    return sizes;
+}
+
+static id gd_primary_settings(uint32_t width, uint32_t height, bool hidpi) {
+    id settings = [NSClassFromString(@"CGVirtualDisplaySettings") new];
+    if (!settings) return nil;
+    NSMutableArray *modes = [NSMutableArray array];
+    for (NSValue *value in gd_primary_sizes(width,height,hidpi)) {
+        NSSize size=value.sizeValue;
+        id mode=[(id<GDVirtualScreen>)[NSClassFromString(@"CGVirtualDisplayMode") alloc]
+            initWithWidth:(NSUInteger)size.width height:(NSUInteger)size.height refreshRate:60.0];
+        if (!mode) return nil;
+        [modes addObject:mode];
+    }
+    if (!modes.count) return nil;
+    [settings setValue:@(hidpi) forKey:@"hiDPI"];
+    [settings setValue:modes forKey:@"modes"];
+    return settings;
+}
+
 static bool gd_virtual_wait(CGDirectDisplayID display, uint32_t width, uint32_t height, bool hidpi) {
     for (int n = 0; n < 40; n++) {
         if (gd_extended(display)) {
@@ -133,12 +197,12 @@ static id<GDVirtualScreen> gd_make_screen(NSString *name, uint32_t width, uint32
                                           uint32_t dpi, int *reason) {
     bool hidpi = !dpi || dpi >= 144;
     id descriptor = [NSClassFromString(@"CGVirtualDisplayDescriptor") new];
-    id settings = gd_virtual_settings(width, height, hidpi);
+    bool desktop = [name isEqualToString:@"GDesk Virtual Display"];
+    id settings = desktop ? gd_primary_settings(width,height,hidpi) : gd_virtual_settings(width,height,hidpi);
     *reason = 7; if (!descriptor || !settings) return nil;
     [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
     [descriptor setValue:name forKey:@"name"];
     [descriptor setValue:@(0x4744) forKey:@"vendorID"];
-    bool desktop = [name isEqualToString:@"GDesk Virtual Display"];
     [descriptor setValue:@(desktop ? 2 : 1) forKey:@"productID"];
     GDAppDisplayIdentity *identity = desktop ? nil : gd_register_app_display();
     [descriptor setValue:@(desktop ? 0x47440001 : identity.serial) forKey:@"serialNum"];
@@ -344,45 +408,130 @@ static bool gd_only_primary(CGDirectDisplayID d) {
         CGGetActiveDisplayList(0,NULL,&count)==kCGErrorSuccess && count==1;
 }
 
-static bool gd_commit_primary_mode(CGDirectDisplayID d, CGDisplayModeRef mode) {
-    if (!gd_only_primary(d)) return false;
-    CGDisplayConfigRef cfg=NULL;
-    if (CGBeginDisplayConfiguration(&cfg)!=kCGErrorSuccess) return false;
-    if (CGConfigureDisplayWithDisplayMode(cfg,d,mode,NULL)!=kCGErrorSuccess || !gd_only_primary(d)) {
-        CGCancelDisplayConfiguration(cfg);
+// Called in a short-lived process, never by the CGVirtualDisplay owner.
+// Recheck topology immediately before committing so a newly attached or
+// mirrored physical display cannot be modified by a permanent transaction.
+static CGDisplayModeRef gd_copy_primary_mode(CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t scale) {
+    NSDictionary *options=@{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes:@YES};
+    NSArray *modes=CFBridgingRelease(CGDisplayCopyAllDisplayModes(d,(__bridge CFDictionaryRef)options));
+    for (id item in modes) {
+        CGDisplayModeRef m=(__bridge CGDisplayModeRef)item;
+        if (CGDisplayModeGetWidth(m)==w && CGDisplayModeGetHeight(m)==h &&
+            CGDisplayModeGetPixelWidth(m)==w*scale && CGDisplayModeGetPixelHeight(m)==h*scale &&
+            CGDisplayModeIsUsableForDesktopGUI(m)) return CGDisplayModeRetain(m);
+    }
+    return NULL;
+}
+
+int gd_headless_set_mode(CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t scale) {
+    @autoreleasepool {
+        if ((scale!=1 && scale!=2) || !gd_primary_dimensions(w,h,scale==2) || !gd_only_primary(d)) return -1;
+        CGDisplayModeRef mode=gd_copy_primary_mode(d,w,h,scale);
+        if (!mode) return -2;
+        CGDisplayConfigRef cfg=NULL;
+        CGError error=CGBeginDisplayConfiguration(&cfg);
+        if (error==kCGErrorSuccess) {
+            error=CGConfigureDisplayWithDisplayMode(cfg,d,mode,NULL);
+            if (error==kCGErrorSuccess && gd_only_primary(d)) {
+                // Standalone headless displays have no physical topology to
+                // preserve. Persist this specific output to defeat stale
+                // WindowServer mode restoration after the first frame.
+                error=CGCompleteDisplayConfiguration(cfg,kCGConfigurePermanently);
+            } else {
+                CGCancelDisplayConfiguration(cfg);
+                if (error==kCGErrorSuccess) error=kCGErrorFailure;
+            }
+        }
+        CGDisplayModeRelease(mode);
+        if (error!=kCGErrorSuccess) NSLog(@"GDesk headless display mode transaction failed: %d",error);
+        return error;
+    }
+}
+
+bool gd_headless_actual(uint32_t *out) {
+    if (!out) return false;
+    CGDirectDisplayID p,d;
+    if (!gd_topology(&p,&d) || !d) return false;
+    CGDisplayModeRef mode=CGDisplayCopyDisplayMode(d);
+    if (!mode) return false;
+    out[0]=(uint32_t)CGDisplayModeGetWidth(mode);out[1]=(uint32_t)CGDisplayModeGetHeight(mode);
+    out[2]=(uint32_t)CGDisplayModeGetPixelWidth(mode);out[3]=(uint32_t)CGDisplayModeGetPixelHeight(mode);
+    CGDisplayModeRelease(mode);
+    return true;
+}
+
+static bool gd_run_mode_helper(CGDirectDisplayID d,uint32_t w,uint32_t h,uint32_t scale) {
+    @try {
+        if (!gd_only_primary(d)) return false;
+        NSTask *task=[NSTask new];
+        NSString *exe=NSProcessInfo.processInfo.arguments.firstObject;
+        if (!exe.length || !exe.isAbsolutePath) return false;
+        task.executableURL=[NSURL fileURLWithPath:exe];
+        task.arguments=@[@"--headless-set-mode",[@(d) stringValue],[@(w) stringValue],
+            [@(h) stringValue],[@(scale) stringValue]];
+        task.standardInput=NSFileHandle.fileHandleWithNullDevice;
+        task.standardOutput=NSFileHandle.fileHandleWithNullDevice;
+        NSError *error=nil;
+        if (![task launchAndReturnError:&error]) {
+            NSLog(@"GDesk headless mode helper launch failed: %@",error.localizedDescription);
+            return false;
+        }
+        for (int i=0;i<60 && task.running;i++) usleep(100000);
+        if (task.running) {
+            [task terminate];
+            NSLog(@"GDesk headless mode helper timed out");
+            return false;
+        }
+        if (task.terminationStatus!=0) NSLog(@"GDesk headless mode helper exit: %d",task.terminationStatus);
+        return task.terminationStatus==0;
+    } @catch(NSException *e) {
+        NSLog(@"GDesk headless mode helper unavailable: %@",e.name);
         return false;
     }
-    return CGCompleteDisplayConfiguration(cfg,kCGConfigurePermanently)==kCGErrorSuccess;
+}
+
+static bool gd_primary_has_mode(CGDirectDisplayID d,uint32_t w,uint32_t h,uint32_t scale) {
+    CGDisplayModeRef mode=gd_copy_primary_mode(d,w,h,scale);
+    if (!mode) return false;
+    CGDisplayModeRelease(mode);
+    return true;
+}
+
+// One sample per 100 ms. This pure state transition is tested using a
+// trace matching the one-second HiDPI revert seen on macOS 15.
+static int gd_mode_stability(int *stable, bool exact) {
+    if (exact) return ++*stable>=30 ? 1 : 0;
+    if (*stable>=6) { *stable=0; return -1; }
+    *stable=0;
+    return 0;
 }
 
 static bool gd_primary_mode(CGDirectDisplayID d, uint32_t w, uint32_t h, uint32_t scale) {
     if (!gd_only_primary(d)) return false;
-    // applySettings can publish modes asynchronously. Issue at most one
-    // transaction; verify several readbacks over the WindowServer settle
-    // interval instead of accepting a transient matching mode.
-    bool submitted=false;
-    int stable=0;
-    for (int i=0;i<32;i++) {
+    // WindowServer publishes a new mode table asynchronously. Wait for the
+    // usable exact mode rather than interpreting an early success as settled.
+    for (int i=0;i<30 && !gd_primary_has_mode(d,w,h,scale);i++) {
         if (!gd_only_primary(d)) return false;
-        if (gd_exact_mode(d,w,h,scale)) {
-            if (++stable>=6) return true;
-        } else {
-            stable=0;
-            if (!submitted) {
-                NSDictionary *opts=@{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes:@YES};
-                NSArray *modes=CFBridgingRelease(CGDisplayCopyAllDisplayModes(d,(__bridge CFDictionaryRef)opts));
-                for (id item in modes) {
-                    CGDisplayModeRef m=(__bridge CGDisplayModeRef)item;
-                    if (CGDisplayModeGetWidth(m)==w && CGDisplayModeGetHeight(m)==h &&
-                        CGDisplayModeGetPixelWidth(m)==w*scale && CGDisplayModeGetPixelHeight(m)==h*scale) {
-                        if (!gd_commit_primary_mode(d,m)) return false;
-                        submitted=true;break;
-                    }
-                }
-            }
-        }
         usleep(100000);
     }
+    if (!gd_primary_has_mode(d,w,h,scale)) {
+        NSLog(@"GDesk headless display: requested usable mode not published (%ux%u @%ux)",w,h,scale);
+        return false;
+    }
+    for (int attempt=0;attempt<2;attempt++) {
+        if (!gd_run_mode_helper(d,w,h,scale)) return false;
+        int stable=0;
+        // The observed M1/macOS 15 revert occurs after about one second.
+        // Require three seconds of continuous exact readback, not six samples.
+        for (int i=0;i<45;i++) {
+            if (!gd_only_primary(d)) return false;
+            int state=gd_mode_stability(&stable,gd_exact_mode(d,w,h,scale));
+            if (state>0) return true;
+            if (state<0) break; // a delayed revert; resubmit once
+            usleep(100000);
+        }
+    }
+    NSLog(@"GDesk headless display: mode reverted or did not settle (%ux%u @%ux)",w,h,scale);
     return false;
 }
 
@@ -404,7 +553,8 @@ int gd_headless_update(bool enabled, uint32_t w, uint32_t h, uint32_t scale) {
                 return 0;
             }
             if (!uh_app_desktop_state() || (scale != 1 && scale != 2) ||
-                w < 320 || h < 240 || w > 5120/scale || h > 5120/scale) return -1;
+                !gd_primary_dimensions(w,h,scale==2)) return -1;
+            bool created=false;
             if (gd_primary && !d && !CGDisplayIsOnline(gd_primary.displayID)) {
                 gd_primary = nil; // WindowServer reset the display during sleep
             }
@@ -413,6 +563,7 @@ int gd_headless_update(bool enabled, uint32_t w, uint32_t h, uint32_t scale) {
                 int reason;
                 gd_primary = gd_make_screen(@"GDesk Virtual Display",w,h,scale==2 ? 220 : 110,&reason);
                 if (!gd_primary) return -1;
+                created=true;
                 d = gd_primary.displayID;
                 for (int i=0; i<40 && !CGDisplayIsActive(d); i++) usleep(25000);
             }
@@ -422,7 +573,7 @@ int gd_headless_update(bool enabled, uint32_t w, uint32_t h, uint32_t scale) {
             // Never cycle through a rejected mode every poll. A different
             // request, a successful readback or a new display allows retry.
             static uint32_t failedID, failedW, failedH, failedScale;
-            if (gd_exact_mode(current,w,h,scale)) { failedID = 0; return 1; }
+            if (!created && gd_exact_mode(current,w,h,scale)) { failedID = 0; return 1; }
             // An app virtual display or newly connected physical screen must
             // never be included in a permanent mode configuration. Defer.
             if (!gd_only_primary(current)) return -1;
@@ -432,12 +583,26 @@ int gd_headless_update(bool enabled, uint32_t w, uint32_t h, uint32_t scale) {
             uint32_t ow = (uint32_t)CGDisplayModeGetWidth(old), oh = (uint32_t)CGDisplayModeGetHeight(old);
             bool retina = CGDisplayModeGetPixelWidth(old) == 2*ow;
             CGDisplayModeRelease(old);
-            id settings = gd_virtual_settings(w,h,scale==2);
-            if (settings && [gd_primary applySettings:settings] && gd_primary_mode(current,w,h,scale))
-                return 1;
+            // A slider change can often select a mode already in the table;
+            // do not rebuild the virtual display or republish its table then.
+            bool published=created || gd_primary_has_mode(current,w,h,scale);
+            if (!published) {
+                id settings = gd_primary_settings(w,h,scale==2);
+                published=settings && [gd_primary applySettings:settings];
+            }
+            if (published && gd_primary_mode(current,w,h,scale)) {
+                failedID=0; return 1;
+            }
             failedID = current; failedW = w; failedH = h; failedScale = scale;
-            id restore = gd_virtual_settings(ow,oh,retina);
-            if (restore && [gd_primary applySettings:restore]) gd_primary_mode(current,ow,oh,retina ? 2 : 1);
+            uint32_t oldScale=retina ? 2 : 1;
+            if (gd_only_primary(current) && !gd_exact_mode(current,ow,oh,oldScale)) {
+                bool available=gd_primary_has_mode(current,ow,oh,oldScale);
+                if (!available) {
+                    id restore = gd_primary_settings(ow,oh,retina);
+                    available=restore && [gd_primary applySettings:restore];
+                }
+                if (available) gd_primary_mode(current,ow,oh,oldScale);
+            }
             return -1;
         } @catch(NSException *e) {
             NSLog(@"GDesk virtual primary unavailable: %@",e.name);
