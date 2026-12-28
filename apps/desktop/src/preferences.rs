@@ -37,6 +37,7 @@ pub struct Profile {
     pub clipboard_files_on_paste: bool,
     pub watch: bool,
     pub stats: bool,
+    pub layout: u8,
     pub sound: bool,
     pub sound_both: bool,
     pub zoom: bool,
@@ -51,7 +52,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default()->Self {
         Self { mode:None, match_remote_display:true, match_remote_window:false, display_density:0, clipboard_flags:0,
-            clipboard_files_on_paste:false, watch:false, stats:true, sound:true, sound_both:false,
+            clipboard_files_on_paste:false, watch:false, stats:true, layout:1, sound:true, sound_both:false,
             zoom:true, arrow:true, privacy_screen:false, lock_on_disconnect:false,
             color:Default::default(),mouse:Default::default(),gain:None }
     }
@@ -89,6 +90,14 @@ macro_rules! profile_overrides {
             $(#[serde(skip_serializing_if = "Option::is_none")] $field: Option<$ty>,)+
         }
 
+        impl Profile {
+            // Merge only controls the user actually changed. Do not copy the
+            // session's forced read-only/app/permission state into its profile.
+            pub fn apply_session_delta(&mut self, before: Profile, after: Profile) {
+                $(if before.$field != after.$field { self.$field = after.$field; })+
+                if before.gain.unwrap_or(1.) != after.gain.unwrap_or(1.) { self.gain = after.gain; }
+            }
+        }
         impl ProfileOverrides {
             fn apply(&self, mut base: Profile) -> Profile {
                 $(if let Some(value) = self.$field { base.$field = value; })+
@@ -122,6 +131,7 @@ profile_overrides! {
     clipboard_files_on_paste: bool,
     watch: bool,
     stats: bool,
+    layout: u8,
     sound: bool,
     sound_both: bool,
     zoom: bool,
@@ -355,6 +365,7 @@ fn opted_in(flags: u8, files: bool) -> bool {
 }
 
 fn normalize_profile(p: &mut Profile) {
+    if p.layout > 2 { p.layout = 1; }
     p.mode = p
         .mode
         .map(|m| m.with_monitor(None))
@@ -439,6 +450,28 @@ mod tests {
         store.devices.remove("a");
         assert!(store.profile("a").sound);
         assert!(!store.profile("a").watch);
+    }
+
+    #[test]
+    fn session_delta_remembers_only_explicit_changes_for_the_selected_device() {
+        let mut store=Store::default();
+        let original=store.profile("mac");
+        let before=Profile { watch:true, ..original }; // forced live state, not a user setting
+        let after=Profile { sound:false, stats:false, privacy_screen:true, layout:2, ..before };
+        let mut local=original;
+        local.apply_session_delta(before,after);
+        assert!(!local.watch && !local.sound && !local.stats && local.privacy_screen);
+        assert_eq!(local.layout,2);
+        let mode=store.video_mode("mac",false);
+        let changed=video::Settings {rate:7,..mode};
+        assert!(store.record("mac",before,after,Some((mode,changed))));
+        let restored=reload(&store);
+        assert_eq!(restored.profile("mac").layout,2);
+        assert!(restored.profile("mac").privacy_screen && !restored.profile("mac").watch);
+        assert_eq!(restored.video_mode("mac",false).rate,7);
+        assert!(restored.profile("other").sound && !restored.profile("other").privacy_screen);
+        assert_eq!(restored.profile("other").layout,1);
+        assert_eq!(Store::from_json(b"{}").unwrap().profile("mac").layout,1);
     }
 
     #[test]

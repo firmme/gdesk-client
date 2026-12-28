@@ -845,7 +845,24 @@ final class DeskStore: ObservableObject {
         guard inputEnabled,session?.android?.allowsInput==true else{return}
         _=sendJSON(["AndroidNavigation":action.rawValue])
     }
-    func setWatch(_ value:Bool){guard session?.android==nil,session != nil else{return};if value{_=cmd("\"Release\"");cancelClipboard()};session?.viewOnly=value}
+    private func rememberSessionPreference(_ change:(inout DeskPreference)->Void){
+        guard let s=session,s.kind == .desktop else{return}
+        var p=preferences.overrides[s.preferencesKey] ?? .init()
+        change(&p);persist(p,device:s.preferencesKey)
+    }
+    func setWatch(_ value:Bool){
+        guard session?.android==nil,session != nil else{return}
+        if value{_=cmd("\"Release\"");cancelClipboard()}
+        session?.viewOnly=value
+        rememberSessionPreference{$0.viewOnly=value}
+    }
+    func rememberKeyboard(_ kind:GDeskInteractionController.KeyboardKind){
+        guard let preference=DeskKeyboardPreference(rawValue:kind.rawValue) else{return}
+        rememberSessionPreference{$0.keyboard=preference}
+    }
+    func rememberFloatingKeyboard(_ floating:Bool){
+        rememberSessionPreference{$0.floatingKeyboard=floating}
+    }
     func setDirect(_ value:Bool){guard let s=session else{return};session?.direct=value;var p=preferences.overrides[s.preferencesKey] ?? .init();p.direct=value;persist(p,device:s.preferencesKey)}
     @discardableResult private func sendAudio(_ value:Bool)->Bool{
         guard let s=session,s.android==nil,(!s.app || s.audioPlayback) else{return false}
@@ -881,10 +898,16 @@ final class DeskStore: ObservableObject {
         if !sendJSON(["SetDisplayMode":["index":id,"target":value]]){show("显示设置请求未送出")}
     }
     func screen(_ id:UInt32){guard session?.displays.contains(where:{$0.id==id})==true else{return};_=sendJSON(["Screen":id])}
-    func security(privacy:Bool){
+    func security(privacy:Bool,remember:Bool=true){
         guard let s=session,s.ownerDesktop,inputEnabled else{return}
-        if privacy,s.privacyAllowed,!s.pendingPrivacy,sendJSON(["PrivacyScreen":!s.privacy]){session?.pendingPrivacy=true}
-        else if !privacy,s.lockAllowed,!s.pendingLock,sendJSON(["LockOnDisconnect":!s.lock]){session?.pendingLock=true}
+        if privacy,s.privacyAllowed,!s.pendingPrivacy,sendJSON(["PrivacyScreen":!s.privacy]){
+            session?.pendingPrivacy=true
+            if remember{rememberSessionPreference{$0.privacyScreen = !s.privacy}}
+        }
+        else if !privacy,s.lockAllowed,!s.pendingLock,sendJSON(["LockOnDisconnect":!s.lock]){
+            session?.pendingLock=true
+            if remember{rememberSessionPreference{$0.lockAfter = !s.lock}}
+        }else{return}
         let key=s.id
         Task {try? await Task.sleep(nanoseconds:privacy ? 15_000_000_000 : 6_000_000_000);guard session?.id==key else{return}
             if (privacy ? session?.pendingPrivacy : session?.pendingLock)==true && !(privacy && session?.privacyDeferred==true){
@@ -1022,8 +1045,8 @@ final class DeskStore: ObservableObject {
               s.controlReady,inputEnabled,!s.initialSecurityApplied else{return}
         session?.initialSecurityApplied=true
         let p=preferences.effective(s.preferencesKey)
-        if p.privacyScreen == true && s.privacyAllowed && !s.privacy{security(privacy:true)}
-        if p.lockAfter == true && s.lockAllowed && !s.lock{security(privacy:false)}
+        if p.privacyScreen == true && s.privacyAllowed && !s.privacy{security(privacy:true,remember:false)}
+        if p.lockAfter == true && s.lockAllowed && !s.lock{security(privacy:false,remember:false)}
     }
     private func continuePickerIfRequested(){
         guard let s=session,s.requestedWindows,s.controlReady,!s.parking,!s.waitingUnlock,

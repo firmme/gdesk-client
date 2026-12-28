@@ -124,6 +124,39 @@ final class ParityShellTests:XCTestCase {
         XCTAssertFalse(restored.preferences.effective("peer").direct ?? true)
         XCTAssertEqual(restored.connection,.idle)
     }
+    #if DEBUG
+    @MainActor func testLiveSessionPreferencesSurviveReloadWithoutPersistingHostStatus()throws{
+        let namespace="fun.gblg.gdesk.ios.tests.session-preferences."+UUID().uuidString
+        let d=try XCTUnwrap(UserDefaults(suiteName:namespace))
+        defer{d.removePersistentDomain(forName:namespace)}
+        let store=DeskStore(defaults:d)
+        store.offlineCommand={_ in true}
+        var s=DeskSession(target:"mac",name:"Mac",preferencesKey:"mac",kind:.desktop)
+        s.controlReady=true;s.video=DeskVideoInfo("video 1 800 600");s.presented=1
+        s.privacyAllowed=true;s.lockAllowed=true
+        store.session=s
+        XCTAssertTrue(store.inputEnabled)
+        store.security(privacy:true)
+        store.security(privacy:false)
+        store.consumeBridgeEvent(0,#"status {"PrivacyScreen":{"allowed":true,"active":false,"pending":true}}"#,Data())
+        store.consumeBridgeEvent(0,#"status {"PrivacyScreen":{"allowed":true,"active":false,"pending":false,"error":"unavailable"}}"#,Data())
+        store.rememberKeyboard(.external)
+        store.rememberFloatingKeyboard(true)
+        store.setWatch(true)
+        let reloaded=DeskStore(defaults:d)
+        let mac=reloaded.preferences.effective("mac")
+        XCTAssertEqual(mac.privacyScreen,true);XCTAssertEqual(mac.lockAfter,true)
+        XCTAssertEqual(mac.keyboard,.external);XCTAssertEqual(mac.floatingKeyboard,true)
+        XCTAssertEqual(mac.viewOnly,true);XCTAssertNil(reloaded.preferences.overrides["other"])
+        XCTAssertEqual(reloaded.preferences.effective("other").privacyScreen,false)
+        // Automatic reply and Android grant must never replace an explicit preference.
+        store.session=DeskSession(target:"android",name:"Android",preferencesKey:"android",kind:.desktop)
+        store.session?.android=DeskAndroidSessionAccess(.view)
+        store.setWatch(true)
+        XCTAssertNil(store.preferences.overrides["android"])
+    }
+    #endif
+
     @MainActor func testCatalogPersistenceScopeAndNativeLayouts()throws{
         let namespace="fun.gblg.gdesk.ios.tests.parity."+UUID().uuidString
         let defaults=try XCTUnwrap(UserDefaults(suiteName:namespace))

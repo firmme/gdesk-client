@@ -705,6 +705,11 @@ fn desktop_and_app_window_never_reuse_each_others_session() {
 
 fn connection_profile_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
     ui.strong("显示");
+    ui.horizontal_wrapped(|ui|{
+        ui.selectable_value(&mut p.layout,0,"1:1");
+        ui.selectable_value(&mut p.layout,1,"适应窗口");
+        ui.selectable_value(&mut p.layout,2,"适应内容");
+    });
     toggle(ui,&mut p.match_remote_display,"匹配本机分辨率");
     if p.match_remote_display {toggle(ui,&mut p.match_remote_window,"跟随远控窗口大小");super::density_menu(ui,&mut p.display_density);}
     toggle(ui,&mut p.stats,"性能浮窗");

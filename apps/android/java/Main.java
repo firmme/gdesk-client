@@ -405,7 +405,7 @@ public final class Main extends Activity {
 
     private void useGlobalConnectionDefaults(String key) {
         SharedPreferences.Editor edit=prefs.edit();
-        for(String field:new String[]{"quality","bitrate","bitrateMbps","resolution","matchRemoteDisplay","displayDensity","direct","appDirect","pixelExact","color","route","syncClipboard","sound","sound_both","performanceHUD","rawCursor","nativeGPU","nativeGPUPolicy"})
+        for(String field:new String[]{"quality","bitrate","bitrateMbps","resolution","matchRemoteDisplay","displayDensity","direct","appDirect","pixelExact","color","route","syncClipboard","sound","sound_both","performanceHUD","rawCursor","nativeGPU","nativeGPUPolicy","viewOnly","privacyScreen","lockAfter","sessionKeyboardType","floatingKeyboard"})
             edit.remove(field+key);
         edit.apply();
     }
@@ -1032,6 +1032,9 @@ public final class Main extends Activity {
             renderConnectionDefaults(scroll.getScrollY());
         });
         defaultToggle(behavior,Symbol.Kind.DISPLAY,"性能浮窗","performanceHUD",SWITCHES,false);
+        defaultToggle(behavior,Symbol.Kind.MOUSE,"仅观看","viewOnly",SWITCHES,false);
+        defaultToggle(behavior,Symbol.Kind.DESKTOP,"连接时开启隐私屏","privacyScreen",SWITCHES,false);
+        defaultToggle(behavior,Symbol.Kind.SETTINGS,"断开时锁屏","lockAfter",SWITCHES,false);
         profileAction(behavior,Symbol.Kind.REFRESH,"重置会话默认偏好","",()->{
             new android.app.AlertDialog.Builder(this).setTitle("重置会话默认偏好？")
                 .setMessage("恢复全局默认值，保留账号、设备和设备专属设置。")
@@ -1475,6 +1478,17 @@ public final class Main extends Activity {
             externalDeviceChoice(body,Symbol.Kind.DISPLAY,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(key),n->{
                 prefs.edit().putInt("nativeGPUPolicy"+key,n).apply();refresh.run();
             });
+        if(!androidTarget){
+            externalDeviceChoice(body,Symbol.Kind.MOUSE,"操作权限",new String[]{"远程控制","仅观看"},connectionToggle(key,"viewOnly",false)?1:0,n->{
+                prefs.edit().putBoolean("viewOnly"+key,n==1).apply();refresh.run();
+            });
+            externalDeviceChoice(body,Symbol.Kind.DESKTOP,"连接时开启隐私屏",SWITCHES,connectionToggle(key,"privacyScreen",false)?1:0,n->{
+                prefs.edit().putBoolean("privacyScreen"+key,n==1).apply();refresh.run();
+            });
+            externalDeviceChoice(body,Symbol.Kind.SETTINGS,"断开时锁屏",SWITCHES,connectionToggle(key,"lockAfter",false)?1:0,n->{
+                prefs.edit().putBoolean("lockAfter"+key,n==1).apply();refresh.run();
+            });
+        }
         profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","",()->{
             useGlobalConnectionDefaults(key);
             refresh.run();
@@ -1682,6 +1696,7 @@ public final class Main extends Activity {
     private boolean crossAssistRequest;
     private boolean ownerDesktop, privacyAllowed, privacyActive, lockSupported, lockActive;
     private boolean privacyPending, lockPending;
+    private boolean privacyPreferenceApplied, lockPreferenceApplied;
     private TextView privacyAction, lockAction;
     private LinearLayout securityActions;
 
@@ -1699,16 +1714,33 @@ public final class Main extends Activity {
 
     private void requestPrivacySetting(boolean privacy) {
         if (!ownerDesktop || desktopApp!=null || !canInput()) return;
-        if (privacy) {
-            if ((!privacyAllowed && !privacyActive) || privacyPending) return;
-            privacyPending=true;
-            command(session,"{\"PrivacyScreen\":" + !privacyActive + "}");
-        } else {
-            if (!lockSupported || lockPending) return;
-            lockPending=true;
-            command(session,"{\"LockOnDisconnect\":" + !lockActive + "}");
-        }
+        if(!sendProtectionPreference(privacy,privacy?!privacyActive:!lockActive,true))
+            toast("设置请求未送出，请重试");
+    }
+    private boolean sendProtectionPreference(boolean privacy,boolean desired,boolean remember) {
+        if(peer==null || !ownerDesktop || desktopApp!=null || singleApp || assistanceConnection)return false;
+        if(privacy && ((!privacyAllowed && !privacyActive) || privacyPending))return false;
+        if(!privacy && (!lockSupported || lockPending))return false;
+        if(!command(session,"{\""+(privacy?"PrivacyScreen":"LockOnDisconnect")+"\":"+desired+"}"))return false;
+        if(privacy){privacyPending=true;privacyPreferenceApplied=true;}
+        else{lockPending=true;lockPreferenceApplied=true;}
+        // Explicit user intent only. Pending/failed or temporarily revoked
+        // remote protection is not a change to the saved preference.
+        if(remember)prefs.edit().putBoolean((privacy?"privacyScreen":"lockAfter")+peer,desired).apply();
         updatePrivacyActions();
+        return true;
+    }
+    private void applyInitialProtectionPreferences(){
+        if(peer==null || !ownerDesktop || singleApp || desktopApp!=null || assistanceConnection
+                || !foreground || !ready || viewOnly || blocked || parkingApp)return;
+        if(!privacyPreferenceApplied && privacyAllowed){
+            privacyPreferenceApplied=true;
+            if(connectionToggle(peer,"privacyScreen",false) && !privacyActive)sendProtectionPreference(true,true,false);
+        }
+        if(!lockPreferenceApplied && lockSupported){
+            lockPreferenceApplied=true;
+            if(connectionToggle(peer,"lockAfter",false) && !lockActive)sendProtectionPreference(false,true,false);
+        }
     }
     private Workbench work;
     // Speed is a transient observation, not a saved device property. A
@@ -2127,6 +2159,7 @@ public final class Main extends Activity {
         assistanceConnection=byAssistId || assistCode!=null;
         ownerDesktop=!oneApp && !byAssistId && assistCode==null;
         privacyAllowed=privacyActive=privacyPending=lockSupported=lockActive=lockPending=false;
+        privacyPreferenceApplied=lockPreferenceApplied=false;
         if(inDetail) showTab(0);
         getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(home.getWindowToken(),0);
         clearRetry();
@@ -2145,6 +2178,10 @@ public final class Main extends Activity {
                 windowsHost=!androidTarget && ("svc".equals(role)||"host".equals(role)||"windows".equals(role));
                 break;
             }
+        }
+        if(!androidTarget && !assistanceConnection && temporaryDesktop==null){
+            if(oneApp)returnWatch=connectionToggle(key,"viewOnly",false);
+            else only=only || connectionToggle(key,"viewOnly",false);
         }
         androidPeer.begin(androidTarget,byAssistId,!only);
         if(androidTarget) ownerDesktop=false;
@@ -2287,7 +2324,14 @@ public final class Main extends Activity {
     }
 
     private void toggleWatch() {
-        if(androidPeer.desktop()) { setWatch(!viewOnly); showStatus(); return; }
+        if(androidPeer.desktop()) {
+            boolean desired=!viewOnly;setWatch(desired);
+            if(peer!=null && !assistanceConnection && (!singleApp || appInteractive)){
+                prefs.edit().putBoolean("viewOnly"+peer,desired).apply();
+                if(singleApp)returnWatch=desired;
+            }
+            showStatus(); return;
+        }
         if(!androidPeer.request(viewOnly && !androidPeer.pending())) return;
         setWatch(true);
         command(session,"{\"AndroidAccess\":"+JSONObject.quote(androidPeer.requestedMode())+"}");
@@ -2350,6 +2394,7 @@ public final class Main extends Activity {
 
     private void showStatus() {
         ready = hasFrame && !paused;
+        applyInitialProtectionPreferences();
         maybeOpenLockKeyboard();
         if(!ready || blocked) releaseHardwareKeys();
         waiting.setVisibility(ready?View.GONE:View.VISIBLE);
@@ -3318,7 +3363,7 @@ public final class Main extends Activity {
         if(viewOnly || !resumed || !foreground) return;
         if(androidPeer.android()) { if(keyboard.isShown()) keyboard.close(); else openKeyboard(3); return; }
         if(keyboardPassthrough || keyboard.isShown()) { keyboard(); return; }
-        int page=prefs.getInt("sessionKeyboardType",1);
+        int page=peer==null?prefs.getInt("sessionKeyboardType",1):prefs.getInt("sessionKeyboardType"+peer,prefs.getInt("sessionKeyboardType",1));
         if(page<0 || page>4) page=1;
         openKeyboard(page);
     }
@@ -3329,7 +3374,7 @@ public final class Main extends Activity {
         pad.release();
         boolean shown=keyboard.isShown();
         boolean canText=directTextAvailable();
-        boolean floating=prefs.getBoolean("floatingKeyboard",false);
+        boolean floating=savedFloatingKeyboard();
         int active=keyboardPassthrough?4:shown?keyboard.type():-1;
         PopupMenu menu=new PopupMenu(this,sessionKeyboard,railLeft?Gravity.START:Gravity.END);
         if(canText) menu.getMenu().add(1,13,0,"手机输入法");
@@ -3348,12 +3393,12 @@ public final class Main extends Activity {
             if(id==22) { getSystemService(android.view.inputmethod.InputMethodManager.class).showInputMethodPicker(); return true; }
             if(id==21) { releaseHardwareKeys(); keyboardPassthrough=false; keyboard.close(); return true; }
             if(id==20) {
-                prefs.edit().putBoolean("floatingKeyboard",!floating).apply();
+                prefs.edit().putBoolean(peer==null?"floatingKeyboard":"floatingKeyboard"+peer,!floating).apply();
                 if(shown && !keyboard.phoneIme()) placeKeyboard(!floating);
                 return true;
             }
             // Apply after the popup leaves the window so the phone IME can focus.
-            prefs.edit().putInt("sessionKeyboardType",id-10).apply();
+            prefs.edit().putInt(peer==null?"sessionKeyboardType":"sessionKeyboardType"+peer,id-10).apply();
             stage.post(()->openKeyboard(id-10));
             return true;
         });
@@ -3370,6 +3415,11 @@ public final class Main extends Activity {
     }
 
     void closePhoneKeyboard() { if(keyboard!=null && keyboard.phoneIme()) keyboard.close(); }
+
+    private boolean savedFloatingKeyboard(){
+        boolean fallback=prefs.getBoolean("floatingKeyboard",false);
+        return peer==null?fallback:prefs.getBoolean("floatingKeyboard"+peer,fallback);
+    }
 
     private void placeKeyboard(boolean floating) {
         if(keyboard.floating()==floating) return;
@@ -3420,7 +3470,7 @@ public final class Main extends Activity {
             return;
         }
         if(singleApp && page==0) page=appTextInput?3:2;
-        placeKeyboard(page!=0 && page!=3 && prefs.getBoolean("floatingKeyboard",false));
+        placeKeyboard(page!=0 && page!=3 && savedFloatingKeyboard());
         clearRemoteFocus();
         stage.removeCallbacks(focusPoll);
         keyboard.open(mac,page);
@@ -4710,6 +4760,7 @@ public final class Main extends Activity {
             updateControls();
             if (color!=0 && androidPeer.desktop()) sendColor();
             if(listening && foreground) sendAudio(true);
+            applyInitialProtectionPreferences();
         }
         if (s.startsWith("status ")) {
             JSONObject v = new JSONObject(s.substring(7));

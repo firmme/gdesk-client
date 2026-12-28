@@ -217,7 +217,7 @@ struct SessionScreen:View {
                                 if input.showing{input.closeKeyboard()}else{input.choose(.system)}
                             }label:{Image(systemName:input.showing ? "keyboard.fill":"keyboard").frame(width:slot,height:44)}
                             .disabled(!store.inputEnabled || !s.text).accessibilityLabel("本机输入法")
-                        }else{GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact,width:slot)
+                        }else{GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact,onKeyboardPreference:store.rememberKeyboard,onFloatingPreference:store.rememberFloatingKeyboard,width:slot)
                             .frame(width:slot,height:44).clipped().disabled(!store.inputEnabled)}
                         if showDisplays{
                             DeskToolbarCommand(icon:"display.2",label:"切换显示器",identifier:"session.displays",enabled:!s.displays.isEmpty && !s.parking,interaction:toolbar.interact,action:{

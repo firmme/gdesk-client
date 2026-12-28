@@ -1404,7 +1404,7 @@ impl eframe::App for App {
                     central.show(ctx, |ui| match kind {
                         Kind::Desktop => view.desktop_contents(ui,&gpu,&mut p,&name,|before,after,mode,current| {
                             let mut m=state.lock().unwrap();
-                            if m.preferences.record(&peer,before,after,Some((mode,current))) {m.save_preferences();}
+                            if !peer.is_empty() && m.preferences.record(&peer,before,after,Some((mode,current))) {m.save_preferences();}
                         }),
                         Kind::Terminal => view.terminal(ui, &p),
                         Kind::Files => view.files(ui, &p),
@@ -1617,6 +1617,7 @@ impl View {
             clipboard_files_on_paste: p.profile.clipboard_files_on_paste,
             watch: self.view_only,
             stats: self.show_stats,
+            layout: if self.surface.pixel_exact { 0 } else if self.content_aspect.enabled() { 2 } else { 1 },
             sound: self.audio,
             sound_both: p.profile.sound_both,
             zoom: self.remote_zoom,
@@ -2907,23 +2908,25 @@ impl View {
         gpu: &eframe::egui_wgpu::RenderState,
         p: &mut Panel,
         name: &str,
-        record: impl FnOnce(
+        mut record: impl FnMut(
             preferences::Profile,
             preferences::Profile,
             video::Settings,
             video::Settings,
         ),
     ) {
-        // Local controls exist before any capture/hand-off/authorization branch.
-        // In particular, a stuck first frame or app switch must still be cancellable.
-        let label = p
-            .app_window_title
-            .clone()
-            .unwrap_or_else(|| name.to_owned());
-        let density_before=p.profile.display_density;
-        let match_before=p.profile.match_remote_display;
-        let match_window_before=p.profile.match_remote_window;
+        // Snapshot BEFORE the floating toolbar handles the click. The old
+        // snapshot was taken afterwards, losing most toolbar preference edits.
+        let label = p.app_window_title.clone().unwrap_or_else(|| name.to_owned());
+        let initialized = self.initialized;
+        let before = self.profile(p);
+        let mode = p.video.mode;
         let shell = self.session_toolbar(ui, p, &label);
+        let mut after = self.profile(p);
+        // Exiting full screen / emergency release resets mouse routing only
+        // for this live session. It is not a preference change.
+        if shell.released || shell.exited { after.mouse = before.mouse; }
+        if initialized { Self::remember_session_edit(p, before, after, mode, &mut record); }
         if self.disconnect {
             self.release_input(ui, p);
             return;
@@ -2935,12 +2938,11 @@ impl View {
             return;
         }
         if p.app_window {
+            let stable = self.initialized && self.app_window_title_set == p.app_window_title;
+            let before = self.profile(p);
+            let mode = p.video.mode;
             self.app_window(ui, gpu, p, shell);
-            if p.profile.display_density!=density_before {
-                let mut before=p.profile;
-                before.display_density=density_before;
-                record(before,p.profile,p.video.mode,p.video.mode);
-            }
+            if stable { let after=self.profile(p); Self::remember_session_edit(p, before, after, mode, &mut record); }
             return;
         }
         if p.app_park_requested || p.app_parked {
@@ -2953,23 +2955,32 @@ impl View {
         if self.app_window_title_set.take().is_some() {
             self.initialized = false;
             self.surface.crop = Default::default();
-            ui.ctx()
-                .send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                    "{name} · GDesk 远程桌面"
-                )));
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Title(format!("{name} · GDesk 远程桌面")));
         }
         self.follow_viewport(ui, p);
-        let mut before = self.profile(p);
-        before.display_density=density_before;
-        before.match_remote_display=match_before;
-        before.match_remote_window=match_window_before;
+        let before = self.profile(p);
         let mode = p.video.mode;
         let initialized = self.initialized;
         self.video(ui, gpu, p, shell);
-        let after = self.profile(p);
-        if initialized && (before != after || mode != p.video.mode) {
-            p.profile = after;
-            record(before, after, mode, p.video.mode);
+        if initialized { let after=self.profile(p); Self::remember_session_edit(p, before, after, mode, &mut record); }
+    }
+
+    fn remember_session_edit(
+        p: &mut Panel, before: preferences::Profile, mut after: preferences::Profile,
+        mode: video::Settings, record: &mut impl FnMut(preferences::Profile, preferences::Profile, video::Settings, video::Settings),
+    ) {
+        if p.requested_kind != Some(Kind::Desktop) { return; }
+        // Android screen-sharing grants and app accessibility downgrades
+        // remain session state; they must not rewrite a personal preference.
+        if p.android_host || (p.app_window && !p.app_window_interactive) {
+            after.watch = before.watch;
+            after.mouse = before.mouse;
+        }
+        let current = p.video.mode;
+        if before != after || mode != current {
+            p.profile.apply_session_delta(before, after);
+            if mode != current { p.profile.mode = Some(current.with_monitor(None)); }
+            record(before, after, mode, current);
         }
     }
 
@@ -3146,6 +3157,8 @@ impl View {
             self.remote_zoom = !p.app_window && profile.zoom;
             self.local_arrow = p.app_window || profile.arrow;
             self.show_stats = profile.stats;
+            self.surface.set_pixel_exact(profile.layout == 0);
+            self.content_aspect.set_enabled(profile.layout == 2);
             self.game.policy = if p.app_window { MousePolicy::Desktop } else { profile.mouse };
             self.game.gain = profile.gain;
             if !p.app_window && profile.color != tools::ColorMode::True {

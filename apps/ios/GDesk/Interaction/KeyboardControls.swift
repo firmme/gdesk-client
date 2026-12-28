@@ -6,6 +6,11 @@ import QuartzCore
 struct GDeskKeyboardButton: View {
     @ObservedObject var controller:GDeskInteractionController
     var onInteraction:()->Void = {}
+    var onKeyboardPreference:(GDeskInteractionController.KeyboardKind)->Void = {_ in}
+    var onFloatingPreference:(Bool)->Void = {_ in}
+    private func choose(_ kind:GDeskInteractionController.KeyboardKind){
+        controller.choose(kind);onKeyboardPreference(kind)
+    }
     var width:CGFloat=44
     var body:some View {
         DeskToolbarCommand(icon:controller.showing ? "keyboard.fill":"keyboard",label:"键盘",
@@ -15,11 +20,11 @@ struct GDeskKeyboardButton: View {
         .frame(width:width,height:44).clipped().contentShape(Rectangle())
         .accessibilityHint("轻点展开或收起键盘，连续点两次选择输入方式。")
         .confirmationDialog("选择键盘",isPresented:$controller.choosing,titleVisibility:.visible) {
-            if controller.engine.allowText { Button("系统输入法") { controller.choose(.system) } }
-            Button("电脑键盘") { controller.choose(.computer) }
-            Button("外接键盘直通") { controller.choose(.external) }
+            if controller.engine.allowText { Button("系统输入法") { choose(.system) } }
+            Button("电脑键盘") { choose(.computer) }
+            Button("外接键盘直通") { choose(.external) }
             Button(controller.floating ? "电脑键盘贴底显示":"电脑键盘悬浮显示") {
-                controller.floating.toggle(); controller.choose(.computer)
+                controller.floating.toggle();onFloatingPreference(controller.floating);choose(.computer)
             }
             Button("收起键盘",role:.cancel) { controller.closeKeyboard() }
         } message:{
