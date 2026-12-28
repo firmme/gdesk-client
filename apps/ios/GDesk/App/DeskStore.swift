@@ -1330,7 +1330,8 @@ final class DeskStore: ObservableObject {
             if let p=status["PrivacyScreen"] as? [String:Any],session?.ownerDesktop==true{
                 let deferred=p["pending"] as? Bool ?? false
                 session?.privacyDeferred=deferred;session?.pendingPrivacy=deferred;session?.privacy=p["active"] as? Bool ?? false;session?.privacyAllowed=p["allowed"] as? Bool ?? false
-                if deferred{show("远程设备已锁屏，解锁后自动开启隐私屏。")}
+                // Pending protection is an expected state while the desktop is locked
+                // (or the capture path is being prepared), not a dismissible alert.
                 if let error=p["error"] as? String,!error.isEmpty{show(error)}
             }
             if let value=status["LockOnDisconnect"] as? Bool,session?.ownerDesktop==true{session?.pendingLock=false;session?.lock=value}

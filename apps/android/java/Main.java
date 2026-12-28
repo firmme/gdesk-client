@@ -1693,7 +1693,7 @@ public final class Main extends Activity {
         lockAction.setEnabled(!lockPending);
         securityActions.setVisibility(privacyAction.getVisibility()==View.VISIBLE || lockAction.getVisibility()==View.VISIBLE
                 ? View.VISIBLE : View.GONE);
-        privacyAction.setText(privacyPending?"正在等待隐私屏确认…":privacyActive?"退出隐私屏":"开启隐私屏");
+        privacyAction.setText(privacyPending?(remoteLocked?"隐私屏 · 等待解锁":"隐私屏 · 正在准备"):privacyActive?"退出隐私屏":"开启隐私屏");
         lockAction.setText(lockPending?"正在等待锁屏设置确认…":lockActive?"断开时锁屏 · 已开启":"断开时锁屏 · 未开启");
     }
 
@@ -4725,6 +4725,7 @@ public final class Main extends Activity {
                 if(locked!=remoteLocked){
                     remoteLocked=locked;
                     lockPrompt.update(locked);
+                    updatePrivacyActions();
                     if(!locked && keyboard.isShown())keyboard.close();
                 }
             }
@@ -4741,8 +4742,9 @@ public final class Main extends Activity {
                 privacyPending=privacy.optBoolean("pending");
                 String error=privacy.isNull("error")?"":privacy.optString("error","");
                 if (!error.isEmpty()) toast(error);
-                else if(privacyPending)toast("解锁后自动开启隐私屏");
-                else toast(privacyActive?"隐私屏已开启":"隐私屏已关闭");
+                // Pending is routine and must not interrupt login; the settings row
+                // shows the actual state until the host confirms protection.
+                else if(!privacyPending)toast(privacyActive?"隐私屏已开启":"隐私屏已关闭");
                 updatePrivacyActions();
             }
             if (ownerDesktop && lockSupported && v.opt("LockOnDisconnect") instanceof Boolean) {

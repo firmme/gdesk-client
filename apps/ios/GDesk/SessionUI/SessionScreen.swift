@@ -505,7 +505,7 @@ private struct SessionControls:View {
                     .accessibilityIdentifier("session.performance.hud.toggle")
                 Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}
                 if s.ownerDesktop && s.privacyAllowed{
-                    Toggle(s.pendingPrivacy ? "隐私屏 · 等待确认":"隐私屏",isOn:Binding(get:{s.privacy},set:{value in if value != s.privacy{store.security(privacy:true)}})).disabled(s.pendingPrivacy || !store.inputEnabled)
+                    Toggle(s.pendingPrivacy ? (s.lockedDesktop ? "隐私屏 · 等待解锁":"隐私屏 · 正在准备"):"隐私屏",isOn:Binding(get:{s.privacy},set:{value in if value != s.privacy{store.security(privacy:true)}})).disabled(s.pendingPrivacy || !store.inputEnabled)
                 }
                 if s.ownerDesktop && s.lockAllowed{
                     Toggle(s.pendingLock ? "锁屏 · 等待确认":"断开时锁屏",isOn:Binding(get:{s.lock},set:{value in if value != s.lock{store.security(privacy:false)}})).disabled(s.pendingLock || !store.inputEnabled)
