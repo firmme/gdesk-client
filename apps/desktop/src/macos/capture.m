@@ -1,4 +1,5 @@
 #import <AppKit/AppKit.h>
+#import <objc/runtime.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <libproc.h>
@@ -154,6 +155,28 @@ static NSArray<SCWindow *> *uh_excluded_windows(SCShareableContent *content, NSS
         }
     }
     return excluded;
+}
+
+// App virtual-display changes keep the original privacy guard and covers.
+static bool uh_privacy_cover_verified_on_main(void);
+
+static bool uh_privacy_active(void) {
+    @synchronized(uh_privacy_lock()) { return uh_privacy_window_ids().count != 0; }
+}
+
+static bool uh_privacy_layout_verified(void) {
+    if (!uh_privacy_active()) return true;
+    __block bool verified = false;
+    void (^verify)(void) = ^{ verified = uh_privacy_cover_verified_on_main(); };
+    if ([NSThread isMainThread]) verify();
+    else {
+        dispatch_semaphore_t done = dispatch_semaphore_create(0);
+        dispatch_async(dispatch_get_main_queue(), ^{ verify(); dispatch_semaphore_signal(done); });
+        // A GUI shutdown must not strand an app-layout worker.
+        if (dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC)) != 0)
+            return false;
+    }
+    return verified;
 }
 
 #include "virtual_display.h"
@@ -1565,6 +1588,7 @@ static void uh_start_window_attempt(UHOutput *output, CGWindowID id, pid_t pid, 
                     if (d.displayID == display) { screen=d; break; }
                 bool valid = display
                     ? !error && screen && gd_virtual_contains(display,id,pid)
+                        && (!uh_privacy_active() || gd_privacy_app_virtual(display))
                         && CGRectEqualToRect(screen.frame,CGDisplayBounds(display))
                     : target && uh_window_still_valid(id,pid,target.frame.size);
                 if (!valid) {
@@ -2191,6 +2215,30 @@ static bool uh_exclude_privacy_windows(NSSet<NSNumber *> *excludedIds, char *err
     return true;
 }
 
+// Only this process's independently extended app outputs are exempt.
+// A real monitor, another process's virtual screen, mirror or primary
+// always remains subject to the original cover verification.
+static NSArray<NSScreen *> *uh_privacy_screens_on_main(void) {
+    uint32_t count = 0;
+    CGDirectDisplayID active[64];
+    if (CGGetActiveDisplayList(64, active, &count) != kCGErrorSuccess || count >= 64) return nil;
+    NSMutableSet<NSNumber *> *required = [NSMutableSet new];
+    for (uint32_t i = 0; i < count; ++i) {
+        if (!gd_privacy_app_virtual(active[i])) [required addObject:@(active[i])];
+    }
+    NSMutableArray<NSScreen *> *screens = [NSMutableArray new];
+    NSMutableSet<NSNumber *> *found = [NSMutableSet new];
+    for (NSScreen *screen in [NSScreen screens]) {
+        NSNumber *display = screen.deviceDescription[@"NSScreenNumber"];
+        if (![display isKindOfClass:[NSNumber class]]) return nil;
+        if (![required containsObject:display]) continue;
+        if ([found containsObject:display]) return nil;
+        [found addObject:display];
+        [screens addObject:screen];
+    }
+    return [found isEqualToSet:required] ? screens : nil;
+}
+
 static NSSet<NSNumber *> *uh_privacy_display_ids_on_main(NSArray<NSScreen *> *screens) {
     NSMutableSet<NSNumber *> *ids = [NSMutableSet new];
     for (NSScreen *screen in screens) {
@@ -2204,7 +2252,7 @@ static NSSet<NSNumber *> *uh_privacy_display_ids_on_main(NSArray<NSScreen *> *sc
 static bool uh_privacy_cover_verified_on_main(void) {
     if (uh_app_desktop_state() != 1 || !g_privacy_key_tap ||
         !CGEventTapIsEnabled(g_privacy_key_tap)) return false;
-    NSArray<NSScreen *> *screens = [NSScreen screens];
+    NSArray<NSScreen *> *screens = uh_privacy_screens_on_main();
     NSSet<NSNumber *> *displayIds = uh_privacy_display_ids_on_main(screens);
     if (screens.count == 0 || screens.count != g_privacy_windows.count ||
         displayIds.count != screens.count ||
@@ -2324,7 +2372,7 @@ bool uh_privacy_enable(void (*on_disconnect)(void *), void (*on_loss)(void *),
                 g_privacy_windows = [NSMutableArray new];
             }
 
-            NSArray<NSScreen *> *screens = [NSScreen screens];
+            NSArray<NSScreen *> *screens = uh_privacy_screens_on_main();
             g_privacy_display_ids = uh_privacy_display_ids_on_main(screens);
             if (screens.count == 0 || g_privacy_display_ids.count != screens.count) {
                 screens_ok = NO;

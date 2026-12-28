@@ -13,6 +13,51 @@ static bool gd_extended(CGDirectDisplayID display) {
         !CGDisplayIsInMirrorSet(display) && !CGDisplayIsAsleep(display);
 }
 
+// Register the random descriptor identity before WindowServer publishes a
+// screen, then bind it to the exact display ID. Keep the entry briefly during
+// teardown because NSScreen/CGDisplay notifications arrive asynchronously.
+// Neither the stable headless primary nor a foreign/mirrored output qualifies.
+static NSMutableDictionary<NSNumber *, NSNumber *> *gd_app_display_registry(void) {
+    static NSMutableDictionary<NSNumber *, NSNumber *> *registry;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ registry = [NSMutableDictionary new]; });
+    return registry;
+}
+
+@interface GDAppDisplayIdentity : NSObject
+@property(nonatomic) uint32_t serial;
+@end
+@implementation GDAppDisplayIdentity
+- (void)dealloc {
+    NSNumber *serial = @(_serial);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @synchronized(uh_privacy_lock()) { [gd_app_display_registry() removeObjectForKey:serial]; }
+    });
+}
+@end
+
+static GDAppDisplayIdentity *gd_register_app_display(void) {
+    GDAppDisplayIdentity *identity = [GDAppDisplayIdentity new];
+    @synchronized(uh_privacy_lock()) {
+        do { identity.serial = arc4random() | 1; }
+        while (gd_app_display_registry()[@(identity.serial)]);
+        gd_app_display_registry()[@(identity.serial)] = @0;
+    }
+    return identity;
+}
+
+static bool gd_privacy_app_virtual(CGDirectDisplayID display) {
+    if (!display || CGDisplayIsMain(display) || CGDisplayIsBuiltin(display)
+        || CGDisplayIsInMirrorSet(display)
+        || CGDisplayVendorNumber(display) != 0x4744 || CGDisplayModelNumber(display) != 1)
+        return false;
+    @synchronized(uh_privacy_lock()) {
+        NSNumber *registered = gd_app_display_registry()[@(CGDisplaySerialNumber(display))];
+        return registered && (!registered.unsignedIntValue || registered.unsignedIntValue == display);
+    }
+}
+
 static bool gd_virtual_mode_valid(uint32_t width, uint32_t height) {
     return width >= 320 && width <= 2304 && height >= 240 && height <= 2304;
 }
@@ -95,7 +140,8 @@ static id<GDVirtualScreen> gd_make_screen(NSString *name, uint32_t width, uint32
     [descriptor setValue:@(0x4744) forKey:@"vendorID"];
     bool desktop = [name isEqualToString:@"GDesk Virtual Display"];
     [descriptor setValue:@(desktop ? 2 : 1) forKey:@"productID"];
-    [descriptor setValue:@(desktop ? 0x47440001 : (arc4random() | 1)) forKey:@"serialNum"];
+    GDAppDisplayIdentity *identity = desktop ? nil : gd_register_app_display();
+    [descriptor setValue:@(desktop ? 0x47440001 : identity.serial) forKey:@"serialNum"];
     [descriptor setValue:@(desktop ? 5120 : 4608) forKey:@"maxPixelsWide"];
     [descriptor setValue:@(desktop ? 5120 : 4608) forKey:@"maxPixelsHigh"];
     double dpiValue = dpi >= 72 && dpi <= 1000 ? dpi : (hidpi ? 220 : 110);
@@ -103,6 +149,13 @@ static id<GDVirtualScreen> gd_make_screen(NSString *name, uint32_t width, uint32
     [descriptor setValue:[NSValue valueWithSize:NSMakeSize(width * mm, height * mm)] forKey:@"sizeInMillimeters"];
     id<GDVirtualScreen> screen = [(id<GDVirtualScreen>)[NSClassFromString(@"CGVirtualDisplay") alloc] initWithDescriptor:descriptor];
     *reason = 8; if (!screen) return nil;
+    if (identity) {
+        @synchronized(uh_privacy_lock()) {
+            gd_app_display_registry()[@(identity.serial)] = @(screen.displayID);
+        }
+        static char identityKey;
+        objc_setAssociatedObject(screen, &identityKey, identity, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     *reason = 9; if (![screen applySettings:settings]) return nil;
     return screen;
 }
@@ -115,9 +168,8 @@ void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t 
         *reason = 3; if (!CGPreflightScreenCaptureAccess()) return NULL;
         *reason = 4; if (!CGPreflightPostEventAccess()) return NULL;
         *reason = 5; if (uh_app_desktop_state() != 1) return NULL;
-        @synchronized(uh_privacy_lock()) {
-            *reason = 6; if (uh_privacy_window_ids().count) return NULL;
-        }
+        bool protected = uh_privacy_active();
+        *reason = 6; if (protected && !uh_privacy_layout_verified()) return NULL;
         @try {
             CGDirectDisplayID previous = CGMainDisplayID();
             CGSize prior = CGDisplayBounds(previous).size;
@@ -147,7 +199,7 @@ void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t 
                 // Only anchor a verified new singleton display with the old
                 // primary's geometry. Never commandeer a physical monitor.
                 uint32_t count = 0;
-                if (!preserve || number == previous || !CGDisplayIsActive(number) ||
+                if (protected || !preserve || number == previous || !CGDisplayIsActive(number) ||
                     CGMainDisplayID()!=number || CGDisplayIsInMirrorSet(number) ||
                     CGGetActiveDisplayList(0,NULL,&count) != kCGErrorSuccess || count!=1 ||
                     uh_app_desktop_state()!=1) return NULL;
@@ -158,6 +210,8 @@ void *gd_virtual_create(uint32_t width, uint32_t height, uint32_t dpi, uint32_t 
                     !gd_virtual_fit(second,second.displayID,width,height,hidpi)) return NULL;
                 lease.anchor=first; lease.output=second;
             }
+            if (protected && (!gd_privacy_app_virtual(lease.output.displayID)
+                || !uh_privacy_layout_verified())) { *reason=6; return NULL; }
             *display=lease.output.displayID; lease.hidpi=hidpi; *reason=0;
             return (__bridge_retained void *)lease;
         } @catch(NSException *e) {
@@ -172,9 +226,8 @@ bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
     @autoreleasepool {
         if (!handle || !gd_virtual_mode_valid(width, height) || !gd_extended(display) ||
             uh_app_desktop_state() != 1) return false;
-        @synchronized(uh_privacy_lock()) {
-            if (uh_privacy_window_ids().count) return false;
-        }
+        bool protected = uh_privacy_active();
+        if (protected && (!gd_privacy_app_virtual(display) || !uh_privacy_layout_verified())) return false;
         @try {
             id<GDVirtualScreen> screen = [(__bridge GDOwnedScreens *)handle output];
             if (screen.displayID != display) return false;
@@ -184,7 +237,8 @@ bool gd_virtual_resize(void *handle, CGDirectDisplayID display,
             bool previousHidpi = current ? CGDisplayModeGetPixelWidth(current) > previous.size.width : lease.hidpi;
             if (current) CGDisplayModeRelease(current);
             id settings = gd_virtual_settings(width, height, !dpi || dpi >= 144);
-            if (settings && [screen applySettings:settings] && gd_virtual_fit(screen, display, width, height, !dpi || dpi >= 144)) {
+            if (settings && [screen applySettings:settings] && gd_virtual_fit(screen, display, width, height, !dpi || dpi >= 144)
+                && (!protected || (gd_privacy_app_virtual(display) && uh_privacy_layout_verified()))) {
                 lease.hidpi = !dpi || dpi >= 144;
                 return true;
             }
