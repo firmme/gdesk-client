@@ -980,7 +980,11 @@ fn card(ui: &mut egui::Ui, symbol: Icon, title: &str, draw: impl FnOnce(&mut egu
         .corner_radius(14.)
         .inner_margin(16.)
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
+            // Frame and ScrollArea can inherit a horizontal parent layout.
+            // A settings card must always lay its header and body vertically.
+            let width=ui.available_width();
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{
+            ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 9.;
             ui.spacing_mut().button_padding = vec2(10., 6.);
             ui.horizontal(|ui| {
@@ -991,6 +995,7 @@ fn card(ui: &mut egui::Ui, symbol: Icon, title: &str, draw: impl FnOnce(&mut egu
                 ui.label(RichText::new(title).size(18.).strong().color(ink(ui)));
             });
             draw(ui);
+            });
         });
     ui.add_space(9.);
 }
@@ -1092,16 +1097,187 @@ fn settings_page(ui: &mut egui::Ui,elevated:bool,mut draw:impl FnMut(&mut egui::
                 });
             });
             ui.separator();
-            egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|draw(ui,selected));
+            egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|{
+                let width=ui.available_width();
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(width);draw(ui,selected);});
+            });
         });
     } else {
         egui::ScrollArea::horizontal().id_salt("settings-chapters").auto_shrink([false,true]).show(ui,|ui|{ui.horizontal(|ui|{
             for section in sections {if settings_nav_button(ui,section,section==selected,false).clicked(){selected=section;}}
         });});
         ui.separator();
-        egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|draw(ui,selected));
+        egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|{
+                let width=ui.available_width();
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(width);draw(ui,selected);});
+            });
     }
     ui.ctx().data_mut(|d|{d.insert_temp(selected_id,selected);d.insert_temp(query_id,query);});
+}
+
+fn account_content(ui:&mut egui::Ui,m:&mut Model,home:&mut Home,tx:&mpsc::Sender<Msg>){
+        if !m.online || !m.account_ready {
+            ui.weak("正在连接账号服务…");
+            return;
+        }
+        let mut action = None;
+        if let Some(user) = m.user {
+            ui.label(format!(
+                "账号 #{user}  ·  已关联 {}",
+                m.providers
+                    .iter()
+                    .map(|p| if p == "github" { "GitHub" } else { "Microsoft" })
+                    .collect::<Vec<_>>()
+                    .join("、")
+            ));
+        } else {
+            ui.weak("同一账号下的电脑可互相访问。首次登录将创建账号。");
+        }
+        if ["github","microsoft"].iter().any(|p|!m.providers.iter().any(|v|v==p)) {
+        ui.horizontal_wrapped(|ui| {
+            for (p, title) in [("github", "GitHub"), ("microsoft", "Microsoft")] {
+                if m.providers.iter().any(|v| v == p) {
+                    continue;
+                }
+                let label = if m.user.is_some() {
+                    format!("关联 {title}")
+                } else {
+                    format!("使用 {title} 登录")
+                };
+                if ui.button(label).clicked() {
+                    action = Some(Msg::Authorize {
+                        provider: p.into(),
+                        delete: false,
+                    });
+                }
+            }
+        });
+        }
+        if m.awaiting_pin {
+            ui.label("浏览器授权后输入 8 位确认码 · 10 分钟有效");
+            ui.horizontal_wrapped(|ui| {
+                let field = edit_menu(
+                    ui,
+                    egui::TextEdit::singleline(&mut home.pin)
+                        .hint_text("确认码")
+                        .password(true)
+                        .char_limit(8)
+                        .desired_width(112.),
+                    true,
+                );
+                if self::action(
+                    ui,
+                    Icon::Paste,
+                    "粘贴验证码",
+                    &["粘贴验证码"],
+                    true,
+                    false,
+                    ActionState::Idle,
+                )
+                .clicked()
+                {
+                    match clipboard::legacy_read() {
+                        Ok(text) if valid_pin(text.trim()) => {
+                            home.pin = text.trim().to_owned();
+                            m.auth_error.clear();
+                            field.request_focus();
+                        }
+                        _ => m.auth_error = "请先复制 8 位数字确认码".into(),
+                    }
+                }
+                if ui.add(primary("确认")).clicked()
+                    || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    if valid_pin(&home.pin) {
+                        action = Some(Msg::ConfirmAccount(std::mem::take(&mut home.pin)));
+                    } else {
+                        m.auth_error = "请输入 8 位确认码".into();
+                    }
+                }
+                if ui.button("取消").clicked() {
+                    m.awaiting_pin = false;
+                    home.pin.clear();
+                }
+            });
+        }
+        if !m.auth_error.is_empty() {
+            ui.colored_label(negative(ui), &m.auth_error);
+        }
+        if let Some(p) = m.providers.first() {
+            ui.collapsing("管理已登录设备", |ui| {
+                for peer in &m.peers {
+                    ui.horizontal_wrapped(|ui| {
+                        let short_id = peer.id.get(..8).unwrap_or(&peer.id);
+                        let name = format!("{} · {} · {short_id}", peer.name, role(peer));
+                        ui.label(&name);
+                        if let Some(presence) = crate::audit::presence(peer) {
+                            ui.weak(presence);
+                        }
+                        if ui.button("移除").clicked() {
+                            home.confirm = Some((
+                                format!("移除 {name} 并断开其所有会话？"),
+                                Msg::RemoveDevice(peer.id.clone()),
+                            ));
+                        }
+                    });
+                }
+                ui.weak("Windows 服务独立登录。若要停止后台访问，请单独移除服务。");
+            });
+            ui.horizontal_wrapped(|ui|{
+                let logout=ui.button("退出登录");
+                #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-account-logout"),logout.rect));
+                if logout.clicked(){
+                    home.confirm=Some(("退出本机并断开会话？独立安装的 Windows 服务仍保留登录。".into(),Msg::Logout));
+                }
+                let delete=ui.add(egui::Button::new(RichText::new("注销账号").color(negative(ui))));
+                #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-account-delete"),delete.rect));
+                if delete.clicked(){
+                    home.confirm=Some((format!("将永久删除账号及所有登录关联，断开所有设备。请通过 {p} 重新授权后输入确认码。"),Msg::Authorize{provider:p.clone(),delete:true}));
+                }
+            });
+        }
+        if let Some(msg) = action {
+            m.auth_error.clear();
+            if tx.try_send(msg).is_err() {
+                m.auth_error = "连接忙，请重试".into();
+            }
+        }
+}
+
+#[cfg(all(test,windows))]
+pub(super) fn qa_account_settings_page(ui:&mut egui::Ui){
+    let (tx,_rx)=mpsc::channel(8);
+    let mut m=Model{online:true,account_ready:true,user:Some(1),providers:vec!["github".into(),"microsoft".into()],..Default::default()};
+    let mut home=Home::default();
+    settings_page(ui,false,|ui,_|card(ui,Icon::User,"GDesk 账号",|ui|account_content(ui,&mut m,&mut home,&tx)));
+}
+#[test]
+fn settings_account_card_at_narrow_and_wide_sizes(){
+    let (tx,_rx)=mpsc::channel(8);
+    for width in [340.,460.,540.,700.,1000.]{
+        let ctx=egui::Context::default();
+        #[cfg(windows)] if let Ok(data)=std::fs::read(r"C:\Windows\Fonts\msyh.ttc"){
+            let mut fonts=egui::FontDefinitions::default();
+            fonts.font_data.insert("test-cjk".into(),egui::FontData::from_owned(data).into());
+            for names in fonts.families.values_mut(){names.push("test-cjk".into());}
+            ctx.set_fonts(fonts);
+        }
+        let mut m=Model{online:true,account_ready:true,user:Some(1),providers:vec!["github".into(),"microsoft".into()],..Default::default()};
+        let mut home=Home::default();
+        for _ in 0..3 {
+            let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(width,620.))),..Default::default()},|ctx|{
+                egui::CentralPanel::default().show(ctx,|ui|settings_page(ui,false,|ui,_|{
+                    card(ui,Icon::User,"GDesk 账号",|ui|account_content(ui,&mut m,&mut home,&tx));
+                }));
+            });
+        }
+        let logout:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-account-logout"))).unwrap();
+        let delete:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-account-delete"))).unwrap();
+        for r in [logout,delete]{
+            assert!(r.width()>48. && r.height()<55. && r.right()<=width+0.5,"width={width}, invalid account button {r:?}");
+            assert!(r.top()>70.,"width={width}, account action overlaps header {r:?}");
+        }
+    }
 }
 
 #[test]
@@ -1263,128 +1439,8 @@ impl App {
         }
     }
     fn account(&mut self, ui: &mut egui::Ui) {
-        let mut m = self.state.lock().unwrap();
-
-        if !m.online || !m.account_ready {
-            ui.weak("正在连接账号服务…");
-            return;
-        }
-        let mut action = None;
-        if let Some(user) = m.user {
-            ui.label(format!(
-                "账号 #{user}  ·  已关联 {}",
-                m.providers
-                    .iter()
-                    .map(|p| if p == "github" { "GitHub" } else { "Microsoft" })
-                    .collect::<Vec<_>>()
-                    .join("、")
-            ));
-        } else {
-            ui.weak("同一账号下的电脑可互相访问。首次登录将创建账号。");
-        }
-        ui.horizontal_wrapped(|ui| {
-            for (p, title) in [("github", "GitHub"), ("microsoft", "Microsoft")] {
-                if m.providers.iter().any(|v| v == p) {
-                    continue;
-                }
-                let label = if m.user.is_some() {
-                    format!("关联 {title}")
-                } else {
-                    format!("使用 {title} 登录")
-                };
-                if ui.button(label).clicked() {
-                    action = Some(Msg::Authorize {
-                        provider: p.into(),
-                        delete: false,
-                    });
-                }
-            }
-        });
-        if m.awaiting_pin {
-            ui.label("浏览器授权后输入 8 位确认码 · 10 分钟有效");
-            ui.horizontal_wrapped(|ui| {
-                let field = edit_menu(
-                    ui,
-                    egui::TextEdit::singleline(&mut self.home.pin)
-                        .hint_text("确认码")
-                        .password(true)
-                        .char_limit(8)
-                        .desired_width(112.),
-                    true,
-                );
-                if self::action(
-                    ui,
-                    Icon::Paste,
-                    "粘贴验证码",
-                    &["粘贴验证码"],
-                    true,
-                    false,
-                    ActionState::Idle,
-                )
-                .clicked()
-                {
-                    match clipboard::legacy_read() {
-                        Ok(text) if valid_pin(text.trim()) => {
-                            self.home.pin = text.trim().to_owned();
-                            m.auth_error.clear();
-                            field.request_focus();
-                        }
-                        _ => m.auth_error = "请先复制 8 位数字确认码".into(),
-                    }
-                }
-                if ui.add(primary("确认")).clicked()
-                    || (field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                {
-                    if valid_pin(&self.home.pin) {
-                        action = Some(Msg::ConfirmAccount(std::mem::take(&mut self.home.pin)));
-                    } else {
-                        m.auth_error = "请输入 8 位确认码".into();
-                    }
-                }
-                if ui.button("取消").clicked() {
-                    m.awaiting_pin = false;
-                    self.home.pin.clear();
-                }
-            });
-        }
-        if !m.auth_error.is_empty() {
-            ui.colored_label(negative(ui), &m.auth_error);
-        }
-        if let Some(p) = m.providers.first() {
-            ui.collapsing("管理已登录设备", |ui| {
-                for peer in &m.peers {
-                    ui.horizontal_wrapped(|ui| {
-                        let short_id = peer.id.get(..8).unwrap_or(&peer.id);
-                        let name = format!("{} · {} · {short_id}", peer.name, role(peer));
-                        ui.label(&name);
-                        if let Some(presence) = crate::audit::presence(peer) {
-                            ui.weak(presence);
-                        }
-                        if ui.button("移除").clicked() {
-                            self.home.confirm = Some((
-                                format!("移除 {name} 并断开其所有会话？"),
-                                Msg::RemoveDevice(peer.id.clone()),
-                            ));
-                        }
-                    });
-                }
-                ui.weak("Windows 服务独立登录。若要停止后台访问，请单独移除服务。");
-            });
-            ui.horizontal_wrapped(|ui|{
-                if ui.button("退出登录").clicked(){
-                    self.home.confirm=Some(("退出本机并断开会话？独立安装的 Windows 服务仍保留登录。".into(),Msg::Logout));
-                }
-                if ui.button("注销账号").clicked(){
-                    self.home.confirm=Some((format!("将永久删除账号及所有登录关联，断开所有设备。请通过 {p} 重新授权后输入确认码。"),Msg::Authorize{provider:p.clone(),delete:true}));
-                }
-            });
-        }
-        if let Some(msg) = action {
-            m.auth_error.clear();
-            if self.tx.try_send(msg).is_err() {
-                m.auth_error = "连接忙，请重试".into();
-            }
-        }
+        let mut m=self.state.lock().unwrap();
+        account_content(ui,&mut m,&mut self.home,&self.tx);
     }
     fn account_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some((text, msg)) = self.home.confirm.clone() else {
@@ -2677,13 +2733,12 @@ impl App {
                                     let y = if controller || control.is_some() { -10. } else { 0. };
                                     let color = if available { positive(ui) } else { muted(ui) };
                                     text.circle_filled(body.left_center() + vec2(53., y), 3.5, color);
-                                    text.text(
-                                        body.left_center() + vec2(64., y),
-                                        egui::Align2::LEFT_CENTER,
-                                        &d.name,
-                                        egui::FontId::proportional(16.),
-                                        ink(ui),
-                                    );
+                                    let origin=body.left_center()+vec2(64.,y);
+                                    let mut job=egui::text::LayoutJob::simple(d.name.clone(),egui::FontId::proportional(16.),ink(ui),(body.right()-origin.x-6.).max(1.));
+                                    job.wrap.max_rows=1;job.wrap.break_anywhere=true;job.wrap.overflow_character=Some('…');
+                                    let name=text.layout_job(job);
+                                    text.galley(origin-vec2(0.,name.size().y/2.),name,ink(ui));
+                                    row.clone().on_hover_text(&d.name);
                                     if let Some((caption, tint)) = control {
                                         text.text(body.left_center() + vec2(64., 12.),
                                             egui::Align2::LEFT_CENTER, caption,

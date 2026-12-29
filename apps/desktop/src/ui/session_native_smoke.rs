@@ -547,3 +547,52 @@ fn native_session_menu_visuals()->AResult<()>{
     unsafe{CloseDesktop(desk);}
     Ok(())
 }
+
+#[test]
+#[ignore="opt-in native account settings screenshot on isolated desktop"]
+fn native_account_settings_visual()->AResult<()>{
+    let out=std::path::PathBuf::from(std::env::var_os("GDESK_MENU_SNAPSHOTS").context("GDESK_MENU_SNAPSHOTS required")?);
+    std::fs::create_dir_all(&out)?;
+    let name=crate::desktop::wide(&format!("GDesk-QA-Settings-{}",std::process::id()));
+    let desk=unsafe{CreateDesktopW(name.as_ptr(),null(),null(),0,0x01ff,null())};
+    ensure!(!desk.is_null() && unsafe{SetThreadDesktop(desk)}!=0,"create isolated visual desktop");
+    struct Visual {out:std::path::PathBuf, frames:u32, done:Arc<AtomicUsize>}
+    impl eframe::App for Visual{
+        fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+            self.frames+=1;
+            if let Some(image)=ctx.input(|i|i.events.iter().find_map(|e|match e{egui::Event::Screenshot{image,..}=>Some(image.clone()),_=>None})){
+                let [w,h]=image.size;
+                let pixels:Vec<u8>=image.pixels.iter().flat_map(|c|c.to_array()).collect();
+                ::image::RgbaImage::from_raw(w as u32,h as u32,pixels).unwrap().save(self.out.join("account-settings.png")).unwrap();
+                self.done.store(1,Ordering::SeqCst);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;
+            }
+            if self.frames>120 {ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
+            egui::SidePanel::left("reserved-main-device-list").exact_width(278.).resizable(false).show(ctx,|ui|{ui.heading("设备");});
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(243,246,251)).inner_margin(22.)).show(ctx,|ui|home::qa_account_settings_page(ui));
+            if self.frames==8{ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));}
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+    let done=Arc::new(AtomicUsize::new(0));let complete=done.clone();
+    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1018.,698.]).with_title("GDesk account settings QA"),
+        event_loop_builder:Some(Box::new(|b|{b.with_any_thread(true);})),..Default::default()};
+    eframe::run_native("GDesk account settings QA",options,Box::new(move |cc|{
+        let mut fonts=egui::FontDefinitions::default();
+        if let Ok(data)=std::fs::read(r"C:\Windows\Fonts\msyh.ttc"){
+            fonts.font_data.insert("test-cjk".into(),egui::FontData::from_owned(data).into());
+            for names in fonts.families.values_mut(){names.push("test-cjk".into());}
+            cc.egui_ctx.set_fonts(fonts);
+        }
+        cc.egui_ctx.set_visuals(egui::Visuals::light());
+        cc.egui_ctx.style_mut(|s|{
+            s.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(14.));
+            s.text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(14.));
+            s.spacing.item_spacing=egui::vec2(10.,10.);s.spacing.button_padding=egui::vec2(12.,7.);
+        });
+        Ok(Box::new(Visual{out,frames:0,done:complete}))
+    })).map_err(|e|anyhow::anyhow!(e.to_string()))?;
+    ensure!(done.load(Ordering::SeqCst)==1,"no screenshot captured");
+    unsafe{CloseDesktop(desk);}
+    Ok(())
+}
