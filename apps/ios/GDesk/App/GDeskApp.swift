@@ -447,6 +447,7 @@ struct DeskSettingsIndex:View{
                 NavigationLink{PreferencesPage(device:nil,name:"默认连接与隐私",section:.privacy)}label:{Label("连接与隐私",systemImage:"lock.shield")}
             }
             Section("应用"){
+                NavigationLink{DeskToolbarPreferences()}label:{Label("远控工具栏",systemImage:"slider.horizontal.2.square")}
                 NavigationLink{DeskHelpPage()}label:{Label("使用帮助",systemImage:"questionmark.circle")}
                 NavigationLink{AboutDeskPage()}label:{Label("关于与更新",systemImage:"arrow.down.circle")}
             }

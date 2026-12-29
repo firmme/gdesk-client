@@ -18,16 +18,28 @@ private struct DeskGlass:ViewModifier {
     }
 }
 private enum SessionPanel:String,Identifiable{
-    case controls,clipboard,displays,layout,quality,audio,input,privacy,diagnostic,toolbar
+    case controls,clipboard,displays,layout,quality,audio,input,privacy,diagnostic
     var id:Self{self}
     var title:String{switch self{
-    case .controls:"更多";case .clipboard:"剪贴板";case .displays:"远端显示器";case .layout:"画面布局";case .quality:"传输画质";case .audio:"声音";case .input:"输入与快捷键";case .privacy:"操作与隐私";case .diagnostic:"性能与连接";case .toolbar:"自定义工具栏"}}
+    case .controls:"更多";case .clipboard:"剪贴板";case .displays:"远端显示器";case .layout:"画面布局";case .quality:"传输画质";case .audio:"声音";case .input:"输入与快捷键";case .privacy:"操作与隐私";case .diagnostic:"性能与连接"}}
 }
 private enum DeskToolbarPin:String,CaseIterable,Identifiable{
     case displays,quality,layout,audio,diagnostic
     var id:Self{self}
     var panel:SessionPanel{switch self{case .displays:.displays;case .quality:.quality;case .layout:.layout;case .audio:.audio;case .diagnostic:.diagnostic}}
     var icon:String{switch self{case .displays:"display.2";case .quality:"slider.horizontal.3";case .layout:"rectangle.inset.filled";case .audio:"speaker.wave.2";case .diagnostic:"gauge.with.dots.needle.67percent"}}
+}
+// Persistent toolbar preference belongs to app settings, not a live session.
+struct DeskToolbarPreferences:View{
+    @AppStorage("session.toolbar.pin") private var pin:DeskToolbarPin = .displays
+    var body:some View{
+        List{
+            Section("常驻工具"){
+                DeskChoiceTiles(title:"常驻工具",choices:DeskToolbarPin.allCases.map{($0,$0.panel.title)},selection:$pin,columns:2,icons:DeskToolbarPin.allCases.map(\.icon))
+            }
+            Section{Button("恢复默认"){pin = .displays}}
+        }.navigationTitle("远控工具栏")
+    }
 }
 struct SessionScreen:View {
     @EnvironmentObject var store:DeskStore
@@ -310,13 +322,6 @@ struct SessionScreen:View {
                         DeskSessionHub(orientation:orientation,pin:toolbarPin,open:{next in panel=next},close:{panel=nil},rotate:{
                             input.closeKeyboard();rotateAfterMenu=true;panel=nil
                         })
-                    case .toolbar:
-                        List{
-                            Section("常驻工具"){
-                                DeskChoiceTiles(title:"选择一个常用功能",choices:DeskToolbarPin.allCases.map{($0,$0.panel.title)},selection:$toolbarPin,columns:2)
-                            }
-                            Section{Button("恢复默认"){toolbarPin = .displays}}
-                        }
                     case .clipboard:ClipboardPanel()
                     case .displays:
                         DeskDisplayPicker{panel=nil}.accessibilityIdentifier("session.displays.sheet")
@@ -554,7 +559,6 @@ private struct DeskSessionHub:View{
                         DeskRotateButton(orientation:orientation,beforeRotation:{},menuAction:rotate)
                             .frame(maxWidth:.infinity,minHeight:76).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
                     }
-                    tile("工具栏","slider.horizontal.2.square"){open(.toolbar)}
                 }.padding(20)
             }
         }
@@ -780,9 +784,9 @@ private struct ClipboardPanel:View{
                             p.loadObject(ofClass:NSString.self){object,_ in if let text=object as? String{DispatchQueue.main.async{if store.session?.id==target{store.sendClipboard(text:text)}}}}
                         }
                     }.accessibilityLabel("将本机剪贴板发送到电脑")
-                    if store.session?.clipBulk==true{Button("选择文件发送…"){importSession=store.session?.id;importing=true}}
-                } header: { Text("发送到电脑") } footer:{Text("只在你点击时读取；发送后在目标应用中粘贴。")}
-                Section("从电脑取回"){
+                    if store.session?.clipBulk==true{Button("发送文件"){importSession=store.session?.id;importing=true}}
+                } header: { Text("发送") }
+                Section("取回"){
                     Button("取回电脑剪贴板"){store.fetchClipboard()}
                     if !store.sharedFiles.isEmpty{ShareLink(items:store.sharedFiles){Label("导出收到的文件（\(store.sharedFiles.count)）",systemImage:"square.and.arrow.up")}}
                 }
