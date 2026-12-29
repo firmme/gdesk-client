@@ -644,7 +644,6 @@ struct View {
     app_composing: bool,
     app_switch_bar_active: bool,
     show_stats: bool,
-    advanced_open: bool,
     settings_panel: Option<SessionPanel>,
     settings_anchor: Option<egui::Rect>,
     visible_tools: Vec<u8>,
@@ -691,7 +690,7 @@ struct View {
 const TOOLBAR_LINGER: f64 = 1.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum SessionPanel { Layout, Quality, Monitors, More, Clipboard, Audio, Protection, Diagnostics, Toolbar }
+enum SessionPanel { Layout, Quality, Monitors, More, Clipboard, Audio, Input, Protection, Diagnostics }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowControl {
@@ -1784,34 +1783,38 @@ impl View {
             if next_only {ui.weak("被控端不支持实时修改，画质将在下次连接生效。");}
             ui.strong("传输分辨率");
             resolution_controls(ui,&mut mode);
-            ui.strong("帧率");
+            ui.strong("帧率（FPS）");
             fps_controls(ui,&mut mode.fps);
             bitrate_control(ui,"session-bitrate",&mut mode.rate);
             if !p.android_host {
-                ui.collapsing("高级画质",|ui| {
-                    codec_controls(ui,&mut mode.hevc);
-                    if p.windows_host && p.owner_desktop && !p.app_window { native_gpu_controls(ui, &mut mode); }
-                    if !next_only {ui.horizontal_wrapped(|ui| {
-                        use tools::ColorMode::*;
-                        for color in [True,High,Indexed,Gray] {
-                            if ui.selectable_label(p.video.color==color,color.label()).clicked() && p.video.color!=color {p.video.color=color;send(p,Action::Color(color));}
-                        }
-                    });
-                    if home::toggle_with_hint(ui,&mut p.video.software,"使用 CPU 解码",Some("硬件解码异常时切换；仅本次连接")){send(p,Action::Refresh);}}
-                });
+                ui.separator();
+                ui.strong("编码与色彩");
+                codec_controls(ui,&mut mode.hevc);
+                if !next_only {
+                    use tools::ColorMode::*;
+                    let mut color=p.video.color;
+                    ui.label("色彩");
+                    if segment_choices(ui,&mut color,&[(True,"真彩"),(High,"高彩"),(Indexed,"256色"),(Gray,"黑白")]){
+                        p.video.color=color;send(p,Action::Color(color));
+                    }
+                }
             }
         } else {ui.weak("此版本被控端暂不支持会话内画质调整。");}
         self.quality_draft=(mode!=base).then_some(mode);
-        ui.horizontal_wrapped(|ui|{
-            let apply=ui.add_enabled(self.quality_draft.is_some(),egui::Button::new(if next_only {"保存下次画质"}else{"应用画质"}));
+    }
+
+    fn quality_actions(&mut self,ui:&mut egui::Ui,p:&mut Panel){
+        let next_only=p.app_window && !p.live_app_mode;
+        ui.horizontal(|ui|{
+            let apply=ui.add_enabled(self.quality_draft.is_some(),egui::Button::new(if next_only{"保存画质"}else{"应用画质"}).min_size(egui::vec2(108.,30.)));
             #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-apply-quality"),apply.rect));
             if apply.clicked(){self.apply_quality(p);}
-            if self.quality_draft.is_some(){if ui.button("撤销修改").clicked(){self.quality_draft=None;}}
+            if self.quality_draft.is_some() && ui.button("撤销").clicked(){self.quality_draft=None;}
+            let actual=p.video.actual;
+            if (actual.size,actual.fps,actual.rate,actual.hevc)!=(p.video.mode.size,p.video.mode.fps,p.video.mode.rate,p.video.mode.hevc) && !p.video.paused {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{ui.add(egui::Label::new(format!("实际 {}",resolution(actual))).truncate()).on_hover_text(format!("{} · {} FPS · {} Mbps · {}",resolution(actual),actual.fps,actual.rate,codec(actual)));});
+            }
         });
-        if self.quality_draft.is_some(){ui.weak(if next_only{"尚未保存；完成会保存下次画质。"}else{"尚未应用；点击应用或完成后生效。"});}
-        if (p.video.actual.size,p.video.actual.fps,p.video.actual.rate,p.video.actual.hevc)!=(p.video.mode.size,p.video.mode.fps,p.video.mode.rate,p.video.mode.hevc) && !p.video.paused {
-            let actual=p.video.actual;ui.weak(format!("实际 {} · {} FPS · {} Mbps",resolution(actual),actual.fps,actual.rate));
-        }
     }
 
     fn apply_quality(&mut self,p:&mut Panel){
@@ -1834,8 +1837,8 @@ impl View {
             let requested=p.selected_screen==Some(index) && !confirmed;
             ui.push_id(("monitor-row",index),|ui|{
                 ui.horizontal(|ui|{
-                    let caption=if confirmed{format!("✓ {name}")}else if requested{format!("{name} · 已请求")}else{name.clone()};
-                    let select=ui.add_sized([ui.available_width().max(90.)-36.,42.],egui::Button::new(format!("▣   {caption}")).selected(confirmed || requested).corner_radius(8.));
+                    let caption=if requested{format!("{name} · 切换中")}else{name.clone()};
+                    let select=ui.add_sized([ui.available_width().max(90.)-36.,42.],egui::Button::new(caption).selected(confirmed || requested).corner_radius(8.));
                     #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-monitor-select",index)),select.rect));
                     if select.clicked() && !confirmed && try_send_action(p,Action::Screen(index)){
                         self.release_input(ui,p);p.selected_screen=Some(index);self.viewport_candidate=None;self.surface.crop=Default::default();
@@ -1933,11 +1936,11 @@ impl View {
 
     fn session_settings_panel(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         let Some(panel)=self.settings_panel else{return};
-        let title=match panel {SessionPanel::Layout=>"画面布局",SessionPanel::Quality=>"传输画质",SessionPanel::Monitors=>if p.app_window{"单应用显示"}else{"远端显示器"},SessionPanel::More=>"更多",SessionPanel::Clipboard=>"剪贴板",SessionPanel::Audio=>"声音",SessionPanel::Protection=>"操作与隐私",SessionPanel::Diagnostics=>"连接详情",SessionPanel::Toolbar=>"自定义工具栏"};
+        let title=match panel {SessionPanel::Layout=>"画面布局",SessionPanel::Quality=>"传输画质",SessionPanel::Monitors=>if p.app_window{"单应用显示"}else{"远端显示器"},SessionPanel::More=>"更多",SessionPanel::Clipboard=>"剪贴板",SessionPanel::Audio=>"声音",SessionPanel::Input=>"输入方式",SessionPanel::Protection=>"操作与隐私",SessionPanel::Diagnostics=>"连接详情"};
         let width=(ui.ctx().content_rect().width()-36.).clamp(180.,350.);
         let bounds=ui.ctx().content_rect();
         let top=self.settings_anchor.map_or(bounds.top()+100.,|r|r.bottom()+12.).min(bounds.bottom()-150.);
-        let cap=match panel {SessionPanel::Layout=>240.,SessionPanel::Audio=>120.,SessionPanel::More=>330.,SessionPanel::Toolbar=>300.,_=>480.};
+        let cap=match panel {SessionPanel::Layout=>240.,SessionPanel::Audio=>120.,SessionPanel::More=>340.,_=>480.};
         let height=(bounds.bottom()-top-66.).clamp(80.,cap);
         let root_id=ui.id().with("session-settings-panel");
         let x=self.settings_anchor.map_or(bounds.center().x,|r|r.center().x)-width/2.;
@@ -1949,8 +1952,20 @@ impl View {
             egui::Frame::new().fill(Color32::from_rgb(31,42,56)).corner_radius(13.).inner_margin(12.)
         ).area(egui::Area::new(root_id).kind(egui::UiKind::Modal).order(egui::Order::Foreground).fixed_pos(egui::pos2(x,top)).movable(false));
         let modal=modal.show(ui.ctx(),|ui|{
-            ui.style_mut().visuals=egui::Visuals::dark();
+            let visuals=&mut ui.style_mut().visuals;
+            *visuals=egui::Visuals::dark();
+            visuals.override_text_color=Some(Color32::from_rgb(233,240,250));
+            visuals.widgets.noninteractive.fg_stroke.color=Color32::from_rgb(233,240,250);
+            visuals.widgets.inactive.bg_fill=Color32::from_rgb(42,54,68);
+            visuals.widgets.inactive.weak_bg_fill=Color32::from_rgb(42,54,68);
+            visuals.widgets.inactive.fg_stroke.color=Color32::from_rgb(213,224,238);
+            visuals.widgets.hovered.bg_fill=Color32::from_rgb(53,71,91);
+            visuals.widgets.hovered.weak_bg_fill=Color32::from_rgb(53,71,91);
+            visuals.selection.bg_fill=Color32::from_rgb(11,95,143);
+            visuals.selection.stroke=egui::Stroke::new(1_f32,Color32::WHITE);
             ui.spacing_mut().item_spacing=egui::vec2(6.,9.);
+            ui.spacing_mut().button_padding=egui::vec2(8.,5.);
+            ui.spacing_mut().interact_size.y=28.;
             ui.set_width(width);
             ui.set_max_height(height+48.);
             // Reserve header and body in that order. set_height after a
@@ -1969,7 +1984,8 @@ impl View {
             });
             #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-header"),header.response.rect));
             ui.separator();
-            let body=egui::ScrollArea::vertical().id_salt(panel).max_height(height).auto_shrink([false,true]).show(ui,|ui|{
+            let body_height=if panel==SessionPanel::Quality{(height-44.).max(40.)}else{height};
+            let body=egui::ScrollArea::vertical().id_salt(panel).max_height(body_height).auto_shrink([false,true]).show(ui,|ui|{
                 match panel {
                     SessionPanel::Layout=>self.layout_menu(ui,p),
                     SessionPanel::Quality=>self.display_menu(ui,p),
@@ -1977,15 +1993,17 @@ impl View {
                     SessionPanel::More=>self.more_grid(ui,p),
                     SessionPanel::Clipboard=>self.clipboard_menu(ui,p),
                     SessionPanel::Audio=>self.audio_menu(ui,p),
+                    SessionPanel::Input=>self.input_menu(ui,p),
                     SessionPanel::Protection=>self.desktop_menu(ui,p,true),
                     SessionPanel::Diagnostics=>self.diagnostics_menu(ui,p),
-                    SessionPanel::Toolbar=>self.toolbar_preferences(ui,p),
                 }
             });
             #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-body"),body.inner_rect));
             #[cfg(not(test))] let _=(header,body);
+            if panel==SessionPanel::Quality {ui.separator();self.quality_actions(ui,p);}
             done
         });
+        #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-modal"),modal.response.rect));
         if self.settings_panel==Some(panel) {
             if modal.inner {self.apply_quality(p);if self.quality_draft.is_none(){self.settings_panel=None;}}
             else if (!modal.any_popup_open && modal.backdrop_response.clicked()) || (modal.is_top_modal && !modal.any_popup_open && ui.ctx().input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Escape))) || modal.response.should_close() {
@@ -1994,162 +2012,27 @@ impl View {
         }
     }
 
-    fn advanced_panel(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
-        let viewport_id = ui.id();
-        // Input and keyboard share one vertically scrolling page, not tabs.
-        let height = (ui.max_rect().height() - 120.).clamp(140., 360.);
-        let modal = egui::Modal::new(viewport_id.with("advanced-toolbar")).show(ui.ctx(), |ui| {
-            ui.set_width(320.);
-            let mut done = false;
-            ui.horizontal(|ui| {
-                ui.heading("输入与快捷键");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("完成").clicked() {
-                        done = true;
-                    }
-                });
-            });
-            ui.add_space(4.);
-            ui.separator();
-            let mut mode = p.video.mode;
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| for active_tab in [0,2] {match active_tab {
-                0 => {
-                    ui.strong("鼠标指针");
-                    let mut selection = if mode.target_cursor {
-                        2
-                    } else {
-                        u8::from(self.local_arrow)
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        for (id, label) in [(0, "智能指针"), (1, "本机箭头"), (2, "原始指针")] {
-                            if ui.selectable_value(&mut selection, id, label).changed() {
-                                mode.target_cursor = id == 2;
-                                self.local_arrow = id == 1;
-                            }
-                        }
-                    });
-                    if mode.target_cursor && !p.video.actual.target_cursor {
-                        ui.colored_label(theme::WARNING, "原始指针尚未生效，请更新被控端。");
-                    }
-                    if !p.app_window && !p.android_host && !self.view_only {
-                    ui.add_space(6.);
-                    ui.strong(format!("游戏鼠标{}", self.prefs.label(0)));
-                    ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(&mut self.game.policy, MousePolicy::Auto, "自动");
-                        ui.selectable_value(&mut self.game.policy, MousePolicy::Game, "相对移动");
-                        ui.selectable_value(&mut self.game.policy, MousePolicy::Desktop, "桌面定位");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("灵敏度");
-                        ui.add(
-                            egui::Slider::new(self.game.gain.get_or_insert(1.), 0.25..=4.)
-                                .step_by(0.05)
-                                .suffix(" ×"),
-                        );
-                        if ui.small_button("重置").clicked() {
-                            self.game.gain = None;
-                        }
-                    });
-                    }
-                    ui.add_space(6.);
-                    ui.strong("触控板捏合");
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.remote_zoom, false, "放大本地画面");
-                        ui.add_enabled_ui(!self.view_only && !p.app_window && !p.android_host, |ui| {
-                            ui.selectable_value(&mut self.remote_zoom, true, "缩放远端内容");
-                        });
-                    });
-                }
-                _ => {
-                    ui.separator();
-                    #[cfg(windows)]
-                    {
-                        use shortcuts::Policy;
-                        ui.strong("系统快捷键");
-                        ui.weak("Alt+Tab / Alt+F4 / Win 组合键 · 按 Pause 释放输入");
-                        ui.horizontal(|ui| {
-                            for (v, label) in [
-                                (Policy::Local, "始终本地"),
-                                (Policy::Full, "全屏/最大化发远端"),
-                                (Policy::Remote, "始终发远端"),
-                            ] {
-                                if ui.selectable_value(&mut self.prefs.policy, v, label).changed() {
-                                    self.prefs.save();
-                                }
-                            }
-                        });
-                        ui.add_space(6.);
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        ui.weak("系统快捷键留在本机，按 ⌘ Esc 释放输入");
-                        ui.add_space(6.);
-                    }
-                    ui.weak("Ctrl+Alt+F12 直接断开当前会话（仅本机处理）");
-                    ui.strong("功能按键绑定");
-                    egui::Grid::new("shortcut-bindings")
-                        .num_columns(2)
-                        .spacing([16., 6.])
-                        .show(ui, |ui| {
-                            for (idx, label) in ["游戏鼠标", "全屏", "工具条"].into_iter().enumerate() {
-                                ui.label(label);
-                                egui::ComboBox::from_id_salt(("bind", idx))
-                                    .selected_text(if self.prefs.bindings[idx] == 0 {
-                                        "未绑定".into()
-                                    } else {
-                                        self.prefs.label(idx)
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        for n in 0..=24 {
-                                            if n == 4
-                                                || (n != 0
-                                                    && self.prefs.bindings.contains(&n)
-                                                    && self.prefs.bindings[idx] != n)
-                                            {
-                                                continue;
-                                            }
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.prefs.bindings[idx],
-                                                    n,
-                                                    if n == 0 {
-                                                        "未绑定".into()
-                                                    } else {
-                                                        format!("F{n}")
-                                                    },
-                                                )
-                                                .changed()
-                                            {
-                                                self.prefs.save();
-                                            }
-                                        }
-                                    });
-                                ui.end_row();
-                            }
-                        });
-                }
-            }});
-            if mode != p.video.mode {
-                p.video.mode = mode;
-                send(p, Action::Mode(mode));
-            }
-            if p.video.actual != mode && !p.video.paused {
-                let a = p.video.actual;
-                ui.separator();
-                ui.weak(format!(
-                    "当前 {} · {} FPS · {} Mbps · {}",
-                    resolution(a),
-                    a.fps,
-                    a.rate,
-                    codec(a)
-                ));
-            }
-            done
-        });
-
-        if modal.inner || modal.should_close() {
-            self.advanced_open = false;
+    fn input_menu(&mut self,ui:&mut egui::Ui,p:&mut Panel){
+        let mut mode=p.video.mode;
+        ui.strong("鼠标指针");
+        let mut pointer=if mode.target_cursor {2}else{u8::from(self.local_arrow)};
+        if segment_choices(ui,&mut pointer,&[(0,"智能"),(1,"本机箭头"),(2,"原始指针")]){
+            mode.target_cursor=pointer==2;self.local_arrow=pointer==1;
         }
+        if mode.target_cursor && !p.video.actual.target_cursor{
+            ui.colored_label(theme::WARNING,"原始指针未生效").on_hover_text("请更新被控端，或选择智能指针。");
+        }
+        if !p.app_window && !p.android_host && !self.view_only{
+            ui.label("鼠标模式");
+            segment_choices(ui,&mut self.game.policy,&[(MousePolicy::Auto,"自动"),(MousePolicy::Game,"相对移动"),(MousePolicy::Desktop,"桌面定位")]);
+        }
+        ui.label("触控板捏合");
+        if !self.view_only && !p.app_window && !p.android_host{
+            segment_choices(ui,&mut self.remote_zoom,&[(false,"缩放画面"),(true,"缩放远端")]);
+        }else{
+            ui.add_enabled(false,egui::Button::new("缩放画面").selected(true));
+        }
+        if mode!=p.video.mode{p.video.mode=mode;send(p,Action::Mode(mode));}
     }
 
     fn android_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
@@ -2241,7 +2124,7 @@ impl View {
             ui.label(format!("{} · {} FPS",resolution(p.video.actual),p.video.actual.fps));
             ui.weak(format!("{} Mbps · {}",p.video.actual.rate,codec(p.video.actual)));
         });
-        if ui.button("刷新画面").clicked(){send(p,Action::Refresh);}
+        if !p.android_host && home::toggle_with_hint(ui,&mut p.video.software,"CPU 解码",Some("硬件解码异常时使用；仅本次连接")){send(p,Action::Refresh);}
     }
 
     fn available_tool(&self,p:&Panel,tool:u8)->bool {
@@ -2257,68 +2140,45 @@ impl View {
         }
     }
     fn tool_info(tool:u8)->(ToolbarIcon,&'static str) {
-        match tool {1=>(ToolbarIcon::Layout,"画面布局"),2=>(ToolbarIcon::Windows,"切换应用"),3=>(ToolbarIcon::Display,"远端显示器"),4=>(ToolbarIcon::Quality,"传输画质"),5=>(ToolbarIcon::Sound(true),"声音"),6=>(ToolbarIcon::Clipboard,"剪贴板"),7=>(ToolbarIcon::Keyboard,"输入与快捷键"),_=>(ToolbarIcon::More,"更多")}
+        match tool {1=>(ToolbarIcon::Layout,"画面布局"),2=>(ToolbarIcon::Windows,"切换应用"),3=>(ToolbarIcon::Display,"远端显示器"),4=>(ToolbarIcon::Quality,"传输画质"),5=>(ToolbarIcon::Sound(true),"声音"),6=>(ToolbarIcon::Clipboard,"剪贴板"),7=>(ToolbarIcon::Keyboard,"输入方式"),_=>(ToolbarIcon::More,"更多")}
     }
     fn tool_panel(tool:u8)->Option<SessionPanel> {
-        match tool {1=>Some(SessionPanel::Layout),3=>Some(SessionPanel::Monitors),4=>Some(SessionPanel::Quality),5=>Some(SessionPanel::Audio),6=>Some(SessionPanel::Clipboard),_=>None}
+        match tool {1=>Some(SessionPanel::Layout),3=>Some(SessionPanel::Monitors),4=>Some(SessionPanel::Quality),5=>Some(SessionPanel::Audio),6=>Some(SessionPanel::Clipboard),7=>Some(SessionPanel::Input),_=>None}
     }
     fn activate_tool(&mut self,ui:&mut egui::Ui,p:&mut Panel,tool:u8) {
         self.quality_draft=None;
         self.settings_panel=Self::tool_panel(tool);
         if tool==2 {self.open_switch_picker(ui,p);}
-        if tool==7 {self.advanced_open=true;}
-    }
-    fn toolbar_preferences(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
-        ui.weak("选择三个常驻功能；更多、全屏及窗口控制固定。");
-        for i in 0..3 {
-            ui.horizontal(|ui|{
-                ui.label(format!("位置 {}",i+1));
-                let mut v=self.prefs.toolbar[i];
-                egui::ComboBox::from_id_salt(("toolbar-slot",i)).selected_text(Self::tool_info(v).1).show_ui(ui,|ui|{
-                    for id in 1..=7 {
-                        if self.prefs.toolbar.contains(&id) && id!=v {continue;}
-                        ui.selectable_value(&mut v,id,Self::tool_info(id).1);
-                    }
-                });
-                if v!=self.prefs.toolbar[i] {self.prefs.toolbar[i]=v;self.prefs.save();}
-                if !self.available_tool(p,v){ui.weak("当前设备不支持");}
-            });
-        }
-        if ui.button("恢复默认工具栏").clicked(){self.prefs.toolbar=[1,2,3];self.prefs.save();}
-        if self.prefs.bindings[2]!=0 && ui.button(format!("隐藏工具栏 · {} 恢复",self.prefs.label(2))).clicked(){
-            self.hidden=true;self.settings_panel=None;
-        }
     }
     fn more_grid(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
         let mut tools:Vec<u8>=(1..=7).filter(|id|self.available_tool(p,*id)&&(!self.prefs.toolbar.contains(id) || !self.visible_tools.contains(id))).collect();
-        tools.extend([8,9,10,11]);
+        tools.extend([8,9,10]);
         let width=((ui.available_width()-12.)/3.).max(50.);
         let mut chosen=None;
-        egui::Grid::new("session-more-grid").num_columns(3).spacing([6.,6.]).show(ui,|ui|{
-            for (i,id) in tools.iter().enumerate(){
+        for row in tools.chunks(3){
+            ui.horizontal(|ui|{
+            for id in row {
                 let (icon,title,detail,active)=match *id {
                     4=>(ToolbarIcon::Quality,"画质",resolution(p.video.actual),false),
                     5=>(ToolbarIcon::Sound(self.audio),"声音",if !self.audio{"关闭"}else if p.profile.sound_both{"两端"}else{"仅主控"}.to_owned(),self.audio),
                     6=>(ToolbarIcon::Clipboard,"剪贴板",if p.clipboard & clipboard::TEXT != 0{"已同步"}else{"关闭"}.to_owned(),false),
-                    7=>(ToolbarIcon::Keyboard,"输入","快捷键".into(),false),
+                    7=>(ToolbarIcon::Keyboard,"输入",String::new(),false),
                     8=>(ToolbarIcon::Privacy,if p.android_host{"权限"}else{"操作与隐私"},if self.view_only{"仅观看"}else if p.privacy_screen_pending{"等待确认"}else if p.privacy_screen_active{"隐私屏开启"}else{"远程控制"}.to_owned(),p.privacy_screen_active),
                     9=>(ToolbarIcon::Info,"性能与连接",if self.show_stats{"浮窗开启"}else{"浮窗关闭"}.into(),self.show_stats),
                     10=>(ToolbarIcon::Refresh,"刷新画面",String::new(),false),
-                    11=>(ToolbarIcon::Settings,"工具栏","自定义".into(),false),
                     _=>{let (icon,title)=Self::tool_info(*id);(icon,title,String::new(),false)}
                 };
                 let response=tool_tile(ui,icon,title,&detail,active,width);
                 #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-more-tool",*id)),response.rect));
                 if response.clicked(){chosen=Some(*id);}
-                if i%3==2{ui.end_row();}
             }
-        });
+            });
+        }
         if let Some(id)=chosen {
             match id {
                 8=>self.settings_panel=Some(SessionPanel::Protection),
                 9=>self.settings_panel=Some(SessionPanel::Diagnostics),
                 10=>{send(p,Action::Refresh);self.settings_panel=None;}
-                11=>self.settings_panel=Some(SessionPanel::Toolbar),
                 _=>self.activate_tool(ui,p,id),
             }
         }
@@ -2508,7 +2368,6 @@ impl View {
         let stop = control_rect(row, Close, framed);
         let local = !self.remote_dragging()
             && !self.picker_open
-            && !self.advanced_open
             && self.settings_panel.is_none()
             && !egui::Popup::is_any_open(ui.ctx());
         // On a reveal or relayout egui's pointer hit rectangles can be a pass
@@ -2709,7 +2568,7 @@ impl View {
         for tool in self.visible_tools.clone() {
             let (mut icon,title)=Self::tool_info(tool);
             if tool==5 {icon=ToolbarIcon::Sound(self.audio);}
-            let active=Self::tool_panel(tool).is_some_and(|panel| self.settings_panel==Some(panel)) || tool==2 && self.picker_open || tool==7 && self.advanced_open;
+            let active=Self::tool_panel(tool).is_some_and(|panel| self.settings_panel==Some(panel)) || tool==2 && self.picker_open;
             let response=ui.add_enabled_ui(tool!=2 || p.app_window || Self::desktop_allows_privacy(p),|ui|toolbar_icon(ui,icon,title,active)).inner;
             if response.clicked(){self.settings_anchor=Some(response.rect);self.activate_tool(ui,p,tool);}
         }
@@ -2824,7 +2683,6 @@ impl View {
                     {
                         p.app_park_requested = true;
                         self.initialized = false;
-                        self.advanced_open = false;
                         self.settings_panel=None;
                         self.monitor_expanded=None;
                         if p.direct_window.is_some() {
@@ -3225,7 +3083,7 @@ impl View {
             n != 0
                 && !self.picker_open
                 && !self.app_switch_bar_active
-                && !was_open && !self.advanced_open
+                && !was_open
                 && ui.input(|i| {
                     i.events.iter().any(|event| {
                         let egui::Event::Key {
@@ -3276,11 +3134,11 @@ impl View {
         self.toolbar_until = toolbar_deadline(
             self.toolbar_until,
             now,
-            released || exited || hide || was_open || on_visible_bar || at_top || self.advanced_open || self.window_press.is_some(),
+            released || exited || hide || was_open || on_visible_bar || at_top || self.window_press.is_some(),
         );
         let mut over_button = false;
         let suppress_toolbar =
-            self.game.grabbed || (remote_drag && !was_open && !self.advanced_open);
+            self.game.grabbed || (remote_drag && !was_open);
         {
             // An explicitly local emergency exit, independent of the current
             // video source, hover and full-screen capture. Never forward its down event.
@@ -3318,7 +3176,7 @@ impl View {
             });
             over_button = !remote_drag && (owned || pointer.is_some_and(|p| rect.contains(p)));
             self.toolbar_until = toolbar_deadline(self.toolbar_until, now, over_button);
-            if !over_button && !was_open && !self.advanced_open {
+            if !over_button && !was_open {
                 ui.ctx().request_repaint_after(Duration::from_secs_f64(
                     (self.toolbar_until - now).max(0.0),
                 ));
@@ -3376,13 +3234,9 @@ impl View {
         let ToolbarFrame { full, was_open, released, exited, hotkey, toggle, over_button } = shell;
         let settings_was_open = self.settings_panel.is_some();
         if settings_was_open {self.session_settings_panel(ui,p);}
-        let advanced_was_open = self.advanced_open;
-        if self.advanced_open && self.settings_panel.is_none() {
-            self.advanced_panel(ui, p);
-        }
         let picking = self.picker_open;
         if picking { self.switch_picker(ui, p); }
-        let menu_open = picking || p.switching || advanced_was_open || settings_was_open || self.settings_panel.is_some() || was_open || egui::Popup::is_any_open(ui.ctx());
+        let menu_open = picking || p.switching || settings_was_open || self.settings_panel.is_some() || was_open || egui::Popup::is_any_open(ui.ctx());
         let focus = ui.input(|i| {
             i.viewport().focused.unwrap_or(i.focused)
                 && !i.viewport().close_requested()
@@ -4286,43 +4140,58 @@ pub(super) fn bitrate_control(ui:&mut egui::Ui,salt:&'static str,rate:&mut u32){
         ui.monospace(format!("{displayed} Mbps"));
         if ui.small_button("+").clicked(){*rate=rate.saturating_add(1).clamp(1,100);pos=bitrate_position(*rate);ui.ctx().data_mut(|d|d.remove::<(u32,i32)>(id));}
     });
-    let response=ui.add(egui::Slider::new(&mut pos,0..=1000).show_value(false).text("1–100 Mbps"));
+    let response=ui.scope(|ui|{
+        ui.spacing_mut().slider_width=(ui.available_width()-6.).max(40.);
+        ui.add(egui::Slider::new(&mut pos,0..=1000).show_value(false))
+            .on_hover_text("1–100 Mbps")
+    }).inner;
     if response.is_pointer_button_down_on() {
         ui.ctx().data_mut(|d|d.insert_temp(id,(*rate,pos)));
-        ui.weak(format!("{} Mbps · 松手应用",bitrate_at(pos)));
     }else if response.changed() || response.drag_stopped() || remembered.is_some(){
         *rate=bitrate_at(pos);ui.ctx().data_mut(|d|d.remove::<(u32,i32)>(id));
     }
 }
-pub(super) fn native_gpu_controls(ui: &mut egui::Ui, mode: &mut video::Settings) {
-    let old = mode.controller_gpu_policy();
-    let mut choice = old;
-    ui.label("Windows GPU 编码");
-    ui.horizontal_wrapped(|ui| {
-        for policy in video::NativeGpuPolicy::ALL {
-            ui.selectable_value(&mut choice, policy, policy.label());
+fn segment_choices<T:Copy+PartialEq>(ui:&mut egui::Ui,selected:&mut T,choices:&[(T,&str)])->bool{
+    if choices.is_empty(){return false;}
+    let width=((ui.available_width()-6.*(choices.len()-1) as f32)/choices.len() as f32).max(28.);
+    let mut changed=false;
+    ui.horizontal(|ui|{
+        for &(value,label) in choices{
+            let response=ui.add_sized([width,32.],egui::Button::new(label).selected(*selected==value).corner_radius(6.));
+            if response.clicked() && *selected!=value{*selected=value;changed=true;}
         }
-    }).response.on_hover_text("自动仅在支持的纯 Intel 局域网 H.264 桌面启用；混合显卡沿用兼容方案。实验可尝试其他显卡，失败自动回退。");
-    if choice != old { *mode = mode.with_gpu_policy(choice); }
+    });
+    changed
 }
-
+pub(super) fn native_gpu_controls(ui:&mut egui::Ui,mode:&mut video::Settings){
+    let old=mode.controller_gpu_policy();let mut choice=old;
+    ui.label("Windows GPU 编码").on_hover_text("自动优先适合的 Intel 局域网 H.264；实验可尝试其他显卡，异常自动回退。");
+    let choices=video::NativeGpuPolicy::ALL.map(|policy|(policy,policy.label()));
+    if segment_choices(ui,&mut choice,&choices){*mode=mode.with_gpu_policy(choice);}
+}
 pub(super) fn resolution_controls(ui:&mut egui::Ui,mode:&mut video::Settings){
-    ui.horizontal_wrapped(|ui| {for &size in video::TARGET_SIZES {let preset=mode.preset(size).with_monitor(mode.monitor);if ui.selectable_label(mode.size==size,resolution_choice(preset)).clicked(){*mode=preset;}}});
+    let width=((ui.available_width()-18.)/4.).max(32.);
+    ui.horizontal(|ui|{
+        for &size in video::TARGET_SIZES{
+            let preset=mode.preset(size).with_monitor(mode.monitor);
+            let label=match size{8=>"2K",11=>"4K",_=>resolution_choice(preset)};
+            if ui.add_sized([width,32.],egui::Button::new(label).selected(mode.size==size).corner_radius(6.)).on_hover_text(resolution_choice(preset)).clicked(){*mode=preset;}
+        }
+    });
 }
 pub(super) fn fps_controls(ui:&mut egui::Ui,fps:&mut u32){
-    ui.horizontal_wrapped(|ui|{
+    let width=((ui.available_width()-18.)/4.).max(30.);
+    ui.horizontal(|ui|{
         for value in COMMON_FPS{
-            let response=ui.selectable_value(fps,value,format!("{value}"));
-            #[cfg(test)]
-            ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-session-fps",value)),response.rect));
-            let _=response;
+            let response=ui.add_sized([width,32.],egui::Button::new(format!("{value}")).selected(*fps==value).corner_radius(6.));
+            if response.clicked(){*fps=value;}
+            #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-session-fps",value)),response.rect));
         }
-        ui.weak("FPS");
     });
-    if !COMMON_FPS.contains(fps){ui.weak(format!("当前 {fps} FPS（旧设置）"));}
+    if !COMMON_FPS.contains(fps){ui.label(format!("当前 {fps} FPS · 自定义"));}
 }
 pub(super) fn codec_controls(ui:&mut egui::Ui,hevc:&mut bool){
-    ui.horizontal(|ui| {ui.label("编码");ui.selectable_value(hevc,false,"H.264");ui.selectable_value(hevc,true,"H.265");});
+    ui.label("编码");segment_choices(ui,hevc,&[(false,"H.264"),(true,"H.265")]);
 }
 
 pub(super) fn density_menu(ui:&mut egui::Ui,setting:&mut u16) {
@@ -4517,6 +4386,19 @@ mod display_menu_tests {
         assert_eq!(view.settings_panel,Some(SessionPanel::Diagnostics));
     }
     #[test]
+    fn more_grid_all_rows_are_visible_and_input_uses_same_panel(){
+        let ctx=egui::Context::default();let mut view=View{settings_panel:Some(SessionPanel::More),settings_anchor:Some(egui::Rect::from_min_size(egui::pos2(400.,10.),egui::vec2(36.,30.))),visible_tools:vec![1,2,3],..Default::default()};
+        let mut p=Panel::default();p.enhanced=true;p.clipboard=clipboard::TEXT;p.owner_desktop=true;p.clip_files=true;
+        for _ in 0..4{frame(&ctx,&mut view,&mut p,vec![]);}
+        let body:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-body"))).unwrap();
+        let ids=[4u8,5,6,7,8,9,10];
+        let rects:Vec<egui::Rect>=ids.iter().map(|id|ctx.data(|d|d.get_temp(egui::Id::new(("qa-more-tool",*id)))).unwrap()).collect();
+        for r in &rects{assert!(body.expand(1.).contains_rect(*r),"Tile {r:?} clipped by {body:?}");}
+        for (i,a) in rects.iter().enumerate(){for b in rects.iter().skip(i+1){assert!(!a.intersects(*b));}}
+        click(&ctx,&mut view,&mut p,egui::Id::new(("qa-more-tool",7u8)));
+        assert_eq!(view.settings_panel,Some(SessionPanel::Input));
+    }
+    #[test]
     fn old_shortcut_preferences_keep_default_toolbar(){
         let prefs:crate::shortcuts::Preferences=serde_json::from_str(r#"{"policy":"Remote","bindings":[8,11,12]}"#).unwrap();
         assert_eq!(prefs.toolbar,[1,2,3]);assert_eq!(prefs.bindings,[8,11,12]);
@@ -4547,7 +4429,7 @@ mod display_menu_tests {
             let mut p=Panel::default();p.owner_desktop=true;p.display_options_supported=true;
             p.screens=vec![(0,"屏幕 1 (主屏) · 3840×2160".into()),(1,"屏幕 2 · 2560×1440".into())];p.video.actual.screen_index=Some(0);
             p.enhanced=true;p.clipboard=clipboard::TEXT;p.clip_files=true;
-            for panel in [SessionPanel::More,SessionPanel::Monitors,SessionPanel::Clipboard,SessionPanel::Layout,SessionPanel::Quality,SessionPanel::Protection,SessionPanel::Audio,SessionPanel::Diagnostics,SessionPanel::Toolbar]{
+            for panel in [SessionPanel::More,SessionPanel::Monitors,SessionPanel::Clipboard,SessionPanel::Layout,SessionPanel::Quality,SessionPanel::Protection,SessionPanel::Audio,SessionPanel::Input,SessionPanel::Diagnostics]{
                 view.settings_panel=Some(panel);
                 for _ in 0..4{
                     let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height))),..Default::default()},|ctx|{

@@ -125,6 +125,7 @@ pub(super) struct Home {
     selected: String,
     apps: app_shelf::Shelf,
     pins: HashSet<String>,
+    shortcuts: shortcuts::Preferences,
     diagnostics: bool,
     feishu: crate::audit::FeishuSettings,
     #[cfg(target_os = "macos")]
@@ -169,6 +170,7 @@ impl Home {
             .unwrap_or_default();
         Self {
             pins,
+            shortcuts:shortcuts::Preferences::load(),
             apps: app_shelf::Shelf::load(),
             #[cfg(windows)]
             local_name: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into()),
@@ -727,6 +729,12 @@ fn profile_input_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
     ui.horizontal_wrapped(|ui|{ui.label("鼠标");ui.selectable_value(&mut p.mouse,MousePolicy::Auto,"自动");ui.selectable_value(&mut p.mouse,MousePolicy::Desktop,"桌面定位");ui.selectable_value(&mut p.mouse,MousePolicy::Game,"相对移动");});
     ui.horizontal_wrapped(|ui|{ui.label("触控板捏合");ui.selectable_value(&mut p.zoom,false,"本机画面");ui.selectable_value(&mut p.zoom,true,"远端内容");});
     toggle(ui,&mut p.arrow,"显示本机鼠标箭头");
+    ui.horizontal(|ui|{
+        ui.label("鼠标灵敏度");
+        let mut gain=p.gain.unwrap_or(1.);
+        if ui.add(egui::Slider::new(&mut gain,0.25..=4.).step_by(0.05).suffix(" ×")).changed(){p.gain=Some(gain);}
+        if ui.button("重置").clicked(){p.gain=None;}
+    });
     ui.separator();ui.strong("声音");
     let prior=if !p.sound{0}else if p.sound_both{2}else{1};let mut sound=prior;
     ui.horizontal(|ui|{ui.selectable_value(&mut sound,0,"关闭");ui.selectable_value(&mut sound,1,"仅主控");ui.selectable_value(&mut sound,2,"两端播放");});
@@ -1066,7 +1074,7 @@ fn settings_page(ui: &mut egui::Ui,elevated:bool,mut draw:impl FnMut(&mut egui::
     let mut query=ui.ctx().data_mut(|d|d.get_temp::<String>(query_id)).unwrap_or_default();
     ui.horizontal_wrapped(|ui|{ui.label(RichText::new("设置").size(25.).strong().color(ink(ui)));ui.add(egui::TextEdit::singleline(&mut query).hint_text("搜索设置").desired_width(144.));if !query.is_empty() && ui.small_button("×").on_hover_text("清空搜索").clicked(){query.clear();}});
     let keyword=query.trim().to_lowercase();
-    let matches=|s:SettingsSection|{let (_,title,_)=s.label();let extra=match s {SettingsSection::Account=>"账号 登录 设备 退出",SettingsSection::Logs=>"连接记录 操作日志 诊断 日志",SettingsSection::Notifications=>"系统通知 飞书",SettingsSection::Host=>"授权 被控 屏幕录制 辅助功能 虚拟屏 服务",SettingsSection::Connection=>"布局 画质 分辨率 DPI 缩放 帧率 码率 GPU 色彩",SettingsSection::Input=>"鼠标 键盘 输入 声音 剪贴板 触控板",SettingsSection::Privacy=>"路线 路由 隐私 锁屏 控制 观看 性能",SettingsSection::Appearance=>"无边框 后台 托盘 启动 外观",SettingsSection::Updates=>"GitHub Cloudflare 检查更新 下载 代理 版本"};format!("{title} {extra}").to_lowercase().contains(&keyword)};
+    let matches=|s:SettingsSection|{let (_,title,_)=s.label();let extra=match s {SettingsSection::Account=>"账号 登录 设备 退出",SettingsSection::Logs=>"连接记录 操作日志 诊断 日志",SettingsSection::Notifications=>"系统通知 飞书",SettingsSection::Host=>"授权 被控 屏幕录制 辅助功能 虚拟屏 服务",SettingsSection::Connection=>"布局 画质 分辨率 DPI 缩放 帧率 码率 GPU 色彩",SettingsSection::Input=>"鼠标 键盘 输入 声音 剪贴板 触控板 快捷键 灵敏度",SettingsSection::Privacy=>"路线 路由 隐私 锁屏 控制 观看 性能",SettingsSection::Appearance=>"无边框 后台 托盘 启动 外观 工具栏",SettingsSection::Updates=>"GitHub Cloudflare 检查更新 下载 代理 版本"};format!("{title} {extra}").to_lowercase().contains(&keyword)};
     let sections:Vec<_>=SettingsSection::ALL.into_iter().filter(|s|s.visible(elevated)&&matches(*s)).collect();
     if sections.is_empty(){ui.label("没有匹配的设置分类");ui.ctx().data_mut(|d|d.insert_temp(query_id,query));return;}
     if !sections.contains(&selected){selected=sections[0];}
@@ -1535,6 +1543,54 @@ impl App {
             updates::start(&self.state);
         }
     }
+    fn toolbar_defaults_settings(&mut self,ui:&mut egui::Ui){
+        let prefs=&mut self.home.shortcuts;
+        ui.separator();ui.strong("远控工具栏").on_hover_text("常驻三项；更多、全屏及窗口控制固定。下次打开远程窗口生效。");
+        for i in 0..3{
+            ui.horizontal(|ui|{
+                ui.label(format!("常驻位置 {}",i+1));
+                let mut choice=prefs.toolbar[i];
+                egui::ComboBox::from_id_salt(("global-toolbar-slot",i)).width(160.)
+                    .selected_text(super::View::tool_info(choice).1).show_ui(ui,|ui|{
+                        for id in 1..=7{
+                            if prefs.toolbar.contains(&id) && id!=choice{continue;}
+                            ui.selectable_value(&mut choice,id,super::View::tool_info(id).1);
+                        }
+                    });
+                if choice!=prefs.toolbar[i]{prefs.toolbar[i]=choice;prefs.save();}
+            });
+        }
+        if ui.button("恢复默认工具栏").clicked(){prefs.toolbar=[1,2,3];prefs.save();}
+        if prefs.bindings[2]!=0{ui.label(format!("工具栏显示/隐藏：F{}",prefs.bindings[2]));}
+    }
+
+    fn shortcut_defaults_settings(&mut self,ui:&mut egui::Ui){
+        let prefs=&mut self.home.shortcuts;
+        ui.separator();
+        #[cfg(windows)]{
+            use shortcuts::Policy;
+            ui.strong("系统快捷键").on_hover_text("Alt+Tab / Alt+F4 / Win 组合键；Pause 释放输入。新会话生效。");
+            if super::segment_choices(ui,&mut prefs.policy,&[(Policy::Local,"本机"),(Policy::Full,"全屏/最大化远端"),(Policy::Remote,"远端")]){prefs.save();}
+        }
+        #[cfg(target_os="macos")]
+        {ui.strong("系统快捷键").on_hover_text("系统快捷键留在本机，按 ⌘ Esc 释放输入。");}
+        ui.strong("按键绑定").on_hover_text("Ctrl+Alt+F12 为本机紧急断开。");
+        egui::Grid::new("global-shortcut-bindings").num_columns(2).spacing([18.,9.]).show(ui,|ui|{
+            for (idx,label) in ["游戏鼠标","全屏","工具栏"].into_iter().enumerate(){
+                ui.label(label);
+                egui::ComboBox::from_id_salt(("global-bind",idx)).width(100.)
+                    .selected_text(if prefs.bindings[idx]==0{"未绑定".into()}else{format!("F{}",prefs.bindings[idx])})
+                    .show_ui(ui,|ui|{
+                        for n in 0..=24{
+                            if n==4 || (n!=0 && prefs.bindings.contains(&n) && prefs.bindings[idx]!=n){continue;}
+                            if ui.selectable_value(&mut prefs.bindings[idx],n,if n==0{"未绑定".into()}else{format!("F{n}")}).changed(){prefs.save();}
+                        }
+                    });
+                ui.end_row();
+            }
+        });
+    }
+
     fn appearance_settings(&mut self, ui: &mut egui::Ui) {
         if let Err(error) = self.background.settings(ui) {
             self.state.lock().unwrap().failure = Some(format!("保存后台运行设置失败：{error}"));
@@ -1545,6 +1601,8 @@ impl App {
             m.preferences.framed_remote_windows = !borderless;
             m.save_preferences();
         }
+        drop(m);
+        self.toolbar_defaults_settings(ui);
     }
     fn connection_settings(&mut self, ui:&mut egui::Ui, section:SettingsSection){
         let mut m=self.state.lock().unwrap();
@@ -1579,11 +1637,10 @@ impl App {
             m.save_preferences();
         }
         if !m.preferences.devices.is_empty() {
-            ui.weak(format!(
-                "{} 台设备使用独立设置",
-                m.preferences.devices.len()
-            ));
+            ui.weak(format!("{} 台设备使用独立设置",m.preferences.devices.len()));
         }
+        drop(m);
+        if section==SettingsSection::Input{self.shortcut_defaults_settings(ui);}
     }
     fn local_host<'a>(&self, peers: &'a [Device]) -> Option<&'a Device> {
         peers.iter().find(|d| d.role.as_deref() == Some("svc") && d.online

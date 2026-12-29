@@ -549,7 +549,7 @@ public final class Main extends Activity {
             stage.post(this::applyPendingTheme);
         });
     }
-    private TextView themeChoice;
+    private TextView themeChoice, toolbarPinChoice;
     private LinearLayout info,header,nav;
     private TextView heading,filter,detailTitle;
     private ScrollView scroll;
@@ -999,6 +999,12 @@ public final class Main extends Activity {
         LinearLayout accountActions=profileSection("应用");
         profileAction(accountActions,Symbol.Kind.USER,"账号与设备","",this::openAccount);
         themeChoice=profileAction(accountActions,Symbol.Kind.SETTINGS,"外观主题",ThemePalette.LABELS[ThemePalette.mode(prefs.getInt(ThemePalette.PREF,ThemePalette.AUTO))],this::openThemeChoice);
+        toolbarPinChoice=profileAction(accountActions,Symbol.Kind.MORE,"远控工具栏",PIN_TITLES[toolbarPin()],()->AppLibrary.choices(
+            this,"常驻工具","",PIN_TITLES,toolbarPin(),false,n->{
+                prefs.edit().putInt("sessionToolbarPin",n).apply();
+                toolbarPinChoice.setText(PIN_TITLES[n]);
+            },null));
+
         LinearLayout defaults=profileSection("远程连接");
         profileAction(defaults,Symbol.Kind.DISPLAY,"默认画面","",()->openDefaultSection(0));
         profileAction(defaults,Symbol.Kind.KEYBOARD,"默认输入与声音","",()->openDefaultSection(1));
@@ -2476,7 +2482,6 @@ public final class Main extends Activity {
     private static final String[] PIN_PAGES={"display","quality","layout","audio","diagnostic"};
     private static final Symbol.Kind[] PIN_ICONS={Symbol.Kind.DISPLAY,Symbol.Kind.IMAGE,Symbol.Kind.FIT,Symbol.Kind.SOUND,Symbol.Kind.ROUTE};
     private int toolbarPin(){return Math.max(0,Math.min(PIN_PAGES.length-1,prefs.getInt("sessionToolbarPin",0)));}
-    private Button[] pinTiles;
     private void updateToolbarPin(){
         if(sessionDisplayRail==null)return;
         int pin=toolbarPin();
@@ -2488,7 +2493,6 @@ public final class Main extends Activity {
         if(hubLayout!=null)hubLayout.setVisibility(pin!=2?View.VISIBLE:View.GONE);
         if(hubSound!=null)hubSound.setVisibility(hasAudio&&pin!=3?View.VISIBLE:View.GONE);
         if(hubDiagnostic!=null)hubDiagnostic.setVisibility(pin!=4?View.VISIBLE:View.GONE);
-        if(pinTiles!=null)selectSegment(pinTiles,pin,true);
         reflowHubTiles();
     }
 
@@ -2969,11 +2973,6 @@ public final class Main extends Activity {
         });
         LinearLayout fourth=row(sessionHub);
         hubDisplay=menuTile(fourth,"远端显示器",Symbol.Kind.DISPLAY,()->selectSessionPage("display"));
-        menuTile(fourth,"工具栏",Symbol.Kind.MORE,()->selectSessionPage("toolbar"));
-        LinearLayout customize=newSessionPage("toolbar");
-        pinTiles=menuChoices(customize,"常驻工具",PIN_TITLES,2,toolbarPin(),n->{prefs.edit().putInt("sessionToolbarPin",n).apply();updateToolbarPin();});
-        sessionRow(customize,"恢复默认工具栏",Symbol.Kind.REFRESH,()->{prefs.edit().putInt("sessionToolbarPin",0).apply();updateToolbarPin();});
-
         // Display has a first-level toolbar button; the fallback tile is
         // reserved for narrow/capability-dependent variants.
         updateToolbarPin();
@@ -3012,7 +3011,7 @@ public final class Main extends Activity {
         if("display".equals(page))refreshDisplayRows();
         sessionPages.forEach((key,pane)->pane.setVisibility(key.equals(page)?View.VISIBLE:View.GONE));
         String title="更多";
-        switch(page){case "quality":title="传输画质";break;case "layout":title="画面布局";break;case "display":title="远端显示器";break;case "audio":title="声音";break;case "input":title="输入与快捷键";break;case "privacy":title="操作与隐私";break;case "diagnostic":title="性能与连接";break;case "toolbar":title="自定义工具栏";break;}
+        switch(page){case "quality":title="传输画质";break;case "layout":title="画面布局";break;case "display":title="远端显示器";break;case "audio":title="声音";break;case "input":title="输入与快捷键";break;case "privacy":title="操作与隐私";break;case "diagnostic":title="性能与连接";break;}
 
         sessionPanelTitle.setText(title);sessionPanelBack.setVisibility("more".equals(page)?View.GONE:View.VISIBLE);
         if(sessionScroll!=null)sessionScroll.scrollTo(0,0);
@@ -3467,9 +3466,9 @@ public final class Main extends Activity {
             return;
         }
         long id=session;
-        String[] actions=mediaBulk?new String[]{"粘贴到电脑","复制电脑剪贴板到手机","输入文字并粘贴",
-                "关闭同步剪贴板","按原文件粘贴到电脑","只发送，不粘贴"}:
-                new String[]{mediaEnabled?"发送到电脑剪贴板":"发送手机文本","复制电脑剪贴板到手机","输入文字并粘贴","关闭同步剪贴板"};
+        String[] actions=mediaBulk?new String[]{"粘贴到远端","取回本机","输入文字",
+                "关闭同步","发送原文件并粘贴","仅发送"}:
+                new String[]{mediaEnabled?"发送到远端":"发送文字","取回本机","输入文字","关闭同步"};
         choose("剪贴板",actions,i->
                 sessionTimer.postDelayed(()->{if(id==session) clipboardChoice(id,i);},120));
     }

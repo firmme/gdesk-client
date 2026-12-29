@@ -482,3 +482,68 @@ fn private_windows_repeated_disconnect() -> AResult<()> {
     }
     Ok(())
 }
+
+// Opt-in native WGPU snapshots of the actual shipping menu widgets. An
+// isolated desktop and offline panel avoid reading a user's screen or clipboard.
+// Use these to inspect visuals, not as a substitute for a live remote session.
+#[test]
+#[ignore="opt-in native menu visual regression on isolated desktop"]
+fn native_session_menu_visuals()->AResult<()>{
+    let out=std::path::PathBuf::from(std::env::var_os("GDESK_MENU_SNAPSHOTS").context("GDESK_MENU_SNAPSHOTS required")?);
+    std::fs::create_dir_all(&out)?;
+    let name=crate::desktop::wide(&format!("GDesk-QA-Menus-{}",std::process::id()));
+    let desk=unsafe{CreateDesktopW(name.as_ptr(),null(),null(),0,0x01ff,null())};
+    ensure!(!desk.is_null() && unsafe{SetThreadDesktop(desk)}!=0,"create isolated visual desktop");
+    struct Visuals{view:View,p:Panel,which:usize,frames:u32,out:std::path::PathBuf,finished:Arc<AtomicUsize>}
+    const PAGES:[(SessionPanel,&str);5]=[
+        (SessionPanel::More,"more"),(SessionPanel::Quality,"quality"),(SessionPanel::Input,"input"),
+        (SessionPanel::Clipboard,"clipboard"),(SessionPanel::Monitors,"displays")
+    ];
+    impl eframe::App for Visuals{
+        fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+            if self.which>=PAGES.len() || self.frames>200{ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
+            self.frames+=1;
+            if let Some(image)=ctx.input(|i|i.events.iter().find_map(|e|match e{egui::Event::Screenshot{image,..}=>Some(image.clone()),_=>None})){
+                let [w,h]=image.size;
+                let pixels:Vec<u8>=image.pixels.iter().flat_map(|c|c.to_array()).collect();
+                let image=::image::RgbaImage::from_raw(w as u32,h as u32,pixels).unwrap();
+                let modal:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-modal"))).unwrap();
+                let ppp=ctx.pixels_per_point();
+                let x=(modal.left()*ppp-3.).floor().clamp(0.,w.saturating_sub(1) as f32) as u32;
+                let y=(modal.top()*ppp-3.).floor().clamp(0.,h.saturating_sub(1) as f32) as u32;
+                let right=(modal.right()*ppp+3.).ceil().clamp((x+1) as f32,w as f32) as u32;
+                let bottom=(modal.bottom()*ppp+3.).ceil().clamp((y+1) as f32,h as f32) as u32;
+                ::image::imageops::crop_imm(&image,x,y,right-x,bottom-y).to_image().save(self.out.join(format!("{}.png",PAGES[self.which].1))).unwrap();
+                self.which+=1;self.frames=0;self.finished.store(self.which,Ordering::SeqCst);
+                if self.which==PAGES.len(){ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
+            }
+            self.view.settings_panel=Some(PAGES[self.which].0);
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(63,72,82))).show(ctx,|ui|{
+                self.view.session_settings_panel(ui,&mut self.p);
+            });
+            if self.frames==6{ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));}
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+    let finished=Arc::new(AtomicUsize::new(0));let done=finished.clone();
+    let options=eframe::NativeOptions{
+        viewport:egui::ViewportBuilder::default().with_inner_size([620.,740.]).with_title("GDesk native menu QA"),
+        event_loop_builder:Some(Box::new(|b|{b.with_any_thread(true);})),..Default::default()
+    };
+    eframe::run_native("GDesk native menu QA",options,Box::new(move |cc|{
+        let mut fonts=egui::FontDefinitions::default();
+        if let Ok(data)=std::fs::read(r"C:\Windows\Fonts\msyh.ttc"){
+            fonts.font_data.insert("test-cjk".into(),egui::FontData::from_owned(data).into());
+            for names in fonts.families.values_mut(){names.push("test-cjk".into());}
+            cc.egui_ctx.set_fonts(fonts);
+        }
+        let mut p=Panel{kind:Some(Kind::Desktop),owner_desktop:true,windows_host:true,enhanced:true,clip_files:true,display_options_supported:true,..Default::default()};
+        p.profile.match_remote_display=false;p.clipboard=clipboard::TEXT;p.screens=vec![(0,"屏幕 1（主屏）· 3840×2160".into())];
+        p.video.actual=p.video.actual.preset(8);p.video.actual.screen_index=Some(0);
+        let view=View{visible_tools:vec![1,2,3],settings_anchor:Some(egui::Rect::from_min_size(egui::pos2(310.,10.),egui::vec2(36.,28.))),..Default::default()};
+        Ok(Box::new(Visuals{view,p,which:0,frames:0,out,finished:done}))
+    })).map_err(|e|anyhow::anyhow!("{e}"))?;
+    ensure!(finished.load(Ordering::SeqCst)==PAGES.len(),"not all menu visuals captured");
+    unsafe{CloseDesktop(desk);}
+    Ok(())
+}
