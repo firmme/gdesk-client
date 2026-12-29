@@ -1065,11 +1065,11 @@ fn settings_chapter_buttons_select_only_requested_section() {
     render(click(SettingsSection::Account,true));render(click(SettingsSection::Account,false));assert_eq!(render(vec![]),vec![SettingsSection::Account]);
 }
 
-fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
+pub(super) fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
     toggle_with_hint(ui, value, title, None)
 }
 
-fn toggle_with_hint(ui: &mut egui::Ui, value: &mut bool, title: &str, hint: Option<&str>) -> bool {
+pub(super) fn toggle_with_hint(ui: &mut egui::Ui, value: &mut bool, title: &str, hint: Option<&str>) -> bool {
     let (r, mut response) =
         ui.allocate_exact_size(vec2(ui.available_width(), 32.), egui::Sense::click());
     if response.clicked() {

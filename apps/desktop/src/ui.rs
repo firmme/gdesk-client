@@ -1697,13 +1697,13 @@ impl View {
         }
         if p.app_window {
             density_menu(ui,&mut p.profile.display_density);
-        } else if p.owner_desktop && !p.android_host {
-            if ui.checkbox(&mut p.profile.match_remote_display,"匹配本机分辨率").changed(){
+        } else if p.owner_desktop && !p.android_host && !self.view_only {
+            if home::toggle(ui,&mut p.profile.match_remote_display,"匹配本机分辨率"){
                 if !p.profile.match_remote_display {mode=mode.with_monitor(None);}
                 else if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}
             }
             if p.profile.match_remote_display {
-                if ui.add_enabled(!self.content_aspect.enabled(),egui::Checkbox::new(&mut p.profile.match_remote_window,"跟随远控窗口大小")).on_hover_text("适应内容时仅调整本机窗口").changed(){self.viewport_candidate=None;}
+                if ui.add_enabled_ui(!self.content_aspect.enabled(),|ui|home::toggle_with_hint(ui,&mut p.profile.match_remote_window,"跟随远控窗口大小",Some("适应内容时仅调整本机窗口"))).inner{self.viewport_candidate=None;}
                 let old=p.profile.display_density;density_menu(ui,&mut p.profile.display_density);
                 if old!=p.profile.display_density {if let Some(target)=desired_monitor_target(ui,p.profile){mode=mode.with_monitor(Some(target));}}
             }
@@ -1713,10 +1713,13 @@ impl View {
     }
 
     fn display_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
-        let mut mode = self.quality_draft.unwrap_or(p.video.mode);
+        let next_only=p.app_window && !p.live_app_mode;
+        let base=if next_only {p.profile.mode.unwrap_or(p.video.mode)}else{p.video.mode};
+        let mut mode = self.quality_draft.unwrap_or(base);
         // Keep display matching separate from the media quality draft.
-        mode.monitor=p.video.mode.monitor;
-        if !p.app_window || p.live_app_mode {
+        mode.monitor=base.monitor;
+        if !next_only || p.requested_kind==Some(Kind::Desktop) {
+            if next_only {ui.weak("被控端不支持实时修改，画质将在下次连接生效。");}
             ui.strong("传输分辨率");
             resolution_controls(ui,&mut mode);
             ui.strong("帧率");
@@ -1726,24 +1729,24 @@ impl View {
                 ui.collapsing("高级画质",|ui| {
                     codec_controls(ui,&mut mode.hevc);
                     if p.windows_host && p.owner_desktop && !p.app_window { native_gpu_controls(ui, &mut mode); }
-                    ui.horizontal_wrapped(|ui| {
+                    if !next_only {ui.horizontal_wrapped(|ui| {
                         use tools::ColorMode::*;
                         for color in [True,High,Indexed,Gray] {
                             if ui.selectable_label(p.video.color==color,color.label()).clicked() && p.video.color!=color {p.video.color=color;send(p,Action::Color(color));}
                         }
                     });
-                    if ui.checkbox(&mut p.video.software,"使用 CPU 解码").on_hover_text("硬件解码异常时切换；仅本次连接").changed(){send(p,Action::Refresh);}
+                    if home::toggle_with_hint(ui,&mut p.video.software,"使用 CPU 解码",Some("硬件解码异常时切换；仅本次连接")){send(p,Action::Refresh);}}
                 });
             }
         } else {ui.weak("此版本被控端暂不支持会话内画质调整。");}
-        self.quality_draft=(mode!=p.video.mode).then_some(mode);
+        self.quality_draft=(mode!=base).then_some(mode);
         ui.horizontal_wrapped(|ui|{
-            let apply=ui.add_enabled(self.quality_draft.is_some(),egui::Button::new("应用画质"));
+            let apply=ui.add_enabled(self.quality_draft.is_some(),egui::Button::new(if next_only {"保存下次画质"}else{"应用画质"}));
             #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-apply-quality"),apply.rect));
             if apply.clicked(){self.apply_quality(p);}
             if self.quality_draft.is_some(){if ui.button("撤销修改").clicked(){self.quality_draft=None;}}
         });
-        if self.quality_draft.is_some(){ui.weak("尚未应用；点击应用或完成后生效。");}
+        if self.quality_draft.is_some(){ui.weak(if next_only{"尚未保存；完成会保存下次画质。"}else{"尚未应用；点击应用或完成后生效。"});}
         if (p.video.actual.size,p.video.actual.fps,p.video.actual.rate,p.video.actual.hevc)!=(p.video.mode.size,p.video.mode.fps,p.video.mode.rate,p.video.mode.hevc) && !p.video.paused {
             let actual=p.video.actual;ui.weak(format!("实际 {} · {} FPS · {} Mbps",resolution(actual),actual.fps,actual.rate));
         }
@@ -1751,6 +1754,7 @@ impl View {
 
     fn apply_quality(&mut self,p:&mut Panel){
         if let Some(draft)=self.quality_draft.take(){
+            if p.app_window && !p.live_app_mode {if p.requested_kind==Some(Kind::Desktop){p.profile.mode=Some(draft.with_monitor(None));}return;}
             let mode=video::Settings{size:draft.size,fit:draft.fit,fps:draft.fps,rate:draft.rate,hevc:draft.hevc,native_gpu:draft.native_gpu,native_gpu_policy:draft.native_gpu_policy,..p.video.mode};
             if mode!=p.video.mode {if try_send_action(p,Action::Mode(mode)){p.video.mode=mode;p.profile.mode=Some(mode);}else{self.quality_draft=Some(draft);p.switch_notice=Some((Instant::now(),"画质设置未送出，请检查连接".into()));}}
         }
@@ -2102,7 +2106,7 @@ impl View {
         ui.set_min_width(208.);
         if p.android_host {
             self.android_menu(ui,p);
-            ui.checkbox(&mut self.show_stats, "性能浮窗");
+            home::toggle(ui,&mut self.show_stats,"性能浮窗");
             if ui.button("刷新画面").clicked(){send(p,Action::Refresh);}
             return;
         }
@@ -2149,7 +2153,7 @@ impl View {
         }
         ui.separator();
         ui.strong("诊断与工具栏");
-        ui.checkbox(&mut self.show_stats, "性能浮窗");
+        home::toggle(ui,&mut self.show_stats,"性能浮窗");
         if ui.button("刷新画面").clicked(){send(p,Action::Refresh);}
         ui.weak(format!("{} · {} FPS · {} Mbps",resolution(p.video.actual),p.video.actual.fps,p.video.actual.rate));
         if self.prefs.bindings[2] != 0
@@ -2234,11 +2238,9 @@ impl View {
             } else {
                 "开启后，被控端各实体显示器仅显示「正在远程控制」，主控端照常操作"
             };
-            let resp = ui
-                .add_enabled(can_toggle, egui::Checkbox::new(&mut active, label))
-                .on_hover_text(tip)
-                .on_disabled_hover_text(tip);
-            if resp.changed() {
+            let changed=ui.add_enabled_ui(can_toggle,|ui|home::toggle_with_hint(ui,&mut active,label,Some(tip))).inner;
+            if !can_toggle{ui.weak(if p.privacy_screen_pending{"正在等待确认"}else if !Self::desktop_allows_privacy(p){"等待解锁"}else{"当前不可用"});}
+            if changed {
                 p.profile.privacy_screen = active;
                 p.privacy_screen_pending = true;
                 p.privacy_screen_error = None;
@@ -2251,14 +2253,8 @@ impl View {
             } else {
                 "对端版本较旧，不支持断开时锁屏"
             };
-            let resp = ui
-                .add_enabled(
-                    p.privacy_screen_supported,
-                    egui::Checkbox::new(&mut p.lock_on_disconnect, "断开时锁屏"),
-                )
-                .on_hover_text(tip)
-                .on_disabled_hover_text(tip);
-            if resp.changed() {
+            let changed=ui.add_enabled_ui(p.privacy_screen_supported,|ui|home::toggle_with_hint(ui,&mut p.lock_on_disconnect,"断开时锁屏",Some(tip))).inner;
+            if changed {
                 p.profile.lock_on_disconnect = p.lock_on_disconnect;
                 send(p, Action::LockOnDisconnect(p.lock_on_disconnect));
             }
@@ -2272,7 +2268,7 @@ impl View {
             return;
         }
         let mut enabled = p.clipboard & clipboard::TEXT != 0;
-        if ui.checkbox(&mut enabled, if p.clip_files { "同步剪贴板（文字、图片、文件）" } else { "同步剪贴板（文字）" }).changed() {
+        if home::toggle(ui,&mut enabled,if p.clip_files {"同步剪贴板"}else{"同步剪贴板（文字）"}) {
             p.clipboard = if enabled { clipboard::TEXT } else { 0 };
             p.clip_lazy = enabled && p.clip_files;
             p.clip_baseline = Some(clipboard::sequence());
@@ -3029,6 +3025,11 @@ impl View {
             after.mouse = before.mouse;
         }
         let current = p.video.mode;
+        if p.app_window && !p.live_app_mode && mode==current && before.mode!=after.mode {
+            p.profile.apply_session_delta(before,after);
+            record(before,after,before.mode.unwrap_or(mode),after.mode.unwrap_or(current));
+            return;
+        }
         if before != after || mode != current {
             p.profile.apply_session_delta(before, after);
             if mode != current { p.profile.mode = Some(current.with_monitor(None)); }
@@ -4373,6 +4374,14 @@ mod display_menu_tests {
         assert_eq!(view.settings_panel,Some(SessionPanel::Quality));assert_eq!(p.video.mode.fps,30);assert!(rx.try_recv().is_err());
         click(&ctx,&mut view,&mut p,egui::Id::new("qa-apply-quality"));
         assert_eq!(p.video.mode.fps,60);assert_eq!(view.settings_panel,Some(SessionPanel::Quality));assert!(matches!(rx.try_recv(),Ok(Action::Mode(m)) if m.fps==60));assert!(rx.try_recv().is_err());
+    }
+    #[test]
+    fn legacy_app_quality_saves_only_for_next_connection(){
+        let mut view=View::default();let mut p=Panel::default();p.app_window=true;p.requested_kind=Some(Kind::Desktop);p.live_app_mode=false;
+        let (tx,mut rx)=tokio::sync::mpsc::unbounded_channel();p.controls=Some(tx);let before=view.profile(&p);let mode=p.video.mode;
+        view.quality_draft=Some(video::Settings{fps:30,rate:3,..mode});view.apply_quality(&mut p);
+        assert_eq!(p.video.mode,mode);assert!(rx.try_recv().is_err());let after=view.profile(&p);let mut seen=None;
+        View::remember_session_edit(&mut p,before,after,mode,&mut |_,_,_,next|seen=Some(next));assert_eq!(seen.unwrap().rate,3);
     }
     #[test]
     fn monitor_expand_and_resolution_list_keep_parent_open(){
