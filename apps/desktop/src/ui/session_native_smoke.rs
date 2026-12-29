@@ -538,7 +538,7 @@ fn native_session_menu_visuals()->AResult<()>{
             cc.egui_ctx.set_fonts(fonts);
         }
         let mut p=Panel{kind:Some(Kind::Desktop),owner_desktop:true,windows_host:true,enhanced:true,clip_files:true,display_options_supported:true,..Default::default()};
-        p.profile.match_remote_display=false;p.clipboard=clipboard::TEXT;p.screens=vec![(0,"屏幕 1（主屏）· 3840×2160".into())];
+        p.profile.match_remote_display=false;p.clipboard=clipboard::TEXT;p.clip_copy.offers=true;p.screens=vec![(0,"屏幕 1（主屏）· 3840×2160".into())];
         p.video.actual=p.video.actual.preset(8);p.video.actual.screen_index=Some(0);
         let view=View{visible_tools:vec![1,2,3],settings_anchor:Some(egui::Rect::from_min_size(egui::pos2(310.,10.),egui::vec2(36.,28.))),..Default::default()};
         Ok(Box::new(Visuals{view,p,which:0,frames:0,out,finished:done}))

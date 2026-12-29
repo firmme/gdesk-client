@@ -1788,8 +1788,7 @@ impl View {
             bitrate_control(ui,"session-bitrate",&mut mode.rate);
             if !p.android_host {
                 ui.separator();
-                ui.strong("编码与色彩");
-                codec_controls(ui,&mut mode.hevc);
+                    codec_controls(ui,&mut mode.hevc);
                 if !next_only {
                     use tools::ColorMode::*;
                     let mut color=p.video.color;
@@ -2062,11 +2061,7 @@ impl View {
         if p.app_window && !p.audio_playback{return;}
         let current=if !self.audio {0}else if p.audio_playback && p.profile.sound_both {2}else{1};
         let mut choice=current;
-        ui.label("声音");
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut choice,0,"关闭");ui.selectable_value(&mut choice,1,"仅主控");
-            if p.audio_playback {ui.selectable_value(&mut choice,2,"两端播放");}
-        });
+        if p.audio_playback {segment_choices(ui,&mut choice,&[(0,"关闭"),(1,"仅主控"),(2,"两端播放")]);}else{segment_choices(ui,&mut choice,&[(0,"关闭"),(1,"仅主控")]);}
         if choice!=current {self.audio=choice!=0;p.profile.sound_both=choice==2;self.send_audio(p);}
     }
     fn desktop_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel, compact: bool) {
@@ -2125,6 +2120,15 @@ impl View {
             ui.weak(format!("{} Mbps · {}",p.video.actual.rate,codec(p.video.actual)));
         });
         if !p.android_host && home::toggle_with_hint(ui,&mut p.video.software,"CPU 解码",Some("硬件解码异常时使用；仅本次连接")){send(p,Action::Refresh);}
+        ui.separator();
+        if ui.button("刷新画面").clicked(){send(p,Action::Refresh);self.settings_panel=None;}
+        if p.enhanced && p.can_share_clipboard() && !p.app_window && !p.view_only && !p.clip_closed{
+            if ui.add_enabled(!p.clip_bulk_busy,egui::Button::new("检测剪贴板")).on_hover_text("检测双方支持的剪贴板格式，不覆盖内容。").clicked(){
+                p.clip_request=Some(clipboard::Request::Test);
+                p.clip_status="正在检测…".into();
+            }
+            if !p.clip_status.is_empty(){ui.label(&p.clip_status);}
+        }
     }
 
     fn available_tool(&self,p:&Panel,tool:u8)->bool {
@@ -2152,7 +2156,7 @@ impl View {
     }
     fn more_grid(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
         let mut tools:Vec<u8>=(1..=7).filter(|id|self.available_tool(p,*id)&&(!self.prefs.toolbar.contains(id) || !self.visible_tools.contains(id))).collect();
-        tools.extend([8,9,10]);
+        tools.extend([8,9]);
         let width=((ui.available_width()-12.)/3.).max(50.);
         let mut chosen=None;
         for row in tools.chunks(3){
@@ -2294,68 +2298,54 @@ impl View {
             }
         }
         let pending=p.clip_copy.deferred && p.clip_lazy;
-        // Help is discoverable on the actual control, not an always-visible
-        // paragraph. Show only live progress, actionable errors and status.
+        if pending {
+            if ui.button("取回大文件").clicked(){p.clip_copy.local_target=true;}
+        }
         if p.clip_bulk_busy {
             ui.horizontal(|ui|{
-                ui.spinner();
-                ui.label(format!("已传输 {:.1} MiB",p.clip_bulk_bytes as f64/1_048_576.0));
-                if ui.small_button("取消").clicked(){
+                if !pending {ui.spinner();ui.label(format!("已传输 {:.1} MiB",p.clip_bulk_bytes as f64/1_048_576.0));}
+                if ui.small_button("取消传输").clicked(){
                     clipboard::cancel_bulk(p);
                     p.clip_status="已取消传输".into();
                 }
             });
         }
-        if !p.clip_status.is_empty(){
-            ui.add(egui::Label::new(&p.clip_status).truncate()).on_hover_text(&p.clip_status);
+        // Current peers mirror new clipboard generations and transfer files
+        // on demand; ordinary copy/paste needs no manual network action.
+        // Retain explicit operations for peers without change offers.
+        if enabled && !p.clip_copy.offers && !p.clip_bulk_busy {
+            ui.separator();
+            let half=((ui.available_width()-6.)/2.).max(70.);
+            if p.enhanced {
+                use clipboard::Request;
+                ui.horizontal(|ui|{
+                    for (label,request) in [("发送到远端",Request::Send),("取回本机",Request::Fetch)] {
+                        let response=ui.add_sized([half,32.],egui::Button::new(label)).on_hover_text("兼容旧版被控端");
+                        #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-clip-manual",label)),response.rect));
+                        if response.clicked(){
+                            if !clipboard::queue_bulk(p,request){p.clip_request=Some(request);}
+                            p.clip_status="正在处理…".into();
+                        }
+                    }
+                });
+            }else{
+                ui.horizontal(|ui|{
+                    if ui.add_sized([half,32.],egui::Button::new("发送文字")).clicked(){
+                        match clipboard::legacy_read(){
+                            Ok(text)=>{send(p,Action::Clipboard(text));p.clip_status="已提交文本".into();}
+                            Err(e)=>p.clip_status=e.to_string(),
+                        }
+                    }
+                    if ui.add_sized([half,32.],egui::Button::new("取回文字")).clicked(){
+                        send(p,Action::Copy);p.clip_status="等待远端文本".into();
+                    }
+                });
+            }
         }
-        ui.add_space(3.);
-        let half=((ui.available_width()-6.)/2.).max(70.);
-        if p.enhanced {
-            use clipboard::Request;
-            ui.horizontal(|ui|{
-                for (label,request,help) in [
-                    ("发送到远端",Request::Send,"发送本机剪贴板内容到远端"),
-                    ("取回本机",Request::Fetch,"读取远端剪贴板；旧版远端复制后使用此项"),
-                ] {
-                    if ui.add_enabled_ui(enabled && !p.clip_bulk_busy,|ui|ui.add_sized([half,36.],egui::Button::new(label)).on_hover_text(help)).inner.clicked(){
-                        if !clipboard::queue_bulk(p,request){p.clip_request=Some(request);}
-                        p.clip_status="正在处理…".into();
-                    }
-                }
-            });
-            if pending && (!p.clip_copy.offers || p.clip_copy.active.is_some()) && ui.button("取回大文件").clicked(){
-                p.clip_copy.local_target=true;
-            }
-            ui.horizontal(|ui|{
-                if p.can_share_clipboard() && !p.app_window && !p.view_only {
-                    let key=if p.mac_host{"⌘V"}else{"Ctrl+V"};
-                    if ui.button("远端粘贴").on_hover_text(format!("发送远端粘贴键 {key}")).clicked(){
-                        self.explicit_paste=true;ui.close();
-                    }
-                }
-                if ui.add_enabled(!p.clip_bulk_busy,egui::Button::new("检测")).on_hover_text(
-                    "检测双方支持的剪贴板格式，不覆盖内容。Mac 如遇粘贴权限问题，请在系统设置中允许 GDesk。"
-                ).clicked(){
-                    if !clipboard::queue_bulk(p,Request::Test){p.clip_request=Some(Request::Test);}
-                    p.clip_status="正在检测…".into();
-                }
-            });
-        }else{
-            ui.horizontal(|ui|{
-                if ui.add_sized([half,36.],egui::Button::new("发送文字")).on_hover_text("旧版仅支持文本").clicked(){
-                    match clipboard::legacy_read(){
-                        Ok(text)=>{send(p,Action::Clipboard(text));p.clip_status="已提交文本".into();}
-                        Err(e)=>p.clip_status=e.to_string(),
-                    }
-                }
-                if ui.add_sized([half,36.],egui::Button::new("取回文字")).clicked(){
-                    send(p,Action::Copy);p.clip_status="等待远端文本".into();
-                }
-            });
-            if p.can_share_clipboard() && !p.app_window && !p.view_only && ui.button("远端粘贴").clicked(){
-                self.explicit_paste=true;ui.close();
-            }
+        // Show actionable feedback, not recurring successful sync messages.
+        if !p.clip_status.is_empty() && !p.clip_bulk_busy &&
+            (!p.clip_copy.offers || ["失败","超时","未响应","未覆盖","已取消","不可用","过期","错误"].iter().any(|word|p.clip_status.contains(word))) {
+            ui.add(egui::Label::new(&p.clip_status).truncate()).on_hover_text(&p.clip_status);
         }
     }
 
@@ -4391,12 +4381,24 @@ mod display_menu_tests {
         let mut p=Panel::default();p.enhanced=true;p.clipboard=clipboard::TEXT;p.owner_desktop=true;p.clip_files=true;
         for _ in 0..4{frame(&ctx,&mut view,&mut p,vec![]);}
         let body:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-body"))).unwrap();
-        let ids=[4u8,5,6,7,8,9,10];
+        let ids=[4u8,5,6,7,8,9];
         let rects:Vec<egui::Rect>=ids.iter().map(|id|ctx.data(|d|d.get_temp(egui::Id::new(("qa-more-tool",*id)))).unwrap()).collect();
         for r in &rects{assert!(body.expand(1.).contains_rect(*r),"Tile {r:?} clipped by {body:?}");}
         for (i,a) in rects.iter().enumerate(){for b in rects.iter().skip(i+1){assert!(!a.intersects(*b));}}
         click(&ctx,&mut view,&mut p,egui::Id::new(("qa-more-tool",7u8)));
         assert_eq!(view.settings_panel,Some(SessionPanel::Input));
+    }
+    #[test]
+    fn modern_clipboard_hides_compatibility_actions(){
+        let ctx=egui::Context::default();
+        let mut view=View{settings_panel:Some(SessionPanel::Clipboard),..Default::default()};
+        let mut p=Panel::default();p.enhanced=true;p.clipboard=clipboard::TEXT;p.owner_desktop=true;p.clip_files=true;p.clip_copy.offers=true;
+        let manual=egui::Id::new(("qa-clip-manual","发送到远端"));
+        for _ in 0..3{frame(&ctx,&mut view,&mut p,vec![]);}
+        assert!(ctx.data(|d|d.get_temp::<egui::Rect>(manual)).is_none());
+        p.clip_copy.offers=false;
+        for _ in 0..3{frame(&ctx,&mut view,&mut p,vec![]);}
+        assert!(ctx.data(|d|d.get_temp::<egui::Rect>(manual)).is_some());
     }
     #[test]
     fn old_shortcut_preferences_keep_default_toolbar(){

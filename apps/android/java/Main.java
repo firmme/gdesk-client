@@ -26,7 +26,7 @@ public final class Main extends Activity {
     private volatile boolean mediaBusy, mediaDiscard, mediaPreparing;
     private long clipFetchStamp, clipBytes;
     private final PasteIntent pasteIntent=new PasteIntent();
-    private Button clipAction,systemShortcut;
+    private Button clipSend,clipFetch,clipCancel,systemShortcut; private Switch clipSync; private TextView clipProgress;
     private final java.util.concurrent.atomic.AtomicReference<java.util.List<java.io.File>> stagedClipboard
             = new java.util.concurrent.atomic.AtomicReference<>();
     private native boolean command(long session, String message);
@@ -170,7 +170,7 @@ public final class Main extends Activity {
     private volatile SessionMetrics metrics = new SessionMetrics();
     private TextView statistics,performanceHUD;
     private android.widget.Switch performanceHUDToggle;
-    private Button nativeGPUChoice;
+
     private LinearLayout cursorModeGroup;
     private Button[] cursorModeOptions;
     private boolean syncingPerformanceHUD;
@@ -2497,8 +2497,8 @@ public final class Main extends Activity {
     }
 
     private View menuBackdrop;
-    private Button sessionDockFallback, sessionRotateFallback, advancedPictureToggle;
-    private LinearLayout advancedPicturePanel;
+    private Button sessionDockFallback, sessionRotateFallback;
+
     private TextView manualDisplayHint, nextConnectionHint;
     private ScrollView sessionScroll;
     private LinearLayout rail;
@@ -2510,7 +2510,7 @@ public final class Main extends Activity {
     private Button sessionDisplays, sessionRemoteDisplay;
     private LinearLayout sessionQuality, sessionResolution, sessionDensity, sessionColor;
     private RateControl sessionBitrate;
-    private int draftQuality,draftResolution,draftGPU;
+    private int draftQuality,draftResolution;
     private View appReading, refreshScreen, blackScreenHelp;
     private LinearLayout appActions;
     private View recoverControl, openFullDesktop;
@@ -2658,8 +2658,8 @@ public final class Main extends Activity {
         sessionQuality.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
         sessionBitrate.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
         sessionResolution.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
-        advancedPictureToggle.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
-        if(!pictureSupported)advancedPicturePanel.setVisibility(View.GONE);
+
+
         nextConnectionHint.setVisibility(singleApp && !appLiveMode?View.VISIBLE:View.GONE);
         sessionRemoteDisplay.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
         sessionDensity.setVisibility(androidPeer.desktop() && (singleApp || matchRemoteDisplay)?View.VISIBLE:View.GONE);
@@ -2668,7 +2668,7 @@ public final class Main extends Activity {
             sessionColor.setVisibility(View.GONE);
             blackScreenHelp.setVisibility(View.GONE);
         }
-        clipAction.setVisibility(View.GONE);
+        updateClipAction();
         appReading.setVisibility(View.GONE);
         updateAppActions();
         updatePrivacyActions();
@@ -2821,7 +2821,7 @@ public final class Main extends Activity {
     private void updatePerformanceHUD(){
         if(performanceHUD==null)return;
         boolean enabled=peer!=null && connectionToggle(peer,"performanceHUD",false);
-        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUChoice!=null){nativeGPUChoice.setText("Windows GPU 编码 · "+NATIVE_GPU_CHOICES[draftGPU]);nativeGPUChoice.setVisibility(windowsHost && androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
+        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);syncingPerformanceHUD=false;}
         performanceHUD.setVisibility(enabled?View.VISIBLE:View.GONE);
         sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
     }
@@ -2948,6 +2948,21 @@ public final class Main extends Activity {
         accessModeRow=column();protection.addView(accessModeRow);accessOptions=segments(accessModeRow,new String[]{"远程控制","仅观看"},0,true,n->{if((n==1)!=viewOnly)toggleWatch();});
         LinearLayout diagnostic=newSessionPage("diagnostic");
         path=label(diagnostic,"",13,0xffcdd9ee);path.setGravity(Gravity.CENTER);
+        LinearLayout clipboardPage=newSessionPage("clipboard");
+        clipSync=new Switch(this);clipSync.setText("同步剪贴板");clipSync.setTextColor(Color.WHITE);
+        clipSync.setMinHeight(dp(44));clipboardPage.addView(clipSync,-1,-2);
+        clipSync.setOnClickListener(v->{
+            if(peer==null)return;
+            prefs.edit().putBoolean("syncClipboard"+peer,clipSync.isChecked()).apply();
+            if(!clipSync.isChecked())cancelClipboard();
+            updateClipAction();
+        });
+        clipSend=sessionRow(clipboardPage,"粘贴到远端",Symbol.Kind.CLIP,()->performClipboardChoice(0));
+        clipSend.setOnLongClickListener(v->{performClipboardChoice(5);return true;});
+        clipSend.setTooltipText("长按仅发送");
+        clipFetch=sessionRow(clipboardPage,"取回本机",Symbol.Kind.CLIP,()->performClipboardChoice(1));
+        clipProgress=label(clipboardPage,"",12,0xffcdd9ee);
+        clipCancel=sessionRow(clipboardPage,"取消传输",Symbol.Kind.REFRESH,this::cancelClipboard);
         LinearLayout inputPage=newSessionPage("input");
         appActions=column();inputPage.addView(appActions,-1,-2);
         sessionHeading(appActions,"远程应用");
@@ -2962,12 +2977,12 @@ public final class Main extends Activity {
         hubLayout=menuTile(first,"布局",Symbol.Kind.FIT,()->selectSessionPage("layout"));
         hubSound=menuTile(first,"声音",Symbol.Kind.SOUND,()->selectSessionPage("audio"));
         LinearLayout second=row(sessionHub);
-        hubClipboard=menuTile(second,"剪贴板",Symbol.Kind.CLIP,()->{expandRail();clipboard();});
+        hubClipboard=menuTile(second,"剪贴板",Symbol.Kind.CLIP,()->selectSessionPage("clipboard"));
         hubInput=menuTile(second,"输入",Symbol.Kind.KEYBOARD,()->selectSessionPage("input"));
         menuTile(second,"操作与隐私",Symbol.Kind.EYE,()->selectSessionPage("privacy"));
         LinearLayout third=row(sessionHub);
         hubDiagnostic=menuTile(third,"性能与连接",Symbol.Kind.ROUTE,()->selectSessionPage("diagnostic"));
-        menuTile(third,"刷新",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
+
         hubRotate=menuTile(third,"旋转",Symbol.Kind.ROTATE,()->{
             foldRail();applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
         });
@@ -3006,12 +3021,12 @@ public final class Main extends Activity {
     }
     private void selectSessionPage(String page){
         if(!"display".equals(page)){expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenBadges.clear();displayRowsKey="";++screenModeRequest;}
-        if("quality".equals(page) && sessionBitrate!=null){draftQuality=quality;draftResolution=resolution;draftGPU=nativeGPUChoice(peer);sessionBitrate.localRate=bitrateLimit(peer);sessionBitrate.refresh();selectSegment(qualityTiles,draftQuality,true);selectSegment(resolutionTiles,draftResolution,true);updatePerformanceHUD();}
+        if("quality".equals(page) && sessionBitrate!=null){draftQuality=quality;draftResolution=resolution;sessionBitrate.localRate=bitrateLimit(peer);sessionBitrate.refresh();selectSegment(qualityTiles,draftQuality,true);selectSegment(resolutionTiles,draftResolution,true);updatePerformanceHUD();}
         sessionPage=page;
         if("display".equals(page))refreshDisplayRows();
         sessionPages.forEach((key,pane)->pane.setVisibility(key.equals(page)?View.VISIBLE:View.GONE));
         String title="更多";
-        switch(page){case "quality":title="传输画质";break;case "layout":title="画面布局";break;case "display":title="远端显示器";break;case "audio":title="声音";break;case "input":title="输入与快捷键";break;case "privacy":title="操作与隐私";break;case "diagnostic":title="性能与连接";break;}
+        switch(page){case "quality":title="传输画质";break;case "layout":title="画面布局";break;case "display":title="远端显示器";break;case "audio":title="声音";break;case "input":title="输入与快捷键";break;case "privacy":title="操作与隐私";break;case "diagnostic":title="性能与连接";break;case "clipboard":title="剪贴板";updateClipAction();break;}
 
         sessionPanelTitle.setText(title);sessionPanelBack.setVisibility("more".equals(page)?View.GONE:View.VISIBLE);
         if(sessionScroll!=null)sessionScroll.scrollTo(0,0);
@@ -3229,12 +3244,6 @@ public final class Main extends Activity {
             draftResolution=n;
         });
         sessionBitrate=new RateControl(true,()->peer,()->{});sessionBitrate.draftMode=true;sessionBitrate.localRate=bitrateLimit(peer);picture.addView(sessionBitrate);
-        LinearLayout advancedPicture=column();advancedPicture.setVisibility(View.GONE);advancedPicturePanel=advancedPicture;
-        advancedPictureToggle=sessionRow(picture,"高级编码与色彩  ›",Symbol.Kind.IMAGE,()->{
-            boolean visible=advancedPicture.getVisibility()!=View.VISIBLE;
-            advancedPicture.setVisibility(visible?View.VISIBLE:View.GONE);
-            advancedPictureToggle.setText(visible?"高级编码与色彩  ⌄":"高级编码与色彩  ›");positionSessionPanel(stage.getWidth(),stage.getHeight());
-        });picture.addView(advancedPicture);
         Switch matchSwitch=new Switch(this);matchSwitch.setText("匹配本机分辨率");matchSwitch.setTextColor(Color.WHITE);matchSwitch.setMinHeight(dp(44));display.addView(matchSwitch);sessionRemoteDisplay=matchSwitch;
         matchSwitch.setOnClickListener(v->{matchRemoteDisplay=matchSwitch.isChecked();prefs.edit().putBoolean("matchRemoteDisplay"+peer,matchRemoteDisplay).apply();applyVideoMode();updateControls();});
         manualDisplayHint=label(display,"本次手动显示模式优先，下次连接恢复匹配设置。",12,0xffb8c7dd);
@@ -3250,7 +3259,7 @@ public final class Main extends Activity {
             }else toast("显示缩放将在下次连接生效");
             updateControls();
         });
-        sessionColor=column();advancedPicture.addView(sessionColor);
+        sessionColor=column();picture.addView(sessionColor);
         colorTiles=menuChoices(sessionColor,"色彩",COLORS,4,color,n->{color=n;prefs.edit().putInt("color"+peer,n).apply();sendColor();updateControls();});
         androidNavigation=column();
         privacy.addView(androidNavigation,new LinearLayout.LayoutParams(-1,-2));
@@ -3269,7 +3278,7 @@ public final class Main extends Activity {
             else if(ownerDesktop && canInput())sendInput("\"CtrlAltDel\"");
             foldRail();
         });
-        clipAction=sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,()->{expandRail();clipboard();});
+
         sessionDockFallback=sessionRow(sessionInputActions,"显示/隐藏 Dock",Symbol.Kind.DOCK,()->chord(18,91,68));
         sessionRotateFallback=sessionRow(layout,"旋转屏幕",Symbol.Kind.ROTATE,()->{
             foldRail();
@@ -3288,7 +3297,7 @@ public final class Main extends Activity {
         privacyAction=protectionSwitch(securityActions,"隐私屏",true);
         lockAction=protectionSwitch(securityActions,"断开时锁屏",false);
         updatePrivacyActions();
-        sessionHeading(diagnostic,"诊断");
+
         performanceHUDToggle=new android.widget.Switch(this);
         performanceHUDToggle.setText("性能浮窗");performanceHUDToggle.setTextColor(Color.WHITE);
         performanceHUDToggle.setMinHeight(dp(44));performanceHUDToggle.setPadding(dp(8),dp(4),dp(8),dp(4));
@@ -3297,24 +3306,13 @@ public final class Main extends Activity {
             if(syncingPerformanceHUD || peer==null)return;
             prefs.edit().putBoolean("performanceHUD"+peer,on).apply();updatePerformanceHUD();
         });
-        nativeGPUChoice=sessionRow(advancedPicture,"Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)],Symbol.Kind.CHIP,()->{
-            if(peer==null || !windowsHost || singleApp)return;
-            final String target=peer;
-            dialog=new android.app.AlertDialog.Builder(this)
-                .setTitle("Windows GPU 编码")
-                .setSingleChoiceItems(NATIVE_GPU_CHOICES,draftGPU,(d,n)->{
-                    d.dismiss();
-                    if(target.equals(peer)){draftGPU=n;updatePerformanceHUD();}
-                }).setNegativeButton("取消",null).show();
-        });
-        nativeGPUChoice.setVisibility(windowsHost && androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);
         sessionRow(picture,"应用画质",Symbol.Kind.IMAGE,()->{
             if(peer==null)return;
             boolean changed=false;
             if(quality!=draftQuality){quality=draftQuality;prefs.edit().putInt("quality"+peer,quality).apply();changed=true;}
             if(resolution!=draftResolution){resolution=draftResolution;saveResolution(peer,resolution);changed=true;}
             if(bitrateLimit(peer)!=sessionBitrate.localRate){saveBitrate(peer,sessionBitrate.localRate);changed=true;}
-            if(windowsHost && !singleApp && nativeGPUChoice(peer)!=draftGPU){prefs.edit().putInt("nativeGPUPolicy"+peer,draftGPU).apply();changed=true;}
+
             if(changed)applyVideoMode();
             updateControls();
         });
@@ -3424,10 +3422,20 @@ public final class Main extends Activity {
     }
 
     private void updateClipAction() {
-        if (clipAction==null) return;
-        clipAction.setText(!mediaBusy?"剪贴板":mediaDiscard?"正在结束传输…":
-                mediaPreparing?"正在准备文件…":String.format(java.util.Locale.ROOT,
-                        "剪贴板传输 · %.1f MiB",clipBytes/(1024.0*1024.0)));
+        if(clipSync==null || clipCancel==null)return;
+        boolean enabled=clipboardEnabled();
+        clipSync.setChecked(enabled);
+        clipSend.setText(mediaBulk?"粘贴到远端":"发送到远端");
+        clipSend.setEnabled(enabled && !mediaBusy);
+        clipFetch.setEnabled(enabled && !mediaBusy);
+        clipProgress.setVisibility(mediaBusy?View.VISIBLE:View.GONE);
+        clipCancel.setVisibility(mediaBusy&&!mediaDiscard?View.VISIBLE:View.GONE);
+        clipProgress.setText(mediaDiscard?"正在结束传输…":mediaPreparing?"正在准备文件…":
+                String.format(java.util.Locale.ROOT,"已传输 %.1f MiB",clipBytes/(1024.0*1024.0)));
+        if(hubClipboard instanceof LinearLayout){
+            View title=((LinearLayout)hubClipboard).getChildAt(1);
+            if(title instanceof TextView)((TextView)title).setText(mediaBusy?"剪贴板传输":"剪贴板");
+        }
     }
 
     private void finishClipboard(long id,String result,ClipData value) {
@@ -3455,32 +3463,15 @@ public final class Main extends Activity {
         updateClipAction();
     }
 
-    private void clipboard() {
-        if (mediaBusy) {
-            if (!mediaDiscard) choose("剪贴板传输",new String[]{mediaBulk?"取消传输":"忽略本次结果"},n->cancelClipboard());
-            return;
-        }
-        if (!canInput()) return;
-        if (!clipboardEnabled()) {
-            choose("剪贴板",new String[]{"开启同步剪贴板"},n->prefs.edit().putBoolean("syncClipboard"+peer,true).apply());
-            return;
-        }
+    private void performClipboardChoice(int choice) {
+        if(!clipboardEnabled() || mediaBusy || !canInput())return;
         long id=session;
-        String[] actions=mediaBulk?new String[]{"粘贴到远端","取回本机","输入文字",
-                "关闭同步","发送原文件并粘贴","仅发送"}:
-                new String[]{mediaEnabled?"发送到远端":"发送文字","取回本机","输入文字","关闭同步"};
-        choose("剪贴板",actions,i->
-                sessionTimer.postDelayed(()->{if(id==session) clipboardChoice(id,i);},120));
+        expandRail();
+        sessionTimer.postDelayed(()->{if(id==session)clipboardChoice(id,choice);},120);
     }
 
     private void clipboardChoice(long id,int choice) {
-        if(mediaBusy || !canInput()) return;
-        if(choice==3) {
-            prefs.edit().putBoolean("syncClipboard"+peer,false).apply();
-            cancelClipboard();
-            return;
-        }
-        if(choice==2){openKeyboard(0);return;}
+        if(mediaBusy || !clipboardEnabled() || !canInput()) return;
         if(!hasWindowFocus()){toast("请在前台操作剪贴板");return;}
         if(choice==1){
             clipFetchStamp=clipboardStamp();
@@ -3503,7 +3494,18 @@ public final class Main extends Activity {
         if(data==null || data.getItemCount()==0){toast("手机剪贴板为空");return;}
         CharSequence text=data.getItemAt(0).getText();
         android.net.Uri uri=data.getItemAt(0).getUri();
-        boolean paste=mediaBulk && (choice==0 || choice==4);
+        if(choice==0 && mediaBulk && mediaEnabled && uri!=null){
+            long stamp=clipboardStamp();
+            boolean image=data.getDescription().hasMimeType("image/*") && data.getItemCount()==1;
+            String[] options=image?new String[]{"粘贴图片","粘贴原文件","仅发送"}:new String[]{"粘贴文件","仅发送"};
+            choose("文件剪贴板",options,n->sessionTimer.postDelayed(()->{
+                if(id!=session || !hasWindowFocus())return;
+                if(clipboardStamp()!=stamp){toast("剪贴板已改变，请重试");return;}
+                clipboardChoice(id,n==0?6:image&&n==1?4:5);
+            },120));
+            return;
+        }
+        boolean paste=mediaBulk && (choice==0 || choice==4 || choice==6);
         if(!mediaEnabled || uri==null){
             if(choice==4){toast("请先复制图片或文件");return;}
             if(text==null){toast("没有可发送的文本");return;}
@@ -4003,7 +4005,7 @@ public final class Main extends Activity {
         boolean narrow=sw<dp(480) && sh>sw;
         int panelWidth=narrow?Math.max(1,sw-dp(12)):Math.min(dp(348),Math.max(1,sw-dp(12)));
         int ideal=490;
-        switch(sessionPage){case "more":ideal=390;break;case "audio":ideal=126;break;case "layout":ideal=150;break;case "display":ideal=500;break;case "privacy":ideal=390;break;case "diagnostic":ideal=310;break;}
+        switch(sessionPage){case "more":ideal=390;break;case "audio":ideal=126;break;case "clipboard":ideal=235;break;case "layout":ideal=150;break;case "display":ideal=500;break;case "privacy":ideal=390;break;case "diagnostic":ideal=310;break;}
         int panelHeight=Math.min(sh-dp(8),dp(ideal));
         panelHeight=Math.max(1,panelHeight);
         int gravity=Gravity.TOP|(narrow?Gravity.CENTER_HORIZONTAL:railLeft?Gravity.LEFT:Gravity.RIGHT);
