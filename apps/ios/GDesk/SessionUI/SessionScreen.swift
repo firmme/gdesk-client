@@ -327,7 +327,7 @@ struct SessionScreen:View {
                         DeskDisplayPicker{panel=nil}.accessibilityIdentifier("session.displays.sheet")
                     case .quality:
                         if let live=store.session{
-                            DeskQualityControls(preferences:store.preferences.effective(live.preferencesKey),showGPU:live.windowsHost && live.ownerDesktop && !live.app && live.android==nil,showColor:!live.app && live.android==nil,nextOnly:live.app && !live.liveAppMode)
+                            DeskQualityControls(preferences:store.preferences.effective(live.preferencesKey),showColor:!live.app && live.android==nil,nextOnly:live.app && !live.liveAppMode)
                                 .id(live.preferencesKey)
                         }
                     default:
@@ -550,11 +550,10 @@ private struct DeskSessionHub:View{
                     if pin != .audio && s.android==nil && (!s.app || s.audioPlayback){
                         tile("声音",s.audio ? "speaker.wave.2":"speaker.slash",s.audio ? (s.audioBoth ? "两端播放":"仅主控"):"关闭",active:s.audio){open(.audio)}
                     }
-                    if s.android==nil && !s.app && store.clipboardAvailable{tile("剪贴板","doc.on.clipboard"){open(.clipboard)}}
+                    if s.android==nil && !s.app && store.clipboardConfigurable{tile("剪贴板","doc.on.clipboard"){open(.clipboard)}}
                     if s.android==nil && (s.mac || s.recover){tile("输入","keyboard"){open(.input)}}
                     tile(s.android==nil ? "操作与隐私":"共享权限","lock.shield",s.privacy ? "隐私屏开启":s.viewOnly ? "仅观看":"远程控制",active:s.privacy){open(.privacy)}
                     if pin != .diagnostic{tile("性能与连接","gauge.with.dots.needle.67percent",s.route){open(.diagnostic)}}
-                    tile("刷新","arrow.clockwise"){store.refreshMedia();close()}
                     if orientation.manualRotationAvailable{
                         DeskRotateButton(orientation:orientation,beforeRotation:{},menuAction:rotate)
                             .frame(maxWidth:.infinity,minHeight:76).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
@@ -567,17 +566,15 @@ private struct DeskSessionHub:View{
 private struct DeskQualityControls:View{
     @EnvironmentObject var store:DeskStore
     let initial:DeskPreference
-    let showGPU:Bool,showColor:Bool,nextOnly:Bool
+    let showColor:Bool,nextOnly:Bool
     @State private var quality:DeskQuality
     @State private var resolution:DeskResolution
     @State private var bitrate:DeskBitrate
-    @State private var gpu:DeskNativeGPUPolicy
-    init(preferences:DeskPreference,showGPU:Bool,showColor:Bool,nextOnly:Bool){
-        initial=preferences;self.showGPU=showGPU;self.showColor=showColor;self.nextOnly=nextOnly
+    init(preferences:DeskPreference,showColor:Bool,nextOnly:Bool){
+        initial=preferences;self.showColor=showColor;self.nextOnly=nextOnly
         _quality=State(initialValue:preferences.quality ?? .adaptive)
         _resolution=State(initialValue:preferences.resolution ?? .quality)
         _bitrate=State(initialValue:preferences.bitrate ?? .automatic)
-        _gpu=State(initialValue:preferences.effectiveNativeGPU)
     }
     var body:some View{
         List{
@@ -588,24 +585,19 @@ private struct DeskQualityControls:View{
                     .accessibilityIdentifier("session.resolution")
                 DeskBitrateSlider(value:$bitrate).accessibilityIdentifier("session.bitrate")
             }
-            if showGPU || showColor {
+            if showColor,let s=store.session{
                 Section{
-                    if showGPU{
-                        Picker("Windows GPU 编码",selection:$gpu){ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}}.pickerStyle(.segmented).accessibilityIdentifier("session.nativeGPU")
-                    }
-                    if showColor,let s=store.session{
-                        Picker("色彩",selection:Binding(get:{store.preferences.effective(s.preferencesKey).color ?? .trueColor},set:store.setColor)){
-                            ForEach(DeskColor.allCases){Text($0.title).tag($0)}
-                        }.pickerStyle(.segmented)
-                    }
-                }header:{Text("高级编码与色彩")}
+                    Picker("色彩",selection:Binding(get:{store.preferences.effective(s.preferencesKey).color ?? .trueColor},set:store.setColor)){
+                        ForEach(DeskColor.allCases){Text($0.title).tag($0)}
+                    }.pickerStyle(.segmented)
+                }
             }
             if let v=store.session?.video{Section("实际传输"){LabeledContent("传输画面",value:"\(v.codedW) × \(v.codedH)")}}
             Section{
                 Button(nextOnly ? "保存下次画质":"应用画质"){
                     guard let live=store.session else{return}
                     let effective=store.preferences.effective(live.preferencesKey)
-                    store.setQualitySettings(quality:quality == (effective.quality ?? .adaptive) ? nil:quality,resolution:resolution == (effective.resolution ?? .quality) ? nil:resolution,bitrate:bitrate == (effective.bitrate ?? .automatic) ? nil:bitrate,gpu:showGPU && gpu != effective.effectiveNativeGPU ? gpu:nil)
+                    store.setQualitySettings(quality:quality == (effective.quality ?? .adaptive) ? nil:quality,resolution:resolution == (effective.resolution ?? .quality) ? nil:resolution,bitrate:bitrate == (effective.bitrate ?? .automatic) ? nil:bitrate,gpu:nil)
                 }.buttonStyle(.borderedProminent).frame(maxWidth:.infinity)
             }
         }
@@ -630,7 +622,7 @@ private struct SessionControls:View {
                 }
             case .input:
                 if s.mac{
-                    Section("鼠标指针"){
+                    Section{
                         Picker("鼠标指针",selection:Binding(get:{store.preferences.effective(s.preferencesKey).rawCursor == true},set:store.setRawCursor)){
                             Text("智能").tag(false);Text("原始").tag(true)
                         }.pickerStyle(.segmented).accessibilityIdentifier("session.cursor.mode")
@@ -653,7 +645,7 @@ private struct SessionControls:View {
                         if android.confirmedHost{Button(android.requested == .control ? "改为仅查看":"请求远程控制"){store.requestAndroid(android.requested == .control ? .view:.control)}}
                     }
                 }else{
-                    Section("操作权限"){
+                    Section{
                         Picker("操作权限",selection:Binding(get:{s.viewOnly},set:store.setWatch)){
                             Text("远程控制").tag(false);Text("仅观看").tag(true)
                         }.pickerStyle(.segmented)
@@ -680,6 +672,7 @@ private struct SessionControls:View {
                         LabeledContent("流重建",value:String(max(0,Int(clamping:t.generation)-1)))
                         LabeledContent("码率",value:String(format:"%.2f Mbps",t.videoMbps))
                     }
+                    Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}
                 }
             default:EmptyView()
             }
@@ -765,14 +758,17 @@ struct ArtPreview:View {
 
 private struct ClipboardPanel:View{
     @EnvironmentObject var store:DeskStore
-    @Environment(\.dismiss) var dismiss
     @State private var importing=false
     @State private var importSession:UUID?
     var body:some View{
         List{
+            Section{
+                Toggle("同步剪贴板",isOn:Binding(get:{store.clipboardAvailable},set:store.setClipboardEnabled))
+                    .disabled(!store.clipboardConfigurable)
+            }
             if store.clipBusy{Section{ProgressView();Text("已传输 \(ByteCountFormatter.string(fromByteCount:store.clipProgress,countStyle:.file))")
                 Button("取消传输",role:.cancel){store.cancelClipboard()}}}
-            else{
+            else if store.clipboardAvailable{
                 Section{
                     PasteButton(supportedContentTypes:store.session?.clipBulk==true ? [.png,.plainText]:[.plainText]){items in
                         guard let p=items.first,let target=store.session?.id else{return}
@@ -784,12 +780,12 @@ private struct ClipboardPanel:View{
                             p.loadObject(ofClass:NSString.self){object,_ in if let text=object as? String{DispatchQueue.main.async{if store.session?.id==target{store.sendClipboard(text:text)}}}}
                         }
                     }.accessibilityLabel("将本机剪贴板发送到电脑")
-                    if store.session?.clipBulk==true{Button("发送文件"){importSession=store.session?.id;importing=true}}
-                } header: { Text("发送") }
-                Section("取回"){
-                    Button("取回电脑剪贴板"){store.fetchClipboard()}
-                    if !store.sharedFiles.isEmpty{ShareLink(items:store.sharedFiles){Label("导出收到的文件（\(store.sharedFiles.count)）",systemImage:"square.and.arrow.up")}}
+                    Button{store.fetchClipboard()}label:{Label("取回本机",systemImage:"arrow.down.to.line")}
+                    if store.session?.clipBulk==true{Button{importSession=store.session?.id;importing=true}label:{Label("发送文件",systemImage:"doc.badge.plus")}}
                 }
+            }
+            if !store.sharedFiles.isEmpty{
+                Section{ShareLink(items:store.sharedFiles){Label("导出收到的文件（\(store.sharedFiles.count)）",systemImage:"square.and.arrow.up")}}
             }
         }
         .fileImporter(isPresented:$importing,allowedContentTypes:[.item],allowsMultipleSelection:true){r in
