@@ -445,6 +445,135 @@ pub fn local_roots() -> Vec<String> {
     }
 }
 
+/// A real path resolved by the machine which owns it, not guessed from the peer's OS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLocation {
+    pub label: String,
+    pub path: String,
+    #[serde(default)]
+    pub volume: bool,
+}
+
+fn volume_location(root: &str, platform: &str) -> FileLocation {
+    let label = if platform == "windows" {
+        format!("本地磁盘 ({})", root.trim_end_matches(['\\', '/']))
+    } else if root == "/" {
+        "系统磁盘".to_owned()
+    } else if root == "/Volumes" {
+        "其他磁盘".to_owned()
+    } else {
+        root.to_owned()
+    };
+    FileLocation { label, path: root.to_owned(), volume: true }
+}
+
+/// Preserve disk/home shortcuts when talking to an older v2 peer. Do not invent
+/// paths that might be redirected (e.g. OneDrive Documents) on that machine.
+pub fn fallback_locations(home: &str, platform: &str, roots: &[String]) -> Vec<FileLocation> {
+    let mut out: Vec<_> = roots.iter().map(|root| volume_location(root, platform)).collect();
+    if !home.is_empty() && !out.iter().any(|p| p.path == home) {
+        out.push(FileLocation{ label: "主目录".into(), path: home.to_owned(), volume: false });
+    }
+    out
+}
+
+#[cfg(windows)]
+fn resolved_known_folders() -> Vec<(&'static str, PathBuf)> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    use windows::Win32::{System::Com::CoTaskMemFree, UI::Shell::*};
+    let folders = [
+        ("文档", FOLDERID_Documents),
+        ("桌面", FOLDERID_Desktop),
+        ("图片", FOLDERID_Pictures),
+        ("视频", FOLDERID_Videos),
+        ("音乐", FOLDERID_Music),
+        ("下载", FOLDERID_Downloads),
+    ];
+    folders.into_iter().filter_map(|(label, id)| unsafe {
+        let raw = SHGetKnownFolderPath(&id, KF_FLAG_DEFAULT, None).ok()?;
+        let path = PathBuf::from(OsString::from_wide(raw.as_wide()));
+        CoTaskMemFree(Some(raw.0.cast()));
+        path.is_dir().then_some((label, path))
+    }).collect()
+}
+
+#[cfg(not(windows))]
+fn resolved_known_folders() -> Vec<(&'static str, PathBuf)> {
+    let home = PathBuf::from(local_home());
+    let video = if cfg!(target_os = "macos") { "Movies" } else { "Videos" };
+    [("文档", "Documents"), ("桌面", "Desktop"), ("图片", "Pictures"),
+     ("视频", video), ("音乐", "Music"), ("下载", "Downloads")]
+        .into_iter().filter_map(|(label, name)| {
+            let path = home.join(name);
+            path.is_dir().then_some((label, path))
+        }).collect()
+}
+
+#[cfg(windows)]
+fn actual_volume_label(root: &str) -> Option<String> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetVolumeInformationW};
+    let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+    let mut label = [0u16; 261];
+    // Avoid slow network and removable disk probes; the generic drive shortcut remains.
+    let ok = unsafe { GetDriveTypeW(wide.as_ptr()) == 3 &&
+        GetVolumeInformationW(wide.as_ptr(), label.as_mut_ptr(), label.len() as u32,
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+            std::ptr::null_mut(), 0) != 0 };
+    if !ok { return None; }
+    let end = label.iter().position(|&c| c == 0).unwrap_or(label.len());
+    let name = String::from_utf16_lossy(&label[..end]);
+    (!name.trim().is_empty()).then(|| format!("{} ({})", name, root.trim_end_matches(['\\', '/'])))
+}
+
+pub fn local_locations(home: &str, roots: &[String]) -> Vec<FileLocation> {
+    let mut out = fallback_locations(home, local_platform(), roots);
+    #[cfg(windows)]
+    for location in &mut out {
+        if location.volume && let Some(label) = actual_volume_label(&location.path) {
+            location.label = label;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(entries) = std::fs::read_dir("/Volumes") {
+        let mut mounted: Vec<_> = entries.flatten().filter_map(|e| {
+            // The system volume's /Volumes alias is a symlink; keep "/" as
+            // the single entry for it. Don't traverse the mounted volume.
+            if !e.file_type().ok()?.is_dir() { return None; }
+            let label = e.file_name().into_string().ok()?;
+            let path = e.path().into_os_string().into_string().ok()?;
+            Some(FileLocation { label, path, volume: true })
+        }).collect();
+        mounted.sort_by(|a, b| a.label.cmp(&b.label));
+        out.extend(mounted);
+    }
+    for (label, path) in resolved_known_folders() {
+        let Some(path) = path.to_str() else { continue };
+        if !out.iter().any(|p| p.path == path) {
+            out.push(FileLocation { label: label.into(), path: path.into(), volume: false });
+        }
+    }
+    out
+}
+
+#[test]
+fn locations_legacy_handshake_and_real_paths() {
+    let legacy = r#"{"version":2,"platform":"windows","home":"C:\\Users\\g","roots":["C:\\","D:\\"]}"#;
+    let h: HandshakeResponse = serde_json::from_str(legacy).unwrap();
+    assert!(h.locations.is_empty());
+    let fallback = fallback_locations(&h.home, &h.platform, &h.roots);
+    assert_eq!(fallback.len(), 3);
+    assert!(fallback[0].volume);
+    let roots = local_roots();
+    let list = local_locations(&local_home(), &roots);
+    for (label, path) in resolved_known_folders() {
+        assert!(list.iter().any(|p| p.path == path.to_string_lossy()), "missing {label}");
+    }
+    let h = HandshakeResponse { version: 2, platform: local_platform().into(),
+        home: local_home(), roots, locations: list.clone() };
+    let roundtrip: HandshakeResponse = serde_json::from_str(&serde_json::to_string(&h).unwrap()).unwrap();
+    assert_eq!(roundtrip.locations, list);
+}
+
 pub fn path_join_for_platform(dir: &str, name: &str, platform: &str) -> String {
     if platform == "windows" {
         let dir = dir.trim_end_matches(['\\', '/']);
@@ -619,6 +748,8 @@ pub struct HandshakeResponse {
     pub platform: String,
     pub home: String,
     pub roots: Vec<String>,
+    #[serde(default)]
+    pub locations: Vec<FileLocation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -916,15 +1047,13 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                 )
                 .await?;
             } else {
-                let roots = tokio::task::spawn_blocking(local_roots)
-                    .await
-                    .unwrap_or_default();
-                let resp = HandshakeResponse {
-                    version: FILES_PROTOCOL_VERSION,
-                    platform: local_platform().into(),
-                    home: local_home(),
-                    roots,
-                };
+                let resp = tokio::task::spawn_blocking(|| {
+                    let home = local_home();
+                    let roots = local_roots();
+                    let locations = local_locations(&home, &roots);
+                    HandshakeResponse { version: FILES_PROTOCOL_VERSION,
+                        platform: local_platform().into(), home, roots, locations }
+                }).await?;
                 tools::write(&mut s, &WireResult::Ok(resp)).await?;
             }
         }
@@ -1394,6 +1523,7 @@ pub struct FileSessionState {
     pub remote_platform: String,
     pub remote_home: String,
     pub remote_roots: Vec<String>,
+    pub remote_locations: Vec<FileLocation>,
     pub remote_dir: String,
     pub remote_entries: Arc<Vec<FileEntry>>,
     pub remote_total: usize,
@@ -1477,6 +1607,9 @@ pub async fn run_controller(
                 st.ready = true;
                 st.remote_platform = info.platform.clone();
                 st.remote_home = info.home.clone();
+                st.remote_locations = if info.locations.is_empty() {
+                    fallback_locations(&info.home, &info.platform, &info.roots)
+                } else { info.locations };
                 st.remote_roots = info.roots;
                 st.remote_dir = initial_dir.clone();
                 st.status = "已连接".into();

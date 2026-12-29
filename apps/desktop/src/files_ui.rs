@@ -15,7 +15,7 @@ use std::{
 };
 
 enum LocalBgEvent {
-    RootsLoaded(Vec<String>),
+    RootsLoaded(Vec<String>, Vec<files::FileLocation>),
     Listed {
         seq: u64,
         append: bool,
@@ -103,7 +103,7 @@ pub struct FilesView {
     local_seq: u64,
     local_load_more_offset: Option<usize>,
     local_error: Option<String>,
-    local_roots: Vec<String>,
+    local_locations: Vec<files::FileLocation>,
     local_history: NavHistory,
     local_selected: HashSet<String>,
     local_anchor: Option<usize>,
@@ -126,6 +126,23 @@ pub struct FilesView {
     local_status: String,
     local_status_until: Option<Instant>,
     initialized: bool,
+}
+
+fn location_menu(ui: &mut egui::Ui, platform: &str, current: &str, locations: &[files::FileLocation]) -> Option<String> {
+    let mut selected = None;
+    if locations.iter().any(|p| p.volume) {
+        ui.weak(if platform == "windows" { "此电脑" } else { "磁盘" });
+    }
+    for location in locations.iter().filter(|p| p.volume) {
+        if ui.selectable_label(current == location.path, &location.label)
+            .on_hover_text(&location.path).clicked() { selected = Some(location.path.clone()); }
+    }
+    if locations.iter().any(|p| p.volume) && locations.iter().any(|p| !p.volume) { ui.separator(); }
+    for location in locations.iter().filter(|p| !p.volume) {
+        if ui.selectable_label(current == location.path, &location.label)
+            .on_hover_text(&location.path).clicked() { selected = Some(location.path.clone()); }
+    }
+    selected
 }
 
 fn home_button(ui: &mut egui::Ui, enabled: bool) -> egui::Response {
@@ -161,7 +178,7 @@ impl Default for FilesView {
             local_seq: 0,
             local_load_more_offset: None,
             local_error: None,
-            local_roots: Vec::new(),
+            local_locations: Vec::new(),
             local_history: NavHistory::default(),
             local_selected: HashSet::new(),
             local_anchor: None,
@@ -265,13 +282,13 @@ impl FilesView {
 
         while let Ok(ev) = self.local_bg_rx.try_recv() {
             match ev {
-                LocalBgEvent::RootsLoaded(roots) => {
+                LocalBgEvent::RootsLoaded(roots, locations) => {
                     let initial = files::initial_browse_directory(
                         &files::local_home(),
                         files::local_platform(),
                         &roots,
                     );
-                    self.local_roots = roots;
+                    self.local_locations = locations;
                     if !initial.is_empty()
                         && initial != self.local_dir
                         && self.local_history.back.is_empty()
@@ -329,7 +346,8 @@ impl FilesView {
             let repaint = ui.ctx().clone();
             std::thread::spawn(move || {
                 let roots = files::local_roots();
-                let _ = tx.send(LocalBgEvent::RootsLoaded(roots));
+                let locations = files::local_locations(&files::local_home(), &roots);
+                let _ = tx.send(LocalBgEvent::RootsLoaded(roots, locations));
                 repaint.request_repaint();
             });
             self.reload_local(ui.ctx(), false);
@@ -349,7 +367,7 @@ impl FilesView {
             disconnected,
             remote_platform,
             remote_home,
-            remote_roots,
+            remote_locations,
             remote_dir,
             remote_entries,
             remote_total,
@@ -368,7 +386,7 @@ impl FilesView {
                 st.disconnected.clone(),
                 st.remote_platform.clone(),
                 st.remote_home.clone(),
-                st.remote_roots.clone(),
+                st.remote_locations.clone(),
                 st.remote_dir.clone(),
                 st.remote_entries.clone(),
                 st.remote_total,
@@ -551,7 +569,7 @@ impl FilesView {
                         ready,
                         &remote_platform,
                         &remote_home,
-                        &remote_roots,
+                        &remote_locations,
                         &remote_dir,
                         &remote_entries,
                         remote_total,
@@ -658,14 +676,8 @@ impl FilesView {
                     .selected_text("位置")
                     .width(58.0)
                     .show_ui(ui, |ui| {
-                        let home = files::local_home();
-                        if ui.selectable_label(self.local_dir == home, "主目录").clicked() {
-                            nav_target = Some((home, true));
-                        }
-                        for r in &self.local_roots {
-                            if ui.selectable_label(self.local_dir == *r, r).clicked() {
-                                nav_target = Some((r.clone(), true));
-                            }
+                        if let Some(path) = location_menu(ui, local_plat, &self.local_dir, &self.local_locations) {
+                            nav_target = Some((path, true));
                         }
                     });
                 let edit = crate::ui::edit_menu(
@@ -738,7 +750,7 @@ impl FilesView {
         ready: bool,
         remote_platform: &str,
         remote_home: &str,
-        remote_roots: &[String],
+        remote_locations: &[files::FileLocation],
         remote_dir: &str,
         remote_entries: &[FileEntry],
         remote_total: usize,
@@ -819,17 +831,8 @@ impl FilesView {
                         .selected_text("位置")
                         .width(58.0)
                         .show_ui(ui, |ui| {
-                            if !remote_home.is_empty()
-                                && ui
-                                    .selectable_label(remote_dir == remote_home, "主目录")
-                                    .clicked()
-                            {
-                                nav_target = Some((remote_home.to_owned(), true));
-                            }
-                            for r in remote_roots {
-                                if ui.selectable_label(remote_dir == r.as_str(), r).clicked() {
-                                    nav_target = Some((r.clone(), true));
-                                }
+                            if let Some(path) = location_menu(ui, plat, remote_dir, remote_locations) {
+                                nav_target = Some((path, true));
                             }
                         });
                     let edit = crate::ui::edit_menu(
