@@ -456,14 +456,10 @@ impl FilesView {
                 );
             }
             ui.separator();
-            ui.menu_button("列显示", |ui| {
+            egui::containers::menu::MenuButton::new("列显示")
+                .config(egui::containers::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside))
+                .ui(ui, |ui| {
                 let mut changed = false;
-                ui.label(
-                    RichText::new("默认列：名称、大小、类型、修改时间")
-                        .small()
-                        .weak(),
-                );
-                ui.separator();
                 changed |= ui
                     .checkbox(&mut self.prefs.show_extension, "显示扩展名")
                     .changed();
@@ -474,7 +470,6 @@ impl FilesView {
                 if ui.button("重置列宽").clicked() {
                     self.prefs.col_widths = FileUiPrefs::default().col_widths;
                     changed = true;
-                    ui.close();
                 }
                 if changed {
                     self.prefs.save();

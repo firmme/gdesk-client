@@ -120,7 +120,7 @@ impl TerminalView {
                             }
                         });
                 }
-                if ui.button("+ 新建标签").clicked()
+                if ui.button("+ 新建标签").on_hover_text("使用左侧选择的 Shell 创建独立标签").clicked()
                     && let Some(tx) = &cmd_tx
                 {
                     let (rows, cols) = self

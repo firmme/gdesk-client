@@ -260,7 +260,12 @@ impl PortForwardView {
                             });
                             ui.end_row();
                         });
-                    ui.add_space(8.);
+                    ui.add_space(4.);
+                    ui.horizontal_wrapped(|ui|{
+                        let local=if self.local_port.trim().is_empty()||self.local_port.trim()=="0"{"自动"}else{self.local_port.trim()};
+                        let host=if self.remote_host.trim().is_empty(){"127.0.0.1"}else{self.remote_host.trim()};
+                        ui.weak("主控端");ui.monospace(format!("{}:{local}",self.listen_scope.address()));ui.label("→");ui.weak("被控端目标");ui.monospace(format!("{host}:{}",self.remote_port.trim()));
+                    });
                     if self.listen_scope == ListenScope::AllInterfaces {
                         ui.colored_label(
                             theme::WARNING,

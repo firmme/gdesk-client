@@ -501,6 +501,7 @@ fn mode_for_window(mode: Settings, target: &AppWindow) -> Settings {
     Settings {
         fit: Some(fit.for_source(size[0], size[1])),
         source_size: Some(size),
+        screen_index: None,
         monitor: None,
         relative_input: false,
         cursor_updates: mode.cursor_updates,

@@ -722,10 +722,12 @@ fn connection_profile_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
     let prior=if !p.sound{0}else if p.sound_both{2}else{1};let mut sound=prior;
     ui.horizontal(|ui|{ui.selectable_value(&mut sound,0,"关闭");ui.selectable_value(&mut sound,1,"仅主控");ui.selectable_value(&mut sound,2,"两端播放");});
     if sound!=prior{p.sound=sound!=0;p.sound_both=sound==2;}
-    ui.collapsing("隐私与色彩",|ui|{
-        toggle(ui,&mut p.privacy_screen,"连接时开启隐私屏");toggle(ui,&mut p.lock_on_disconnect,"断开时锁屏");
-        ui.horizontal_wrapped(|ui| {use tools::ColorMode::*;for value in [True,High,Indexed,Gray] {ui.selectable_value(&mut p.color,value,value.label());}});
-    });
+    ui.separator();ui.strong("剪贴板");
+    let mut sync=p.clipboard_flags & clipboard::TEXT != 0 || p.clipboard_files_on_paste;
+    if toggle(ui,&mut sync,"同步剪贴板"){p.clipboard_flags=if sync{clipboard::TEXT}else{0};p.clipboard_files_on_paste=sync;}
+    ui.separator();ui.strong("隐私与安全");
+    toggle(ui,&mut p.privacy_screen,"连接时开启隐私屏");toggle(ui,&mut p.lock_on_disconnect,"断开时锁屏");
+    ui.collapsing("高级画质 · 色彩",|ui|{ui.horizontal_wrapped(|ui|{use tools::ColorMode::*;for value in [True,High,Indexed,Gray]{ui.selectable_value(&mut p.color,value,value.label());}});});
 }
 
 fn connection_video_controls(ui:&mut egui::Ui,mode:&mut video::Settings,android:bool,windows:bool){
@@ -752,11 +754,17 @@ fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, 
             let customized =
                 preferences.devices.contains_key(peer) || preferences.routes.contains_key(peer);
 
-            let reset = ui.horizontal_wrapped(|ui| {
-                ui.weak(if customized { "设备专属设置" } else { "使用全局默认" });
-                ui.add_enabled(customized, egui::Button::new("恢复默认"))
-                    .on_hover_text("清除此设备的独立设置；下次连接生效。").clicked()
+            let reset_id=ui.id().with(("reset-device-profile",peer));
+            let mut confirm_reset=ui.ctx().data_mut(|d|d.get_temp::<bool>(reset_id)).unwrap_or(false) && customized;
+            let reset=ui.horizontal_wrapped(|ui|{
+                ui.weak(if customized {"设备专属设置"}else{"使用全局默认"});
+                if confirm_reset {
+                    if ui.button("取消").clicked(){confirm_reset=false;}
+                    if ui.button("确认恢复全局默认").on_hover_text("只清除此设备的独立设置").clicked(){confirm_reset=false;return true;}
+                }else if ui.add_enabled(customized,egui::Button::new("恢复默认")).clicked(){confirm_reset=true;}
+                false
             }).inner;
+            ui.ctx().data_mut(|d|d.insert_temp(reset_id,confirm_reset));
             if reset {
                 model.preferences.devices.remove(peer);
                 model.preferences.routes.remove(peer);
@@ -772,9 +780,10 @@ fn device_connection_settings(ui: &mut egui::Ui, model: &mut Model, peer: &str, 
             ui.separator();
             ui.label("传输画质");
             connection_video_controls(ui, &mut video, android, windows);
-            if !android {
-                ui.separator();
-                connection_profile_controls(ui, &mut profile);
+            ui.separator();
+            if !android {connection_profile_controls(ui, &mut profile);} else {
+                ui.horizontal_wrapped(|ui|{ui.label("画面布局");ui.selectable_value(&mut profile.layout,0,"1:1");ui.selectable_value(&mut profile.layout,1,"适应窗口");});
+                toggle(ui,&mut profile.stats,"性能浮窗");
             }
 
             let changed =
@@ -971,36 +980,39 @@ enum SettingsSection {
     Notifications,
     Host,
     Connection,
+    Appearance,
     Updates,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Account,
         Self::Logs,
         Self::Notifications,
         Self::Host,
         Self::Connection,
+        Self::Appearance,
         Self::Updates,
     ];
 
     fn visible(self, elevated: bool) -> bool {
-        !elevated || self != Self::Connection
+        !elevated || !matches!(self,Self::Connection|Self::Appearance)
     }
 
     fn label(self) -> (&'static str, &'static str, Icon) {
         match self {
             Self::Account => ("账号", "GDesk 账号", Icon::User),
-            Self::Logs => ("记录", "连接记录", Icon::Monitor),
-            Self::Notifications => ("通知", "飞书通知", Icon::Settings),
+            Self::Logs => ("日志", "日志与诊断", Icon::Terminal),
+            Self::Notifications => ("通知", "通知", Icon::Check),
             Self::Host => ("被控端", "本机被控设置", Icon::Monitor),
-            Self::Connection => ("连接", "默认连接", Icon::Route),
+            Self::Connection => ("会话", "默认会话", Icon::Route),
+            Self::Appearance => ("外观", "外观与启动", Icon::Settings),
             Self::Updates => ("更新", "软件更新", Icon::Update),
         }
     }
 }
 
-fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection) -> egui::Response {
+fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection, selected:bool) -> egui::Response {
     let (short, title, symbol) = section.label();
     let (_, r) = ui.allocate_space(vec2(58., 44.));
     let response = ui.interact(
@@ -1010,7 +1022,7 @@ fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection) -> egui::Res
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, title));
     let p = ui.painter();
-    if response.hovered() || response.has_focus() {
+    if selected || response.hovered() || response.has_focus() {
         p.rect_filled(r, 7., if cfg!(target_os = "macos") { Surface::Hover.get(ui.ctx()) } else { Color32::from_rgb(230, 241, 255) });
     }
     icon(ui, r.center_top() + vec2(0., 13.), symbol, accent(ui));
@@ -1024,127 +1036,33 @@ fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection) -> egui::Res
     response.on_hover_text(title)
 }
 
-fn settings_page(
-    ui: &mut egui::Ui,
-    elevated: bool,
-    mut draw: impl FnMut(&mut egui::Ui, SettingsSection),
-) {
-    ui.label(RichText::new("设置").size(25.).strong().color(ink(ui)));
-    ui.add_space(5.);
-    let mut target = None;
-    let sections = SettingsSection::ALL
-        .into_iter()
-        .filter(|section| section.visible(elevated));
-    egui::ScrollArea::horizontal()
-        .id_salt("settings-chapters")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.;
-                for section in sections.clone() {
-                    if settings_nav_button(ui, section).clicked() {
-                        target = Some(section);
-                    }
-                }
-            });
-        });
-    ui.add_space(5.);
-    ui.separator();
-    ui.add_space(5.);
-    egui::ScrollArea::vertical()
-        .id_salt("settings-content")
-        .animated(false)
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            for section in sections {
-                let top = ui.next_widget_position();
-                draw(ui, section);
-                if target == Some(section) {
-                    ui.scroll_to_rect(
-                        egui::Rect::from_min_size(top, vec2(1., 1.)),
-                        Some(egui::Align::Min),
-                    );
-                }
-            }
-        });
+fn settings_page(ui: &mut egui::Ui,elevated:bool,mut draw:impl FnMut(&mut egui::Ui,SettingsSection)) {
+    let selected_id=egui::Id::new("settings-selected-chapter");
+    let query_id=egui::Id::new("settings-query");
+    let mut selected=ui.ctx().data_mut(|d|d.get_temp::<SettingsSection>(selected_id)).unwrap_or(SettingsSection::Account);
+    let mut query=ui.ctx().data_mut(|d|d.get_temp::<String>(query_id)).unwrap_or_default();
+    ui.horizontal_wrapped(|ui|{ui.label(RichText::new("设置").size(25.).strong().color(ink(ui)));ui.add(egui::TextEdit::singleline(&mut query).hint_text("搜索设置").desired_width(144.));if !query.is_empty() && ui.small_button("×").on_hover_text("清空搜索").clicked(){query.clear();}});
+    let keyword=query.trim().to_lowercase();
+    let matches=|s:SettingsSection|{let (_,title,_)=s.label();let extra=match s {SettingsSection::Account=>"账号 登录 设备 退出",SettingsSection::Logs=>"连接记录 操作日志 诊断 日志",SettingsSection::Notifications=>"系统通知 飞书",SettingsSection::Host=>"授权 被控 屏幕录制 辅助功能 虚拟屏 服务",SettingsSection::Connection=>"画质 分辨率 DPI 缩放 帧率 码率 声音 剪贴板 隐私 GPU 输入 路线 路由",SettingsSection::Appearance=>"无边框 后台 托盘 启动 外观",SettingsSection::Updates=>"GitHub Cloudflare 检查更新 下载 代理 版本"};format!("{title} {extra}").to_lowercase().contains(&keyword)};
+    let sections:Vec<_>=SettingsSection::ALL.into_iter().filter(|s|s.visible(elevated)&&matches(*s)).collect();
+    if sections.is_empty(){ui.label("没有匹配的设置分类");ui.ctx().data_mut(|d|d.insert_temp(query_id,query));return;}
+    if !sections.contains(&selected){selected=sections[0];}
+    egui::ScrollArea::horizontal().id_salt("settings-chapters").auto_shrink([false,true]).show(ui,|ui|{ui.horizontal(|ui|{
+        ui.spacing_mut().item_spacing.x=4.;for section in sections {if settings_nav_button(ui,section,section==selected).clicked(){selected=section;}}
+    });});
+    ui.ctx().data_mut(|d|{d.insert_temp(selected_id,selected);d.insert_temp(query_id,query);});
+    ui.separator();ui.add_space(5.);
+    egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|draw(ui,selected));
 }
 
 #[test]
-fn settings_chapter_buttons_jump_without_scrolling_navigation_away() {
-    let ctx = egui::Context::default();
-    ctx.style_mut(|style| style.scroll_animation = egui::style::ScrollAnimation::none());
-    let render = |events| {
-        let mut title_positions = HashMap::new();
-        let _ = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(440., 320.),
-                )),
-                events,
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    settings_page(ui, false, |ui, section| {
-                        title_positions.insert(section, ui.next_widget_position().y);
-                        ui.allocate_space(vec2(250., 280.));
-                    });
-                });
-            },
-        );
-        title_positions
-    };
-    let click = |section, pressed| {
-        let pos = ctx
-            .read_response(egui::Id::new(("settings-chapter-button", section)))
-            .unwrap()
-            .rect
-            .center();
-        vec![
-            egui::Event::PointerMoved(pos),
-            egui::Event::PointerButton {
-                pos,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            },
-        ]
-    };
-
-    let before = render(vec![]);
-    let update_id = egui::Id::new(("settings-chapter-button", SettingsSection::Updates));
-    let pos = ctx.read_response(update_id).unwrap().rect.center();
-    render(vec![egui::Event::PointerMoved(pos)]);
-    assert!(
-        ctx.read_response(update_id).unwrap().hovered(),
-        "nav {:?} outside {:?}",
-        pos,
-        ctx.read_response(update_id).unwrap().interact_rect
-    );
-    render(click(SettingsSection::Updates, true));
-    render(click(SettingsSection::Updates, false));
-    assert!(
-        ctx.read_response(update_id).unwrap().clicked(),
-        "nav click was not delivered"
-    );
-    let jumped = render(vec![]);
-    assert!(
-        jumped[&SettingsSection::Updates] < before[&SettingsSection::Updates] - 700.,
-        "before={before:?}, jumped={jumped:?}"
-    );
-    assert!(jumped[&SettingsSection::Updates] > 70. && jumped[&SettingsSection::Updates] < 250.);
-    let account_id = egui::Id::new(("settings-chapter-button", SettingsSection::Account));
-    render(vec![egui::Event::PointerMoved(
-        ctx.read_response(account_id).unwrap().rect.center(),
-    )]);
-    render(click(SettingsSection::Account, true));
-    render(click(SettingsSection::Account, false));
-    let returned = render(vec![]);
-    assert_eq!(
-        returned[&SettingsSection::Account],
-        before[&SettingsSection::Account]
-    );
+fn settings_chapter_buttons_select_only_requested_section() {
+    let ctx=egui::Context::default();
+    let render=|events| {let mut sections=Vec::new();let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,vec2(640.,420.))),events,..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|settings_page(ui,false,|ui,section|{sections.push(section);ui.allocate_space(vec2(250.,280.));}));});sections};
+    let click=|section,pressed|{let pos=ctx.read_response(egui::Id::new(("settings-chapter-button",section))).unwrap().rect.center();vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]};
+    assert_eq!(render(vec![]),vec![SettingsSection::Account]);
+    render(click(SettingsSection::Updates,true));render(click(SettingsSection::Updates,false));assert_eq!(render(vec![]),vec![SettingsSection::Updates]);
+    render(click(SettingsSection::Account,true));render(click(SettingsSection::Account,false));assert_eq!(render(vec![]),vec![SettingsSection::Account]);
 }
 
 fn toggle(ui: &mut egui::Ui, value: &mut bool, title: &str) -> bool {
@@ -1469,7 +1387,13 @@ impl App {
             };
             card(ui, symbol, &title, |ui| match section {
                 SettingsSection::Account => self.account(ui),
-                SettingsSection::Logs => crate::audit::settings(ui, &self.state, &self.tx),
+                SettingsSection::Logs => {
+                    crate::audit::settings(ui, &self.state, &self.tx);
+                    ui.separator();
+                    let path=crate::identity::home().join("client.log");
+                    if ui.button("复制本地操作日志路径").on_hover_text(path.display().to_string()).clicked(){ui.ctx().copy_text(path.display().to_string());}
+                    if ui.button("连接诊断 ›").clicked(){self.home.diagnostics=true;}
+                },
                 SettingsSection::Notifications => {
                     #[cfg(target_os = "macos")]
                     {
@@ -1486,6 +1410,7 @@ impl App {
                     if ui.button("虚拟屏驱动与诊断").clicked() { self.home.diagnostics = true; }
                 }
                 SettingsSection::Connection => self.connection_settings(ui),
+                SettingsSection::Appearance => self.appearance_settings(ui),
                 SettingsSection::Updates => self.update_settings(ui),
             });
         });
@@ -1569,7 +1494,7 @@ impl App {
             updates::start(&self.state);
         }
     }
-    fn connection_settings(&mut self, ui: &mut egui::Ui) {
+    fn appearance_settings(&mut self, ui: &mut egui::Ui) {
         if let Err(error) = self.background.settings(ui) {
             self.state.lock().unwrap().failure = Some(format!("保存后台运行设置失败：{error}"));
         }
@@ -1579,7 +1504,9 @@ impl App {
             m.preferences.framed_remote_windows = !borderless;
             m.save_preferences();
         }
-        ui.separator();
+    }
+    fn connection_settings(&mut self, ui:&mut egui::Ui){
+        let mut m=self.state.lock().unwrap();
         let mut p = m.preferences.defaults;
         let mut route = m.preferences.default_route;
         connection_profile_controls(ui, &mut p);
@@ -1595,7 +1522,11 @@ impl App {
         if let Some(mode) = &mut p.mode {
             connection_video_controls(ui, mode, false, true);
         }
-        if ui.button("重置连接默认偏好").on_hover_text("只恢复全局连接偏好，不删除设备覆盖和账号。").clicked(){p=preferences::Profile::default();route=preferences::RouteChoice::default();}
+        let reset_id=ui.id().with("reset-default-profile");
+        let mut reset=ui.ctx().data_mut(|d|d.get_temp::<bool>(reset_id)).unwrap_or(false);
+        if ui.button("重置会话默认偏好").clicked(){reset=true;}
+        if reset {let modal=egui::Modal::new(reset_id).show(ui.ctx(),|ui|{ui.label("仅恢复全局会话偏好，保留账号和设备专属设置。");ui.horizontal(|ui|{if ui.button("取消").clicked(){reset=false;}if ui.button("重置").clicked(){p=preferences::Profile::default();route=preferences::RouteChoice::default();reset=false;}});});if modal.should_close(){reset=false;}}
+        ui.ctx().data_mut(|d|d.insert_temp(reset_id,reset));
         if p != m.preferences.defaults || route != m.preferences.default_route {
             m.preferences.defaults = p;
             m.preferences.default_route = route;
@@ -2786,7 +2717,7 @@ impl App {
                             Stroke::new(2_f32, accent(ui)),
                         );
                         ui.heading("选择一台设备");
-                        ui.weak("双击在线设备，直接打开远程桌面");
+                        ui.label(RichText::new("双击连接").small()).on_hover_text("双击可远程设备，直接打开远程桌面");
                     });
                     return;
                 };
@@ -3162,7 +3093,7 @@ impl App {
             if ui.small_button("重新检测").clicked() {
                 self.home.ffmpeg_cache = None;
             }
-            ui.weak("编码格式和硬件解码状态可在远控工具栏「更多」中查看。");
+            ui.weak("会话设置 › 诊断 可查看当前画质。");
         });
         ui.separator();
         ui.collapsing("连接日志 · 最新在前", |ui| {

@@ -1590,6 +1590,9 @@ pub struct Settings {
     /// Logical source dimensions, used only in a host video-stream header.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_size: Option<[u32; 2]>,
+    /// Actual physical output captured by this ordinary desktop stream; absent on legacy/app streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1623,6 +1626,7 @@ impl Default for Settings {
             hevc: false,
             fit: None,
             source_size: None,
+            screen_index: None,
             app_epoch: None,
             app_dpi: None,
             app_viewport: None,
@@ -1666,6 +1670,7 @@ impl Settings {
             hevc: false,
             fit: None,
             source_size: None,
+            screen_index: None,
             app_epoch: None,
             app_dpi: None,
             app_viewport: None,
@@ -1740,7 +1745,7 @@ impl Settings {
         } else {
             None
         };
-        self.with_screen_geometry(logical, backing)
+        Self {screen_index:Some(screen.index),..self.with_screen_geometry(logical, backing)}
     }
 
     fn with_screen_geometry(self, logical: [u32; 2], backing: Option<[u32; 2]>) -> Self {
@@ -1759,6 +1764,7 @@ impl Settings {
     fn desktop_request(self) -> Result<Self> {
         Ok(Self {
             app_media: false,
+            screen_index: None,
             app_epoch: None,
             app_dpi: None,
             app_viewport: None,
@@ -2742,7 +2748,7 @@ async fn render(c: &Connection, p: &PanelRef) -> Result<()> {
             panel.video.delay_ms = None;
             (
                 panel.video.software || (cfg!(windows) && mode.app_media && !mode.hevc && w*h <= 1920*1080),
-                source_geometry(mode, &panel.screens, panel.selected_screen),
+                source_geometry(mode, &panel.screens, mode.screen_index.or(panel.selected_screen)),
             )
         };
         let decoder_started=Instant::now();
@@ -3146,7 +3152,7 @@ async fn viewer_phases(
                     screens
                 }
             };
-            panel.selected_screen = panel.screens.first().map(|s| s.0);
+            panel.selected_screen = None; // the first frame confirms the actual output on new hosts
             if panel.app_switch_intent.is_none() { panel.apply_clipboard_preference(); }
             panel.video.started = Some(Instant::now());
             panel.video.path = crate::net::PathBadge::from_remote(c.remote_address());
@@ -3528,13 +3534,12 @@ async fn host_phases(
         let headless_native = managed && owner_desktop && hello.headless_native;
         if headless_native { mode = mode.native_transport(); }
         let mut screen = desktop_output(&outputs, outputs[0], managed);
-        let names: Vec<_> = outputs
-            .iter()
-            .enumerate()
-            .map(|(i, d)| (d.index, if managed && d.index == screen.index {
-                "GDesk Virtual Display".into()
-            } else { format!("屏幕 {} · {}×{}", i + 1, d.w, d.h) }))
-            .collect();
+        let unique_primary=outputs.iter().filter(|d|d.x==0&&d.y==0).count()==1;
+        let names: Vec<_> = outputs.iter().enumerate().map(|(i,d)|{
+            let name=if managed && d.index==screen.index {"GDesk Virtual Display".to_owned()}else{format!("屏幕 {}",i+1)};
+            let primary=if unique_primary {if d.x==0&&d.y==0 {"（主屏）"}else{"（副屏）"}}else{""};
+            (d.index,format!("{name}{primary} · {}×{}",d.w,d.h))
+        }).collect();
         if hello.enhanced {
             write(
                 &mut tx,
@@ -4428,10 +4433,15 @@ mod tests {
 
     #[test]
     fn desktop_settings_cannot_tag_queued_desktop_frames_as_scoped() -> Result<()> {
-        let requested = Settings { app_media: true, app_epoch: Some(17), ..Default::default() };
+        let requested = Settings { app_media: true, app_epoch: Some(17), screen_index: Some(999), ..Default::default() };
         let desktop = requested.desktop_request()?;
         assert!(!desktop.app_media);
         assert_eq!(desktop.app_epoch, None);
+        assert_eq!(desktop.screen_index,None);
+        let screen=Display{index:42,x:0,y:0,w:1920,h:1080};let actual=desktop.for_screen(screen);
+        assert_eq!(serde_json::to_value(actual)?["screen_index"],42);
+        assert!(serde_json::to_value(desktop)?.get("screen_index").is_none());
+        assert_eq!(serde_json::from_str::<Settings>(r#"{"size":5,"fps":30,"rate":6,"hevc":false}"#)?.screen_index,None);
         Ok(())
     }
 
@@ -5181,6 +5191,7 @@ mod tests {
                         hevc,
                         fit: None,
                         source_size: None,
+                        screen_index: None,
                         app_epoch: None,
                         app_dpi: None,
                         app_viewport: None,
