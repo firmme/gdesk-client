@@ -4,6 +4,7 @@ use eframe::egui;
 use std::{cell::Cell, rc::Rc};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+    Graphics::Gdi::ScreenToClient,
     UI::{
         Shell::{
             DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -49,6 +50,7 @@ struct TrayState {
     ending_session: Cell<bool>,
     taskbar_created: u32,
     remote_press: Cell<Option<DragAnchor>>,
+    native_caption: Cell<Option<[i32; 4]>>,
     dragging: Cell<bool>,
 }
 
@@ -58,6 +60,10 @@ pub(super) struct Background {
     enabled: bool,
     autostart: bool,
     subclassed: bool,
+}
+
+fn local_caption_allowed(remote_tag: bool, active_controller_or_busy: bool, remote_drag: bool, remote_press: bool) -> bool {
+    !remote_tag && !active_controller_or_busy && !remote_drag && !remote_press
 }
 
 fn keep_running(enabled: bool, quitting: bool, is_regular_client: bool) -> bool {
@@ -89,6 +95,7 @@ impl Background {
                 ending_session: Cell::new(false),
                 taskbar_created,
                 remote_press: Cell::new(None),
+                native_caption: Cell::new(None),
                 dragging: Cell::new(false),
             }),
             enabled,
@@ -139,6 +146,15 @@ impl Background {
 
     fn ensure_tray(&mut self) -> bool {
         self.ensure_subclass() && add_icon(self.hwnd, &self.tray)
+    }
+
+    /// Only local presses on the actual blank title strip get a native caption.
+    /// Keep the existing authenticated remote input path and all title controls.
+    pub(super) fn set_native_caption(&self, rect: Option<egui::Rect>, scale: f32) {
+        self.tray.native_caption.set(rect.filter(|r| self.subclassed && r.is_positive()).map(|r| [
+            (r.left() * scale).ceil() as i32, (r.top() * scale).ceil() as i32,
+            (r.right() * scale).floor() as i32, (r.bottom() * scale).floor() as i32,
+        ]));
     }
 
     /// The native move loop can replay old absolute mouse positions for
@@ -356,6 +372,30 @@ unsafe extern "system" fn tray_callback(
         Rc::from_raw(pointer)
     };
     match message {
+        WM_NCHITTEST => {
+            let result = unsafe { DefSubclassProc(hwnd, message, wparam, lparam) };
+            if result == HTCLIENT as LRESULT
+                && local_caption_allowed(
+                    unsafe { GetMessageExtraInfo() as usize } == crate::privacy_screen::REMOTE_INPUT_TAG,
+                    !state.model.try_lock().is_ok_and(|model| model.controller.is_none()),
+                    state.dragging.get(),
+                    state.remote_press.get().is_some(),
+                )
+                && let Some([x0, y0, x1, y1]) = state.native_caption.get()
+            {
+                let mut point = POINT {
+                    x: (lparam as u16 as i16) as i32,
+                    y: ((lparam >> 16) as u16 as i16) as i32,
+                };
+                if unsafe { ScreenToClient(hwnd, &mut point) } != 0
+                    && point.x >= x0 && point.x < x1 && point.y >= y0 && point.y < y1
+                {
+                    return HTCAPTION as LRESULT;
+                }
+            }
+            return result;
+        }
+        WM_SIZE | WM_DPICHANGED => state.native_caption.set(None),
         WM_LBUTTONDOWN => {
             stop_remote_drag(hwnd, &state);
             // Capture the press anchor before egui crosses its drag
@@ -427,6 +467,17 @@ unsafe extern "system" fn tray_callback(
 mod tests {
     use super::*;
     #[test]
+    fn native_caption_never_steals_remote_drag_or_busy_state() {
+        assert!(local_caption_allowed(false, false, false, false));
+        for (tag, controller, dragging, press) in [
+            (true,false,false,false), (false,true,false,false),
+            (false,false,true,false), (false,false,false,true), (true,true,true,true),
+        ] {
+            assert!(!local_caption_allowed(tag, controller, dragging, press));
+        }
+    }
+
+    #[test]
     #[ignore = "requires a Windows Explorer notification area in the current interactive session"]
     fn windows_tray_icon_reopens_the_same_window() -> anyhow::Result<()> {
         struct TestWindow(HWND);
@@ -462,6 +513,7 @@ mod tests {
                 ending_session: Cell::new(false),
                 taskbar_created: 0,
                 remote_press: Cell::new(None),
+                native_caption: Cell::new(None),
                 dragging: Cell::new(false),
                 model: Default::default(),
             }),

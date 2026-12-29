@@ -2172,6 +2172,8 @@ impl App {
         }
         #[cfg(target_os = "macos")]
         let [leading, trailing] = super::mac_glass::titlebar_clearance(ctx);
+        #[cfg(windows)]
+        self.background.set_native_caption(None, ctx.pixels_per_point());
         egui::TopBottomPanel::top("local")
             .frame(Frame::new().fill(Surface::Toolbar.get(ctx)).inner_margin(10.))
             .show(ctx, |ui| {
@@ -2325,6 +2327,17 @@ impl App {
                             vec2(ui.available_width(), 32.),
                             egui::Sense::click_and_drag(),
                         );
+                        #[cfg(windows)]
+                        if controller.is_none()
+                            && !egui::Popup::is_any_open(ctx)
+                            && ctx.memory(|m| m.is_above_modal_layer(ui.layer_id()))
+                            && !ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+                        {
+                            self.background.set_native_caption(
+                                Some(drag.rect.intersect(ctx.content_rect().shrink(5.0))),
+                                ctx.pixels_per_point(),
+                            );
+                        }
                         if drag.drag_started() {
                             #[cfg(windows)]
                             let handled = self.background.begin_remote_drag();
