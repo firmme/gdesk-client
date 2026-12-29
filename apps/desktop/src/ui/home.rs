@@ -1072,6 +1072,22 @@ fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection, selected:boo
     response.on_hover_text(title)
 }
 
+fn settings_content_scroll(ui:&mut egui::Ui,selected:SettingsSection,draw:&mut impl FnMut(&mut egui::Ui,SettingsSection)){
+    let scroll=egui::ScrollArea::vertical().id_salt(("settings-content",selected))
+        .auto_shrink([false,false]).show(ui,|ui|{
+            let width=ui.available_width();
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{
+                ui.set_width(width);
+                draw(ui,selected);
+                #[cfg(test)] if ui.ctx().data(|d|d.get_temp::<bool>(egui::Id::new("qa-settings-bottom")).unwrap_or(false)){
+                    ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                }
+            });
+        });
+    #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-settings-geometry"),(scroll.inner_rect,scroll.content_size,scroll.state.offset)));
+    #[cfg(not(test))] let _=scroll;
+}
+
 fn settings_page(ui: &mut egui::Ui,elevated:bool,mut draw:impl FnMut(&mut egui::Ui,SettingsSection)) {
     let selected_id=egui::Id::new("settings-selected-chapter");
     let query_id=egui::Id::new("settings-query");
@@ -1097,20 +1113,15 @@ fn settings_page(ui: &mut egui::Ui,elevated:bool,mut draw:impl FnMut(&mut egui::
                 });
             });
             ui.separator();
-            egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|{
-                let width=ui.available_width();
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(width);draw(ui,selected);});
-            });
+            let width=ui.available_width();
+            ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(width);settings_content_scroll(ui,selected,&mut draw);});
         });
     } else {
         egui::ScrollArea::horizontal().id_salt("settings-chapters").auto_shrink([false,true]).show(ui,|ui|{ui.horizontal(|ui|{
             for section in sections {if settings_nav_button(ui,section,section==selected,false).clicked(){selected=section;}}
         });});
         ui.separator();
-        egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|{
-                let width=ui.available_width();
-                ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(width);draw(ui,selected);});
-            });
+        settings_content_scroll(ui,selected,&mut draw);
     }
     ui.ctx().data_mut(|d|{d.insert_temp(selected_id,selected);d.insert_temp(query_id,query);});
 }
@@ -1483,7 +1494,18 @@ impl App {
         }
     }
     fn settings(&mut self, ui: &mut egui::Ui) {
-        settings_page(ui, admin::elevated(), |ui, section| {
+        self.settings_with_elevated(ui,admin::elevated());
+    }
+    #[cfg(all(test,windows))]
+    pub(super) fn qa_settings_category(&mut self,ui:&mut egui::Ui,index:usize,bottom:bool){
+        ui.ctx().data_mut(|d|{
+            d.insert_temp(egui::Id::new("settings-selected-chapter"),SettingsSection::ALL[index]);
+            d.insert_temp(egui::Id::new("qa-settings-bottom"),bottom);
+        });
+        self.settings_with_elevated(ui,false);
+    }
+    fn settings_with_elevated(&mut self,ui:&mut egui::Ui,elevated:bool){
+        settings_page(ui,elevated,|ui, section|{
             let (_, section_title, symbol) = section.label();
             let title = if section == SettingsSection::Updates {
                 format!("{section_title}   v{}", updates::CURRENT)

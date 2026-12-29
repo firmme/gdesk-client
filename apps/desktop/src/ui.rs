@@ -730,7 +730,9 @@ fn toolbar_visible(now: f64, until: f64, hidden: bool, suppressed: bool) -> bool
 
 pub(super) fn layout_cards(ui:&mut egui::Ui,layout:&mut u8) {
         ui.horizontal_wrapped(|ui|{
-            let width=((ui.available_width()-12.)/3.).max(75.);
+            let available=ui.available_width();let gap=ui.spacing().item_spacing.x;
+            let cols=(((available+gap)/(75.+gap)).floor() as usize).clamp(1,3);
+            let width=((available-gap*(cols-1) as f32)/cols as f32).max(1.);
             for (id,title,tip) in [(0,"1:1","按原始像素显示"),(1,"适应窗口","保持比例完整显示"),(2,"适应内容","窗口随内容比例缩放")]{
                 let (r,response)=ui.allocate_exact_size(egui::vec2(width,78.),egui::Sense::click());
                 ui.painter().rect_filled(r,8.,if ui.visuals().dark_mode {if *layout==id {Color32::from_rgb(42,78,108)}else{Color32::from_rgb(43,55,70)}}else if *layout==id {Color32::from_rgb(213,233,255)}else{Color32::from_rgb(240,244,249)});
@@ -4182,9 +4184,13 @@ pub(super) fn bitrate_control(ui:&mut egui::Ui,salt:&'static str,rate:&mut u32){
 }
 fn segment_choices<T:Copy+PartialEq>(ui:&mut egui::Ui,selected:&mut T,choices:&[(T,&str)])->bool{
     if choices.is_empty(){return false;}
-    let width=((ui.available_width()-6.*(choices.len()-1) as f32)/choices.len() as f32).max(28.);
+    let available=ui.available_width();let gap=ui.spacing().item_spacing.x;
+    let font=egui::TextStyle::Button.resolve(ui.style());
+    let min_width=choices.iter().map(|(_,label)|ui.painter().layout_no_wrap((*label).into(),font.clone(),ui.visuals().text_color()).size().x+2.*ui.spacing().button_padding.x).fold(45.,f32::max);
+    let cols=(((available+gap)/(min_width+gap)).floor() as usize).clamp(1,choices.len());
+    let width=((available-gap*(cols-1) as f32)/cols as f32).max(1.);
     let mut changed=false;
-    ui.horizontal(|ui|{
+    ui.horizontal_wrapped(|ui|{
         for &(value,label) in choices{
             let response=ui.add_sized([width,32.],egui::Button::new(label).selected(*selected==value).corner_radius(6.));
             if response.clicked() && *selected!=value{*selected=value;changed=true;}
@@ -4199,7 +4205,7 @@ pub(super) fn native_gpu_controls(ui:&mut egui::Ui,mode:&mut video::Settings){
     if segment_choices(ui,&mut choice,&choices){*mode=mode.with_gpu_policy(choice);}
 }
 pub(super) fn resolution_controls(ui:&mut egui::Ui,mode:&mut video::Settings){
-    let width=((ui.available_width()-18.)/4.).max(32.);
+    let width=((ui.available_width()-3.*ui.spacing().item_spacing.x)/4.).max(1.);
     ui.horizontal(|ui|{
         for &size in video::TARGET_SIZES{
             let preset=mode.preset(size).with_monitor(mode.monitor);
@@ -4209,7 +4215,7 @@ pub(super) fn resolution_controls(ui:&mut egui::Ui,mode:&mut video::Settings){
     });
 }
 pub(super) fn fps_controls(ui:&mut egui::Ui,fps:&mut u32){
-    let width=((ui.available_width()-18.)/4.).max(30.);
+    let width=((ui.available_width()-3.*ui.spacing().item_spacing.x)/4.).max(1.);
     ui.horizontal(|ui|{
         for value in COMMON_FPS{
             let response=ui.add_sized([width,32.],egui::Button::new(format!("{value}")).selected(*fps==value).corner_radius(6.));

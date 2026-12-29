@@ -495,9 +495,10 @@ fn native_session_menu_visuals()->AResult<()>{
     let desk=unsafe{CreateDesktopW(name.as_ptr(),null(),null(),0,0x01ff,null())};
     ensure!(!desk.is_null() && unsafe{SetThreadDesktop(desk)}!=0,"create isolated visual desktop");
     struct Visuals{view:View,p:Panel,which:usize,frames:u32,out:std::path::PathBuf,finished:Arc<AtomicUsize>}
-    const PAGES:[(SessionPanel,&str);9]=[
+    const PAGES:[(SessionPanel,&str);13]=[
         (SessionPanel::More,"more"),(SessionPanel::Quality,"quality"),(SessionPanel::Input,"input"),
         (SessionPanel::Clipboard,"clipboard"),(SessionPanel::Monitors,"displays"),
+        (SessionPanel::Layout,"layout"),(SessionPanel::Audio,"audio"),(SessionPanel::Protection,"protection"),(SessionPanel::Diagnostics,"diagnostics"),
         (SessionPanel::More,"more-reopened"),(SessionPanel::More,"more-small"),
         (SessionPanel::Clipboard,"clipboard-small"),(SessionPanel::More,"more-small-reopened")
     ];
@@ -525,7 +526,7 @@ fn native_session_menu_visuals()->AResult<()>{
                 }
                 self.which+=1;self.frames=0;self.finished.store(self.which,Ordering::SeqCst);
                 if self.which==PAGES.len(){ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
-                if self.which==6{ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(485.,241.)));}
+                if self.which==10{ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(485.,241.)));}
             }
             self.view.settings_panel=Some(PAGES[self.which].0);
             let bounds=ctx.content_rect();
@@ -550,7 +551,7 @@ fn native_session_menu_visuals()->AResult<()>{
             cc.egui_ctx.set_fonts(fonts);
         }
         let mut p=Panel{kind:Some(Kind::Desktop),owner_desktop:true,windows_host:true,enhanced:true,clip_files:true,display_options_supported:true,..Default::default()};
-        p.profile.match_remote_display=false;p.clipboard=clipboard::TEXT;p.clip_copy.offers=true;p.screens=vec![(0,"屏幕 1（主屏）· 3840×2160".into())];
+        p.profile.match_remote_display=false;p.privacy_screen_supported=true;p.privacy_screen_allowed=true;p.audio_playback=true;p.clipboard=clipboard::TEXT;p.clip_copy.offers=true;p.screens=vec![(0,"屏幕 1（主屏）· 3840×2160".into())];
         p.video.actual=p.video.actual.preset(8);p.video.actual.screen_index=Some(0);
         let view=View{visible_tools:vec![1,2,3],settings_anchor:Some(egui::Rect::from_min_size(egui::pos2(310.,10.),egui::vec2(36.,28.))),..Default::default()};
         Ok(Box::new(Visuals{view,p,which:0,frames:0,out,finished:done}))
@@ -605,6 +606,73 @@ fn native_account_settings_visual()->AResult<()>{
         Ok(Box::new(Visual{out,frames:0,done:complete}))
     })).map_err(|e|anyhow::anyhow!(e.to_string()))?;
     ensure!(done.load(Ordering::SeqCst)==1,"no screenshot captured");
+    unsafe{CloseDesktop(desk);}
+    Ok(())
+}
+#[test]
+#[ignore="opt-in full settings UI audit using the shipping App::settings components"]
+fn native_all_settings_pages_visual()->AResult<()>{
+    let out=std::path::PathBuf::from(std::env::var_os("GDESK_MENU_SNAPSHOTS").context("GDESK_MENU_SNAPSHOTS required")?);
+    std::fs::create_dir_all(&out)?;
+    let name=crate::desktop::wide(&format!("GDesk-QA-AllSettings-{}",std::process::id()));
+    let desk=unsafe{CreateDesktopW(name.as_ptr(),null(),null(),0,0x01ff,null())};
+    ensure!(!desk.is_null() && unsafe{SetThreadDesktop(desk)}!=0,"create isolated visual desktop");
+    const NAMES:[&str;9]=["account","appearance","notifications","host","picture","input","privacy","logs","updates"];
+    struct Visual{app:App,_runtime:tokio::runtime::Runtime,_rx:mpsc::Receiver<Msg>,out:std::path::PathBuf,step:usize,frames:u32,done:Arc<AtomicUsize>,errors:Arc<Mutex<Vec<String>>>}
+    impl eframe::App for Visual{
+        fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
+            if self.step>=36 || self.frames>200{ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
+            self.frames+=1;
+            if let Some(image)=ctx.input(|i|i.events.iter().find_map(|e|match e{egui::Event::Screenshot{image,..}=>Some(image.clone()),_=>None})){
+                let [w,h]=image.size;
+                let pixels:Vec<u8>=image.pixels.iter().flat_map(|c|c.to_array()).collect();
+                let (rect,size,offset):(egui::Rect,egui::Vec2,egui::Vec2)=ctx.data(|d|d.get_temp(egui::Id::new("qa-settings-geometry"))).unwrap();
+                let index=(self.step/2)%9;
+                let bottom=self.step%2==1;
+                let width=if self.step<18{"normal"}else{"narrow"};
+                let label=format!("settings-{width}-{}-{}",NAMES[index],if bottom{"bottom"}else{"top"});
+                eprintln!("{label}: body {rect:?}, content {size:?}, scroll {offset:?}");
+                ::image::RgbaImage::from_raw(w as u32,h as u32,pixels).unwrap().save(self.out.join(format!("{label}.png"))).unwrap();
+                if size.x>rect.width()+3.{self.errors.lock().unwrap().push(format!("{label} horizontal overflow: {size:?} vs {rect:?}"));}
+                if bottom && size.y>rect.height()+5. && offset.y<=0.{self.errors.lock().unwrap().push(format!("{label} cannot reach bottom"));}
+                self.step+=1;self.frames=0;self.done.store(self.step,Ordering::SeqCst);
+                if self.step==36{ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
+                if self.step==18{ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(720.,580.)));}
+            }
+            let index=(self.step/2)%9;
+            egui::SidePanel::left("reserved-main-device-list").exact_width(278.).resizable(false).show(ctx,|ui|{ui.heading("设备");});
+            egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(243,246,251)).inner_margin(22.)).show(ctx,|ui|self.app.qa_settings_category(ui,index,self.step%2==1));
+            if self.frames==8{ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));}
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+    let done=Arc::new(AtomicUsize::new(0));let complete=done.clone();let errors=Arc::new(Mutex::new(Vec::new()));let recorded=errors.clone();
+    let options=eframe::NativeOptions{viewport:egui::ViewportBuilder::default().with_inner_size([1018.,698.]).with_title("GDesk all settings QA"),
+        event_loop_builder:Some(Box::new(|b|{b.with_any_thread(true);})),..Default::default()};
+    eframe::run_native("GDesk all settings QA",options,Box::new(move |cc|{
+        let mut fonts=egui::FontDefinitions::default();
+        if let Ok(data)=std::fs::read(r"C:\Windows\Fonts\msyh.ttc"){
+            fonts.font_data.insert("test-cjk".into(),egui::FontData::from_owned(data).into());
+            for names in fonts.families.values_mut(){names.push("test-cjk".into());}
+            cc.egui_ctx.set_fonts(fonts);
+        }
+        cc.egui_ctx.set_visuals(egui::Visuals::light());
+        cc.egui_ctx.style_mut(|s|{s.text_styles.insert(egui::TextStyle::Body,egui::FontId::proportional(14.));s.text_styles.insert(egui::TextStyle::Button,egui::FontId::proportional(14.));s.spacing.item_spacing=egui::vec2(10.,10.);s.spacing.button_padding=egui::vec2(12.,7.);});
+        let mut m=Model{online:true,account_ready:true,user:Some(1),providers:vec!["github".into(),"microsoft".into()],..Default::default()};
+        m.audit.supported=true;m.audit.feishu_toggle_supported=true;m.audit.feishu_prefs=Some(protocol::FeishuPrefs{has_webhook:false,enabled:false});
+        m.audit.records=Some(vec![protocol::ConnectionRecord{caller:"iPhone".into(),target:"GUI7".into(),kind:Kind::Desktop,started:1798531200,opened:Some(1798531201),ended:Some(1798531260)}]);
+        m.preferences.defaults.mode=Some(video::Settings::default());m.preferences.defaults.match_remote_display=true;
+        let state=Arc::new(Mutex::new(m));
+        let (tx,rx)=mpsc::channel(64);
+        let rt=tokio::runtime::Builder::new_current_thread().build()?;
+        let connection=rt.spawn(std::future::pending::<()>()).abort_handle();
+        let app=App{app_icon:cc.egui_ctx.load_texture("qa-icon",egui::ColorImage::filled([1,1],Color32::WHITE),egui::TextureOptions::LINEAR),
+            background:background_tray::Background::visual_fixture(cc,state.clone()),unattended_error:None,machine:None,home:home::Home::default(),
+            service_state:(Instant::now(),String::new()),connection,notice:None,install_source:None,service_transfer:false,service_pairing_started:None,ffmpeg_setup:Default::default(),
+            gpu:cc.wgpu_render_state.clone().ok_or_else(||anyhow::anyhow!("missing GPU"))?,preview:None,state,tx,id:"qa".into(),views:HashMap::new()};
+        Ok(Box::new(Visual{app,_runtime:rt,_rx:rx,out,step:0,frames:0,done:complete,errors:recorded}))
+    })).map_err(|e|anyhow::anyhow!(e.to_string()))?;
+    ensure!(done.load(Ordering::SeqCst)==36,"not all settings captured");let issues=errors.lock().unwrap().clone();ensure!(issues.is_empty(),"{:?}",issues);
     unsafe{CloseDesktop(desk);}
     Ok(())
 }

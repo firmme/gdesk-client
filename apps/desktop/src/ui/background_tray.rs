@@ -108,6 +108,15 @@ impl Background {
         this
     }
 
+    // Offline visual test draws the real settings controls without installing a
+    // tray icon, hooking the user's window or modifying persisted preferences.
+    #[cfg(test)]
+    pub(super) fn visual_fixture(cc:&eframe::CreationContext<'_>,model:crate::Shared)->Self{
+        use raw_window_handle::{HasWindowHandle,RawWindowHandle};
+        let hwnd=cc.window_handle().ok().and_then(|handle| match handle.as_raw(){RawWindowHandle::Win32(handle)=>Some(handle.hwnd.get() as HWND),_=>None}).unwrap_or(std::ptr::null_mut());
+        Self{hwnd,tray:Rc::new(TrayState{model,icon:Cell::new(false),close_to_tray:Cell::new(true),quitting:Cell::new(false),ending_session:Cell::new(false),taskbar_created:0,remote_press:Cell::new(None),native_caption:Cell::new(None),dragging:Cell::new(false)}),enabled:true,autostart:false,subclassed:false}
+    }
+
     pub(super) fn settings(&mut self, ui: &mut egui::Ui) -> anyhow::Result<()> {
         if self.hwnd.is_null() || !regular_client() {
             return Ok(());
