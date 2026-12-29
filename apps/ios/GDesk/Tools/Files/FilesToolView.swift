@@ -159,8 +159,16 @@ struct FilesBrowserContent: View {
                 Button{let c=model.path.crumbs(model.dir);if c.count>1{model.go(c[c.count-2].path)}}label:{Image(systemName:"arrow.up")}.disabled(model.path.crumbs(model.dir).count<2).accessibilityLabel("上一级")
                 Spacer()
                 Menu {
-                    Button("用户目录"){model.go(model.home)}
-                    ForEach(Array(Set(model.roots)).sorted(),id:\.self){root in Button(root){model.go(root)}}
+                    Section("常用位置") {
+                        ForEach(model.locations.filter { $0.volume != true }) { location in
+                            Button { model.go(location.path) } label: { Label(location.label,systemImage:location.icon) }
+                        }
+                    }
+                    Section("磁盘") {
+                        ForEach(model.locations.filter { $0.volume == true }) { location in
+                            Button { model.go(location.path) } label: { Label(location.label,systemImage:location.icon) }
+                        }
+                    }
                 }label:{Label("位置",systemImage:"externaldrive")}
             }.buttonStyle(.borderless).disabled(!model.ready)
             ScrollViewReader {proxy in
@@ -211,7 +219,7 @@ struct FilesBrowserContent: View {
                     };Spacer(minLength:0)
                 }.contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("files-row-"+row.name)
-            Menu {options(row)}label:{Image(systemName:"ellipsis").frame(minWidth:32,minHeight:32)}
+            Menu {options(row)}label:{Image(systemName:"ellipsis").frame(minWidth:44,minHeight:44)}
                 .accessibilityLabel(row.name+"，更多操作").disabled(model.selecting)
         }.disabled(!model.ready || !row.accessible)
         .contextMenu {if model.ready && row.accessible {options(row)}}

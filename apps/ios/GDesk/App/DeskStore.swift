@@ -887,17 +887,25 @@ final class DeskStore: ObservableObject {
     }
     func queryDisplayOptions(_ id:UInt32){
         guard let s=session,s.ownerDesktop,s.displayOptionsSupported,!s.viewOnly,!s.parking,!s.waitingUnlock,s.displays.contains(where:{$0.id==id}) else{return}
-        session?.displayOptions.removeValue(forKey:id)
-        if !sendJSON(["DisplayOptions":id]){show("显示器查询未送出")}
+        if sendJSON(["DisplayOptions":id]){session?.displayOptions.removeValue(forKey:id)}
+        else{show("显示器查询未送出")}
     }
     func applyDisplayOptions(_ id:UInt32,_ target:[Int]?){
         guard let s=session,s.ownerDesktop,s.displayOptionsSupported,!s.viewOnly,!s.parking,!s.waitingUnlock,
               s.displayOptions[id]?.current != nil,target==nil || s.displayOptions[id]?.validModes.contains(target!)==true else{return}
-        session?.displayOptions.removeValue(forKey:id)
         let value:Any=target.map{$0 as Any} ?? NSNull()
-        if !sendJSON(["SetDisplayMode":["index":id,"target":value]]){show("显示设置请求未送出")}
+        if sendJSON(["SetDisplayMode":["index":id,"target":value]]) {
+            session?.displayOptions.removeValue(forKey:id)
+            session?.requestedScreen=id
+            // The host keeps a per-screen override for this session. Do
+            // not mutate the persisted display-match preference.
+            session?.manualDisplayIDs.insert(id)
+        } else{show("显示设置请求未送出")}
     }
-    func screen(_ id:UInt32){guard session?.displays.contains(where:{$0.id==id})==true else{return};_=sendJSON(["Screen":id])}
+    func screen(_ id:UInt32){
+        guard let s=session,s.displays.contains(where:{$0.id==id}),s.currentScreen != id else{return}
+        if sendJSON(["Screen":id]){session?.requestedScreen=id}
+    }
     func security(privacy:Bool,remember:Bool=true){
         guard let s=session,s.ownerDesktop,inputEnabled else{return}
         if privacy,s.privacyAllowed,!s.pendingPrivacy,sendJSON(["PrivacyScreen":!s.privacy]){
@@ -1199,7 +1207,7 @@ final class DeskStore: ObservableObject {
             }
             session?.controlReady=false
             session?.app=key != "hot-desktop";session?.catalogSwitch=false;session?.status="正在接收新画面…"
-            session?.appTitle=nil;session?.blocked=false;session?.paused=false;session?.displays=[];session?.text=false
+            session?.appTitle=nil;session?.blocked=false;session?.paused=false;session?.displays=[];session?.currentScreen=nil;session?.requestedScreen=nil;session?.text=false
             session?.privacyAllowed=false;session?.lockAllowed=false;session?.clipBulk=false;session?.clipLegacy=false
             session?.recover=false;session?.appInteractive=false;session?.viewportUpdates=false
         case "app-windows":
@@ -1244,7 +1252,7 @@ final class DeskStore: ObservableObject {
             guard let active=session else{return}
             let info=DeskWire.parse(DeskScreenInfo.self,arg)
             guard let displays=info?.screens ?? DeskWire.parse([DeskDisplay].self,arg) else{return}
-            session?.parking=false;session?.app=false;session?.controlReady=true;session?.blocked=false;session?.displays=displays;session?.displayOptionsSupported=active.ownerDesktop && info?.display_options==true;session?.displayOptions=[:];pendingSwitch=nil
+            session?.parking=false;session?.app=false;session?.controlReady=true;session?.blocked=false;session?.displays=displays;session?.currentScreen=nil;session?.requestedScreen=nil;session?.manualDisplayIDs=[];session?.displayOptionsSupported=active.ownerDesktop && info?.display_options==true;session?.displayOptions=[:];pendingSwitch=nil
             if active.android != nil || info?.android_host==true {
                 var state=active.android ?? DeskAndroidSessionAccess(active.requestedAndroid ?? .view)
                 if info?.android_host==true { state.handshake(info?.android_access) }
@@ -1312,6 +1320,12 @@ final class DeskStore: ObservableObject {
             // before this header, the matching pipeline stamp is retained.
             // Duplicates of the current header leave readiness intact.
             reconcileDisplayReady(handle:h,generation:v.gen)
+        case "current-screen":
+            let parts=arg.split(separator:" ")
+            if parts.count==2,let gen=UInt64(parts[0]),gen==session?.video?.gen,
+               let id=UInt32(parts[1]),session?.displays.contains(where:{$0.id==id})==true {
+                session?.currentScreen=id;session?.requestedScreen=nil
+            }
         case "cursor-media":
             let parts=arg.split(separator:" ")
             if parts.count==2,let g=UInt64(parts[0]),g==session?.video?.gen {session?.nativeCursor=parts[1]=="1"}

@@ -1267,6 +1267,12 @@ async fn control_phase(
                             }
                         }
                         event(&ready, &d.config)?;
+                        // Never infer the active monitor from the enumeration order.
+                        // This optional field describes the host's actual captured display.
+                        if !single_app && !android
+                            && let Some(index)=header.get("screen_index").and_then(Value::as_u64).and_then(|n|u32::try_from(n).ok()) {
+                            event(&format!("current-screen {generation} {index}"), &[])?;
+                        }
                         let native_cursor = u8::from(header["target_cursor"].as_bool().unwrap_or(false));
                         event(&format!("cursor-media {generation} {native_cursor}"), &[])?;
                         first = false;

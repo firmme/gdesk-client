@@ -558,6 +558,9 @@ struct DeskSession: Identifiable {
     var highestVideoGeneration:UInt64=0
     var displayPixels = CGSize.zero
     var displays: [DeskDisplay] = []
+    var currentScreen: UInt32?
+    var requestedScreen: UInt32?
+    var manualDisplayIDs = Set<UInt32>()
     var displayOptionsSupported=false
     var displayOptions:[UInt32:DeskDisplayOptions]=[:]
     var remoteCursor:DeskRemoteCursor = .arrow

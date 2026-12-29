@@ -161,10 +161,11 @@ struct SessionScreen:View {
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
                     visibleHeight:input.engine.camera.bottomOcclusion>0 ? max(0,input.engine.camera.visibleBottom+content.top-insets.top-6):nil){width in
                     let showDisplays=s.android==nil && !s.app
-                    let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(orientation.manualRotationAvailable ? 9:8)*38+8
-                    let count=6+(showDock ? 1:0)+(showDisplays ? 1:0)+(orientation.manualRotationAvailable ? 1:0)
-                    let wanted:CGFloat=width<355 ? 38:44
-                    let slot=min(wanted,max(1,(width-8)/CGFloat(count)))
+                    let baseCount=6+(showDisplays ? 1:0)
+                    let showRotate=orientation.manualRotationAvailable && width>=CGFloat(baseCount+1)*44+8
+                    let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(baseCount+(showRotate ? 1:0)+1)*44+8
+                    let count=baseCount+(showDock ? 1:0)+(showRotate ? 1:0)
+                    let slot=min(44,max(1,(width-8)/CGFloat(count)))
                     let availableTitle=max(0,min(96,width-8-CGFloat(count)*slot))
                     let titleRoom=s.android==nil && availableTitle>=40 ? availableTitle:0
                     let barWidth=CGFloat(count)*slot+titleRoom
@@ -193,15 +194,16 @@ struct SessionScreen:View {
                                 Image(systemName:android.allowsInput ? "hand.tap.fill":"eye").frame(width:slot,height:44)
                             }.accessibilityLabel("安卓屏幕共享："+android.title).accessibilityIdentifier("session.android.access")
                         }else{
-                            DeskToolbarCommand(icon:s.app ? "macwindow":"display",label:s.kind == .desktop && s.hotSwitch ? "切换应用或窗口":"会话详情",identifier:"session.header",interaction:toolbar.interact,action:openHeader)
+                            DeskToolbarCommand(icon:s.kind == .desktop && s.hotSwitch ? "macwindow.on.rectangle":"display",label:s.kind == .desktop && s.hotSwitch ? "切换应用或窗口":"会话详情",identifier:"session.header",interaction:toolbar.interact,action:openHeader)
                                 .frame(width:slot,height:44).clipped().contentShape(Rectangle())
                             if titleRoom>0 {
-                                Button(action:openHeader){
+                                Button(action:{toolbar.interact();input.closeKeyboard();panel = .controls}){
                                     Text(s.appTitle?.nonEmpty ?? s.name).font(.system(size:13,weight:.medium))
                                         .lineLimit(1).truncationMode(.tail)
                                         .frame(width:max(0,titleRoom-4),height:44,alignment:.leading)
                                         .clipped().padding(.trailing,4).contentShape(Rectangle())
                                 }.buttonStyle(.plain).frame(width:titleRoom,height:44).clipped()
+                                    .accessibilityLabel("会话详情："+(s.appTitle?.nonEmpty ?? s.name))
                                     .accessibilityIdentifier("session.toolbar.title")
                             }
                         }
@@ -226,7 +228,7 @@ struct SessionScreen:View {
                         }
                         DeskToolbarCommand(icon:"ellipsis",label:"会话工具",identifier:"session.tools",interaction:toolbar.interact,action:{toolbar.interact();input.closeKeyboard();panel = .controls})
                             .frame(width:slot,height:44)
-                        if orientation.manualRotationAvailable {
+                        if showRotate {
                             DeskRotateButton(orientation:orientation){toolbar.interact();input.closeKeyboard()}.frame(width:slot,height:44)
                         }
                         DeskToolbarButton(role:.disconnect,action:{input.releaseAll();store.requestDisconnect()})
@@ -333,14 +335,24 @@ private struct DeskDisplayPicker:View {
         List(store.session?.displays ?? []){display in
             VStack(alignment:.leading,spacing:8){
                 HStack {
-                    Button{store.screen(display.id);close()}label:{Label(display.title,systemImage:"display")}
+                    Button{store.screen(display.id)}label:{
+                        HStack {
+                            Label(display.title,systemImage:"display")
+                            Spacer(minLength:4)
+                            if store.session?.currentScreen==display.id {
+                                Image(systemName:"checkmark").foregroundStyle(Color.accentColor).accessibilityLabel("当前显示器")
+                            } else if store.session?.requestedScreen==display.id {
+                                Text("已请求").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }.contentShape(Rectangle())
+                    }
                         .buttonStyle(.borderless)
                     Spacer()
                     if let s=store.session,s.displayOptionsSupported,s.ownerDesktop,!s.viewOnly,!s.parking {
                         Button {
                             if expanded==display.id{expanded=nil}
                             else{expanded=display.id;store.queryDisplayOptions(display.id)}
-                        }label:{Image(systemName:expanded==display.id ? "chevron.down":"chevron.right").frame(width:36,height:36)}
+                        }label:{Image(systemName:expanded==display.id ? "chevron.down":"chevron.right").frame(width:44,height:44)}
                         .buttonStyle(.borderless).accessibilityLabel("展开 \(display.title) 设置")
                     }
                 }
@@ -358,7 +370,9 @@ private struct DeskDisplayEditor:View {
     @State private var scale=100
     @State private var timedOut=false
     @State private var retryID=0
-    var options:DeskDisplayOptions?{store.session?.displayOptions[id]}
+    @State private var lastKnown:DeskDisplayOptions?
+    var fresh:DeskDisplayOptions?{store.session?.displayOptions[id]}
+    var options:DeskDisplayOptions?{fresh ?? lastKnown}
     private func key(_ m:[Int])->String{"\(m[0])×\(m[1])"}
     private var resolutions:[String]{Array(Set((options?.validModes ?? []).map(key))).sorted{
         let a=$0.split(separator:"×").compactMap{Int($0)},b=$1.split(separator:"×").compactMap{Int($0)}
@@ -378,6 +392,7 @@ private struct DeskDisplayEditor:View {
                 if let initial=o.initial,initial.count==3{Text("会话前 \(key(initial)) · \(initial[2])%").font(.footnote).foregroundStyle(.secondary)}
                 if let message=o.message{Text(message).font(.footnote).foregroundStyle(.secondary)}
                 if !resolutions.isEmpty {
+                    Group {
                     Picker("分辨率",selection:$resolution){ForEach(resolutions,id:\.self){Text($0).tag($0)}}
                     Picker("缩放比例",selection:$scale){ForEach(scales,id:\.self){Text("\($0)%").tag($0)}}
                     HStack{
@@ -385,16 +400,20 @@ private struct DeskDisplayEditor:View {
                             .buttonStyle(.borderedProminent).disabled(o.current==nil)
                         Button("恢复会话前"){store.applyDisplayOptions(id,nil)}.buttonStyle(.bordered).disabled(o.current==nil)
                     }
-                }else{Button("重新查询"){store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
-            }else{
+                    }.disabled(fresh == nil)
+                }else if fresh != nil{Button("重新查询"){store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
+            }
+            if fresh==nil {
                 if timedOut{Button("查询超时 · 重试"){timedOut=false;retryID+=1;store.queryDisplayOptions(id)}.buttonStyle(.bordered)}
                 else{ProgressView("正在读取或应用显示模式…")}
             }
         }
-        .onAppear{sync()}
+        .onAppear{if let fresh {lastKnown=fresh};sync()}
         .onChange(of:resolution){_,_ in selectScale()}
-        .onChange(of:options){_,_ in timedOut=false;sync()}
-        .task(id:"\(options == nil)-\(retryID)"){if options==nil{try? await Task.sleep(for:.seconds(6));if !Task.isCancelled && options==nil{timedOut=true}}}
+        .onChange(of:fresh){_,value in
+            if let value{lastKnown=value;timedOut=false;sync()}
+        }
+        .task(id:"\(fresh == nil)-\(retryID)"){if fresh==nil{try? await Task.sleep(for:.seconds(6));if !Task.isCancelled && fresh==nil{timedOut=true}}}
     }
 }
 
@@ -452,6 +471,9 @@ private struct SessionControls:View {
                         }
                         if !s.app{
                             Toggle("匹配本机分辨率",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).matchDisplay ?? false},set:store.setMatchDisplay))
+                            if !s.manualDisplayIDs.isEmpty {
+                                Text("本次手动显示模式优先，下次连接恢复匹配设置。").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                         if s.app || pref.matchDisplay == true{
                             Picker("远端显示缩放",selection:Binding(get:{store.preferences.effective(s.preferencesKey).displayDensity ?? .automatic},set:store.setDisplayDensity)){
@@ -486,6 +508,9 @@ private struct SessionControls:View {
                         Button(action:clipboard){Label("剪贴板与文件",systemImage:"doc.on.clipboard")}.disabled(!store.clipboardAvailable)
                     }
                     if s.blocked && s.recover{Button("恢复窗口控制"){store.recover()}}
+                    if s.mac && s.direct && s.ownerDesktop{
+                        Button{input.engine.chord([18,91,68])}label:{Label("显示/隐藏 Dock",systemImage:"dock.rectangle")}.disabled(!store.inputEnabled)
+                    }
                 }
                 if !s.app || s.audioPlayback{
                     Section("声音"){
@@ -495,7 +520,25 @@ private struct SessionControls:View {
                     }
                 }
             }
-            Section("诊断与安全"){
+            if s.ownerDesktop && (s.privacyAllowed || s.lockAllowed) {
+                Section("隐私与安全"){
+                    if s.privacyAllowed {
+                        Toggle(s.pendingPrivacy ? (s.lockedDesktop ? "隐私屏 · 等待解锁":"隐私屏 · 正在准备"):"隐私屏",isOn:Binding(get:{s.privacy},set:{value in if value != s.privacy{store.security(privacy:true)}})).disabled(s.pendingPrivacy || !store.inputEnabled)
+                    }
+                    if s.lockAllowed {
+                        Toggle(s.pendingLock ? "锁屏 · 等待确认":"断开时锁屏",isOn:Binding(get:{s.lock},set:{value in if value != s.lock{store.security(privacy:false)}})).disabled(s.pendingLock || !store.inputEnabled)
+                    }
+                }
+            }
+            if orientation.manualRotationAvailable {
+                Section("屏幕方向"){
+                    Button{
+                        input.closeKeyboard();dismiss()
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.3){_ = orientation.toggle()}
+                    }label:{Label("旋转屏幕",systemImage:"rotate.right")}
+                }
+            }
+            Section("诊断"){
                 if s.android == nil && s.ownerDesktop && !s.app && s.windowsHost {
                     Picker("Windows GPU 编码",selection:Binding(get:{store.preferences.effective(s.preferencesKey).effectiveNativeGPU},set:store.setNativeGPU)){
                         ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
@@ -504,13 +547,7 @@ private struct SessionControls:View {
                 Toggle("性能浮窗",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).performanceHUD == true},set:store.setPerformanceHUD))
                     .accessibilityIdentifier("session.performance.hud.toggle")
                 Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}
-                if s.ownerDesktop && s.privacyAllowed{
-                    Toggle(s.pendingPrivacy ? (s.lockedDesktop ? "隐私屏 · 等待解锁":"隐私屏 · 正在准备"):"隐私屏",isOn:Binding(get:{s.privacy},set:{value in if value != s.privacy{store.security(privacy:true)}})).disabled(s.pendingPrivacy || !store.inputEnabled)
-                }
-                if s.ownerDesktop && s.lockAllowed{
-                    Toggle(s.pendingLock ? "锁屏 · 等待确认":"断开时锁屏",isOn:Binding(get:{s.lock},set:{value in if value != s.lock{store.security(privacy:false)}})).disabled(s.pendingLock || !store.inputEnabled)
-                }
-                DisclosureGroup("连接详情"){
+                                DisclosureGroup("连接详情"){
                     LabeledContent("连接",value:s.route.nonEmpty ?? s.status)
                     if let v=s.video{LabeledContent("传输画面",value:"\(v.codedW) × \(v.codedH)")}
                     if let ms=s.ping{LabeledContent("往返延迟",value:"\(ms) ms")}

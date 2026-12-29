@@ -240,13 +240,17 @@ public final class Main extends Activity {
     private static final String[] COLOR_IDS = {"True", "High", "Indexed", "Gray"};
     private static final String[] INPUT_MODES = {"鼠标指针", "屏幕触控"};
     private static final String[] SWITCHES = {"关闭", "开启"};
+    private static final String[] KEYBOARD_PREFERENCES={"剪贴板粘贴","快捷键","电脑键盘","手机输入法","外接键盘"};
+    private static final String[] SOUND_MODES={"关闭","仅主控","两端播放"};
     private static final String[] NATIVE_GPU_CHOICES = {"自动（Intel）", "兼容", "实验"};
     private static final String[] NATIVE_GPU_WIRE = {"auto_intel", "compatible", "experimental"};
     private static final String CONNECTION_DEFAULTS = "connectionDefault.";
     private SharedPreferences prefs;
     private JSONArray peers = new JSONArray(), screens = new JSONArray();
     private boolean screenModeCapability;
-    private long expandedScreen=-1;
+    private long expandedScreen=-1, confirmedScreen=-1, requestedScreen=-1;
+    private final java.util.Set<Long> manualDisplayIDs=new java.util.HashSet<>();
+    private final java.util.Map<Long,TextView> screenBadges=new java.util.HashMap<>();
     private android.app.Dialog screenDialog;
     private Button screenModeArrow;
     private LinearLayout screenModePanel;
@@ -403,6 +407,12 @@ public final class Main extends Activity {
         edit.putInt("resolution"+key,value).apply();
     }
 
+    private int savedKeyboardType(String key){
+        return connectionChoice(key,"sessionKeyboardType",KEYBOARD_PREFERENCES,Math.max(0,Math.min(KEYBOARD_PREFERENCES.length-1,prefs.getInt("sessionKeyboardType",1))));
+    }
+    private boolean savedFloatingKeyboard(String key){
+        return connectionToggle(key,"floatingKeyboard",prefs.getBoolean("floatingKeyboard",false));
+    }
     private void useGlobalConnectionDefaults(String key) {
         SharedPreferences.Editor edit=prefs.edit();
         for(String field:new String[]{"quality","bitrate","bitrateMbps","resolution","matchRemoteDisplay","displayDensity","direct","appDirect","pixelExact","color","route","syncClipboard","sound","sound_both","performanceHUD","rawCursor","nativeGPU","nativeGPUPolicy","viewOnly","privacyScreen","lockAfter","sessionKeyboardType","floatingKeyboard"})
@@ -990,7 +1000,7 @@ public final class Main extends Activity {
         profileAction(accountActions,Symbol.Kind.USER,"账号与设备","",this::openAccount);
         profileAction(accountActions,Symbol.Kind.SETTINGS,"默认会话设置","",this::openConnectionDefaults);
         themeChoice=profileAction(accountActions,Symbol.Kind.SETTINGS,"外观主题",ThemePalette.LABELS[ThemePalette.mode(prefs.getInt(ThemePalette.PREF,ThemePalette.AUTO))],this::openThemeChoice);
-        profileAction(accountActions,Symbol.Kind.SETTINGS,"连接日志","",this::openConnectionAudit);
+        profileAction(accountActions,Symbol.Kind.LOG,"连接日志","",this::openConnectionAudit);
         profileAction(accountActions,Symbol.Kind.ROTATE,"重新连接","",this::restart);
 
         LinearLayout helpActions=profileSection("帮助与更新");
@@ -1012,51 +1022,81 @@ public final class Main extends Activity {
         detail("默认会话设置",guidePanel);
 
         LinearLayout picture=lightCard(guidePanel);
-        label(picture,"画面",13,SUB);
-        defaultChoice(picture,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1);
-        picture.addView(new RateControl(false,()->null,()->{}));
-        defaultChoice(picture,Symbol.Kind.DISPLAY,"传输分辨率","resolution",RESOLUTIONS,0);
-        defaultToggle(picture,Symbol.Kind.DISPLAY,"匹配本机分辨率","matchRemoteDisplay",SWITCHES,false);
-        defaultToggle(picture,Symbol.Kind.DISPLAY,"画面布局","pixelExact",new String[]{"适应屏幕","1:1"},false);
-        defaultChoice(picture,Symbol.Kind.DISPLAY,"远端显示缩放","displayDensity",DISPLAY_DENSITIES,0);
-        defaultChoice(picture,Symbol.Kind.COLOR,"色彩","color",COLORS,0);
         LinearLayout behavior=lightCard(guidePanel);
-        label(behavior,"连接与操作",13,SUB);
-        defaultChoice(behavior,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0);
-        defaultToggle(behavior,Symbol.Kind.DISPLAY,"输入方式","direct",INPUT_MODES,false);
-        defaultToggle(behavior,Symbol.Kind.SOUND,"远端声音","sound",SWITCHES,true);
-        defaultToggle(behavior,Symbol.Kind.SOUND,"被控端同时播放","sound_both",SWITCHES,false);
-        defaultToggle(behavior,Symbol.Kind.CLIP,"剪贴板","syncClipboard",SWITCHES,true);
-        externalDeviceChoice(behavior,Symbol.Kind.DISPLAY,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(null),n->{
-            prefs.edit().putInt(CONNECTION_DEFAULTS+"nativeGPUPolicy",n).apply();
-            renderConnectionDefaults(scroll.getScrollY());
-        });
-        defaultToggle(behavior,Symbol.Kind.DISPLAY,"性能浮窗","performanceHUD",SWITCHES,false);
-        defaultToggle(behavior,Symbol.Kind.MOUSE,"仅观看","viewOnly",SWITCHES,false);
-        defaultToggle(behavior,Symbol.Kind.DESKTOP,"连接时开启隐私屏","privacyScreen",SWITCHES,false);
-        defaultToggle(behavior,Symbol.Kind.SETTINGS,"断开时锁屏","lockAfter",SWITCHES,false);
+        connectionSettings(picture,behavior,null,false,true,true,()->renderConnectionDefaults(scroll.getScrollY()));
         profileAction(behavior,Symbol.Kind.REFRESH,"重置会话默认偏好","",()->{
             new android.app.AlertDialog.Builder(this).setTitle("重置会话默认偏好？")
                 .setMessage("恢复全局默认值，保留账号、设备和设备专属设置。")
                 .setNegativeButton("取消",null).setPositiveButton("重置",(d,n)->{
                     SharedPreferences.Editor edit=prefs.edit();
                     for(String key:prefs.getAll().keySet())if(key.startsWith(CONNECTION_DEFAULTS))edit.remove(key);
+                    edit.remove("sessionKeyboardType").remove("floatingKeyboard");
                     edit.apply();renderConnectionDefaults(scroll.getScrollY());
                 }).show();
         });
         if(position>0) scroll.post(()->{ if(inDetail && guidePanel.isShown()) scroll.scrollTo(0,position); });
     }
 
-    private void defaultChoice(LinearLayout body,Symbol.Kind icon,String title,String field,String[] values,int fallback) {
-        externalDeviceChoice(body,icon,title,values,connectionChoice(null,field,values,fallback),n->{
-            prefs.edit().putInt(CONNECTION_DEFAULTS+field,n).apply();
-            renderConnectionDefaults(scroll.getScrollY());
+    /** Shared defaults and device overrides; unsupported host features are
+     * skipped without removing stored values. Each edit writes only its field. */
+    private void connectionSettings(LinearLayout picture,LinearLayout behavior,String key,
+            boolean androidTarget,boolean windowsTarget,boolean macTarget,Runnable refresh) {
+        String prefix=key==null?CONNECTION_DEFAULTS:"";
+        String suffix=key==null?"":key;
+        label(picture,"画面",13,SUB);
+        settingChoice(picture,key,Symbol.Kind.IMAGE,"画质","quality",QUALITY,1,refresh);
+        picture.addView(new RateControl(false,()->key,()->{}));
+        settingChoice(picture,key,Symbol.Kind.DISPLAY,"传输分辨率","resolution",RESOLUTIONS,0,refresh);
+        settingChoice(picture,key,Symbol.Kind.FIT,"画面布局","pixelExact",new String[]{"适应屏幕","1:1"},false,refresh);
+        if(!androidTarget){
+            settingSwitch(picture,key,"匹配本机分辨率","matchRemoteDisplay",savedDisplayMatch(key));
+            settingChoice(picture,key,Symbol.Kind.SCALE,"远端显示缩放","displayDensity",DISPLAY_DENSITIES,0,refresh);
+            settingChoice(picture,key,Symbol.Kind.COLOR,"色彩","color",COLORS,0,refresh);
+        }
+        label(behavior,"连接与操作",13,SUB);
+        settingChoice(behavior,key,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0,refresh);
+        settingChoice(behavior,key,Symbol.Kind.MOUSE,"输入方式","direct",INPUT_MODES,androidTarget,refresh);
+        if(!androidTarget){
+            settingChoice(behavior,key,Symbol.Kind.MOUSE,"单应用输入方式","appDirect",INPUT_MODES,true,refresh);
+            settingChoice(behavior,key,Symbol.Kind.EYE,"操作权限","viewOnly",new String[]{"远程控制","仅观看"},false,refresh);
+            settingSwitch(behavior,key,"同步剪贴板","syncClipboard",connectionToggle(key,"syncClipboard",true));
+            externalDeviceChoice(behavior,Symbol.Kind.KEYBOARD,"默认键盘类型",KEYBOARD_PREFERENCES,savedKeyboardType(key),n->{
+                prefs.edit().putInt(prefix+"sessionKeyboardType"+suffix,n).apply();refresh.run();
+            });
+            settingSwitch(behavior,key,"电脑键盘悬浮","floatingKeyboard",savedFloatingKeyboard(key));
+            if(macTarget)settingChoice(behavior,key,Symbol.Kind.MOUSE,"鼠标指针","rawCursor",new String[]{"智能","原始"},false,refresh);
+            int audio=!connectionToggle(key,"sound",true)?0:connectionToggle(key,"sound_both",false)?2:1;
+            label(behavior,"声音",13,SUB);
+            Button[][] buttons={null};
+            buttons[0]=segments(behavior,SOUND_MODES,audio,false,n->{
+                prefs.edit().putBoolean(prefix+"sound"+suffix,n!=0).putBoolean(prefix+"sound_both"+suffix,n==2).apply();
+                selectSegment(buttons[0],n,false);
+            });
+            label(behavior,"隐私与安全",13,SUB);
+            settingSwitch(behavior,key,"连接时开启隐私屏","privacyScreen",connectionToggle(key,"privacyScreen",false));
+            settingSwitch(behavior,key,"断开时锁屏","lockAfter",connectionToggle(key,"lockAfter",false));
+        }
+        label(behavior,"诊断",13,SUB);
+        settingSwitch(behavior,key,"性能浮窗","performanceHUD",connectionToggle(key,"performanceHUD",false));
+        if(windowsTarget)externalDeviceChoice(behavior,Symbol.Kind.CHIP,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(key),n->{
+            prefs.edit().putInt(prefix+"nativeGPUPolicy"+suffix,n).apply();refresh.run();
         });
     }
-
-    private void defaultToggle(LinearLayout body,Symbol.Kind icon,String title,String field,String[] values,boolean fallback) {
-        if(values==SWITCHES){Switch sw=new Switch(this);sw.setText(title);sw.setTextColor(TEXT);sw.setMinHeight(dp(44));sw.setChecked(connectionToggle(null,field,fallback));body.addView(sw);sw.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean(CONNECTION_DEFAULTS+field,on).apply());}
-        else externalDeviceChoice(body,icon,title,values,connectionToggle(null,field,fallback)?1:0,n->{prefs.edit().putBoolean(CONNECTION_DEFAULTS+field,n==1).apply();renderConnectionDefaults(scroll.getScrollY());});
+    private void settingChoice(LinearLayout body,String key,Symbol.Kind icon,String title,String field,String[] values,int fallback,Runnable refresh){
+        externalDeviceChoice(body,icon,title,values,connectionChoice(key,field,values,fallback),n->{
+            if("resolution".equals(field) && key!=null)saveResolution(key,n);
+            else prefs.edit().putInt(key==null?CONNECTION_DEFAULTS+field:field+key,n).apply();
+            refresh.run();
+        });
+    }
+    private void settingChoice(LinearLayout body,String key,Symbol.Kind icon,String title,String field,String[] values,boolean fallback,Runnable refresh){
+        externalDeviceChoice(body,icon,title,values,connectionToggle(key,field,fallback)?1:0,n->{
+            prefs.edit().putBoolean(key==null?CONNECTION_DEFAULTS+field:field+key,n==1).apply();refresh.run();
+        });
+    }
+    private void settingSwitch(LinearLayout body,String key,String title,String field,boolean value){
+        Switch sw=new Switch(this);sw.setText(title);sw.setTextColor(TEXT);sw.setMinHeight(dp(44));sw.setChecked(value);body.addView(sw);
+        sw.setOnCheckedChangeListener((v,on)->prefs.edit().putBoolean(key==null?CONNECTION_DEFAULTS+field:field+key,on).apply());
     }
 
     private void openLocalDeviceDetails() {
@@ -1405,7 +1445,10 @@ public final class Main extends Activity {
 
     private void renderExternalDeviceSheet(android.app.Dialog sheet,LinearLayout body,String machine,
             java.util.List<JSONObject> members,JSONObject device,boolean pinned,String platform,boolean advanced) {
+        ScrollView deviceScroll=body.getParent() instanceof ScrollView?(ScrollView)body.getParent():null;
+        int position=deviceScroll==null?0:deviceScroll.getScrollY();
         body.removeAllViews();
+        if(deviceScroll!=null)deviceScroll.post(()->deviceScroll.scrollTo(0,position));
         String key=device.optString("id"),name=device.optString("name");
         boolean online=device.optBoolean("online"), service="svc".equals(device.optString("role"));
         LinearLayout header=row(body);
@@ -1453,42 +1496,13 @@ public final class Main extends Activity {
             }
         }
 
-        profileAction(body,Symbol.Kind.SETTINGS,advanced?"收起连接设置":"连接设置","",()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,!advanced));
-        if(advanced) {
+        boolean configurable=!device.optBoolean("controllerOnly") && (androidTarget || service || !java.util.Arrays.asList("ios","android","mobile","ctrl","win","ui").contains(device.optString("role")));
+        if(configurable)profileAction(body,Symbol.Kind.SETTINGS,advanced?"收起连接设置":"连接设置","",()->renderExternalDeviceSheet(sheet,body,machine,members,device,pinned,platform,!advanced));
+        if(configurable && advanced) {
 
-        int routeIndex=connectionChoice(key,"route",ROUTES,0);
-        externalDeviceChoice(body,Symbol.Kind.ROUTE,"连接线路",ROUTES,routeIndex,n->{
-            prefs.edit().putInt("route"+key,n).apply();
-            refresh.run();
-        });
-        body.addView(new RateControl(false,()->key,()->{}));
-        externalDeviceChoice(body,Symbol.Kind.IMAGE,"传输分辨率",RESOLUTIONS,savedResolution(key),n->{
-            saveResolution(key,n);
-            refresh.run();
-        });
-        if(!androidTarget) externalDeviceChoice(body,Symbol.Kind.DISPLAY,"远端系统分辨率",DISPLAY_MATCH,savedDisplayMatch(key)?1:0,n->{
-            prefs.edit().putBoolean("matchRemoteDisplay"+key,n==1).apply();
-            refresh.run();
-        });
-        if(!androidTarget) externalDeviceChoice(body,Symbol.Kind.DISPLAY,"远端显示缩放",DISPLAY_DENSITIES,displayDensityChoice(key),n->{
-            prefs.edit().putInt("displayDensity"+key,n).apply();
-            refresh.run();
-        });
-        if(!androidTarget && ("svc".equals(device.optString("role")) || "host".equals(device.optString("role")) || "windows".equals(device.optString("role"))))
-            externalDeviceChoice(body,Symbol.Kind.DISPLAY,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(key),n->{
-                prefs.edit().putInt("nativeGPUPolicy"+key,n).apply();refresh.run();
-            });
-        if(!androidTarget){
-            externalDeviceChoice(body,Symbol.Kind.MOUSE,"操作权限",new String[]{"远程控制","仅观看"},connectionToggle(key,"viewOnly",false)?1:0,n->{
-                prefs.edit().putBoolean("viewOnly"+key,n==1).apply();refresh.run();
-            });
-            externalDeviceChoice(body,Symbol.Kind.DESKTOP,"连接时开启隐私屏",SWITCHES,connectionToggle(key,"privacyScreen",false)?1:0,n->{
-                prefs.edit().putBoolean("privacyScreen"+key,n==1).apply();refresh.run();
-            });
-            externalDeviceChoice(body,Symbol.Kind.SETTINGS,"断开时锁屏",SWITCHES,connectionToggle(key,"lockAfter",false)?1:0,n->{
-                prefs.edit().putBoolean("lockAfter"+key,n==1).apply();refresh.run();
-            });
-        }
+        boolean windowsTarget="svc".equals(device.optString("role")) || "host".equals(device.optString("role")) || "windows".equals(device.optString("role"));
+        boolean macTarget=!androidTarget && !windowsTarget && (platform.toLowerCase(java.util.Locale.ROOT).contains("mac") || device.optString("role").contains("mac"));
+        connectionSettings(body,body,key,androidTarget,windowsTarget,macTarget,refresh);
         profileAction(body,Symbol.Kind.REFRESH,"使用全局连接默认值","",()->{
             useGlobalConnectionDefaults(key);
             refresh.run();
@@ -1697,7 +1711,7 @@ public final class Main extends Activity {
     private boolean ownerDesktop, privacyAllowed, privacyActive, lockSupported, lockActive;
     private boolean privacyPending, lockPending;
     private boolean privacyPreferenceApplied, lockPreferenceApplied;
-    private TextView privacyAction, lockAction;
+    private Switch privacyAction, lockAction;
     private LinearLayout securityActions;
 
     private void updatePrivacyActions() {
@@ -1708,8 +1722,10 @@ public final class Main extends Activity {
         lockAction.setEnabled(!lockPending);
         securityActions.setVisibility(privacyAction.getVisibility()==View.VISIBLE || lockAction.getVisibility()==View.VISIBLE
                 ? View.VISIBLE : View.GONE);
-        privacyAction.setText(privacyPending?(remoteLocked?"隐私屏 · 等待解锁":"隐私屏 · 正在准备"):privacyActive?"退出隐私屏":"开启隐私屏");
-        lockAction.setText(lockPending?"正在等待锁屏设置确认…":lockActive?"断开时锁屏 · 已开启":"断开时锁屏 · 未开启");
+        privacyAction.setChecked(privacyActive);
+        lockAction.setChecked(lockActive);
+        privacyAction.setText(privacyPending?(remoteLocked?"隐私屏 · 等待解锁":"隐私屏 · 正在准备"):"隐私屏");
+        lockAction.setText(lockPending?"断开时锁屏 · 等待确认":"断开时锁屏");
     }
 
     private void requestPrivacySetting(boolean privacy) {
@@ -1907,7 +1923,10 @@ public final class Main extends Activity {
     }
 
     private void choose(String title, String[] items, java.util.function.IntConsumer selected) {
-        dialog=AppLibrary.choices(this,title,"",items,-1,remote.isShown(),selected,null);
+        choose(title,items,-1,selected);
+    }
+    private void choose(String title, String[] items,int current,java.util.function.IntConsumer selected) {
+        dialog=AppLibrary.choices(this,title,"",items,current,remote.isShown(),selected,null);
     }
 
     private void connect(String key, boolean only) {
@@ -2189,12 +2208,14 @@ public final class Main extends Activity {
         updateClipAction();
         tools.setVisibility(View.GONE);
         screens = new JSONArray();screenModeCapability=false;expandedScreen=-1;
+        confirmedScreen=requestedScreen=-1;manualDisplayIDs.clear();
+        if(sessionScroll!=null)sessionScroll.scrollTo(0,0);
         quality = connectionChoice(key,"quality",QUALITY,1);
         resolution = savedResolution(key);
         matchRemoteDisplay = androidPeer.desktop() && !singleApp && desktopApp==null && savedDisplayMatch(key);
         sentVideoMode = "";
         color = connectionChoice(key,"color",COLORS,0);
-        pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",androidTarget);
+        pad.pointer.direct = singleApp?connectionToggle(key,"appDirect",true):connectionToggle(key,"direct",androidTarget);
         listening = androidPeer.desktop() && connectionToggle(key,"sound",true);
         audioBoth=connectionToggle(key,"sound_both",false);audioPlayback=false;
         pad.pointer.x = pad.pointer.y = .5f;
@@ -2414,10 +2435,14 @@ public final class Main extends Activity {
     }
 
     private LinearLayout panel, sessionInputActions, androidNavigation;
+    private View menuBackdrop;
+    private Button sessionDockFallback, sessionRotateFallback, advancedPictureToggle;
+    private LinearLayout advancedPicturePanel;
+    private TextView manualDisplayHint, nextConnectionHint;
     private ScrollView sessionScroll;
     private LinearLayout rail;
     private RailHandle handle;
-    private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail;
+    private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail, sessionRotate;
     private Button sessionWatch;
     private Button[] layoutOptions, audioOptions, accessOptions;
     private LinearLayout audioModeRow, accessModeRow;
@@ -2533,7 +2558,10 @@ public final class Main extends Activity {
         sessionInputMode.setContentDescription(direct?"触控模式，切换到鼠标":"鼠标模式，切换到触控");
         sessionInputMode.setTooltipText(sessionInputMode.getContentDescription());
         sessionInputMode.setEnabled(!viewOnly);
-        sessionDock.setVisibility(mac && direct && ownerDesktop && !singleApp ? View.VISIBLE:View.GONE);
+        boolean dockAllowed=mac && direct && ownerDesktop && !singleApp;
+        boolean dockOnRail=dockAllowed && stage.getWidth()>=dp(410);
+        sessionDock.setVisibility(dockOnRail ? View.VISIBLE:View.GONE);
+        if(sessionDockFallback!=null)sessionDockFallback.setVisibility(dockAllowed && !dockOnRail && !viewOnly?View.VISIBLE:View.GONE);
         sessionDock.setEnabled(!viewOnly);
         sessionKeyboard.setEnabled(!viewOnly);
         sessionInputMode.setAlpha(viewOnly?.45f:1f);
@@ -2562,9 +2590,13 @@ public final class Main extends Activity {
         for(View option:new View[]{sessionQuality,sessionResolution,sessionRemoteDisplay,
                 sessionColor,refreshScreen,blackScreenHelp})
             option.setVisibility(singleApp?View.GONE:View.VISIBLE);
-        sessionQuality.setVisibility(singleApp && !appLiveMode?View.GONE:View.VISIBLE);
-        sessionBitrate.setVisibility(singleApp && !appLiveMode?View.GONE:View.VISIBLE);
-        sessionResolution.setVisibility(singleApp && !appLiveMode?View.GONE:View.VISIBLE);
+        boolean pictureSupported=androidPeer.desktop() || androidPeer.android();
+        sessionQuality.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
+        sessionBitrate.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
+        sessionResolution.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
+        advancedPictureToggle.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
+        if(!pictureSupported)advancedPicturePanel.setVisibility(View.GONE);
+        nextConnectionHint.setVisibility(singleApp && !appLiveMode?View.VISIBLE:View.GONE);
         sessionRemoteDisplay.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
         sessionDensity.setVisibility(androidPeer.desktop() && (singleApp || matchRemoteDisplay)?View.VISIBLE:View.GONE);
         sessionDensity.setText("远端显示缩放 · "+DISPLAY_DENSITIES[displayDensityChoice(peer)]);
@@ -2581,6 +2613,7 @@ public final class Main extends Activity {
         sessionDisplayRail.setEnabled(screens.length()>0);
         sessionDisplayRail.setAlpha(screens.length()>0?1f:.45f);
         sessionQuality.setText("画质 · "+QUALITY[Math.max(0,Math.min(QUALITY.length-1,quality))]);
+        manualDisplayHint.setVisibility(manualDisplayIDs.isEmpty()?View.GONE:View.VISIBLE);
         sessionBitrate.refresh();
         sessionResolution.setText("传输分辨率 · "+RESOLUTIONS[resolution]);
         ((Switch)sessionRemoteDisplay).setChecked(matchRemoteDisplay);
@@ -2634,6 +2667,7 @@ public final class Main extends Activity {
 
     private void expandRail() {
         panel.setVisibility(View.GONE);
+        if(menuBackdrop!=null)menuBackdrop.setVisibility(View.GONE);
         // The HUD is independent of the tools panel. Keep its sampler alive.
         updatePerformanceHUD();
         handle.setVisibility(View.GONE);
@@ -2650,11 +2684,18 @@ public final class Main extends Activity {
     }
 
     private void layoutSessionControls(int width,int height) {
+        boolean dockAllowed=mac && pad.pointer.direct && ownerDesktop && !singleApp && !viewOnly;
+        boolean dockOnRail=dockAllowed && width>=dp(410);
+        sessionDock.setVisibility(dockOnRail?View.VISIBLE:View.GONE);
+        if(sessionDockFallback!=null)sessionDockFallback.setVisibility(dockAllowed && !dockOnRail?View.VISIBLE:View.GONE);
+        boolean rotationOnRail=sessionRotate!=null && width>=dp(368);
+        if(sessionRotate!=null)sessionRotate.setVisibility(rotationOnRail?View.VISIBLE:View.GONE);
+        if(sessionRotateFallback!=null)sessionRotateFallback.setVisibility(sessionRotate!=null && !rotationOnRail?View.VISIBLE:View.GONE);
         int count=0;for(int i=0;i<rail.getChildCount();i++)if(rail.getChildAt(i).getVisibility()!=View.GONE)count++;
         if(width==controlsWidth && height==controlsHeight && count==controlsCount) return;
         controlsWidth=width; controlsHeight=height; controlsCount=count;
-        int length=Math.min(dp(42)*Math.max(1,count)+dp(6),Math.max(1,width-dp(8)));
-        int thickness=Math.min(dp(RAIL_VISUAL_DP),height);
+        int length=Math.min(dp(44)*Math.max(1,count)+dp(6),Math.max(1,width-dp(8)));
+        int thickness=Math.min(dp(44),height);
         rail.setLayoutParams(new FrameLayout.LayoutParams(length,thickness,Gravity.LEFT|Gravity.TOP));
         dockRail();
     }
@@ -2752,10 +2793,10 @@ public final class Main extends Activity {
         rail.setOrientation(LinearLayout.HORIZONTAL);
         rail.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         rail.setClickable(true);
-        rail.setBackground(shape(RAIL_BACKGROUND,RAIL_VISUAL_DP/2));
+        rail.setBackground(new android.graphics.drawable.InsetDrawable(shape(RAIL_BACKGROUND,RAIL_VISUAL_DP/2),0,dp(4),0,dp(4)));
         rail.setElevation(0);
         rail.setPadding(dp(2),0,dp(2),0);
-        stage.addView(rail,new FrameLayout.LayoutParams(dp(300),dp(RAIL_VISUAL_DP),Gravity.LEFT|Gravity.TOP));
+        stage.addView(rail,new FrameLayout.LayoutParams(dp(300),dp(44),Gravity.LEFT|Gravity.TOP));
         sessionWindows=railButton("应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
         sessionWindows.setContentDescription("选择远程应用窗口");
         sessionKeyboard=railButton("键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
@@ -2773,13 +2814,15 @@ public final class Main extends Activity {
             releaseHardwareKeys();
             pad.release();
             rail.setVisibility(View.GONE);
-            sessionScroll.scrollTo(0,0);
-            fit();
+            handle.setVisibility(View.GONE);
+            positionSessionPanel(stage.getWidth(),stage.getHeight());
+            menuBackdrop.setVisibility(View.VISIBLE);
             panel.setVisibility(View.VISIBLE);
             sessionTimer.removeCallbacks(refreshStats);
             refreshStats.run();
         });
-        if(!tablet())railButton("旋转",Symbol.Kind.ROTATE,()->{
+        sessionRotate=null;
+        if(!tablet())sessionRotate=railButton("旋转",Symbol.Kind.ROTATE,()->{
             foldRail();
             applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
         });
@@ -2803,6 +2846,12 @@ public final class Main extends Activity {
         stage.addView(handle,new FrameLayout.LayoutParams(dp(44),dp(44),Gravity.LEFT|Gravity.TOP));
         handle.setVisibility(View.GONE);
 
+        menuBackdrop=new View(this);
+        menuBackdrop.setBackgroundColor(0x22000000);
+        menuBackdrop.setClickable(true);menuBackdrop.setContentDescription("关闭会话设置");
+        menuBackdrop.setOnClickListener(v->expandRail());
+        stage.addView(menuBackdrop,new FrameLayout.LayoutParams(-1,-1));
+        menuBackdrop.setVisibility(View.GONE);
         panel=column();
         panel.setElevation(dp(7));
         panel.setBackground(shape(0xfb202b3c,16));
@@ -2813,9 +2862,9 @@ public final class Main extends Activity {
         stage.addView(panel,layout);
         panel.setVisibility(View.GONE);
         LinearLayout head=row(panel);
-        TextView heading=label(head,"远程操作",16,Color.WHITE);
+        TextView heading=label(head,"会话设置",16,Color.WHITE);
         head.updateViewLayout(heading,new LinearLayout.LayoutParams(0,-2,1));
-        Button close=button(head,"关闭",this::expandRail);
+        Button close=button(head,"完成",this::expandRail);
         close.setTextColor(Color.WHITE);
         style(close,TILE,10);
 
@@ -2845,17 +2894,22 @@ public final class Main extends Activity {
 
     private void pickSessionDisplay() {
         if(screens.length()==0)return;
-        AppLibrary.Sheet sheet=new AppLibrary.Sheet(this,"远端显示器","选择屏幕，展开可调整对应显示器。",true);
-        expandedScreen=-1;screenModePanel=null;screenModeArrow=null;
+        AppLibrary.Sheet sheet=new AppLibrary.Sheet(this,"远端显示器","",true);
+        expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenBadges.clear();
         final long active=session;
         for(int i=0;i<screens.length();i++){
             JSONArray item=screens.optJSONArray(i);if(item==null)continue;
             long id=item.optLong(0,-1);if(id<0)continue;
             LinearLayout row=sheet.entry(item.optString(1),"",()->{
                 if(active!=session)return;
-                pad.release();resetZoom();command(session,"{\"Screen\":"+id+"}");
-                if(screenDialog!=null)screenDialog.dismiss();
+                if(id==confirmedScreen)return;
+                pad.release();resetZoom();
+                if(command(session,"{\"Screen\":"+id+"}")) {requestedScreen=id;refreshScreenBadges();}
+                else toast("切屏请求未送出");
             });
+            TextView badge=new TextView(this);badge.setTextColor(Color.WHITE);badge.setTextSize(12);
+            badge.setGravity(Gravity.CENTER);row.addView(badge,new LinearLayout.LayoutParams(dp(52),dp(44)));
+            screenBadges.put(id,badge);refreshScreenBadges();
             LinearLayout details=column();
             details.setBackground(shape(0xff29364a,12));
             details.setPadding(dp(12),dp(4),dp(12),dp(8));
@@ -2885,8 +2939,15 @@ public final class Main extends Activity {
         }
         screenModeButton(sheet.shell,"完成",sheet.dialog::dismiss,false);
         screenDialog=sheet.dialog;
-        screenDialog.setOnDismissListener(d->{expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenDialog=null;++screenModeRequest;});
+        screenDialog.setOnDismissListener(d->{expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenDialog=null;screenBadges.clear();++screenModeRequest;});
         dialog=screenDialog;sheet.show(null);
+    }
+
+    private void refreshScreenBadges() {
+        screenBadges.forEach((id,badge)->{
+            badge.setText(id==confirmedScreen?"✓":id==requestedScreen?"已请求":"");
+            badge.setContentDescription(id==confirmedScreen?"当前显示器":id==requestedScreen?"已请求切屏":"");
+        });
     }
 
     private Button screenModeButton(LinearLayout panel,String text,Runnable action,boolean primary){
@@ -2897,29 +2958,45 @@ public final class Main extends Activity {
         return b;
     }
 
+    private void disableScreenModeTree(View view){
+        view.setEnabled(false);
+        if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++)disableScreenModeTree(group.getChildAt(i));
+        }
+    }
     private void screenModeWaiting(String text){
         if(screenModePanel==null)return;
-        screenModePanel.removeAllViews();
-        label(screenModePanel,text,14,0xffb8c7dd);
+        final LinearLayout waitingPanel=screenModePanel;
+        for(int i=0;i<waitingPanel.getChildCount();i++)disableScreenModeTree(waitingPanel.getChildAt(i));
+        final TextView progress=label(waitingPanel,text,14,0xffb8c7dd);
         final int request=++screenModeRequest;
         final long active=session;
         screenModePanel.postDelayed(()->{
             if(active==session && request==screenModeRequest && screenModePanel!=null && expandedScreen>=0){
-                screenModePanel.removeAllViews();
-                label(screenModePanel,"显示器查询超时，请重试",14,0xffb8c7dd);
-                screenModeButton(screenModePanel,"重新查询",()->requestScreenModes(expandedScreen),false);
+                progress.setText("显示器查询超时，请重试");
+                final Button[] retry={null};
+                retry[0]=screenModeButton(waitingPanel,"重新查询",()->{
+                    waitingPanel.removeView(progress);
+                    waitingPanel.removeView(retry[0]);
+                    requestScreenModes(expandedScreen);
+                },false);
             }
         },6000);
     }
     private void requestScreenModes(long id){
         if(!screenModeCapability || screenModePanel==null || id<0)return;
-        screenModeWaiting("正在读取显示器模式…");
-        command(session,"{\"DisplayOptions\":"+id+"}");
+        if(command(session,"{\"DisplayOptions\":"+id+"}"))screenModeWaiting("正在读取显示器模式…");
+        else toast("显示器查询未送出");
     }
     private void applyScreenMode(long id,String target){
         if(id!=expandedScreen || !ownerDesktop || viewOnly || singleApp)return;
-        pad.release();resetZoom();screenModeWaiting("正在应用显示设置…");
-        command(session,"{\"SetDisplayMode\":{\"index\":"+id+",\"target\":"+target+"}}");
+        pad.release();resetZoom();
+        if(command(session,"{\"SetDisplayMode\":{\"index\":"+id+",\"target\":"+target+"}}")){
+            manualDisplayIDs.add(id);requestedScreen=id;refreshScreenBadges();
+            if(manualDisplayHint!=null)manualDisplayHint.setVisibility(View.VISIBLE);
+            screenModeWaiting("正在应用显示设置…");
+        }else toast("显示设置请求未送出");
     }
     private void showScreenModes(JSONObject info){
         long id=info.optLong("index",-1);
@@ -2993,17 +3070,25 @@ public final class Main extends Activity {
             applyVideoMode();updateControls();
         });
         cursorModeGroup.setVisibility(View.GONE);
-        sessionQuality=sessionRow(bar,"画质",Symbol.Kind.IMAGE,()->choose("画质",QUALITY,n->{
+        sessionHeading(bar,"画质");
+        nextConnectionHint=label(bar,"此应用暂不支持实时调整，下次连接生效。",12,0xffb8c7dd);
+        nextConnectionHint.setVisibility(View.GONE);
+        sessionQuality=sessionRow(bar,"画质",Symbol.Kind.IMAGE,()->choose("画质",QUALITY,quality,n->{
             quality=n;
             prefs.edit().putInt("quality"+peer,n).apply();
             applyVideoMode();
             updateControls();
         }));
         LinearLayout advancedPicture=column();advancedPicture.setVisibility(View.GONE);
-        sessionRow(bar,"高级画质设置  ›",Symbol.Kind.IMAGE,()->advancedPicture.setVisibility(advancedPicture.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE));bar.addView(advancedPicture);
+        advancedPicturePanel=advancedPicture;
+        advancedPictureToggle=sessionRow(bar,"高级画质  ›",Symbol.Kind.IMAGE,()->{
+            boolean visible=advancedPicture.getVisibility()!=View.VISIBLE;
+            advancedPicture.setVisibility(visible?View.VISIBLE:View.GONE);
+            advancedPictureToggle.setText(visible?"高级画质  ⌄":"高级画质  ›");
+        });bar.addView(advancedPicture);
         sessionBitrate=new RateControl(true,()->peer,()->{if(peer!=null)applyVideoMode();});advancedPicture.addView(sessionBitrate);
         sessionResolution=sessionRow(advancedPicture,"传输分辨率",Symbol.Kind.DISPLAY,()->choose(
-                "传输分辨率",RESOLUTIONS,n->{
+                "传输分辨率",RESOLUTIONS,resolution,n->{
             resolution=n;
             saveResolution(peer,n);
             applyVideoMode();
@@ -3011,8 +3096,10 @@ public final class Main extends Activity {
         }));
         Switch matchSwitch=new Switch(this);matchSwitch.setText("匹配本机分辨率");matchSwitch.setTextColor(Color.WHITE);matchSwitch.setMinHeight(dp(44));advancedPicture.addView(matchSwitch);sessionRemoteDisplay=matchSwitch;
         matchSwitch.setOnClickListener(v->{matchRemoteDisplay=matchSwitch.isChecked();prefs.edit().putBoolean("matchRemoteDisplay"+peer,matchRemoteDisplay).apply();applyVideoMode();updateControls();});
-        sessionDensity=sessionRow(advancedPicture,"远端显示缩放",Symbol.Kind.DISPLAY,()->choose(
-                "远端显示缩放",DISPLAY_DENSITIES,n->{
+        manualDisplayHint=label(advancedPicture,"本次手动显示模式优先，下次连接恢复匹配设置。",12,0xffb8c7dd);
+        manualDisplayHint.setVisibility(View.GONE);
+        sessionDensity=sessionRow(advancedPicture,"远端显示缩放",Symbol.Kind.SCALE,()->choose(
+                "远端显示缩放",DISPLAY_DENSITIES,displayDensityChoice(peer),n->{
             if(peer==null)return;
             prefs.edit().putInt("displayDensity"+peer,n).apply();
             if(!singleApp || appViewportUpdates) {
@@ -3022,7 +3109,7 @@ public final class Main extends Activity {
             } else toast("显示缩放将在下次连接生效");
             updateControls();
         }));
-        sessionColor=sessionRow(advancedPicture,"色彩",Symbol.Kind.COLOR,()->choose("色彩",COLORS,n->{
+        sessionColor=sessionRow(advancedPicture,"色彩",Symbol.Kind.COLOR,()->choose("色彩",COLORS,color,n->{
             color=n;
             prefs.edit().putInt("color"+peer,n).apply();
             sendColor();
@@ -3046,6 +3133,12 @@ public final class Main extends Activity {
             foldRail();
         });
         clipAction=sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,this::clipboard);
+        sessionDockFallback=sessionRow(sessionInputActions,"显示/隐藏 Dock",Symbol.Kind.DOCK,()->chord(18,91,68));
+        sessionRotateFallback=sessionRow(bar,"旋转屏幕",Symbol.Kind.ROTATE,()->{
+            foldRail();
+            applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
+        });
+        sessionRotateFallback.setVisibility(View.GONE);
         sessionRow(sessionInputActions,"显示桌面",Symbol.Kind.DESKTOP,()->{
             if(mac) chord(122); else chord(91,68);
         });
@@ -3055,8 +3148,8 @@ public final class Main extends Activity {
         securityActions=column();
         bar.addView(securityActions,new LinearLayout.LayoutParams(-1,-2));
         sessionHeading(securityActions,"安全");
-        privacyAction=sessionRow(securityActions,"开启隐私屏",Symbol.Kind.DESKTOP,()->requestPrivacySetting(true));
-        lockAction=sessionRow(securityActions,"断开时锁屏",Symbol.Kind.SETTINGS,()->requestPrivacySetting(false));
+        privacyAction=protectionSwitch(securityActions,"隐私屏",true);
+        lockAction=protectionSwitch(securityActions,"断开时锁屏",false);
         updatePrivacyActions();
         sessionHeading(bar,"排障");
         performanceHUDToggle=new android.widget.Switch(this);
@@ -3067,7 +3160,7 @@ public final class Main extends Activity {
             if(syncingPerformanceHUD || peer==null)return;
             prefs.edit().putBoolean("performanceHUD"+peer,on).apply();updatePerformanceHUD();
         });
-        nativeGPUChoice=sessionRow(bar,"Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)],Symbol.Kind.DISPLAY,()->{
+        nativeGPUChoice=sessionRow(bar,"Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)],Symbol.Kind.CHIP,()->{
             if(peer==null || !windowsHost || singleApp)return;
             final String target=peer;
             dialog=new android.app.AlertDialog.Builder(this)
@@ -3085,6 +3178,15 @@ public final class Main extends Activity {
             .setTitle("已连接但画面全黑？")
             .setMessage("远端显示器可能已休眠。切换到「鼠标指针」，轻滑唤醒；也可以刷新画面或切换远端显示器。")
             .setPositiveButton("知道了",null).show());
+    }
+
+    private Switch protectionSwitch(LinearLayout group,String label,boolean privacy){
+        Switch control=new Switch(this);control.setText(label);control.setTextColor(Color.WHITE);
+        control.setMinHeight(dp(44));control.setPadding(dp(8),0,dp(8),0);
+        group.addView(control,-1,-2);
+        // Render checked state from the host acknowledgement, not a local guess.
+        control.setOnClickListener(v->{requestPrivacySetting(privacy);updatePrivacyActions();});
+        return control;
     }
 
     private void sendColor() { command(session,"{\"Color\":\""+COLOR_IDS[color]+"\"}"); }
@@ -3363,7 +3465,7 @@ public final class Main extends Activity {
         if(viewOnly || !resumed || !foreground) return;
         if(androidPeer.android()) { if(keyboard.isShown()) keyboard.close(); else openKeyboard(3); return; }
         if(keyboardPassthrough || keyboard.isShown()) { keyboard(); return; }
-        int page=peer==null?prefs.getInt("sessionKeyboardType",1):prefs.getInt("sessionKeyboardType"+peer,prefs.getInt("sessionKeyboardType",1));
+        int page=savedKeyboardType(peer);
         if(page<0 || page>4) page=1;
         openKeyboard(page);
     }
@@ -3393,12 +3495,12 @@ public final class Main extends Activity {
             if(id==22) { getSystemService(android.view.inputmethod.InputMethodManager.class).showInputMethodPicker(); return true; }
             if(id==21) { releaseHardwareKeys(); keyboardPassthrough=false; keyboard.close(); return true; }
             if(id==20) {
-                prefs.edit().putBoolean(peer==null?"floatingKeyboard":"floatingKeyboard"+peer,!floating).apply();
+                prefs.edit().putBoolean(peer==null?CONNECTION_DEFAULTS+"floatingKeyboard":"floatingKeyboard"+peer,!floating).apply();
                 if(shown && !keyboard.phoneIme()) placeKeyboard(!floating);
                 return true;
             }
             // Apply after the popup leaves the window so the phone IME can focus.
-            prefs.edit().putInt(peer==null?"sessionKeyboardType":"sessionKeyboardType"+peer,id-10).apply();
+            prefs.edit().putInt(peer==null?CONNECTION_DEFAULTS+"sessionKeyboardType":"sessionKeyboardType"+peer,id-10).apply();
             stage.post(()->openKeyboard(id-10));
             return true;
         });
@@ -3417,8 +3519,7 @@ public final class Main extends Activity {
     void closePhoneKeyboard() { if(keyboard!=null && keyboard.phoneIme()) keyboard.close(); }
 
     private boolean savedFloatingKeyboard(){
-        boolean fallback=prefs.getBoolean("floatingKeyboard",false);
-        return peer==null?fallback:prefs.getBoolean("floatingKeyboard"+peer,fallback);
+        return savedFloatingKeyboard(peer);
     }
 
     private void placeKeyboard(boolean floating) {
@@ -3437,6 +3538,7 @@ public final class Main extends Activity {
     private void foldRail() {
         sessionTimer.removeCallbacks(hideRailWhenIdle);
         panel.setVisibility(View.GONE);
+        if(menuBackdrop!=null)menuBackdrop.setVisibility(View.GONE);
         updatePerformanceHUD();
         rail.setVisibility(View.GONE);
         handle.setVisibility(View.VISIBLE);
@@ -3444,7 +3546,7 @@ public final class Main extends Activity {
     }
 
     void switchKeyboardMode(int page) {
-        prefs.edit().putInt("sessionKeyboardType", page).apply();
+        prefs.edit().putInt(peer==null?CONNECTION_DEFAULTS+"sessionKeyboardType":"sessionKeyboardType"+peer, page).apply();
         stage.post(() -> openKeyboard(page));
     }
 
@@ -3739,13 +3841,26 @@ public final class Main extends Activity {
     private void fit() {
         int sw=stage.getWidth(), sh=stage.getHeight();
         if(sw<=0 || sh<=0) return;
-        boolean portrait=sw<sh;
         layoutSessionControls(sw,sh);
-        int panelWidth=Math.min(dp(316),Math.max(1,sw-dp(12)));
-        int panelHeight=Math.min(sh,dp(480));
-        int gravity=Gravity.TOP|(railLeft?Gravity.LEFT:Gravity.RIGHT);
-        int side=dp(6);
-        int top=Math.max(0,Math.min(sh-panelHeight,Math.round(handle.getY()+handle.getHeight()/2f-panelHeight/2f)));
+        positionSessionPanel(sw,sh);
+        fitVideo(sw,sh,false);
+        if(restoreFitHint!=null) {
+            boolean show=manuallyZoomed && Math.abs(zoom-defaultTouchZoom())>.005f;
+            if(!show)manuallyZoomed=false;
+            restoreFitHint.setVisibility(show?View.VISIBLE:View.GONE);
+        }
+        pad.invalidate();
+    }
+
+    private void positionSessionPanel(int sw,int sh) {
+        if(sw<=0 || sh<=0 || panel==null)return;
+        boolean narrow=sw<dp(480) && sh>sw;
+        int panelWidth=narrow?Math.max(1,sw-dp(12)):Math.min(dp(348),Math.max(1,sw-dp(12)));
+        int panelHeight=Math.min(sh-dp(8),dp(540));
+        panelHeight=Math.max(1,panelHeight);
+        int gravity=Gravity.TOP|(narrow?Gravity.CENTER_HORIZONTAL:railLeft?Gravity.LEFT:Gravity.RIGHT);
+        int side=narrow?0:dp(6);
+        int top=narrow?Math.max(0,sh-panelHeight-dp(4)):Math.max(0,Math.min(sh-panelHeight,Math.round(handle.getY()+handle.getHeight()/2f-panelHeight/2f)));
         FrameLayout.LayoutParams menu=(FrameLayout.LayoutParams)panel.getLayoutParams();
         if(menu.width!=panelWidth || menu.height!=panelHeight || menu.gravity!=gravity || menu.leftMargin!=(railLeft?side:0) || menu.rightMargin!=(railLeft?0:side) || menu.topMargin!=top) {
             menu.width=panelWidth;
@@ -3756,13 +3871,6 @@ public final class Main extends Activity {
             menu.topMargin=top;
             panel.setLayoutParams(menu);
         }
-        fitVideo(sw,sh,false);
-        if(restoreFitHint!=null) {
-            boolean show=manuallyZoomed && Math.abs(zoom-defaultTouchZoom())>.005f;
-            if(!show)manuallyZoomed=false;
-            restoreFitHint.setVisibility(show?View.VISIBLE:View.GONE);
-        }
-        pad.invalidate();
     }
 
     // The stage is clipped above a docked keyboard. The video continues to
@@ -4392,6 +4500,14 @@ public final class Main extends Activity {
     }
 
     private void update(long id, String s) throws JSONException {
+        if(s.startsWith("current-screen ")){
+            String[] parts=s.split(" ");
+            if(parts.length==3 && Long.parseLong(parts[1])==videoGeneration){
+                confirmedScreen=Long.parseLong(parts[2]);requestedScreen=-1;
+                refreshScreenBadges();
+            }
+            return;
+        }
         if(s.startsWith("cursor-media ")){
             String[] p=s.split(" ");
             if(p.length==3 && Long.parseLong(p[1])==videoGeneration){nativeCursor="1".equals(p[2]);pad.invalidate();}
@@ -4624,7 +4740,7 @@ public final class Main extends Activity {
             screens=new JSONArray();
             mediaEnabled=mediaBulk=false;
             keyboardPassthrough=false;
-            pad.pointer.direct=singleApp?prefs.getBoolean("appDirect"+peer,true):connectionToggle(peer,"direct",false);
+            pad.pointer.direct=singleApp?connectionToggle(peer,"appDirect",true):connectionToggle(peer,"direct",false);
             matchRemoteDisplay=!singleApp && savedDisplayMatch(peer);
             // Hot-switch stays in the current user-selected orientation.
             if(singleApp)awaitAppViewportLayout();
@@ -4657,7 +4773,7 @@ public final class Main extends Activity {
             mediaEnabled=mediaBulk=privacyAllowed=lockSupported=false;
             screens=new JSONArray();
             blocked=true;
-            pad.pointer.direct=prefs.getBoolean("appDirect"+target.origin,true);
+            pad.pointer.direct=connectionToggle(target.origin,"appDirect",true);
             setWatch(true);
             foldRail();
             resetZoom();
@@ -4756,6 +4872,7 @@ public final class Main extends Activity {
                 privacyAllowed=ownerDesktop && obj.optBoolean("privacy_screen_supported") && obj.optBoolean("privacy_screen_allowed");
                 lockSupported=ownerDesktop && obj.optBoolean("lock_on_disconnect_supported");
             } else {screens=new JSONArray(s.substring(8));screenModeCapability=false;}
+            confirmedScreen=requestedScreen=-1;manualDisplayIDs.clear();
             tools.setVisibility(View.VISIBLE);
             updateControls();
             if (color!=0 && androidPeer.desktop()) sendColor();
