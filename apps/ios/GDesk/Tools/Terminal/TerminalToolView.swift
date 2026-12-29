@@ -24,10 +24,12 @@ struct TerminalToolView:View {
                             Button { model.select(tab.id) } label:{
                                 Label(tab.title.isEmpty ? "终端" : tab.title,
                                     systemImage:tab.status=="running" ? "terminal.fill" : "terminal")
-                                    .lineLimit(1).padding(.horizontal,9).frame(minHeight:40)
+                                    .lineLimit(1).padding(.horizontal,9).frame(minHeight:44)
                             }
                             .buttonStyle(.plain)
                             .background(model.active==tab.id ? Color.accentColor.opacity(0.16) : Color.clear,in:Capsule())
+                            .accessibilityLabel(tab.title.isEmpty ? "终端" : tab.title)
+                            .accessibilityValue(tab.status=="running" ? "运行中" : tab.status=="connecting" ? "连接中" : tab.status=="exited" ? "已退出" : "已断开")
                             .accessibilityAddTraits(model.active==tab.id ? .isSelected : [])
                             .contextMenu {
                                 Button("关闭这个终端",role:.destructive) { confirmClose=tab.id }
@@ -42,8 +44,8 @@ struct TerminalToolView:View {
                 Menu {
                     if model.shells.isEmpty { Button("默认 Shell"){model.open(nil)} }
                     else { ForEach(model.shells) { s in Button(s.label.isEmpty ? s.id : s.label){model.open(s.id)} } }
-                } label:{Image(systemName:"plus").frame(minWidth:40,minHeight:44)}
-                    .accessibilityLabel("新建终端").disabled(!model.canOpen)
+                } label:{Image(systemName:"plus").frame(minWidth:44,minHeight:44)}
+                    .accessibilityLabel("新建终端").accessibilityHint("选择远端 Shell").disabled(!model.canOpen)
                 Menu {
                     Button("放大字体",systemImage:"plus.magnifyingglass"){model.fontSize=min(24,model.fontSize+1)}
                     Button("缩小字体",systemImage:"minus.magnifyingglass"){model.fontSize=max(10,model.fontSize-1)}
@@ -53,7 +55,7 @@ struct TerminalToolView:View {
                     if let id=model.active {
                         Button("关闭当前终端",systemImage:"xmark.circle",role:.destructive){confirmClose=id}
                     }
-                } label:{Image(systemName:"ellipsis.circle").frame(minWidth:40,minHeight:44)}.accessibilityLabel("终端选项")
+                } label:{Image(systemName:"ellipsis.circle").frame(minWidth:44,minHeight:44)}.accessibilityLabel("终端选项")
             }
             .padding(.horizontal,8)
             if !statusLine.isEmpty {

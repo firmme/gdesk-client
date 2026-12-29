@@ -120,6 +120,9 @@ struct PortsToolView: View {
             Label(error, systemImage: "exclamationmark.triangle").font(.footnote).foregroundStyle(.orange)
         }
         if model.busy(rule.id) {
+            Button(role: .destructive) { attempt { try model.stop(rule.id, send: session.send) } } label: {
+                Label("停止", systemImage: "stop.circle")
+            }.disabled(model.pending[rule.id] == .stopping).accessibilityLabel("停止 " + rule.name)
             if let p = bound {
                 Button {
                     UIPasteboard.general.setItems([["public.utf8-plain-text":"127.0.0.1:\(p)"]], options: [.localOnly: true])
@@ -131,9 +134,6 @@ struct PortsToolView: View {
                     } label: { Label("在这里打开网页", systemImage: "safari") }
                 }
             }
-            Button(role: .destructive) { attempt { try model.stop(rule.id, send: session.send) } } label: {
-                Label("停止", systemImage: "stop.circle")
-            }.disabled(model.pending[rule.id] == .stopping)
         } else {
             HStack {
                 Button { attempt { try model.start(rule.id, send: session.send) } } label: {
@@ -202,6 +202,10 @@ private struct PortEditorView: View {
                 } header: { Text("被控端可访问的服务") } footer: {
                     Text("127.0.0.1 表示被控电脑本身。其他目标须符合该电脑已有的访问策略。")
                 }
+                Section("映射方向") {
+                    Label("监听 " + localPreview, systemImage: "iphone")
+                    Label("目标 " + targetPreview, systemImage: "arrow.turn.down.right")
+                }.font(.subheadline.monospacedDigit()).accessibilityElement(children: .combine)
                 if let problem { Text(problem).foregroundStyle(.red).accessibilityIdentifier("ports.error") }
                 Section {
                     Button("保存并启动") { save(start: true) }.disabled(!canStart)
@@ -214,6 +218,17 @@ private struct PortEditorView: View {
                 ToolbarItem(placement: .confirmationAction) { Button("保存") { save(start: false) } }
             }
         }
+    }
+    private var localPreview: String {
+        let value = draft.local.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "127.0.0.1:" + (value.isEmpty || value == "0" ? "自动" : value)
+    }
+    private var targetPreview: String {
+        let value = draft.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let host = value.isEmpty ? "127.0.0.1" : value
+        let address = host.contains(":") && !host.hasPrefix("[") ? "[" + host + "]" : host
+        let port = draft.remote.trimmingCharacters(in: .whitespacesAndNewlines)
+        return address + ":" + (port.isEmpty ? "待填写" : port)
     }
     private func save(start: Bool) {
         do { try onSave(draft, start); dismiss() }

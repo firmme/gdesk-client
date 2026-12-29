@@ -327,7 +327,7 @@ final class Workbench {
             @Override
             public void onLongPressMenu(String visibleText, String tappedLine) {
                 String[] opts = {"复制当前行", "复制当前屏", "粘贴", "发送 Ctrl+C", "清屏 (Ctrl+L)"};
-                app.dialog=AppLibrary.choices(app,"终端操作","复制、粘贴与终端快捷键",opts,-1,false,which->{
+                app.dialog=AppLibrary.choices(app,"终端操作","",opts,-1,false,which->{
                             if (which == 0) copyTextToClipboard(tappedLine, "已复制当前行");
                             else if (which == 1) copyTextToClipboard(visibleText, "已复制当前屏内容");
                             else if (which == 2) pasteClipboardToTerminal();
@@ -348,15 +348,15 @@ final class Workbench {
         toolButton(keys, "Ctrl+C", () -> sendTermInput(new byte[]{0x03}));
         toolButton(keys, "Esc", () -> sendTermInput(new byte[]{0x1B}));
         toolButton(keys, "Tab", () -> sendTermInput(new byte[]{'\t'}));
-        toolButton(keys, "↑", () -> sendArrow('A'));
-        toolButton(keys, "↓", () -> sendArrow('B'));
-        toolButton(keys, "←", () -> sendArrow('D'));
-        toolButton(keys, "→", () -> sendArrow('C'));
+        toolButton(keys, "↑", () -> sendArrow('A')).setContentDescription("向上键");
+        toolButton(keys, "↓", () -> sendArrow('B')).setContentDescription("向下键");
+        toolButton(keys, "←", () -> sendArrow('D')).setContentDescription("向左键");
+        toolButton(keys, "→", () -> sendArrow('C')).setContentDescription("向右键");
         toolButton(keys, "Home", () -> sendTermInput("\033[H".getBytes(StandardCharsets.US_ASCII)));
         toolButton(keys, "End", () -> sendTermInput("\033[F".getBytes(StandardCharsets.US_ASCII)));
         toolButton(keys, "粘贴", this::pasteClipboardToTerminal);
-        toolButton(keys, "A-", () -> { if (termView != null) termView.adjustFontSp(-1f); });
-        toolButton(keys, "A+", () -> { if (termView != null) termView.adjustFontSp(1f); });
+        toolButton(keys, "A-", () -> { if (termView != null) termView.adjustFontSp(-1f); }).setContentDescription("缩小终端字体");
+        toolButton(keys, "A+", () -> { if (termView != null) termView.adjustFontSp(1f); }).setContentDescription("放大终端字体");
     }
 
     private void sendArrow(char code) {
@@ -428,6 +428,9 @@ final class Workbench {
             tv.setTextColor(sel ? ACTION_TEXT : Main.TEXT);
             tv.setTextSize(14);
             tv.setSelected(sel);
+            tv.setContentDescription("终端标签 " + (i + 1) + "：" + t.title + "，" +
+                    ("running".equals(t.status) ? "运行中" : "connecting".equals(t.status) ? "连接中" : "未运行") +
+                    (sel ? "，当前" : ""));
             tv.setGravity(Gravity.CENTER_VERTICAL);
             tv.setMinHeight(app.dp(48));
             tv.setSingleLine();
@@ -448,7 +451,7 @@ final class Workbench {
             chip.addView(closeBtn);
         }
         if (!termDisconnected) {
-            toolButton(termTabStrip, "+ 新建", this::promptNewTermTab);
+            toolButton(termTabStrip, "+ 新建", this::promptNewTermTab).setContentDescription("新建终端，选择远端 Shell");
         }
     }
 
@@ -1565,6 +1568,24 @@ final class Workbench {
         }
         form.addView(rportEt);
 
+        TextView routePreview = app.label(form, "", 14, Main.SUB);
+        Runnable refreshRoute = () -> {
+            String local = localEt.getText().toString().trim();
+            String host = hostEt.getText().toString().trim();
+            String remote = rportEt.getText().toString().trim();
+            routePreview.setText("监听 127.0.0.1:" + (local.isEmpty() || "0".equals(local) ? "自动" : local)
+                    + " → 目标 " + portAddress(host.isEmpty() ? "127.0.0.1" : host, remote.isEmpty() ? "待填写" : remote));
+        };
+        android.text.TextWatcher routeWatcher = new android.text.TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) { refreshRoute.run(); }
+            public void afterTextChanged(android.text.Editable s) {}
+        };
+        localEt.addTextChangedListener(routeWatcher);
+        hostEt.addTextChangedListener(routeWatcher);
+        rportEt.addTextChangedListener(routeWatcher);
+        refreshRoute.run();
+
         if (existing == null) {
             LinearLayout presets = hstrip(form);
             toolButton(presets, "macOS 屏幕共享", () -> {
@@ -1582,6 +1603,10 @@ final class Workbench {
                 .setNeutralButton("保存并启动", (d, i) -> savePresetFromForm(existing, nameEt, localEt, hostEt, rportEt, true))
                 .setNegativeButton("取消", null)
                 .show();
+    }
+
+    private static String portAddress(String host,String port) {
+        return (host.contains(":") && !host.startsWith("[") ? "[" + host + "]" : host) + ":" + port;
     }
 
     private void savePresetFromForm(
@@ -1719,12 +1744,12 @@ final class Workbench {
             LinearLayout card = app.lightCard(portListBox);
 
             LinearLayout hdr = app.row(card);
-            String badge = running ? "● 运行中"
+            String badge = running ? (effPort > 0 ? "● 运行中" : "◌ 等待监听地址")
                     : auth ? "◌ 等待确认…"
                     : "error".equals(stateStr) ? "● " + portErrorLabel(st.optString("error_kind"))
                     : "disconnected".equals(stateStr) ? "○ 已断线释放"
                     : "○ 已停止";
-            int badgeColor = running ? Main.HOME_GREEN : ("error".equals(stateStr) ? DANGER : Main.SUB);
+            int badgeColor = running && effPort > 0 ? Main.HOME_GREEN : ("error".equals(stateStr) ? DANGER : Main.SUB);
             TextView name = app.label(hdr, preset.optString("name"), 15, Main.TEXT);
             name.setTypeface(Typeface.DEFAULT_BOLD);
             app.grow(name);
@@ -1734,7 +1759,7 @@ final class Workbench {
             String localDisp = running && effPort > 0
                     ? "127.0.0.1:" + effPort
                     : (preset.optInt("local_port", 0) == 0 ? "127.0.0.1:自动" : "127.0.0.1:" + preset.optInt("local_port"));
-            String targetDisp = preset.optString("remote_host") + ":" + preset.optInt("remote_port");
+            String targetDisp = portAddress(preset.optString("remote_host"),String.valueOf(preset.optInt("remote_port")));
             app.label(card, localDisp + "  →  " + targetDisp, 14, ACTION_TEXT);
 
             if (st != null) {
@@ -1755,7 +1780,7 @@ final class Workbench {
 
             LinearLayout btns = hstrip(card);
             if (running || auth) {
-                toolButton(btns, "停止", () -> stopPortRule(id));
+                toolButton(btns, "停止", () -> stopPortRule(id)).setContentDescription("停止 " + preset.optString("name"));
                 if (running && effPort > 0) {
                     final String addr = "127.0.0.1:" + effPort;
                     toolButton(btns, "复制地址", () -> copyTextToClipboard(addr, "已复制 " + addr));
@@ -1771,7 +1796,9 @@ final class Workbench {
                     }
                 }
             } else {
-                primaryButton(btns, "启动", () -> startPortRule(preset));
+                Button start=primaryButton(btns, "启动", () -> startPortRule(preset));
+                start.setEnabled(portReady && !portDisconnected);
+                start.setContentDescription("启动 " + preset.optString("name"));
                 toolButton(btns, "编辑", () -> showPortPresetDialog(preset));
                 toolButton(btns, "删除", () -> {
                     app.dialog = new AlertDialog.Builder(app)
