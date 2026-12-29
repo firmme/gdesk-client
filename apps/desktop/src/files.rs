@@ -1030,7 +1030,18 @@ fn walk_local_tree(root: &Path) -> Result<Vec<TreeItem>> {
 }
 
 /// Host handler for Files v2 requests (`Action::FileV2(Request)`).
-pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStream, mut b: RecvStream) -> Result<()> {
+pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStream, mut b: RecvStream, log: Option<crate::operation_log::Context>) -> Result<()> {
+    use crate::operation_log::{Detail, Span, status};
+    let event = match &req {
+        Request::Mkdir { .. } => Some(("mkdir", Detail::default())),
+        Request::Rename { .. } => Some(("rename", Detail::default())),
+        Request::Delete { .. } => Some(("delete", Detail::default())),
+        Request::PutFile { size, .. } => Some(("upload", Detail { bytes: Some(*size), ..Detail::default() })),
+        Request::GetFile { .. } => Some(("download", Detail::default())),
+        _ => None,
+    };
+    let mut history = event.map(|(e, detail)| Span::start(log, e, detail));
+    let mut finish_log = |result| { if let Some(h) = &mut history { h.finish(result); } };
     if matches!(req, Request::Mkdir { .. } | Request::Rename { .. }
         | Request::Delete { .. } | Request::PutFile { .. })
     {
@@ -1079,6 +1090,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                 }
             }
             .await;
+            finish_log(status(res.is_ok()));
             match res {
                 Ok(()) => tools::write(&mut s, &WireResult::Ok(true)).await?,
                 Err(e) => tools::write(&mut s, &WireResult::<bool>::Err(e.to_string())).await?,
@@ -1091,6 +1103,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                 Ok(())
             }
             .await;
+            finish_log(status(res.is_ok()));
             match res {
                 Ok(()) => tools::write(&mut s, &WireResult::Ok(true)).await?,
                 Err(e) => tools::write(&mut s, &WireResult::<bool>::Err(e.to_string())).await?,
@@ -1117,6 +1130,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                 Ok(())
             }
             .await;
+            finish_log(status(res.is_ok()));
             match res {
                 Ok(()) => tools::write(&mut s, &WireResult::Ok(true)).await?,
                 Err(e) => tools::write(&mut s, &WireResult::<bool>::Err(e.to_string())).await?,
@@ -1143,6 +1157,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                 && !custom_name.is_empty()
             {
                 if let Err(e) = validate_leaf_name(&custom_name, local_platform()) {
+                    finish_log("failed");
                     tools::write(&mut s, &PutInitReply::Err(e.to_string())).await?;
                     s.finish()?;
                     return Ok(());
@@ -1153,6 +1168,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             }
             if let Some(parent) = target.parent() {
                 if let Err(e) = tokio::fs::create_dir_all(parent).await {
+                    finish_log("failed");
                     tools::write(&mut s, &PutInitReply::Err(format!("无法创建目录：{e}"))).await?;
                     s.finish()?;
                     return Ok(());
@@ -1163,6 +1179,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             if exists {
                 match conflict {
                     ConflictMode::Ask => {
+                        finish_log("conflict");
                         let meta = tokio::fs::symlink_metadata(&target).await.ok();
                         let existing_size = meta.as_ref().map(|m| m.len());
                         let existing_modified = meta
@@ -1187,6 +1204,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                         return Ok(());
                     }
                     ConflictMode::Skip => {
+                        finish_log("skipped");
                         tools::write(&mut s, &PutInitReply::Skipped).await?;
                         s.finish()?;
                         return Ok(());
@@ -1204,6 +1222,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                 match prepare_receiver_part(&target, size, modified_ns).await {
                     Ok(v) => v,
                     Err(e) => {
+                        finish_log("failed");
                         tools::write(&mut s, &PutInitReply::Err(e.to_string())).await?;
                         s.finish()?;
                         return Ok(());
@@ -1225,6 +1244,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             let (part_path, meta_path) = part_paths(&target);
             let mut hasher = match decision {
                 ResumeDecision::Abort => {
+                    finish_log("cancelled");
                     drop(part_file);
                     let _ = tokio::fs::remove_file(&part_path).await;
                     let _ = tokio::fs::remove_file(&meta_path).await;
@@ -1266,6 +1286,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             let mut expected_hash = [0u8; 32];
             b.read_exact(&mut expected_hash).await?;
             if &expected_hash != hasher.finalize().as_bytes() {
+                finish_log("failed");
                 drop(part_file);
                 let _ = tokio::fs::remove_file(&part_path).await;
                 let _ = tokio::fs::remove_file(&meta_path).await;
@@ -1276,8 +1297,10 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             part_file.sync_all().await?;
             drop(part_file);
             if let Err(e) = commit_part_file(&part_path, &meta_path, &target, overwrite).await {
+                finish_log("failed");
                 tools::write(&mut s, &WireResult::<String>::Err(e.to_string())).await?;
             } else {
+                finish_log("success");
                 tools::write(&mut s, &WireResult::Ok(final_path_str)).await?;
             }
         }
@@ -1285,12 +1308,14 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             let meta = match tokio::fs::symlink_metadata(&src).await {
                 Ok(m) => m,
                 Err(e) => {
+                    finish_log("failed");
                     tools::write(&mut s, &WireResult::<GetInitMeta>::Err(e.to_string())).await?;
                     s.finish()?;
                     return Ok(());
                 }
             };
             if is_link(&meta) || !meta.is_file() {
+                finish_log("failed");
                 tools::write(
                     &mut s,
                     &WireResult::<GetInitMeta>::Err("仅支持下载普通文件".into()),
@@ -1304,6 +1329,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             let mut file = match tokio::fs::File::open(&src).await {
                 Ok(f) => f,
                 Err(e) => {
+                    finish_log("failed");
                     tools::write(&mut s, &WireResult::<GetInitMeta>::Err(e.to_string())).await?;
                     s.finish()?;
                     return Ok(());
@@ -1345,7 +1371,8 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
                 left -= n as u64;
             }
             s.write_all(hasher.finalize().as_bytes()).await?;
-            let _ok: bool = tools::read(&mut b).await.unwrap_or(false);
+            let ok: bool = tools::read(&mut b).await.unwrap_or(false);
+            finish_log(status(ok));
         }
     }
     s.finish()?;
@@ -1517,6 +1544,7 @@ pub enum FileCmd {
 
 #[derive(Default)]
 pub struct FileSessionState {
+    pub(crate) log_context: Option<crate::operation_log::Context>,
     pub ready: bool,
     pub incompatible: Option<String>,
     pub disconnected: Option<String>,
@@ -1558,15 +1586,17 @@ async fn rpc_v2<T: serde::de::DeserializeOwned>(
 pub async fn run_host(c: &Connection, p: &PanelRef) -> Result<()> {
     crate::audit::opened(p).await;
     let cache = DirectoryCache::default();
+    let log = p.lock().unwrap().log_context.clone();
     let sem = Arc::new(Semaphore::new(8));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         let (s, b) = c.accept_bi().await?;
         let permit = sem.clone().acquire_owned().await?;
         let cache = cache.clone();
+        let log = log.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            let _ = tools::serve_file_stream(cache, s, b).await;
+            let _ = tools::serve_file_stream(cache, s, b, log).await;
         });
         while tasks.try_join_next().is_some() {}
     }
@@ -1577,9 +1607,12 @@ pub async fn run_controller(
     p: &PanelRef,
     legacy_rx: &mut mpsc::Receiver<Action>,
 ) -> Result<()> {
+    use crate::operation_log::{Detail, record, status};
+    let log = p.lock().unwrap().log_context.clone();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<FileCmd>();
     let state = Arc::new(Mutex::new(FileSessionState {
         cmd_tx: Some(cmd_tx.clone()),
+        log_context: log.clone(),
         remote_sort: FileUiPrefs::load().remote_sort,
         ..Default::default()
     }));
@@ -1660,6 +1693,7 @@ pub async fn run_controller(
     let worker_conflicts = pending_conflicts.clone();
     let worker_batch = batch_conflict.clone();
     let worker_cmd_tx = cmd_tx.clone();
+    let worker_log = log.clone();
     // Dropping the controller (including a losing select branch) cancels the worker.
     let mut transfer_tasks = tokio::task::JoinSet::new();
     transfer_tasks.spawn(async move {
@@ -1676,6 +1710,7 @@ pub async fn run_controller(
                     &worker_conflicts,
                     &worker_batch,
                     id,
+                    worker_log.clone(),
                 )
                 .await;
                 while let Ok(next_id) = xfer_rx.try_recv() {
@@ -1755,7 +1790,9 @@ pub async fn run_controller(
                             }
                         }
                         FileCmd::Mkdir { path, refresh_dir, sort } => {
-                            match rpc_v2::<bool>(c, &Request::Mkdir { path }, 0).await {
+                            let result = rpc_v2::<bool>(c, &Request::Mkdir { path }, 0).await;
+                            record(log.as_ref(), "mkdir", status(result.is_ok()), Detail::default());
+                            match result {
                                 Ok(_) => {
                                     state.lock().unwrap().status = "已新建远端文件夹".into();
                                     let _ = cmd_tx.send(FileCmd::ListPage {
@@ -1772,7 +1809,9 @@ pub async fn run_controller(
                             }
                         }
                         FileCmd::Rename { src, dst, refresh_dir, sort } => {
-                            match rpc_v2::<bool>(c, &Request::Rename { src, dst }, 0).await {
+                            let result = rpc_v2::<bool>(c, &Request::Rename { src, dst }, 0).await;
+                            record(log.as_ref(), "rename", status(result.is_ok()), Detail::default());
+                            match result {
                                 Ok(_) => {
                                     state.lock().unwrap().status = "远端重命名成功".into();
                                     let _ = cmd_tx.send(FileCmd::ListPage {
@@ -1789,6 +1828,7 @@ pub async fn run_controller(
                             }
                         }
                         FileCmd::DeleteBatch { paths, refresh_dir, sort } => {
+                            let count = paths.len();
                             let mut ok_count = 0usize;
                             let mut err_msg = None;
                             for path in paths {
@@ -1797,6 +1837,7 @@ pub async fn run_controller(
                                     Err(e) => err_msg = Some(e.to_string()),
                                 }
                             }
+                            record(log.as_ref(), "delete", status(err_msg.is_none()), Detail { count: Some(count), ..Detail::default() });
                             {
                                 let mut st = state.lock().unwrap();
                                 st.status = match err_msg {
@@ -2088,6 +2129,7 @@ async fn run_transfer_job(
     >,
     batch_conflict: &Arc<Mutex<Option<ConflictMode>>>,
     job_id: u64,
+    log: Option<crate::operation_log::Context>,
 ) {
     let snapshot = {
         let mut st = state.lock().unwrap();
@@ -2101,6 +2143,9 @@ async fn run_transfer_job(
         job.status = TransferStatus::Running;
         job.clone()
     };
+
+    let action = match snapshot.direction { TransferDirection::Upload => "upload", TransferDirection::Download => "download" };
+    let mut history = crate::operation_log::Span::start(log, action, crate::operation_log::Detail { bytes: Some(snapshot.total_bytes), ..Default::default() });
 
     let effective_conflict = batch_conflict
         .lock()
@@ -2134,6 +2179,13 @@ async fn run_transfer_job(
         }
     };
 
+    history.finish(match &result {
+        Ok(TransferOutcome::Completed { .. }) => "success",
+        Ok(TransferOutcome::Skipped) => "skipped",
+        Ok(TransferOutcome::Cancelled) => "cancelled",
+        Err(_) if snapshot.cancelled.load(AtomicOrdering::SeqCst) => "cancelled",
+        Err(_) => "failed",
+    });
     let mut st = state.lock().unwrap();
     if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
         job.speed_bps = 0.0;
@@ -2806,11 +2858,16 @@ mod tests {
         std::fs::write(local_src.join("中文目录/文件2.bin"), &payload_a)?;
         std::fs::write(local_src.join("中文目录/子目录/说明10.txt"), &payload_b)?;
 
+        let log_dir = tempfile::tempdir()?;
+        let host_log = log_dir.path().join("host.log");
+        let ctrl_log = log_dir.path().join("controller.log");
         let host_panel = PanelRef::default();
+        host_panel.lock().unwrap().log_context = Some(crate::operation_log::Context::test(host_log.clone(), "files", "host"));
         let hp = host_panel.clone();
         let host_task = tokio::spawn(async move { run_host(&host, &hp).await });
 
         let ctrl_panel = PanelRef::default();
+        ctrl_panel.lock().unwrap().log_context = Some(crate::operation_log::Context::test(ctrl_log.clone(), "files", "controller"));
         let cp = ctrl_panel.clone();
         let (_ltx, mut lrx) = mpsc::channel(4);
         let ctrl_task = tokio::spawn(async move { run_controller(&caller, &cp, &mut lrx).await });
@@ -2991,6 +3048,16 @@ mod tests {
 
         ctrl_task.abort();
         host_task.abort();
+        for path in [host_log, ctrl_log] {
+            let log = std::fs::read_to_string(path)?;
+            let entries: Vec<serde_json::Value> = log.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
+            for event in ["upload", "download"] {
+                assert!(entries.iter().any(|e| e["event"] == event && e["result"] == "success"), "log missing {event}: {log}");
+            }
+            assert!(!log.contains("hello chinese file content"));
+            assert!(!log.contains("local_src"));
+            assert!(!log.contains("remote_dir"));
+        }
         Ok(())
     }
 

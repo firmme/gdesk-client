@@ -139,6 +139,7 @@ impl Panel {
 
 #[derive(Default)]
 pub struct Panel {
+    pub(crate) log_context: Option<crate::operation_log::Context>,
     pub app_window: bool,
     pub app_handoff: bool,
     pub hot_switch: bool,
@@ -365,6 +366,11 @@ pub async fn run(
         let mut panel = p.lock().unwrap();
         panel.tx = Some(tx);
         panel.requested_kind = Some(r.kind);
+        panel.log_context = {
+            let model = state.lock().unwrap();
+            crate::operation_log::Context::session(r.kind, r.caller, &r.sid,
+                model.peers.iter().find(|d| d.id == r.peer).map(|d| d.name.as_str()))
+        };
         // This uses the hub's same-account roster, not peer-advertised video flags.
         panel.owner_desktop = owner_desktop(&state.lock().unwrap(), r.kind, &r.peer);
         if audit_supported && !r.caller {
@@ -568,14 +574,23 @@ fn mac_file_request(a: Action) -> Action {
         other => other,
     }
 }
-pub(crate) async fn serve_file_stream(cache: crate::files::DirectoryCache, mut s: SendStream, mut b: RecvStream) -> Result<()> {
+pub(crate) async fn serve_file_stream(cache: crate::files::DirectoryCache, mut s: SendStream, mut b: RecvStream, log: Option<crate::operation_log::Context>) -> Result<()> {
     use Action::*;
     let a: Action = read(&mut b).await?;
     if let FileV2(req) = a {
-        return crate::files::serve_v2(cache, req, s, b).await;
+        return crate::files::serve_v2(cache, req, s, b, log).await;
     }
     #[cfg(target_os = "macos")]
     let a = mac_file_request(a);
+    let event = match &a {
+        Get(..) => Some("download"),
+        Put(..) => Some("upload"),
+        Create(..) => Some("mkdir"),
+        Rename(..) => Some("rename"),
+        Delete(..) => Some("delete"),
+        _ => None,
+    };
+    let mut history = event.map(|e| crate::operation_log::Span::start(log, e, Default::default()));
     match a {
         FileRoot => write(&mut s, &if cfg!(windows) { "C:\\" } else { "/" }).await?,
         List(dir) => write(&mut s, &entries(&dir)?).await?,
@@ -606,6 +621,7 @@ pub(crate) async fn serve_file_stream(cache: crate::files::DirectoryCache, mut s
         _ => anyhow::bail!("文件请求无效"),
     }
     s.finish()?;
+    if let Some(history) = &mut history { history.finish("success"); }
     Ok(())
 }
 fn regular_directory(meta: &std::fs::Metadata) -> bool {

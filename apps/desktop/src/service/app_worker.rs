@@ -631,7 +631,17 @@ async fn bridge(mut worker: Worker, remote: &Connection, panel: &PanelRef, task:
 
 async fn serve_tools(c: &Connection, panel: &PanelRef, mut tx: SendStream, task: Task) -> Result<()> {
     let (events, mut rx) = tokio::sync::mpsc::channel(1);
-    panel.lock().unwrap().opened = Some(crate::audit::Opened { sid: String::new(), tx: events });
+    {
+        let category = match &task {
+            Task::Files | Task::TrustedFiles => "files",
+            Task::Terminal => "terminal",
+            Task::Ports(..) | Task::TrustedPorts(..) => "port_forward",
+            _ => "unknown",
+        };
+        let mut panel = panel.lock().unwrap();
+        panel.log_context = crate::operation_log::Context::worker(category);
+        panel.opened = Some(crate::audit::Opened { sid: String::new(), tx: events });
+    }
     let run = async {
         match task {
             Task::Files | Task::TrustedFiles => crate::files::run_host(c, panel).await,

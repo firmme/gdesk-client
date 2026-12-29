@@ -333,7 +333,8 @@ async fn serve_control(mut s: SendStream, mut b: RecvStream) -> Result<()> {
     Ok(())
 }
 
-async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream) -> Result<()> {
+async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream, log: Option<crate::operation_log::Context>) -> Result<()> {
+    let mut history = crate::operation_log::Span::start(log, "tab", Default::default());
     let _ = s.set_priority(-5);
     let req: OpenTabReq = tools::read(&mut b).await?;
     let rows = req.rows.clamp(4, 200);
@@ -342,6 +343,7 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream) -> Result<()> {
         Ok(sh) => sh,
         Err(e) => {
             tools::write(&mut s, &OpenTabResp::Error(e.to_string())).await?;
+            history.finish("failed");
             s.finish()?;
             return Ok(());
         }
@@ -356,6 +358,7 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream) -> Result<()> {
         Ok(pair) => pair,
         Err(e) => {
             tools::write(&mut s, &OpenTabResp::Error(format!("无法创建 PTY：{e}"))).await?;
+            history.finish("failed");
             s.finish()?;
             return Ok(());
         }
@@ -370,6 +373,7 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream) -> Result<()> {
                 &OpenTabResp::Error(format!("无法启动 shell：{}", e)),
             )
             .await?;
+            history.finish("failed");
             s.finish()?;
             return Ok(());
         }
@@ -389,6 +393,7 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream) -> Result<()> {
     )
     .await?;
 
+    history.record("tab_open", "success", Default::default());
     // Bounded stdout channel provides backpressure so flood output never balloons memory or stalls desktop!
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(64);
     std::thread::spawn(move || {
@@ -458,6 +463,7 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream) -> Result<()> {
         }
     }
 
+    history.finish("closed");
     drop(in_tx);
     drop(master);
     drop(guard);
@@ -465,7 +471,8 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream) -> Result<()> {
     Ok(())
 }
 
-async fn serve_legacy_pty(mode: u8, mut s: SendStream, mut b: RecvStream) -> Result<()> {
+async fn serve_legacy_pty(mode: u8, mut s: SendStream, mut b: RecvStream, log: Option<crate::operation_log::Context>) -> Result<()> {
+    let mut history = crate::operation_log::Span::start(log, "tab", Default::default());
     let pair = native_pty_system().openpty(PtySize {
         rows: 36,
         cols: 120,
@@ -504,6 +511,7 @@ async fn serve_legacy_pty(mode: u8, mut s: SendStream, mut b: RecvStream) -> Res
     };
 
     let _guard = ProcessTreeGuard::new(pair.slave.spawn_command(command)?);
+    history.record("tab_open", "success", Default::default());
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader()?;
     let mut writer = pair.master.take_writer()?;
@@ -523,11 +531,13 @@ async fn serve_legacy_pty(mode: u8, mut s: SendStream, mut b: RecvStream) -> Res
             n = b.read(&mut buf) => if let Some(n) = n? { writer.write_all(&buf[..n])?; writer.flush()? } else { break },
         }
     }
+    history.finish("closed");
     Ok(())
 }
 
 pub async fn run_host(c: &Connection, p: &PanelRef) -> Result<()> {
     crate::audit::opened(p).await;
+    let log = p.lock().unwrap().log_context.clone();
     let tab_sem = Arc::new(Semaphore::new(MAX_TABS_PER_SESSION));
     let mut tasks = tokio::task::JoinSet::new();
     let res: Result<()> = loop {
@@ -540,6 +550,7 @@ pub async fn run_host(c: &Connection, p: &PanelRef) -> Result<()> {
                     Err(e) => break Err(e.into()),
                 };
                 let sem = tab_sem.clone();
+                let log = log.clone();
                 tasks.spawn(async move {
                     let Ok(first) = b.read_u8().await else { return };
                     match first {
@@ -548,11 +559,11 @@ pub async fn run_host(c: &Connection, p: &PanelRef) -> Result<()> {
                         }
                         STREAM_TAB_V2 => {
                             let Ok(_permit) = sem.acquire_owned().await else { return };
-                            let _ = serve_v2_tab(s, b).await;
+                            let _ = serve_v2_tab(s, b, log).await;
                         }
                         mode => {
                             let Ok(_permit) = sem.acquire_owned().await else { return };
-                            let _ = serve_legacy_pty(mode, s, b).await;
+                            let _ = serve_legacy_pty(mode, s, b, log).await;
                         }
                     }
                 });
@@ -847,6 +858,8 @@ async fn run_controller_tab(
     parser: Arc<Mutex<vt100::Parser>>,
     mut in_rx: mpsc::Receiver<TabMsg>,
 ) {
+    let log = panel.lock().unwrap().log_context.clone();
+    let mut history = crate::operation_log::Span::start(log, "tab", Default::default());
     let setup: Result<(SendStream, RecvStream, String)> = async {
         let (mut s, mut b) = c.open_bi().await?;
         let _ = s.set_priority(-5);
@@ -870,6 +883,7 @@ async fn run_controller_tab(
     let (mut s, mut b, shell_label) = match setup {
         Ok(v) => v,
         Err(e) => {
+            history.finish("failed");
             let mut st = state.lock().unwrap();
             if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.tx = None;
@@ -887,6 +901,7 @@ async fn run_controller_tab(
         }
     }
 
+    history.record("tab_open", "success", Default::default());
     let mut exit_status: Option<TabStatus> = None;
 
     loop {
@@ -916,6 +931,7 @@ async fn run_controller_tab(
                     Some(TabMsg::Close) | None => {
                         let _ = write_frame(&mut s, FRAME_CLOSE, &[]).await;
                         let _ = s.finish();
+                        history.finish("closed");
                         return;
                     }
                 }
@@ -976,6 +992,7 @@ async fn run_controller_tab(
     }
 
     let _ = s.finish();
+    history.finish(match &exit_status { Some(TabStatus::Exited(_)) => "closed", _ => "interrupted" });
     let final_status = exit_status.unwrap_or_else(|| TabStatus::Disconnected("已断开".into()));
     let mut st = state.lock().unwrap();
     if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -1021,11 +1038,16 @@ mod tests {
     #[tokio::test]
     async fn interactive_terminal_ctrl_c_resize_chinese_ansi_tabs_and_cleanup() -> Result<()> {
         let (_a, _b, caller, host) = crate::tests::pair().await?;
+        let log_dir = tempfile::tempdir()?;
+        let host_log = log_dir.path().join("host.log");
+        let ctrl_log = log_dir.path().join("controller.log");
         let host_panel = PanelRef::default();
+        host_panel.lock().unwrap().log_context = Some(crate::operation_log::Context::test(host_log.clone(), "terminal", "host"));
         let hp = host_panel.clone();
         let host_task = tokio::spawn(async move { run_host(&host, &hp).await });
 
         let ctrl_panel = PanelRef::default();
+        ctrl_panel.lock().unwrap().log_context = Some(crate::operation_log::Context::test(ctrl_log.clone(), "terminal", "controller"));
         let cp = ctrl_panel.clone();
         let (_ltx, mut lrx) = mpsc::channel(4);
         let caller_conn = caller.clone();
@@ -1201,6 +1223,15 @@ mod tests {
 
         ctrl_task.abort();
         host_task.abort();
+        for path in [host_log, ctrl_log] {
+            let log = std::fs::read_to_string(path)?;
+            let entries: Vec<serde_json::Value> = log.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
+            assert_eq!(entries.iter().filter(|e| e["event"] == "tab_open" && e["result"] == "success").count(), 2, "{log}");
+            assert!(entries.iter().any(|e| e["event"] == "tab" && matches!(e["result"].as_str(), Some("closed" | "interrupted"))));
+            for private in ["Write-Output", "MYPID", "WAIT_START", "AFTER_CTRL_C_OK", "Start-Sleep", "echo"] {
+                assert!(!log.contains(private), "{log}");
+            }
+        }
         Ok(())
     }
 

@@ -587,7 +587,10 @@ impl FilesView {
             self.show_transfer_queue(ui, &transfers, &cmd_tx);
         });
 
-        self.show_modals(ui.ctx(), &cmd_tx, &remote_dir, &remote_platform);
+        if self.modal.is_some() {
+            let log = session.lock().unwrap().log_context.clone();
+            self.show_modals(ui.ctx(), &cmd_tx, &remote_dir, &remote_platform, log);
+        }
 
         if self.modal.is_none() {
             if let Some(job) = transfers
@@ -1759,7 +1762,9 @@ impl FilesView {
         cmd_tx: &Option<tokio::sync::mpsc::UnboundedSender<FileCmd>>,
         remote_dir: &str,
         remote_platform: &str,
+        log: Option<crate::operation_log::Context>,
     ) {
+        use crate::operation_log::{record, status, Detail};
         let Some(mut modal) = self.modal.take() else {
             return;
         };
@@ -1805,7 +1810,9 @@ impl FilesView {
                             Ok(()) => match side {
                                 PaneSide::Local => {
                                     let p = Path::new(&self.local_dir).join(trimmed);
-                                    match std::fs::create_dir(&p) {
+                                    let result = std::fs::create_dir(&p);
+                                    record(log.as_ref(), "local_mkdir", status(result.is_ok()), Detail::default());
+                                    match result {
                                         Ok(()) => {
                                             self.reload_local(ctx, false);
                                             self.set_local_status("已新建本机文件夹");
@@ -1882,9 +1889,12 @@ impl FilesView {
                                     let src = Path::new(&self.local_dir).join(&*old_name);
                                     let dst = Path::new(&self.local_dir).join(trimmed);
                                     if dst.exists() {
+                                        record(log.as_ref(), "local_rename", "conflict", Detail::default());
                                         *error = Some("目标名称已存在".into());
                                     } else {
-                                        match std::fs::rename(&src, &dst) {
+                                        let result = std::fs::rename(&src, &dst);
+                                        record(log.as_ref(), "local_rename", status(result.is_ok()), Detail::default());
+                                        match result {
                                             Ok(()) => {
                                                 self.reload_local(ctx, false);
                                                 self.set_local_status("本机重命名成功");
@@ -1961,6 +1971,8 @@ impl FilesView {
                                 PaneSide::Local => {
                                     let dir = PathBuf::from(directory.as_str());
                                     let items = names.clone();
+                                    let count = items.len();
+                                    let log = log.clone();
                                     let tx = self.local_bg_tx.clone();
                                     let repaint = ctx.clone();
                                     self.local_selected.clear();
@@ -1987,6 +1999,7 @@ impl FilesView {
                                                 Err(e) => err = Some(e.to_string()),
                                             }
                                         }
+                                        record(log.as_ref(), "local_delete", status(err.is_none()), Detail { count: Some(count), ..Detail::default() });
                                         let _ = tx.send(LocalBgEvent::Deleted { ok, err });
                                         repaint.request_repaint();
                                     });

@@ -43,6 +43,7 @@ mod port_notice;
 mod power;
 mod preferences;
 mod privacy_screen;
+mod operation_log;
 #[cfg(windows)]
 mod remote_lock;
 mod punch;
@@ -193,7 +194,7 @@ pub(crate) fn observed_peer_ip(state: &Shared, peer: &str) -> Option<std::net::I
         .and_then(|d| d.last_ip.as_ref()?.parse().ok())
 }
 fn note(state: &Shared, text: impl Into<String>) {
-    let text = text.into();
+    let text = format!("{} {}", operation_log::timestamp(), text.into());
     eprintln!("{text}");
     let dump = {
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -202,9 +203,10 @@ fn note(state: &Shared, text: impl Into<String>) {
             s.log.remove(0);
         }
         if std::env::args().any(|x| x == "--diagnostic") {
-            Some(("diagnostic.log", s.log.join("\n")))
-        } else if service::is_host() {
-            Some(("service.log", s.log.join("\n")))
+            let text=s.log.join("\n");
+            let mut start=text.len().saturating_sub(1024*1024);
+            while !text.is_char_boundary(start) { start+=1; }
+            Some(("diagnostic.log", text[start..].to_owned()))
         } else {
             None
         }
@@ -387,6 +389,8 @@ fn main() -> Result<()> {
     if !diag { headless::start(); }
     let id = hex::encode(key.verifying_key());
     let state = Shared::default();
+    let system_log = operation_log::Context::system();
+    operation_log::record(system_log.as_ref(), "app_start", "success", Default::default());
     if !diag && !service::is_host() {
         let disabled = std::fs::read(identity::home().join("disable-updates.json"))
             .ok()
@@ -438,8 +442,15 @@ fn main() -> Result<()> {
     note(&state, format!("{name} {id}"));
     let name = identity::display_identity(&name, URL);
     let task = rt.spawn(async move {
+        let mut offline_logged=false;
         loop {
             let res = run(&name, key.clone(), &view, &mut rx, diag).await;
+            let was_online = view.lock().unwrap().online;
+            if was_online || !offline_logged || res.is_ok() {
+                operation_log::record(system_log.as_ref(), "coordination_disconnect",
+                    if res.is_err() { "failed" } else { "revoked" }, Default::default());
+            }
+            offline_logged=true;
             {
                 let mut v = view.lock().unwrap();
                 v.permit.cancel();
@@ -859,6 +870,7 @@ async fn run(
             online
         });
         let mut v=state.lock().unwrap();v.peers=p;if v.online{continue} v.online=true;
+        operation_log::record(operation_log::Context::system().as_ref(), "coordination_connect", "success", Default::default());
         #[cfg(target_os="macos")]
         if v.account_ready { updates::mark_online(); }
         #[cfg(windows)]
@@ -891,7 +903,15 @@ async fn run(
         #[cfg(target_os="macos")]
         let reject = !cross_valid || updating || (!caller && ((kind == Kind::Assist && !state.lock().unwrap().assist.enabled())
             || (diag && kind != Kind::Benchmark)));
-        if reject{Msg::Closed(sid)}else{
+        let session_log = {
+            let model = state.lock().unwrap();
+            operation_log::Context::session(kind, caller, &sid,
+                model.peers.iter().find(|d|d.id==peer).map(|d|d.name.as_str()))
+        };
+        if reject {
+            operation_log::record(session_log.as_ref(), "connect", "denied", Default::default());
+            Msg::Closed(sid)
+        } else {
         let code=if caller && kind==Kind::Assist {state.lock().unwrap().codes.remove(&peer)}else{None};
         let (tx,rx)=mpsc::channel(8);let v=state.clone();let id=sid.clone();let done=out.clone();
         let route=std::env::var("UH_ROUTE").unwrap_or_else(|_| {
@@ -958,7 +978,9 @@ async fn run(
                 .zip(model.session_peers.get(&id))
                 .map(|(intent, peer)| (peer.clone(), intent.clone()))
         };
-        let res=tokio::select!{biased; _=stop=>Ok(()),result=session(r,rx,&v,code,audit_supported,confirm_only)=>result};
+        let mut history = operation_log::Span::start(session_log, "connect", Default::default());
+        let (res, stopped)=tokio::select!{biased; _=stop=>(Ok(()),true),result=session(r,rx,&v,code,audit_supported,confirm_only,&mut history)=>(result,false)};
+        history.finish(if stopped { "cancelled" } else if res.is_err() { "failed" } else { "closed" });
         let removed=remove_session(&v,&id);
         let locked = removed.is_some() && res.as_ref().err()
             .and_then(|e| e.downcast_ref::<video::AppDesktopUnavailable>())
@@ -1122,6 +1144,7 @@ async fn session(
     code: Option<String>,
     audit_supported: bool,
     confirm_only: bool,
+    history: &mut operation_log::Span,
 ) -> Result<()> {
     let needs_consent = !service::is_host() && !r.caller && r.kind != Kind::Benchmark && r.kind != Kind::Tcp;
     let mut consent_guard = if needs_consent && r.kind.is_desktop() {
@@ -1261,6 +1284,17 @@ async fn session(
         anyhow::ensure!(!m.updating_host, "被控端正在更新");
         m.live_links.insert(r.sid.clone(), (c.clone(), r.kind, r.caller));
     }
+    // Record only the recognized route family, never a socket address.
+    let route = match link.path.split(' ').next() {
+        Some("udp") => "udp_relay",
+        Some("ws") => "websocket_relay",
+        _ => match net::PathBadge::from_remote(link.conn.remote_address()).label() {
+            "LAN" => "lan",
+            "P2P" => "p2p", "Relay" => "relay",
+            _ => "direct",
+        },
+    };
+    history.connected(operation_log::Detail { route: Some(route), ..Default::default() });
     let result = match r.kind {
         Kind::Benchmark => {
             if r.caller {

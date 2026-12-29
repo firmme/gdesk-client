@@ -483,6 +483,8 @@ async fn serve_v2_host(
     policy: TcpHostPolicy,
     connect_timeout: Duration,
 ) -> Result<()> {
+    use crate::operation_log::{Detail, record};
+    let log = p.lock().unwrap().log_context.clone();
     // First message must be Hello
     let hello: ControlReq = tools::read(&mut ctrl_b).await?;
     match hello {
@@ -531,8 +533,10 @@ async fn serve_v2_host(
                     target_host,
                     target_port,
                 } => {
+                    let detail = Detail { remote_port: Some(target_port), ..Detail::default() };
                     let policy_check = policy.check_target(&target_host, target_port);
                     if let Err(e) = policy_check {
+                        record(log.as_ref(), "authorize", "denied", detail);
                         let _ = tools::write(
                             &mut ctrl_s,
                             &ControlResp::Denied {
@@ -557,6 +561,7 @@ async fn serve_v2_host(
                                 }
                             };
                             if !allowed {
+                                record(log.as_ref(), "authorize", "denied", detail);
                                 tools::write(
                                     &mut ctrl_s,
                                     &ControlResp::Denied {
@@ -592,6 +597,7 @@ async fn serve_v2_host(
                                     Err(_) => Err(anyhow!("目标设备当前正忙，无法确认端口映射")),
                                 };
                                 if let Err(e) = auth_res {
+                                    record(log.as_ref(), "authorize", "denied", detail);
                                     let _ = tools::write(
                                         &mut ctrl_s,
                                         &ControlResp::Denied {
@@ -613,11 +619,15 @@ async fn serve_v2_host(
                     crate::audit::opened(p).await;
                     tools::write(&mut ctrl_s, &ControlResp::Authorized { rule_id }).await?;
                     if previous.as_ref() != Some(&entry) {
+                        record(log.as_ref(), "authorize", "success", detail);
                         crate::port_notice::opened(&entry.0, entry.1);
                     }
                 }
                 ControlReq::RevokeRule { rule_id } => {
-                    auth_ctrl.lock().unwrap().remove(&rule_id);
+                    let removed = auth_ctrl.lock().unwrap().remove(&rule_id);
+                    if let Some((_, port)) = removed {
+                        record(log.as_ref(), "revoke", "success", Detail { remote_port: Some(port), ..Detail::default() });
+                    }
                     tools::write(&mut ctrl_s, &ControlResp::Revoked { rule_id }).await?;
                 }
                 ControlReq::Hello { .. } => {}
@@ -861,6 +871,12 @@ pub(crate) async fn run_controller_with_presets(
                         }
                     }
                     PortCmd::DeletePreset { rule_id } => {
+                        let detail = state.lock().unwrap().rules.iter().find(|r| r.preset.id == rule_id)
+                            .map(|r| crate::operation_log::Detail { local_port: Some(r.preset.local_port), remote_port: Some(r.preset.remote_port), ..Default::default() });
+                        let log = p.lock().unwrap().log_context.clone();
+                        if let Some(detail) = detail {
+                            crate::operation_log::record(log.as_ref(), "delete_rule", "requested", detail);
+                        }
                         if let Some(handle) = listeners.remove(&rule_id) {
                             handle.abort();
                             let _ = tools::write(&mut ctrl_s, &ControlReq::RevokeRule { rule_id: rule_id.clone() }).await;
@@ -876,8 +892,17 @@ pub(crate) async fn run_controller_with_presets(
                             store.set_for_peer(&peer, all);
                             let _ = store.save();
                         }
+                        if let Some(detail) = detail {
+                            crate::operation_log::record(log.as_ref(), "delete_rule", "success", detail);
+                        }
                     }
                     PortCmd::StopRule { rule_id } => {
+                        let detail = state.lock().unwrap().rules.iter().find(|r| r.preset.id == rule_id)
+                            .map(|r| crate::operation_log::Detail { local_port: Some(r.preset.local_port), remote_port: Some(r.preset.remote_port), ..Default::default() });
+                        let log = p.lock().unwrap().log_context.clone();
+                        if let Some(detail) = detail {
+                            crate::operation_log::record(log.as_ref(), "stop_rule", "requested", detail);
+                        }
                         if let Some(handle) = listeners.remove(&rule_id) {
                             handle.abort();
                             let _ = handle.await;
@@ -891,8 +916,13 @@ pub(crate) async fn run_controller_with_presets(
                             // listener never race or underflow active_conns.
                             rule.metrics = Arc::new(RuleMetrics::default());
                         }
+                        drop(st);
+                        if let Some(detail) = detail {
+                            crate::operation_log::record(log.as_ref(), "stop_rule", "success", detail);
+                        }
                     }
                     PortCmd::StartRule { rule_id } => {
+                        use crate::operation_log::{Detail, Span};
                         if listeners.contains_key(&rule_id) {
                             continue;
                         }
@@ -907,7 +937,10 @@ pub(crate) async fn run_controller_with_presets(
                             (rule.preset.clone(), rule.metrics.clone())
                         };
                         let (preset, metrics) = preset_and_metrics;
+                        let mut history = Span::start(p.lock().unwrap().log_context.clone(), "start_rule",
+                            Detail { local_port: Some(preset.local_port), remote_port: Some(preset.remote_port), ..Detail::default() });
                         if preset.remote_port == 0 || preset.remote_host.trim().is_empty() {
+                            history.finish("failed");
                             let mut st = state.lock().unwrap();
                             if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
                                 rule.status = RuleStatus::Error(ForwardError {
@@ -923,6 +956,7 @@ pub(crate) async fn run_controller_with_presets(
                         let listener = match TcpListener::bind((local_address, preset.local_port)).await {
                             Ok(l) => l,
                             Err(e) => {
+                                history.finish("failed");
                                 let err = if e.kind() == ErrorKind::AddrInUse {
                                     ForwardError {
                                         kind: ErrorKindTag::LocalPortInUse,
@@ -956,6 +990,7 @@ pub(crate) async fn run_controller_with_presets(
                                 target_port: preset.remote_port,
                             },
                         ).await {
+                            history.finish("failed");
                             drop(listener);
                             let mut st = state.lock().unwrap();
                             if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -976,6 +1011,8 @@ pub(crate) async fn run_controller_with_presets(
 
                         match auth_reply {
                             Ok(Some(ControlResp::Authorized { rule_id: authorized_id })) if authorized_id == rule_id => {
+                                history.record("listening", "success", Detail { local_port: Some(effective_port), remote_port: Some(preset.remote_port), ..Detail::default() });
+                                history.finish("success");
                                 {
                                     let mut st = state.lock().unwrap();
                                     if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -991,6 +1028,7 @@ pub(crate) async fn run_controller_with_presets(
                                 listeners.insert(rule_id, handle);
                             }
                             Ok(Some(ControlResp::Denied { reason, .. })) => {
+                                history.finish("denied");
                                 drop(listener);
                                 let mut st = state.lock().unwrap();
                                 if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -1001,6 +1039,7 @@ pub(crate) async fn run_controller_with_presets(
                                 }
                             }
                             Err(_) => {
+                                history.finish("timeout");
                                 drop(listener);
                                 let mut st = state.lock().unwrap();
                                 if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -1011,6 +1050,7 @@ pub(crate) async fn run_controller_with_presets(
                                 }
                             }
                             Ok(None) | Ok(Some(_)) => {
+                                history.finish("failed");
                                 drop(listener);
                                 let mut st = state.lock().unwrap();
                                 if let Some(rule) = st.rules.iter_mut().find(|x| x.preset.id == rule_id) {
@@ -1272,7 +1312,11 @@ mod tests {
             assert!(!trusted_tool_peer(&model, &host_req));
             model.revoked = false;
         }
+        let log_dir = tempfile::tempdir()?;
+        let host_log = log_dir.path().join("host.log");
+        let ctrl_log = log_dir.path().join("controller.log");
         let host_panel = PanelRef::default();
+        host_panel.lock().unwrap().log_context = Some(crate::operation_log::Context::test(host_log.clone(), "port_forward", "host"));
         let hp = host_panel.clone();
         let hs2 = host_state.clone();
         let host_task = tokio::spawn(async move {
@@ -1289,6 +1333,7 @@ mod tests {
 
         let ctrl_req = make_req(true);
         let ctrl_panel = PanelRef::default();
+        ctrl_panel.lock().unwrap().log_context = Some(crate::operation_log::Context::test(ctrl_log.clone(), "port_forward", "controller"));
         let cp = ctrl_panel.clone();
         let (_ltx, mut lrx) = mpsc::channel(4);
         let caller_conn = caller.clone();
@@ -1494,6 +1539,20 @@ mod tests {
         http_server.abort();
         ctrl_task.abort();
         host_task.abort();
+        let host_events = std::fs::read_to_string(host_log)?;
+        let ctrl_events = std::fs::read_to_string(ctrl_log)?;
+        let host: Vec<serde_json::Value> = host_events.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
+        let ctrl: Vec<serde_json::Value> = ctrl_events.lines().map(serde_json::from_str).collect::<std::result::Result<_, _>>()?;
+        assert!(host.iter().any(|e| e["event"] == "authorize" && e["result"] == "success" && e["remote_port"] == http_port));
+        assert!(host.iter().any(|e| e["event"] == "authorize" && e["result"] == "denied"));
+        assert!(ctrl.iter().any(|e| e["event"] == "listening" && e["result"] == "success" && e["local_port"] == effective_port));
+        assert!(ctrl.iter().any(|e| e["event"] == "start_rule" && e["result"] == "failed"));
+        assert!(ctrl.iter().any(|e| e["event"] == "start_rule" && e["result"] == "denied"));
+        for log in [host_events, ctrl_events] {
+            assert!(!log.contains("GDesk HTTP OK 2026"));
+            assert!(!log.contains("127.0.0.1"));
+            assert!(!log.contains("8.8.8.8"));
+        }
         Ok(())
     }
 
