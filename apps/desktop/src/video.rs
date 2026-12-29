@@ -473,6 +473,26 @@ fn mouse_input(x: i32, y: i32, flags: u32, data: u32) -> bool {
     })
 }
 #[cfg(windows)]
+fn is_remote_lock_shortcut(keys: &HashSet<u16>, key: u16, down: bool) -> bool {
+    down && key == 0x4c && !keys.contains(&key)
+        && (keys.contains(&VK_LWIN) || keys.contains(&VK_RWIN))
+        && keys.iter().all(|key| matches!(*key, VK_LWIN | VK_RWIN))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn remote_lock_shortcut_only_marks_explicit_remote_win_l() {
+    let left = HashSet::from([VK_LWIN]);
+    let right = HashSet::from([VK_RWIN]);
+    assert!(is_remote_lock_shortcut(&left, 0x4c, true));
+    assert!(is_remote_lock_shortcut(&right, 0x4c, true));
+    assert!(!is_remote_lock_shortcut(&left, 0x4c, false));
+    assert!(!is_remote_lock_shortcut(&left, 0x41, true));
+    assert!(!is_remote_lock_shortcut(&HashSet::new(), 0x4c, true));
+    assert!(!is_remote_lock_shortcut(&HashSet::from([VK_LWIN, 0x4c]), 0x4c, true));
+    assert!(!is_remote_lock_shortcut(&HashSet::from([VK_LWIN, VK_SHIFT]), 0x4c, true));
+}
+#[cfg(windows)]
 impl Input {
     fn apply(&mut self, a: Action, at: Option<(i32, i32)>) -> bool {
         match a {
@@ -503,6 +523,12 @@ impl Input {
                 let flags = KEYEVENTF_SCANCODE
                     | if down { 0 } else { KEYEVENTF_KEYUP }
                     | if sc > 255 { KEYEVENTF_EXTENDEDKEY } else { 0 };
+                // Recognize the explicit remote Win+L shortcut in the existing
+                // remote input stream, without monitoring any local input.
+                let remote_lock = is_remote_lock_shortcut(&self.keys, k, down);
+                #[cfg(test)]
+                let remote_lock = remote_lock && RECORDED.with_borrow(|log| log.is_none());
+                let marker = remote_lock.then(|| crate::remote_lock::Attempt::begin("remote_shortcut")).flatten();
                 let accepted = inject(INPUT {
                     r#type: INPUT_KEYBOARD,
                     Anonymous: INPUT_0 {
@@ -513,6 +539,9 @@ impl Input {
                         },
                     },
                 });
+                if !accepted {
+                    if let Some(marker) = marker { marker.cancel(); }
+                }
                 if accepted {
                     if down {
                         self.keys.insert(k);
@@ -2943,7 +2972,7 @@ impl Drop for ParkPrivacy {
         };
         runtime.spawn(async move {
             if app_desktop_state() != DesktopState::Locked {
-                let result = crate::privacy_screen::lock_for_local_exit().await;
+                let result = crate::privacy_screen::lock_for_remote_exit().await;
                 if result.is_err() || app_desktop_state() != DesktopState::Locked {
                     crate::note(&state, "未确认远端锁屏，暂不撤掉隐私屏".to_owned());
                 }

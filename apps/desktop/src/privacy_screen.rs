@@ -13,15 +13,25 @@ pub const REMOTE_INPUT_TAG: usize = 0x4744_534B;
 
 /// Lock the local workstation / screen after a remote session ends.
 pub fn lock_screen() -> Result<()> {
+    lock_screen_with_origin(true)
+}
+
+fn lock_screen_with_origin(remote: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let _ = remote;
     #[cfg(windows)]
     {
         #[link(name = "user32")]
         unsafe extern "system" {
             fn LockWorkStation() -> windows_sys::core::BOOL;
         }
+        let marker = remote.then(|| crate::remote_lock::Attempt::begin("disconnect")).flatten();
         if unsafe { LockWorkStation() } == 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let error = std::io::Error::last_os_error();
+            if let Some(marker) = marker { marker.cancel(); }
+            return Err(error.into());
         }
+
         Ok(())
     }
     #[cfg(target_os = "macos")]
@@ -39,7 +49,15 @@ pub fn lock_screen() -> Result<()> {
 
 /// The local emergency exit must lock even if the viewer's lock preference is off.
 pub async fn lock_for_local_exit() -> Result<()> {
-    lock_screen()?;
+    lock_and_wait(false).await
+}
+
+pub async fn lock_for_remote_exit() -> Result<()> {
+    lock_and_wait(true).await
+}
+
+async fn lock_and_wait(remote: bool) -> Result<()> {
+    lock_screen_with_origin(remote)?;
     #[cfg(windows)]
     {
         use windows_sys::Win32::System::RemoteDesktop::*;

@@ -43,6 +43,8 @@ mod port_notice;
 mod power;
 mod preferences;
 mod privacy_screen;
+#[cfg(windows)]
+mod remote_lock;
 mod punch;
 mod renderer;
 #[cfg_attr(target_os = "macos", path = "macos/service.rs")]
