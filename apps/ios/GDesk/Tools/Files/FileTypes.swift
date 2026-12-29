@@ -74,7 +74,27 @@ struct RemoteFilePage: Decodable {
     let dir: String, total: Int, offset: Int, has_more: Bool, entries: [RemoteFileEntry]
     let append: Bool?
 }
-struct RemoteFileHello: Decodable { let version: Int, platform: String, home: String, roots: [String] }
+struct RemoteFileLocation: Decodable, Equatable, Identifiable {
+    let label: String, path: String
+    let volume: Bool?
+    var id: String { path }
+    var icon: String { volume == true ? "externaldrive" : "folder" }
+}
+struct RemoteFileHello: Decodable {
+    let version: Int, platform: String, home: String, roots: [String]
+    let locations: [RemoteFileLocation]?
+    /// Use host-resolved paths; never guess a redirected user folder.
+    func shortcuts(windows: Bool) -> [RemoteFileLocation] {
+        let canonical = RemoteFilePath(windows: windows).canonical
+        var seen = Set<String>()
+        let legacy = [RemoteFileLocation(label: "主目录", path: home, volume: false)]
+            + roots.map { RemoteFileLocation(label: $0, path: $0, volume: true) }
+        return ((locations ?? []) + legacy).compactMap { item in
+            guard !item.label.isEmpty, let p = canonical(item.path), seen.insert(p).inserted else { return nil }
+            return RemoteFileLocation(label: item.label, path: p, volume: item.volume)
+        }
+    }
+}
 struct FileConflict: Decodable, Equatable { let existing_size: UInt64?, existing_modified: Int64?, suggested_name: String? }
 struct RemoteFileJob: Decodable, Identifiable, Equatable {
     let id: UInt64, direction: String, display_name: String, total_bytes: UInt64, done_bytes: UInt64

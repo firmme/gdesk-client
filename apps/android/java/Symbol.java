@@ -5,7 +5,7 @@ import android.graphics.drawable.Drawable;
 
 // 24-unit monochrome icons for the session controls.
 final class Symbol extends Drawable {
-    enum Kind { USER, FOLDER, TERMINAL, ROUTE, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, DOCK, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP, BACK, HOME, RECENTS, MOUSE, TOUCH, MORE, COLLAPSE_LEFT, COLLAPSE_RIGHT }
+    enum Kind { USER, FOLDER, TERMINAL, ROUTE, SPEED, PIN, SETTINGS, KEYBOARD, DESKTOP, WINDOWS, EXIT, ROTATE, SOUND, EYE, DISPLAY, DOCK, CLIP, IMAGE, COLOR, FIT, REFRESH, HELP, BACK, HOME, RECENTS, MOUSE, TOUCH, MORE, COLLAPSE_LEFT, COLLAPSE_RIGHT, CHIP, SHIELD, LOCK, SCALE, LOG }
     private static final Path EYE_PATH = new Path();
     static {
         EYE_PATH.moveTo(1, 12);
@@ -32,6 +32,28 @@ final class Symbol extends Drawable {
         c.translate(getBounds().left,getBounds().top);
         c.scale(getBounds().width()/24f,getBounds().height()/24f);
         switch(kind) {
+            case CHIP:
+                c.drawRoundRect(5,5,19,19,2,2,p);
+                c.drawRoundRect(9,9,15,15,1,1,p);
+                for(int n=8;n<=16;n+=4){line(c,n,2,n,5,n,19,n,22,2,n,5,n,19,n,22,n);}
+                break;
+            case SHIELD:
+                line(c,12,2,21,5,21,5,20,14,20,14,12,22,12,22,4,14,4,14,3,5,3,5,12,2);
+                line(c,8,12,11,15,11,15,16,9);
+                break;
+            case LOCK:
+                c.drawRoundRect(5,10,19,22,2,2,p);
+                c.drawArc(8,2,16,14,180,180,false,p);
+                line(c,8,8,8,10,16,8,16,10,12,15,12,18);
+                break;
+            case SCALE:
+                c.drawRoundRect(3,3,21,21,2,2,p);
+                line(c,8,16,16,8,10,8,16,8,16,8,16,14);
+                break;
+            case LOG:
+                c.drawRoundRect(5,3,19,21,2,2,p);
+                line(c,9,8,15,8,9,12,15,12,9,16,15,16);
+                break;
             case MOUSE:
                 c.drawRoundRect(5,2,19,22,7,7,p);
                 line(c,12,6,12,10);

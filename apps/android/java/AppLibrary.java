@@ -537,7 +537,13 @@ final class AppLibrary {
         Sheet sheet=new Sheet(host,title,hint,dark);
         for(int i=0;i<items.length;i++){
             int index=i;
-            sheet.entry(items[i],i==current?"当前选择":"",()->{sheet.dialog.dismiss();select.accept(index);});
+            LinearLayout row=sheet.entry(items[i],"",()->{sheet.dialog.dismiss();select.accept(index);});
+            if(i==current){
+                TextView check=new TextView(host);check.setText("✓");check.setTextColor(sheet.ink);
+                check.setTextSize(20);check.setGravity(Gravity.CENTER);
+                row.addView(check,new LinearLayout.LayoutParams(host.dp(28),host.dp(44)));
+                row.setSelected(true);row.setContentDescription(items[i]+"，当前选择");
+            }
         }
         Button close=host.lightButton(sheet.shell,"取消",()->{
             sheet.dialog.dismiss();

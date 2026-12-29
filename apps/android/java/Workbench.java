@@ -57,6 +57,7 @@ final class Workbench {
     private String filePlatform = "unix";
     private String fileHome = "/";
     private final List<String> fileRoots = new ArrayList<>();
+    private JSONArray fileLocations = new JSONArray();
     private String fileDir = "";
     private final Deque<String> fileBack = new ArrayDeque<>();
     private final Deque<String> fileForward = new ArrayDeque<>();
@@ -717,13 +718,38 @@ final class Workbench {
     }
 
     private void showFileRootsDialog() {
-        List<String> items = new ArrayList<>();
-        items.add("主目录 (" + fileHome + ")");
-        for (String r : fileRoots) items.add(r);
-        app.dialog=AppLibrary.choices(app,"快捷位置","跳到远端设备的常用目录",items.toArray(new String[0]),-1,false,which->{
-            String target=which==0?fileHome:fileRoots.get(which-1);
-            navigateFileDir(target,true);
-        },null);
+        AppLibrary.Sheet sheet=new AppLibrary.Sheet(app,"快捷位置","",false);
+        java.util.LinkedHashMap<String,String> common=new java.util.LinkedHashMap<>(),volumes=new java.util.LinkedHashMap<>();
+        java.util.HashSet<String> seen=new java.util.HashSet<>();
+        for(int i=0;i<fileLocations.length();i++){
+            JSONObject location=fileLocations.optJSONObject(i);
+            if(location==null)continue;
+            String path=location.optString("path"),label=location.optString("label");
+            if(path.isEmpty() || label.isEmpty() || !seen.add(path))continue;
+            (location.optBoolean("volume")?volumes:common).put(path,label);
+        }
+        // Legacy hosts provide only home/roots; never invent redirected paths.
+        if(!fileHome.isEmpty() && seen.add(fileHome))common.put(fileHome,"主目录");
+        for(String root:fileRoots)if(!root.isEmpty() && seen.add(root))volumes.put(root,root);
+        if(!common.isEmpty())app.label(sheet.body,"常用位置",13,sheet.sub);
+        common.forEach((path,label)->fileLocationRow(sheet,path,label,false));
+        if(!volumes.isEmpty())app.label(sheet.body,"磁盘",13,sheet.sub);
+        volumes.forEach((path,label)->fileLocationRow(sheet,path,label,true));
+        app.lightButton(sheet.shell,"完成",sheet.dialog::dismiss);
+        app.dialog=sheet.dialog;sheet.show(null);
+    }
+
+    private void fileLocationRow(AppLibrary.Sheet sheet,String path,String label,boolean volume) {
+        LinearLayout row=sheet.entry(label,fileDir.equals(path)?"":path,()->{
+            sheet.dialog.dismiss();navigateFileDir(path,true);
+        });
+        TextView icon=new TextView(app);icon.setGravity(Gravity.CENTER);
+        Symbol glyph=new Symbol(volume?Symbol.Kind.DISPLAY:Symbol.Kind.FOLDER,app.dp(20));
+        glyph.setColorFilter(new PorterDuffColorFilter(sheet.ink,PorterDuff.Mode.SRC_IN));
+        icon.setCompoundDrawables(glyph,null,null,null);
+        row.addView(icon,0,new LinearLayout.LayoutParams(app.dp(28),app.dp(44)));
+        if(fileDir.equals(path)){TextView checked=new TextView(app);checked.setText("✓");checked.setTextColor(sheet.ink);row.addView(checked);}
+
     }
 
     private void promptGoToDir() {
@@ -1840,6 +1866,8 @@ final class Workbench {
             filePlatform = info.optString("platform", "unix");
             fileHome = info.optString("home", "/");
             fileRoots.clear();
+            fileLocations=info.optJSONArray("locations");
+            if(fileLocations==null)fileLocations=new JSONArray();
             JSONArray r = info.optJSONArray("roots");
             if (r != null) {
                 for (int i = 0; i < r.length(); i++) fileRoots.add(r.getString(i));

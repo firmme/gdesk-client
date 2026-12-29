@@ -10,6 +10,7 @@ final class FilesModel: ObservableObject {
     @Published private(set) var error=""
     @Published private(set) var home=""
     @Published private(set) var roots=[String]()
+    @Published private(set) var locations=[RemoteFileLocation]()
     @Published private(set) var dir=""
     @Published private(set) var path=RemoteFilePath(windows:false)
     @Published private(set) var entries=[RemoteFileEntry]()
@@ -95,7 +96,7 @@ final class FilesModel: ObservableObject {
                 guard hello.version==2, let start=path.canonical(hello.home) else {
                     shownError=true;error="对端没有提供可用的文件协议或用户目录。";disconnected(error);return
                 }
-                ready=true;shownError=false;message="已连接";home=start;roots=hello.roots.compactMap(path.canonical)
+                ready=true;shownError=false;message="已连接";home=start;roots=hello.roots.compactMap(path.canonical);locations=hello.shortcuts(windows:path.windows)
                 track(start,0) // Rust starts the user's home listing as part of the handshake.
             case .text("fileIncompatible",let payload),.text("fileDisconnected",let payload):
                 shownError=true;error=payload.isEmpty ? "文件服务不可用。" : payload;disconnected(error)
