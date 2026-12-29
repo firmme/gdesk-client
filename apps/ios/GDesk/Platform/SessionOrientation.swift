@@ -1,9 +1,9 @@
 import SwiftUI
 import UIKit
 
-/// Prefer UIKit scene rotation. If iPadOS or orientation lock rejects it,
-/// rotate the entire interactive GDesk content locally with a swapped canvas.
-/// The remote viewport, capture and input consume the same logical size.
+/// Orientation is always the real UIKit scene orientation. Never substitute a
+/// transformed view for system rotation: safe areas, home indicator, input,
+/// and remote viewport must agree.
 enum DeskInterfaceDirection:Equatable {
     case portrait,landscape
     init?(_ orientation:UIInterfaceOrientation){
@@ -26,14 +26,6 @@ struct DeskSceneCanvas:Equatable {
         guard bounds.width.isFinite,bounds.height.isFinite,bounds.width>0,bounds.height>0,
               scale.isFinite,scale>0 else{return nil}
         size=bounds.size;self.scale=scale;chromeInsets=insets
-    }
-    func rotated(clockwise:Bool)->Self?{
-        let i=chromeInsets
-        let logicalInsets=clockwise
-            ? UIEdgeInsets(top:i.right,left:i.top,bottom:i.left,right:i.bottom)
-            : UIEdgeInsets(top:i.left,left:i.bottom,bottom:i.right,right:i.top)
-        return Self(bounds:CGRect(origin:.zero,size:CGSize(width:size.height,height:size.width)),
-                    insets:logicalInsets,scale:scale)
     }
     /// Keep known hardware insets during transient scene/keyboard geometry
     /// changes. A 90-degree mismatch conservatively reserves both sides.
@@ -61,9 +53,7 @@ struct DeskSceneCanvas:Equatable {
     @Published private(set) var direction:DeskInterfaceDirection?
     @Published private(set) var canvas:DeskSceneCanvas?
     @Published private(set) var isRotating=false
-    @Published private(set) var localRotation=false
     @Published private(set) var failure:String?
-    private var physicalDirection:DeskInterfaceDirection?
     private let retainsSessionDirection:Bool
     @Published private var pendingEntry:DeskInterfaceDirection?
     private var savedDirection:DeskInterfaceDirection?
@@ -79,7 +69,6 @@ struct DeskSceneCanvas:Equatable {
     func endSession(){
         sessionActive=false;pendingEntry=nil;savedDirection=nil;stopRequest()
     }
-    var rotationDegrees:Double{localRotation ? (direction == .landscape ? 90 : -90) : 0}
     private weak var window:UIWindow?
     private var anchor:UUID?
     private var requestID:UUID?
@@ -102,7 +91,7 @@ struct DeskSceneCanvas:Equatable {
                     pendingEntry=direction ?? savedDirection
                 }
                 stopRequest();self.window=window;anchor=id
-                if direction != nil {direction=nil};canvas=nil;physicalDirection=nil;localRotation=false
+                if direction != nil {direction=nil};canvas=nil
             }
             refresh()
         }else{detach(anchor:id)}
@@ -111,27 +100,24 @@ struct DeskSceneCanvas:Equatable {
         guard anchor==id else{return}
         if sessionActive && retainsSessionDirection && manualRotationAvailable{savedDirection=direction ?? pendingEntry ?? savedDirection}
         stopRequest();window=nil;anchor=nil
-        direction=nil;failure=nil;canvas=nil;physicalDirection=nil;localRotation=false
+        direction=nil;failure=nil;canvas=nil
     }
     func refresh(){
         guard let window,let scene=window.windowScene else{return}
         let actual=DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)
-        if let actual,let previous=physicalDirection,actual != previous,localRotation{localRotation=false}
-        physicalDirection=actual
         let scale=window.traitCollection.displayScale>0 ? window.traitCollection.displayScale:scene.screen.scale
-        if let physical=DeskSceneCanvas(bounds:window.bounds,insets:window.safeAreaInsets,scale:scale){
-            let logical=localRotation ? physical.rotated(clockwise:actual == .portrait) : physical
-            if logical != canvas{canvas=logical}
+        if let physical=DeskSceneCanvas(bounds:window.bounds,insets:window.safeAreaInsets,scale:scale),physical != canvas{
+            canvas=physical
         }
-        let effective=localRotation ? actual?.opposite:actual
-        if effective != direction{direction=effective}
-        if target != nil,actual==target{stopRequest()}
-        // When a full-screen presenter is recreated, recover the existing
-        // logical direction once. Ordinary system rotations remain available.
+        if actual != direction{direction=actual}
+        // The system may report orientation before the window has resized.
+        // On phones wait until BOTH scene direction and actual window geometry
+        // agree, so the host never receives a synthetic transposed viewport.
+        if let target,actual==target,let canvas,
+           (canvas.size.width>canvas.size.height)==(target == .landscape){stopRequest()}
         if manualRotationAvailable,let wanted=pendingEntry,let actual,activeScene {
             pendingEntry=nil
-            if effective != wanted,actual != wanted { _=request(wanted) }
-            else if effective != wanted {localRotation=false;refresh()}
+            if actual != wanted{_=request(wanted)}
         }
     }
     func clearFailure(){failure=nil}
@@ -169,7 +155,6 @@ struct DeskSceneCanvas:Equatable {
     @discardableResult func toggle()->Bool {
         guard manualRotationAvailable else{return false}
         refresh()
-        if localRotation{localRotation=false;refresh();return true}
         guard let actual=direction else{return false}
         return request(actual.opposite)
     }
@@ -183,29 +168,40 @@ struct DeskSceneCanvas:Equatable {
               scene.activationState == .foregroundActive,let current=direction else{return false}
         if current==wanted{return true}
         failure=nil
-        // Re-evaluate the real presented controller's orientation support. The
-        // application declares portrait + landscape in Info.plist on both devices.
-        if let root=window.rootViewController{
-            root.setNeedsUpdateOfSupportedInterfaceOrientations()
-            var presented=root
-            while let next=presented.presentedViewController, !next.isBeingDismissed{presented=next}
-            presented.setNeedsUpdateOfSupportedInterfaceOrientations()
-            guard !presented.supportedInterfaceOrientations.intersection(wanted.mask).isEmpty else{
-                localRotation=true;refresh();return true
-            }
-        }
         let id=UUID()
         requestID=id;target=wanted;isRotating=true
-        scene.requestGeometryUpdate(.iOS(interfaceOrientations:wanted.mask)){[weak self] _ in
-            Task { @MainActor in self?.reject(id) }
-        }
-        // UIKit calls the error handler on denial, but has no success callback.
-        // Real scene geometry (not a requested value) confirms completion.
-        watch=Task{[weak self] in
+        // The More sheet/keyboard may be finishing a transition. Request
+        // geometry once the actual full-screen controller is stable, retry
+        // transient rejections briefly, and never manufacture a direction.
+        watch=Task{[weak self,weak window,weak scene] in
+            var lastAttempt=Date.distantPast
+            var attempts=0
             for _ in 0..<75{
-                try? await Task.sleep(nanoseconds:40_000_000)
-                guard !Task.isCancelled,let self,self.requestID==id else{return}
+                guard !Task.isCancelled,let self,self.requestID==id,
+                      let window,let scene,window.windowScene===scene else{return}
                 self.refresh()
+                guard self.requestID==id else{return}
+                if self.activeScene,Date().timeIntervalSince(lastAttempt)>=0.45,
+                   attempts<4,let root=window.rootViewController{
+                    var controllers=[root]
+                    var visible=root
+                    while let next=visible.presentedViewController{
+                        controllers.append(next);visible=next
+                    }
+                    let transitioning=controllers.contains{$0.isBeingPresented || $0.isBeingDismissed || $0.transitionCoordinator?.isAnimated == true}
+                    if !transitioning{
+                        for controller in controllers{controller.setNeedsUpdateOfSupportedInterfaceOrientations()}
+                        if !visible.supportedInterfaceOrientations.intersection(wanted.mask).isEmpty{
+                            lastAttempt=Date();attempts+=1
+                            scene.requestGeometryUpdate(.iOS(interfaceOrientations:wanted.mask)){error in
+                                Task{@MainActor in
+                                    DeskQATrace.event("system rotation request rejected code=\((error as NSError).code)")
+                                }
+                            }
+                        }
+                    }
+                }
+                try? await Task.sleep(for:.milliseconds(40))
             }
             self?.reject(id)
         }
@@ -215,13 +211,9 @@ struct DeskSceneCanvas:Equatable {
         guard requestID==id else{return}
         refresh()
         guard requestID==id else{return}
-        let wanted=target
         stopRequest()
-        // The device orientation lock belongs to the OS. Keep it intact,
-        // but rotate our own view and input coordinate space as a fallback.
-        if let physical=physicalDirection,let wanted,physical != wanted {
-            localRotation=true;refresh()
-        }else{failure="当前窗口无法旋转，请稍后重试。"}
+        // System denial is a genuine failure, not a successful local rotation.
+        failure="系统未允许旋转，请检查方向锁定后重试。"
     }
     private func stopRequest(){
         watch?.cancel();watch=nil;requestID=nil;target=nil
@@ -276,13 +268,15 @@ struct DeskOrientationAnchor:UIViewRepresentable {
 struct DeskRotateButton:View {
     @ObservedObject var orientation:DeskSessionOrientation
     let beforeRotation:()->Void
+    var menuAction:(()->Void)?=nil
     var body:some View{
-        DeskRotateRepresentation(orientation:orientation,beforeRotation:beforeRotation)
+        DeskRotateRepresentation(orientation:orientation,beforeRotation:beforeRotation,menuAction:menuAction)
     }
 }
 private struct DeskRotateRepresentation:UIViewRepresentable{
     let orientation:DeskSessionOrientation
     let beforeRotation:()->Void
+    let menuAction:(()->Void)?
     func sizeThatFits(_ proposal:ProposedViewSize,uiView:DeskRotateNativeButton,context:Context)->CGSize?{
         CGSize(width:max(0,proposal.width ?? 44),height:max(0,proposal.height ?? 44))
     }
@@ -290,7 +284,7 @@ private struct DeskRotateRepresentation:UIViewRepresentable{
         DeskRotateNativeButton()
     }
     func updateUIView(_ button:DeskRotateNativeButton,context:Context){
-        button.configure(orientation:orientation,beforeRotation:beforeRotation)
+        button.configure(orientation:orientation,beforeRotation:beforeRotation,menuAction:menuAction)
     }
     static func dismantleUIView(_ button:DeskRotateNativeButton,coordinator:()){
         button.clear()
@@ -299,6 +293,7 @@ private struct DeskRotateRepresentation:UIViewRepresentable{
 @MainActor final class DeskRotateNativeButton:UIButton{
     private weak var orientation:DeskSessionOrientation?
     private var beforeRotation:(()->Void)?
+    private var menuAction:(()->Void)?
     init(){
         super.init(frame:.zero)
         clipsToBounds=true
@@ -312,8 +307,18 @@ private struct DeskRotateRepresentation:UIViewRepresentable{
         addTarget(self,action:#selector(rotate),for:.touchUpInside)
     }
     required init?(coder:NSCoder){fatalError()}
-    func configure(orientation:DeskSessionOrientation,beforeRotation:@escaping()->Void){
-        self.orientation=orientation;self.beforeRotation=beforeRotation
+    func configure(orientation:DeskSessionOrientation,beforeRotation:@escaping()->Void,menuAction:(()->Void)?=nil){
+        self.orientation=orientation;self.beforeRotation=beforeRotation;self.menuAction=menuAction
+        if var cfg=configuration {
+            cfg.image=UIImage(systemName:"rotate.right",withConfiguration:UIImage.SymbolConfiguration(pointSize:menuAction == nil ? 17:21,weight:.medium))
+            cfg.title=menuAction == nil ? nil:"旋转"
+            cfg.imagePlacement = .top
+            cfg.imagePadding=5
+            cfg.titleTextAttributesTransformer=UIConfigurationTextAttributesTransformer{incoming in
+                var result=incoming;result.font=UIFont.systemFont(ofSize:12,weight:.semibold);return result
+            }
+            configuration=cfg
+        }
         isEnabled=orientation.canRotate
         accessibilityLabel=orientation.actionTitle
         if configuration?.showsActivityIndicator != orientation.isRotating{
@@ -323,7 +328,7 @@ private struct DeskRotateRepresentation:UIViewRepresentable{
     @objc private func rotate(){
         guard let orientation,orientation.canRotate else{return}
         beforeRotation?()
-        _ = orientation.toggle()
+        if let menuAction{menuAction()}else{_=orientation.toggle()}
     }
-    func clear(){orientation=nil;beforeRotation=nil;isEnabled=false}
+    func clear(){orientation=nil;beforeRotation=nil;menuAction=nil;isEnabled=false}
 }

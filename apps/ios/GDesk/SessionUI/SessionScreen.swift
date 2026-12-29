@@ -36,6 +36,7 @@ struct SessionScreen:View {
     @StateObject private var input:GDeskInteractionController
     @StateObject private var orientation:DeskSessionOrientation
     @State private var panel:SessionPanel?
+    @State private var rotateAfterMenu=false
     @AppStorage("session.toolbar.pin") private var toolbarPin:DeskToolbarPin = .displays
     @StateObject private var toolbar=DeskFloatingToolbarState()
     @State private var oldIdle=false
@@ -59,7 +60,6 @@ struct SessionScreen:View {
     private var hideConflictingStatusBar:Bool{
         let c=input.cameraPresentation
         guard c.stage.width>0,c.stage.height>0,!c.rect.isEmpty else{return false}
-        if orientation.localRotation{return true}
         if protectAppContent{return false}
         // Stable threshold even when hiding the status bar changes safe insets.
         let top=max(28,orientation.canvas?.chromeInsets.top ?? 0)
@@ -68,11 +68,9 @@ struct SessionScreen:View {
     var body:some View{
         GeometryReader{outer in
             let canvas=orientation.canvas
-            let fallback=orientation.localRotation ? CGSize(width:outer.size.height,height:outer.size.width):outer.size
             // Physical UIWindow geometry, not SwiftUI's temporarily keyboard-
             // reduced proposal, controls the stage, input and host resolution.
-            let logical=canvas?.size ?? fallback
-            let physical=orientation.localRotation ? CGSize(width:logical.height,height:logical.width):logical
+            let logical=canvas?.size ?? outer.size
             let insets=canvas?.safeChromeInsets(for:logical) ?? UIEdgeInsets(top:outer.safeAreaInsets.top,left:outer.safeAreaInsets.leading,bottom:outer.safeAreaInsets.bottom,right:outer.safeAreaInsets.trailing)
             let chrome=EdgeInsets(top:insets.top+6,leading:insets.left,bottom:insets.bottom,trailing:insets.right)
             let content=DeskSceneCanvas.contentInsets(insets,stage:logical,protected:protectAppContent)
@@ -179,7 +177,6 @@ struct SessionScreen:View {
                     let baseCount=6+(effectivePin != nil ? 1:0)
                     // Six functional icons plus the collapse affordance.
                     // Rotation and Dock remain directly reachable from More.
-                    let showRotate=false
                     let showDock=false
                     let count=baseCount
                     let slot=min(44,max(1,(width-8)/CGFloat(count)))
@@ -245,9 +242,6 @@ struct SessionScreen:View {
                         }
                         DeskToolbarCommand(icon:"ellipsis",label:"会话工具",identifier:"session.tools",interaction:toolbar.interact,action:{toolbar.interact();input.closeKeyboard();panel = .controls})
                             .frame(width:slot,height:44)
-                        if showRotate {
-                            DeskRotateButton(orientation:orientation){toolbar.interact();input.closeKeyboard()}.frame(width:slot,height:44)
-                        }
                         DeskToolbarButton(role:.disconnect,action:{input.releaseAll();store.requestDisconnect()})
                             .frame(width:slot,height:44)
                         DeskToolbarButton(role:.fold,action:toolbar.fold).frame(width:slot,height:44)
@@ -269,10 +263,8 @@ struct SessionScreen:View {
                 .frame(maxWidth:.infinity,maxHeight:.infinity)
             }
             }.frame(width:logical.width,height:logical.height)
-            .rotationEffect(.degrees(orientation.rotationDegrees))
-            .frame(width:physical.width,height:physical.height)
             .clipped()
-            .position(x:physical.width/2,y:physical.height/2)
+            .position(x:logical.width/2,y:logical.height/2)
         }
         .background{DeskOrientationAnchor(orientation:orientation).allowsHitTesting(false).accessibilityHidden(true)}
         .ignoresSafeArea(.container,edges:.all)
@@ -287,7 +279,7 @@ struct SessionScreen:View {
             if let failure{store.show(failure);orientation.clearFailure()}
         }
         .onChange(of:store.retryStatus){_,status in
-            DeskQATrace.event("session presentation retry=\(status != nil) logical=\(orientation.direction?.title ?? "unknown") local=\(orientation.localRotation)")
+            DeskQATrace.event("session presentation retry=\(status != nil) actual=\(orientation.direction?.title ?? "unknown")")
         }
         .onAppear{
             DeskQATrace.event("session screen mounted")
@@ -304,15 +296,19 @@ struct SessionScreen:View {
         .onChange(of:store.inputEnabled){_,ok in if !ok{
             if store.session?.android != nil{input.closeKeyboard()};input.releaseAll()
         }}
-        .sheet(isPresented:Binding(get:{panel != nil},set:{if !$0{panel=nil}})){
+        .sheet(isPresented:Binding(get:{panel != nil},set:{if !$0{panel=nil}}),onDismiss:{
+            guard rotateAfterMenu else{return}
+            rotateAfterMenu=false
+            guard store.session != nil else{return}
+            _=orientation.toggle()
+        }){
             NavigationStack{
                 let page=panel ?? .controls
                 Group{
                     switch page{
                     case .controls:
                         DeskSessionHub(orientation:orientation,pin:toolbarPin,open:{next in panel=next},close:{panel=nil},rotate:{
-                            input.closeKeyboard();panel=nil
-                            DispatchQueue.main.asyncAfter(deadline:.now()+0.3){_ = orientation.toggle()}
+                            input.closeKeyboard();rotateAfterMenu=true;panel=nil
                         })
                     case .toolbar:
                         List{
@@ -554,7 +550,10 @@ private struct DeskSessionHub:View{
                     tile(s.android==nil ? "操作与隐私":"共享权限","lock.shield",s.privacy ? "隐私屏开启":s.viewOnly ? "仅观看":"远程控制",active:s.privacy){open(.privacy)}
                     if pin != .diagnostic{tile("性能与连接","gauge.with.dots.needle.67percent",s.route){open(.diagnostic)}}
                     tile("刷新","arrow.clockwise"){store.refreshMedia();close()}
-                    if orientation.manualRotationAvailable{tile("旋转","rotate.right",action:rotate)}
+                    if orientation.manualRotationAvailable{
+                        DeskRotateButton(orientation:orientation,beforeRotation:{},menuAction:rotate)
+                            .frame(maxWidth:.infinity,minHeight:76).background(Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
+                    }
                     tile("工具栏","slider.horizontal.2.square"){open(.toolbar)}
                 }.padding(20)
             }
