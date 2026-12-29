@@ -282,7 +282,6 @@ final class NativeMediaTests: XCTestCase {
         let ready=await wait(3){coherentCanvas()}
         XCTAssertTrue(ready,"Shipping mounted scene must enable local fixture input: viewport=\(String(describing:store.currentViewport)), store=\(store.inputEnabled), engine=\(input.engine.enabled), scene=\(scene.activationState.rawValue), application=\(UIApplication.shared.applicationState.rawValue)")
         guard ready else{return}
-        let rotateCandidate=views(host.view).compactMap{$0 as? DeskRotateNativeButton}.first
         let ime=try XCTUnwrap(views(host.view).compactMap{$0 as? GDeskIMEView}.first)
         func checkKeyboards(_ name:String)async throws{
             let settled=await wait(2){coherentCanvas()}
@@ -373,21 +372,31 @@ final class NativeMediaTests: XCTestCase {
         try await checkApp(initial.title)
         let prior=try XCTUnwrap(store.currentViewport)
         if UIDevice.current.userInterfaceIdiom == .pad {
-            XCTAssertNil(rotateCandidate,"iPad follows system rotation only")
+            XCTAssertNil(views(window).compactMap{$0 as? DeskRotateNativeButton}.first,"iPad follows system rotation only")
             XCTAssertTrue(coherentCanvas())
             XCTAssertEqual(store.session?.id,session.id)
             return
         }
-        let rotate=try XCTUnwrap(rotateCandidate)
-        rotate.sendActions(for:.touchUpInside)
+        func menuRotate()async throws{
+            if let handle=views(window).compactMap({$0 as? DeskToolbarNativeButton}).first(where:{$0.accessibilityIdentifier=="session.toolbar.expand"}){
+                handle.sendActions(for:.touchUpInside)
+            }
+            _=await wait(2){views(window).compactMap{$0 as? DeskToolbarCommandButton}.contains{$0.accessibilityIdentifier=="session.tools" && $0.isEnabled}}
+            let more=try XCTUnwrap(views(window).compactMap{$0 as? DeskToolbarCommandButton}.first{$0.accessibilityIdentifier=="session.tools"})
+            more.sendActions(for:.touchUpInside)
+            _=await wait(3){views(window).compactMap{$0 as? DeskRotateNativeButton}.contains{$0.isEnabled}}
+            let rotate=try XCTUnwrap(views(window).compactMap{$0 as? DeskRotateNativeButton}.first{$0.isEnabled})
+            rotate.sendActions(for:.touchUpInside)
+        }
+        try await menuRotate()
         let rotated=await wait(4) {
             DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite &&
-            store.currentViewport != prior && rotate.isEnabled && coherentCanvas()
+            store.currentViewport != prior && coherentCanvas()
         }
         if rotated {
             try await checkKeyboards(initial.opposite.title)
             try await checkApp(initial.opposite.title)
-            rotate.sendActions(for:.touchUpInside)
+            try await menuRotate()
             let returned=await wait(4){DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial && store.currentViewport==prior && coherentCanvas()}
             XCTAssertTrue(returned,"Returning screen restores actual remote viewport")
             XCTAssertEqual(store.session?.id,session.id,"Orientation doesn't replace the remote session")
@@ -494,16 +503,13 @@ final class NativeMediaTests: XCTestCase {
         XCTAssertEqual(media.snapshot().renderedPixelSize,expectedFit,"Default complete display fits the whole decoded video without stretching or cropping")
         XCTAssertEqual(store.currentViewport?.widthPX,Int(expect.width))
         XCTAssertEqual(store.currentViewport?.heightPX,Int(expect.height))
+        // Rotation is deliberately inside More, not a redundant rail button.
+        // The actual menu action/orientation transitions are covered in RotationTests.
         func rotateButton(_ view:UIView)->DeskRotateNativeButton? {
             if let button=view as? DeskRotateNativeButton{return button}
             return view.subviews.lazy.compactMap{rotateButton($0)}.first
         }
-        if UIDevice.current.userInterfaceIdiom == .pad{
-            XCTAssertNil(rotateButton(host.view),"No manual rotation on iPad")
-        }else{
-            let rotate=try XCTUnwrap(rotateButton(host.view),"Actual mounted SessionScreen contains the native toolbar button")
-            XCTAssertTrue(rotate.isEnabled && !rotate.isHidden && rotate.window===window && window.bounds.intersects(rotate.convert(rotate.bounds,to:window)))
-        }
+        XCTAssertNil(rotateButton(host.view),"No permanent rotation button in the compact toolbar")
         XCTAssertGreaterThan(nativeScale,1,"This Retina simulator exercises actual multi-pixel rendering")
         print("RETINA_DRAWABLE points=\(metal.bounds.size) scale=\(nativeScale) drawable=\(stats.drawablePixelSize) decoded=\(stats.decodedPixelSize)")
         XCTAssertGreaterThan(stats.presented,0,"Mounted real Metal view did not complete/present")

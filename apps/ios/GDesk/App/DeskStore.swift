@@ -108,6 +108,7 @@ final class DeskStore: ObservableObject {
     @Published var pickerError=""
     @Published var clipBusy=false
     @Published var clipProgress:Int64=0
+    @Published private var clipboardSessionChoice:(UUID,Bool)?
     @Published var sharedFiles=[URL]()
     @Published private(set) var crossAssist=false
     private var current:UInt64=0
@@ -1398,9 +1399,21 @@ final class DeskStore: ObservableObject {
 }
 
 extension DeskStore {
-    var clipboardAvailable:Bool {
+    var clipboardConfigurable:Bool {
         guard let s=session,s.android==nil,inputEnabled,!s.app,!s.viewOnly else{return false}
-        return !s.parking && preferences.effective(s.preferencesKey).clipboard==true
+        return !s.parking
+    }
+    var clipboardAvailable:Bool {
+        guard clipboardConfigurable,let s=session else{return false}
+        if let (id,enabled)=clipboardSessionChoice,id==s.id{return enabled}
+        return preferences.effective(s.preferencesKey).clipboard==true
+    }
+    func setClipboardEnabled(_ enabled:Bool){
+        guard clipboardConfigurable,let s=session else{return}
+        if !enabled{cancelClipboard()}
+        if s.kind == .desktop{
+            rememberSessionPreference{$0.clipboard=enabled}
+        }else{clipboardSessionChoice=(s.id,enabled)}
     }
     private func beginClipboard()->UUID? {
         guard clipboardAvailable,!clipBusy else{return nil}

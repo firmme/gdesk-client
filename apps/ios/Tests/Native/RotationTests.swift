@@ -30,12 +30,9 @@ final class RotationTests:XCTestCase {
         XCTAssertEqual(DeskSceneCanvas.contentInsets(landscape,stage:CGSize(width:874,height:402),protected:true),landscape)
         XCTAssertEqual(canvas.safeChromeInsets(for:CGSize(width:402,height:700)),safe)
         XCTAssertEqual(canvas.safeChromeInsets(for:CGSize(width:874,height:402)),UIEdgeInsets(top:0,left:62,bottom:0,right:62))
-        let rotated=canvas.rotated(clockwise:true)!
-        XCTAssertEqual(rotated.size,CGSize(width:874,height:402))
-        XCTAssertEqual(rotated.chromeInsets,UIEdgeInsets(top:0,left:62,bottom:0,right:34))
-        XCTAssertEqual(rotated.rotated(clockwise:false),canvas)
-        XCTAssertFalse(rotated.matches(portrait.size))
-        let viewport=DeskViewport(pointsW:Double(rotated.size.width),pointsH:Double(rotated.size.height),scale:Double(rotated.scale))!
+        let actualLandscape=DeskSceneCanvas(bounds:CGRect(x:0,y:0,width:874,height:402),insets:landscape,scale:3)!
+        XCTAssertFalse(actualLandscape.matches(portrait.size))
+        let viewport=DeskViewport(pointsW:Double(actualLandscape.size.width),pointsH:Double(actualLandscape.size.height),scale:Double(actualLandscape.scale))!
         XCTAssertEqual(viewport.monitor,[2622,1206,300])
     }
 
@@ -131,6 +128,70 @@ final class RotationTests:XCTestCase {
         throw XCTSkip("Simulator-only geometry exercise; do not rotate a user's physical device.")
         #endif
     }
+    @MainActor func testSessionReattachmentRestoresActualDirection()async throws{
+        #if targetEnvironment(simulator)
+        guard UIDevice.current.userInterfaceIdiom == .phone else{return}
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.first{$0.activationState == .foregroundActive})
+        let original=try XCTUnwrap(scene.windows.first{$0.isKeyWindow})
+        let initial=try XCTUnwrap(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation))
+        let window=UIWindow(windowScene:scene)
+        window.rootViewController=UIViewController();window.makeKeyAndVisible()
+        let control=DeskSessionOrientation(retainsSessionDirection:true)
+        control.beginSession(preferred:initial)
+        let first=UUID(),second=UUID()
+        defer{
+            control.endSession();control.detach(anchor:second)
+            window.isHidden=true;window.rootViewController=nil;original.makeKeyAndVisible()
+        }
+        control.attach(window,anchor:first)
+        await waitFor(3){control.canRotate}
+        XCTAssertTrue(control.request(initial.opposite))
+        await waitFor(4){control.refresh();return !control.isRotating && control.direction==initial.opposite}
+        XCTAssertEqual(scene.effectiveGeometry.interfaceOrientation.isLandscape,initial.opposite == .landscape)
+        control.detach(anchor:first)
+        // A recreated presentation may start in the pre-session direction.
+        // Let UIKit actually return there before attaching a new anchor.
+        scene.requestGeometryUpdate(.iOS(interfaceOrientations:initial.mask)){_ in}
+        await waitFor(3){DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial}
+        XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial)
+        control.attach(window,anchor:second)
+        await waitFor(4){control.refresh();return !control.isRotating && control.direction==initial.opposite}
+        XCTAssertEqual(control.direction,initial.opposite)
+        XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial.opposite)
+        XCTAssertTrue(control.readyForViewport)
+        XCTAssertTrue(control.request(initial))
+        await waitFor(4){control.refresh();return !control.isRotating && control.direction==initial}
+        XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial)
+        print("ROTATION_REATTACH restored actual session direction")
+        #endif
+    }
+    @MainActor func testDeniedSystemRotationNeverChangesCanvas()async throws{
+        #if targetEnvironment(simulator)
+        guard UIDevice.current.userInterfaceIdiom == .phone else{return}
+        let scene=try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap{$0 as? UIWindowScene}.first{$0.activationState == .foregroundActive})
+        let original=try XCTUnwrap(scene.windows.first{$0.isKeyWindow})
+        let initial=try XCTUnwrap(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation))
+        let control=DeskSessionOrientation()
+        let measurement=RotationMeasurement()
+        let window=UIWindow(windowScene:scene)
+        let host=OrientationRestrictedHost(rootView:RotationSurfaceFixture(control:control,measurement:measurement))
+        host.allowed=initial.mask
+        window.rootViewController=host;window.makeKeyAndVisible()
+        defer{window.isHidden=true;window.rootViewController=nil;original.makeKeyAndVisible()}
+        await waitFor(3){control.canRotate && measurement.viewport != nil}
+        let before=try XCTUnwrap(control.canvas)
+        let button=try XCTUnwrap(rotationButton(in:window))
+        button.sendActions(for:.touchUpInside)
+        await waitFor(4){!control.isRotating && control.failure != nil}
+        XCTAssertNotNil(control.failure)
+        XCTAssertEqual(control.direction,initial)
+        XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial)
+        XCTAssertEqual(control.canvas?.size,before.size)
+        XCTAssertTrue(control.readyForViewport)
+        XCTAssertEqual(measurement.viewport?.widthPX,Int((before.size.width*before.scale).rounded()))
+        print("ROTATION_DENIAL retained real scene and viewport")
+        #endif
+    }
     /// Exercise the shipping SessionScreen in a genuine simulator UIWindow;
     /// no account, coordinator, network or physical device is required.
     @MainActor func testRootHomeRestoresRealPortraitOnDisconnect()async throws{
@@ -150,18 +211,11 @@ final class RotationTests:XCTestCase {
         session.video=DeskVideoInfo("video 1 1920 1080 1920 1080")
         session.presented=1;session.controlReady=true;session.text=true
         store.session=session
-        await waitFor(3){host.presentedViewController != nil && host.presentedViewController?.isBeingPresented==false && self.rotationButton(in:window)?.isEnabled==true}
-        try await Task.sleep(for:.milliseconds(500))
-        let rotate=try XCTUnwrap(rotationButton(in:window))
-        if scene.effectiveGeometry.interfaceOrientation.isPortrait{rotate.sendActions(for:.touchUpInside)}
-        await waitFor(3){scene.effectiveGeometry.interfaceOrientation.isLandscape}
-        if !scene.effectiveGeometry.interfaceOrientation.isLandscape{
-            // The purpose here is to exercise actual scene dismissal from
-            // landscape; UIKit can reject an early toolbar geometry request
-            // during the presentation animation. Wait and request explicitly.
-            scene.requestGeometryUpdate(.iOS(interfaceOrientations:.landscape)){error in print("LANDSCAPE_FIXTURE_REQUEST",error)}
-            await waitFor(3){scene.effectiveGeometry.interfaceOrientation.isLandscape}
+        await waitFor(3){host.presentedViewController != nil && host.presentedViewController?.isBeingPresented==false && self.toolbarButton(in:window,id:"session.tools")?.isEnabled==true}
+        if scene.effectiveGeometry.interfaceOrientation.isPortrait{
+            try await tapMoreRotation(window)
         }
+        await waitFor(4){scene.effectiveGeometry.interfaceOrientation.isLandscape}
         guard scene.effectiveGeometry.interfaceOrientation.isLandscape else{XCTFail("Fixture did not enter real landscape");return}
         await waitFor(2){views(window).contains{($0 as? DeskToolbarNativeButton)?.accessibilityIdentifier=="session.disconnect"}}
         let button=try XCTUnwrap(views(window).compactMap{$0 as? DeskToolbarNativeButton}.first{$0.accessibilityIdentifier=="session.disconnect"})
@@ -307,9 +361,8 @@ final class RotationTests:XCTestCase {
             XCTAssertNil(rotationButton(in:window),"iPad must hide the manual rotate control")
             XCTAssertEqual(store.currentViewport,before)
         }else{
-            await waitFor(2){self.rotationButton(in:window)?.isEnabled==true && button("session.disconnect") != nil}
-            let rotate=try XCTUnwrap(rotationButton(in:window))
-            XCTAssertTrue(hit(rotate));rotate.sendActions(for:.touchUpInside)
+            await waitFor(2){button("session.disconnect") != nil}
+            try await tapMoreRotation(window)
             await waitFor(4){
                 DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial.opposite && store.currentViewport != before
             }
@@ -329,9 +382,7 @@ final class RotationTests:XCTestCase {
                 XCTAssertLessThan(abs(bounds(currentHandle).maxX-rotatedSafeStage.maxX),2)
                 XCTAssertTrue(rotatedStage.insetBy(dx:-2,dy:-2).contains(bounds(currentHandle)))
                 currentHandle.sendActions(for:.touchUpInside)
-                await waitFor(2){self.rotationButton(in:window)?.isEnabled==true}
-                let reverse=try XCTUnwrap(rotationButton(in:window))
-                reverse.sendActions(for:.touchUpInside)
+                try await tapMoreRotation(window)
                 await waitFor(4){DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation)==initial && store.currentViewport==before}
                 XCTAssertEqual(DeskInterfaceDirection(scene.effectiveGeometry.interfaceOrientation),initial)
                 XCTAssertEqual(store.currentViewport,before)
@@ -356,6 +407,22 @@ final class RotationTests:XCTestCase {
         #endif
     }
 
+    @MainActor private func toolbarButton(in view:UIView,id:String)->UIButton?{
+        if let button=view as? UIButton,button.accessibilityIdentifier==id,button.window != nil,!button.isHidden,button.alpha>0{return button}
+        for child in view.subviews{if let button=toolbarButton(in:child,id:id){return button}}
+        return nil
+    }
+    @MainActor private func tapMoreRotation(_ window:UIWindow)async throws{
+        if let handle=toolbarButton(in:window,id:"session.toolbar.expand"){
+            handle.sendActions(for:.touchUpInside)
+        }
+        await waitFor(3){self.toolbarButton(in:window,id:"session.tools")?.isEnabled==true}
+        let more=try XCTUnwrap(toolbarButton(in:window,id:"session.tools"))
+        more.sendActions(for:.touchUpInside)
+        await waitFor(3){self.rotationButton(in:window)?.isEnabled==true}
+        let rotate=try XCTUnwrap(rotationButton(in:window),"More must expose the real rotate action")
+        rotate.sendActions(for:.touchUpInside)
+    }
     @MainActor private func rotationButton(in view:UIView)->DeskRotateNativeButton?{
         if let button=view as? DeskRotateNativeButton,button.accessibilityIdentifier=="session.rotate"{return button}
         for child in view.subviews{if let button=rotationButton(in:child){return button}}
@@ -378,6 +445,10 @@ final class RotationTests:XCTestCase {
             try? await Task.sleep(nanoseconds:40_000_000)
         }
     }
+}
+@MainActor private final class OrientationRestrictedHost: UIHostingController<RotationSurfaceFixture>{
+    var allowed:UIInterfaceOrientationMask = .allButUpsideDown
+    override var supportedInterfaceOrientations:UIInterfaceOrientationMask{allowed}
 }
 @MainActor private final class RotationMeasurement {
     var viewport:DeskViewport?
