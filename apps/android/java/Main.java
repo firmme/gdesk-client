@@ -408,7 +408,7 @@ public final class Main extends Activity {
     }
 
     private int savedKeyboardType(String key){
-        return connectionChoice(key,"sessionKeyboardType",KEYBOARD_PREFERENCES,prefs.getInt("sessionKeyboardType",1));
+        return connectionChoice(key,"sessionKeyboardType",KEYBOARD_PREFERENCES,Math.max(0,Math.min(KEYBOARD_PREFERENCES.length-1,prefs.getInt("sessionKeyboardType",1))));
     }
     private boolean savedFloatingKeyboard(String key){
         return connectionToggle(key,"floatingKeyboard",prefs.getBoolean("floatingKeyboard",false));
@@ -1057,6 +1057,7 @@ public final class Main extends Activity {
         settingChoice(behavior,key,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0,refresh);
         settingChoice(behavior,key,Symbol.Kind.MOUSE,"输入方式","direct",INPUT_MODES,androidTarget,refresh);
         if(!androidTarget){
+            settingChoice(behavior,key,Symbol.Kind.MOUSE,"单应用输入方式","appDirect",INPUT_MODES,true,refresh);
             settingChoice(behavior,key,Symbol.Kind.EYE,"操作权限","viewOnly",new String[]{"远程控制","仅观看"},false,refresh);
             settingSwitch(behavior,key,"同步剪贴板","syncClipboard",connectionToggle(key,"syncClipboard",true));
             externalDeviceChoice(behavior,Symbol.Kind.KEYBOARD,"默认键盘类型",KEYBOARD_PREFERENCES,savedKeyboardType(key),n->{
@@ -2214,7 +2215,7 @@ public final class Main extends Activity {
         matchRemoteDisplay = androidPeer.desktop() && !singleApp && desktopApp==null && savedDisplayMatch(key);
         sentVideoMode = "";
         color = connectionChoice(key,"color",COLORS,0);
-        pad.pointer.direct = singleApp?prefs.getBoolean("appDirect"+key,true):connectionToggle(key,"direct",androidTarget);
+        pad.pointer.direct = singleApp?connectionToggle(key,"appDirect",true):connectionToggle(key,"direct",androidTarget);
         listening = androidPeer.desktop() && connectionToggle(key,"sound",true);
         audioBoth=connectionToggle(key,"sound_both",false);audioPlayback=false;
         pad.pointer.x = pad.pointer.y = .5f;
@@ -2435,13 +2436,13 @@ public final class Main extends Activity {
 
     private LinearLayout panel, sessionInputActions, androidNavigation;
     private View menuBackdrop;
-    private Button sessionDockFallback, advancedPictureToggle;
+    private Button sessionDockFallback, sessionRotateFallback, advancedPictureToggle;
     private LinearLayout advancedPicturePanel;
     private TextView manualDisplayHint, nextConnectionHint;
     private ScrollView sessionScroll;
     private LinearLayout rail;
     private RailHandle handle;
-    private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail;
+    private RailButton sessionInputMode, sessionKeyboard, sessionFold, sessionDock, sessionDisplayRail, sessionRotate;
     private Button sessionWatch;
     private Button[] layoutOptions, audioOptions, accessOptions;
     private LinearLayout audioModeRow, accessModeRow;
@@ -2558,7 +2559,7 @@ public final class Main extends Activity {
         sessionInputMode.setTooltipText(sessionInputMode.getContentDescription());
         sessionInputMode.setEnabled(!viewOnly);
         boolean dockAllowed=mac && direct && ownerDesktop && !singleApp;
-        boolean dockOnRail=dockAllowed && (stage.getWidth()<=0 || stage.getWidth()>=dp(396));
+        boolean dockOnRail=dockAllowed && stage.getWidth()>=dp(410);
         sessionDock.setVisibility(dockOnRail ? View.VISIBLE:View.GONE);
         if(sessionDockFallback!=null)sessionDockFallback.setVisibility(dockAllowed && !dockOnRail && !viewOnly?View.VISIBLE:View.GONE);
         sessionDock.setEnabled(!viewOnly);
@@ -2589,7 +2590,7 @@ public final class Main extends Activity {
         for(View option:new View[]{sessionQuality,sessionResolution,sessionRemoteDisplay,
                 sessionColor,refreshScreen,blackScreenHelp})
             option.setVisibility(singleApp?View.GONE:View.VISIBLE);
-        boolean pictureSupported=androidPeer.desktop();
+        boolean pictureSupported=androidPeer.desktop() || androidPeer.android();
         sessionQuality.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
         sessionBitrate.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
         sessionResolution.setVisibility(pictureSupported?View.VISIBLE:View.GONE);
@@ -2683,11 +2684,18 @@ public final class Main extends Activity {
     }
 
     private void layoutSessionControls(int width,int height) {
+        boolean dockAllowed=mac && pad.pointer.direct && ownerDesktop && !singleApp && !viewOnly;
+        boolean dockOnRail=dockAllowed && width>=dp(410);
+        sessionDock.setVisibility(dockOnRail?View.VISIBLE:View.GONE);
+        if(sessionDockFallback!=null)sessionDockFallback.setVisibility(dockAllowed && !dockOnRail?View.VISIBLE:View.GONE);
+        boolean rotationOnRail=sessionRotate!=null && width>=dp(368);
+        if(sessionRotate!=null)sessionRotate.setVisibility(rotationOnRail?View.VISIBLE:View.GONE);
+        if(sessionRotateFallback!=null)sessionRotateFallback.setVisibility(sessionRotate!=null && !rotationOnRail?View.VISIBLE:View.GONE);
         int count=0;for(int i=0;i<rail.getChildCount();i++)if(rail.getChildAt(i).getVisibility()!=View.GONE)count++;
         if(width==controlsWidth && height==controlsHeight && count==controlsCount) return;
         controlsWidth=width; controlsHeight=height; controlsCount=count;
-        int length=Math.min(dp(42)*Math.max(1,count)+dp(6),Math.max(1,width-dp(8)));
-        int thickness=Math.min(dp(RAIL_VISUAL_DP),height);
+        int length=Math.min(dp(44)*Math.max(1,count)+dp(6),Math.max(1,width-dp(8)));
+        int thickness=Math.min(dp(44),height);
         rail.setLayoutParams(new FrameLayout.LayoutParams(length,thickness,Gravity.LEFT|Gravity.TOP));
         dockRail();
     }
@@ -2785,10 +2793,10 @@ public final class Main extends Activity {
         rail.setOrientation(LinearLayout.HORIZONTAL);
         rail.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         rail.setClickable(true);
-        rail.setBackground(shape(RAIL_BACKGROUND,RAIL_VISUAL_DP/2));
+        rail.setBackground(new android.graphics.drawable.InsetDrawable(shape(RAIL_BACKGROUND,RAIL_VISUAL_DP/2),0,dp(4),0,dp(4)));
         rail.setElevation(0);
         rail.setPadding(dp(2),0,dp(2),0);
-        stage.addView(rail,new FrameLayout.LayoutParams(dp(300),dp(RAIL_VISUAL_DP),Gravity.LEFT|Gravity.TOP));
+        stage.addView(rail,new FrameLayout.LayoutParams(dp(300),dp(44),Gravity.LEFT|Gravity.TOP));
         sessionWindows=railButton("应用",Symbol.Kind.WINDOWS,this::openWindowPicker);
         sessionWindows.setContentDescription("选择远程应用窗口");
         sessionKeyboard=railButton("键盘",Symbol.Kind.KEYBOARD,this::keyboardTap);
@@ -2813,7 +2821,8 @@ public final class Main extends Activity {
             sessionTimer.removeCallbacks(refreshStats);
             refreshStats.run();
         });
-        if(!tablet())railButton("旋转",Symbol.Kind.ROTATE,()->{
+        sessionRotate=null;
+        if(!tablet())sessionRotate=railButton("旋转",Symbol.Kind.ROTATE,()->{
             foldRail();
             applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
         });
@@ -2949,17 +2958,29 @@ public final class Main extends Activity {
         return b;
     }
 
+    private void disableScreenModeTree(View view){
+        view.setEnabled(false);
+        if(view instanceof ViewGroup){
+            ViewGroup group=(ViewGroup)view;
+            for(int i=0;i<group.getChildCount();i++)disableScreenModeTree(group.getChildAt(i));
+        }
+    }
     private void screenModeWaiting(String text){
         if(screenModePanel==null)return;
-        screenModePanel.removeAllViews();
-        label(screenModePanel,text,14,0xffb8c7dd);
+        final LinearLayout waitingPanel=screenModePanel;
+        for(int i=0;i<waitingPanel.getChildCount();i++)disableScreenModeTree(waitingPanel.getChildAt(i));
+        final TextView progress=label(waitingPanel,text,14,0xffb8c7dd);
         final int request=++screenModeRequest;
         final long active=session;
         screenModePanel.postDelayed(()->{
             if(active==session && request==screenModeRequest && screenModePanel!=null && expandedScreen>=0){
-                screenModePanel.removeAllViews();
-                label(screenModePanel,"显示器查询超时，请重试",14,0xffb8c7dd);
-                screenModeButton(screenModePanel,"重新查询",()->requestScreenModes(expandedScreen),false);
+                progress.setText("显示器查询超时，请重试");
+                final Button[] retry={null};
+                retry[0]=screenModeButton(waitingPanel,"重新查询",()->{
+                    waitingPanel.removeView(progress);
+                    waitingPanel.removeView(retry[0]);
+                    requestScreenModes(expandedScreen);
+                },false);
             }
         },6000);
     }
@@ -3113,6 +3134,11 @@ public final class Main extends Activity {
         });
         clipAction=sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,this::clipboard);
         sessionDockFallback=sessionRow(sessionInputActions,"显示/隐藏 Dock",Symbol.Kind.DOCK,()->chord(18,91,68));
+        sessionRotateFallback=sessionRow(bar,"旋转屏幕",Symbol.Kind.ROTATE,()->{
+            foldRail();
+            applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
+        });
+        sessionRotateFallback.setVisibility(View.GONE);
         sessionRow(sessionInputActions,"显示桌面",Symbol.Kind.DESKTOP,()->{
             if(mac) chord(122); else chord(91,68);
         });
@@ -4714,7 +4740,7 @@ public final class Main extends Activity {
             screens=new JSONArray();
             mediaEnabled=mediaBulk=false;
             keyboardPassthrough=false;
-            pad.pointer.direct=singleApp?prefs.getBoolean("appDirect"+peer,true):connectionToggle(peer,"direct",false);
+            pad.pointer.direct=singleApp?connectionToggle(peer,"appDirect",true):connectionToggle(peer,"direct",false);
             matchRemoteDisplay=!singleApp && savedDisplayMatch(peer);
             // Hot-switch stays in the current user-selected orientation.
             if(singleApp)awaitAppViewportLayout();
@@ -4747,7 +4773,7 @@ public final class Main extends Activity {
             mediaEnabled=mediaBulk=privacyAllowed=lockSupported=false;
             screens=new JSONArray();
             blocked=true;
-            pad.pointer.direct=prefs.getBoolean("appDirect"+target.origin,true);
+            pad.pointer.direct=connectionToggle(target.origin,"appDirect",true);
             setWatch(true);
             foldRail();
             resetZoom();

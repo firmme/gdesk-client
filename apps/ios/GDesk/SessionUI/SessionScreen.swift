@@ -161,10 +161,11 @@ struct SessionScreen:View {
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
                     visibleHeight:input.engine.camera.bottomOcclusion>0 ? max(0,input.engine.camera.visibleBottom+content.top-insets.top-6):nil){width in
                     let showDisplays=s.android==nil && !s.app
-                    let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(orientation.manualRotationAvailable ? 9:8)*38+8
-                    let count=6+(showDock ? 1:0)+(showDisplays ? 1:0)+(orientation.manualRotationAvailable ? 1:0)
-                    let wanted:CGFloat=width<355 ? 38:44
-                    let slot=min(wanted,max(1,(width-8)/CGFloat(count)))
+                    let baseCount=6+(showDisplays ? 1:0)
+                    let showRotate=orientation.manualRotationAvailable && width>=CGFloat(baseCount+1)*44+8
+                    let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(baseCount+(showRotate ? 1:0)+1)*44+8
+                    let count=baseCount+(showDock ? 1:0)+(showRotate ? 1:0)
+                    let slot=min(44,max(1,(width-8)/CGFloat(count)))
                     let availableTitle=max(0,min(96,width-8-CGFloat(count)*slot))
                     let titleRoom=s.android==nil && availableTitle>=40 ? availableTitle:0
                     let barWidth=CGFloat(count)*slot+titleRoom
@@ -227,7 +228,7 @@ struct SessionScreen:View {
                         }
                         DeskToolbarCommand(icon:"ellipsis",label:"会话工具",identifier:"session.tools",interaction:toolbar.interact,action:{toolbar.interact();input.closeKeyboard();panel = .controls})
                             .frame(width:slot,height:44)
-                        if orientation.manualRotationAvailable {
+                        if showRotate {
                             DeskRotateButton(orientation:orientation){toolbar.interact();input.closeKeyboard()}.frame(width:slot,height:44)
                         }
                         DeskToolbarButton(role:.disconnect,action:{input.releaseAll();store.requestDisconnect()})
@@ -527,6 +528,14 @@ private struct SessionControls:View {
                     if s.lockAllowed {
                         Toggle(s.pendingLock ? "锁屏 · 等待确认":"断开时锁屏",isOn:Binding(get:{s.lock},set:{value in if value != s.lock{store.security(privacy:false)}})).disabled(s.pendingLock || !store.inputEnabled)
                     }
+                }
+            }
+            if orientation.manualRotationAvailable {
+                Section("屏幕方向"){
+                    Button{
+                        input.closeKeyboard();dismiss()
+                        DispatchQueue.main.asyncAfter(deadline:.now()+0.3){_ = orientation.toggle()}
+                    }label:{Label("旋转屏幕",systemImage:"rotate.right")}
                 }
             }
             Section("诊断"){
