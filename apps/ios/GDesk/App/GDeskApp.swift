@@ -118,7 +118,7 @@ struct RootView:View{
     @ViewBuilder func content(_ p:DeskRoutePage)->some View{
         switch p{case .devices:DeviceListPage(goAccount:{page = .account})
         case .assist:AssistPage()
-        case .settings:PreferencesPage(device:nil,name:"连接默认值").accessibilityIdentifier("settings.screen")
+        case .settings:DeskSettingsIndex().accessibilityIdentifier("settings.screen")
         case .account:AccountPage().accessibilityIdentifier("account.screen")}
     }
 }
@@ -433,9 +433,35 @@ struct DeskBitrateSlider:View {
     }
 }
 
+enum DeskPreferenceSection: String {
+    case all = "设备偏好", picture = "默认画面", input = "默认输入与声音", privacy = "默认连接与隐私"
+}
+struct DeskSettingsIndex:View{
+    @EnvironmentObject var store:DeskStore
+    @State private var resetConfirmation=false
+    var body:some View{
+        List{
+            Section("会话默认偏好"){
+                NavigationLink{PreferencesPage(device:nil,name:"默认画面",section:.picture)}label:{Label("画面与显示",systemImage:"display")}
+                NavigationLink{PreferencesPage(device:nil,name:"默认输入与声音",section:.input)}label:{Label("输入与声音",systemImage:"keyboard")}
+                NavigationLink{PreferencesPage(device:nil,name:"默认连接与隐私",section:.privacy)}label:{Label("连接与隐私",systemImage:"lock.shield")}
+            }
+            Section("应用"){
+                NavigationLink{DeskHelpPage()}label:{Label("使用帮助",systemImage:"questionmark.circle")}
+                NavigationLink{AboutDeskPage()}label:{Label("关于与更新",systemImage:"arrow.down.circle")}
+            }
+            Section{Button("重置会话默认偏好",role:.destructive){resetConfirmation=true}}
+        }.navigationTitle("设置")
+            .confirmationDialog("重置会话默认偏好？",isPresented:$resetConfirmation,titleVisibility:.visible){
+                Button("重置",role:.destructive){store.persist(.init(),device:nil)}
+                Button("取消",role:.cancel){}
+            }message:{Text("保留各设备的独立偏好及账号。")}
+    }
+}
 struct PreferencesPage:View{
     @EnvironmentObject var store:DeskStore
     let device:String?,name:String
+    var section:DeskPreferenceSection = .all
     @State private var resetConfirmation=false
     private var value:DeskPreference{device.flatMap{store.preferences.overrides[$0]} ?? (device==nil ? store.preferences.defaults:DeskPreference())}
     private var effective:DeskPreference{store.preferences.effective(device)}
@@ -452,76 +478,86 @@ struct PreferencesPage:View{
     }
     var body:some View{
         Form{
-            Section{
-                Picker("画质",selection:pick(\.quality,.adaptive)){
-                    ForEach(DeskQuality.allCases){q in Text(q.title).tag(q)}}
-                Picker("画面布局",selection:pick(\.pixelExact,false)){
-                    Text("1:1").tag(true);Text("适应屏幕").tag(false)
-                }.pickerStyle(.segmented)
-                DisclosureGroup("高级画质") {
+            if section == .all || section == .picture {
+                Section("传输画质"){
+                    DeskChoiceTiles(title:"画质预设",choices:DeskQuality.allCases.map{($0,$0.title)},selection:pick(\.quality,.adaptive))
                     DeskBitrateSlider(value:pick(\.bitrate,.automatic)).accessibilityIdentifier("preference.bitrate")
-                Picker("传输分辨率",selection:pick(\.resolution,.quality)){
-                    ForEach(DeskResolution.allCases){r in Text(r.title).tag(r)}
-                }.accessibilityIdentifier("preference.resolution")
-                if desktopPreferences {
-                    flag("匹配本机分辨率",\.matchDisplay,false).accessibilityIdentifier("preference.matchDisplay")
-                    Picker("远端显示缩放",selection:pick(\.displayDensity,.automatic)){
-                        ForEach(DeskDisplayDensity.allCases){Text($0.title).tag($0)}
-                    }.accessibilityIdentifier("preference.displayDensity")
-                    Picker("色彩",selection:pick(\.color,.trueColor)){
-                        ForEach(DeskColor.allCases){color in Text(color.title).tag(color)}
-                    }.accessibilityIdentifier("preference.color")
+                    DeskChoiceTiles(title:"传输分辨率",choices:DeskResolution.allCases.map{($0,$0.title)},selection:pick(\.resolution,.quality)).accessibilityIdentifier("preference.resolution")
+                    if desktopPreferences {
+                        Picker("色彩",selection:pick(\.color,.trueColor)){
+                            ForEach(DeskColor.allCases){color in Text(color.title).tag(color)}
+                        }.accessibilityIdentifier("preference.color")
+                    }
+                    if device==nil || target?.peers.contains(where:{$0.isWindowsHost}) == true {
+                        Picker("Windows GPU 编码",selection:pick(\.nativeGPUPolicy,.autoIntel)){
+                            ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
+                        }.accessibilityIdentifier("preference.nativeGPU")
+                    }
                 }
-                }
-                Picker("连接线路",selection:pick(\.route,.auto)){
-                    ForEach(DeskRoute.allCases){r in Text(r.title).tag(r)}}
-                if desktopPreferences { flag("单应用防遮挡",\.avoidDisplayObstructions,true) }
-                if device==nil || store.devices.first(where:{$0.id==device})?.peers.contains(where:{$0.isWindowsHost}) == true {
-                    Picker("Windows GPU 编码",selection:pick(\.nativeGPUPolicy,.autoIntel)){
-                        ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
-                    }.accessibilityIdentifier("preference.nativeGPU")
-                }
-            }header:{Text("画面与线路")}footer:{if desktopPreferences {Text("仅「匹配本机分辨率」会调整远端显示器。")}}
-            Section("诊断") {
-                flag("性能浮窗",\.performanceHUD,false).accessibilityIdentifier("preference.performanceHUD")
-            }
-            Section("操作与输入"){
-                Picker("输入方式",selection:pick(\.direct,true)){Text("触控").tag(true);Text("鼠标").tag(false)}.pickerStyle(.segmented)
-                if desktopPreferences {
-                flag("仅观看",\.viewOnly,false)
-                Picker("默认键盘类型",selection:pick(\.keyboard,.system)){
-                    ForEach(DeskKeyboardPreference.allCases){Text($0.title).tag($0)}
-                }
-                flag("电脑键盘悬浮",\.floatingKeyboard,false)
-                flag("同步剪贴板",\.clipboard,true)
-                if device == nil || macHost {
-                    Picker("鼠标指针",selection:pick(\.rawCursor,false)){
-                        Text("智能").tag(false);Text("原始").tag(true)
+                Section("本地布局"){
+                    Picker("画面布局",selection:pick(\.pixelExact,false)){
+                        Text("1:1").tag(true);Text("适应屏幕").tag(false)
                     }.pickerStyle(.segmented)
+                    if desktopPreferences {flag("单应用防遮挡",\.avoidDisplayObstructions,true)}
                 }
+                if desktopPreferences {
+                    Section("远端显示器"){
+                        flag("匹配本机分辨率",\.matchDisplay,false).accessibilityIdentifier("preference.matchDisplay")
+                        Picker("远端显示缩放",selection:pick(\.displayDensity,.automatic)){
+                            ForEach(DeskDisplayDensity.allCases){Text($0.title).tag($0)}
+                        }.accessibilityIdentifier("preference.displayDensity")
+                    }
                 }
             }
-            if desktopPreferences {
-                Section("声音") {
-                Picker("声音",selection:Binding(get:{
-                    (effective.audio ?? true) ? ((effective.audioBoth ?? false) ? 2 : 1) : 0
-                },set:{mode in
-                    var v=value;v.audio=mode != 0;v.audioBoth=mode == 2;store.persist(v,device:device)
-                })){
-                    Text("关闭").tag(0);Text("主控播放").tag(1);Text("双方播放").tag(2)
-                }.pickerStyle(.segmented)
+            if section == .all || section == .input {
+                Section("输入方式"){
+                    Picker("输入方式",selection:pick(\.direct,true)){Text("触控").tag(true);Text("鼠标").tag(false)}.pickerStyle(.segmented)
+                    if desktopPreferences {
+                        Picker("默认键盘类型",selection:pick(\.keyboard,.system)){
+                            ForEach(DeskKeyboardPreference.allCases){Text($0.title).tag($0)}
+                        }
+                        flag("电脑键盘悬浮",\.floatingKeyboard,false)
+                        flag("同步剪贴板",\.clipboard,true)
+                        if device == nil || macHost {
+                            Picker("鼠标指针",selection:pick(\.rawCursor,false)){
+                                Text("智能").tag(false);Text("原始").tag(true)
+                            }.pickerStyle(.segmented)
+                        }
+                    }
                 }
-                Section{
-                    flag("连接时开启隐私屏",\.privacyScreen,false)
-                    flag("断开时锁屏",\.lockAfter,false)
-                }header:{Text("隐私与安全")}footer:{Text("仅适用于支持此功能的本人电脑完整桌面。")}
+                if desktopPreferences {
+                    Section("声音"){
+                        Picker("声音",selection:Binding(get:{
+                            (effective.audio ?? true) ? ((effective.audioBoth ?? false) ? 2 : 1) : 0
+                        },set:{mode in
+                            var v=value;v.audio=mode != 0;v.audioBoth=mode == 2;store.persist(v,device:device)
+                        })){
+                            Text("关闭").tag(0);Text("主控播放").tag(1);Text("双方播放").tag(2)
+                        }.pickerStyle(.segmented)
+                    }
+                }
+            }
+            if section == .all || section == .privacy {
+                Section("连接"){
+                    Picker("连接线路",selection:pick(\.route,.auto)){
+                        ForEach(DeskRoute.allCases){r in Text(r.title).tag(r)}
+                    }
+                    if desktopPreferences {flag("仅观看",\.viewOnly,false)}
+                    flag("性能浮窗",\.performanceHUD,false).accessibilityIdentifier("preference.performanceHUD")
+                }
+                if desktopPreferences{
+                    Section("隐私"){
+                        flag("连接时开启隐私屏",\.privacyScreen,false)
+                        flag("断开时锁屏",\.lockAfter,false)
+                    }
+                }
             }
             if device != nil{
                 Section{Button("恢复为全局默认值",role:.destructive){resetConfirmation=true}}
-            }else{
+            }else if section == .all {
                 Section{Button("重置会话默认偏好",role:.destructive){resetConfirmation=true}}
             }
-        }.navigationTitle(device == nil ? "默认会话设置":name)
+        }.navigationTitle(device == nil && section == .all ? "默认会话设置":name)
         .confirmationDialog(device==nil ? "重置会话默认偏好？":"恢复此设备的全局默认偏好？",isPresented:$resetConfirmation,titleVisibility:.visible){
             Button("重置",role:.destructive){store.persist(.init(),device:device)}
             Button("取消",role:.cancel){}

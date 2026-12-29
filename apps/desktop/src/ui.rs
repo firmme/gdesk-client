@@ -646,6 +646,8 @@ struct View {
     show_stats: bool,
     advanced_open: bool,
     settings_panel: Option<SessionPanel>,
+    settings_anchor: Option<egui::Rect>,
+    visible_tools: Vec<u8>,
     quality_draft: Option<video::Settings>,
     monitor_expanded: Option<u32>,
     monitor_manual: std::collections::HashSet<u32>,
@@ -689,7 +691,7 @@ struct View {
 const TOOLBAR_LINGER: f64 = 1.6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum SessionPanel { Layout, Quality, Monitors, More, Clipboard }
+enum SessionPanel { Layout, Quality, Monitors, More, Clipboard, Audio, Protection, Diagnostics, Toolbar }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WindowControl {
@@ -727,11 +729,30 @@ fn toolbar_visible(now: f64, until: f64, hidden: bool, suppressed: bool) -> bool
     !hidden && !suppressed && now < until
 }
 
+pub(super) fn layout_cards(ui:&mut egui::Ui,layout:&mut u8) {
+        ui.horizontal_wrapped(|ui|{
+            let width=((ui.available_width()-12.)/3.).max(75.);
+            for (id,title,tip) in [(0,"1:1","按原始像素显示"),(1,"适应窗口","保持比例完整显示"),(2,"适应内容","窗口随内容比例缩放")]{
+                let (r,response)=ui.allocate_exact_size(egui::vec2(width,78.),egui::Sense::click());
+                ui.painter().rect_filled(r,8.,if ui.visuals().dark_mode {if *layout==id {Color32::from_rgb(42,78,108)}else{Color32::from_rgb(43,55,70)}}else if *layout==id {Color32::from_rgb(213,233,255)}else{Color32::from_rgb(240,244,249)});
+                let screen=egui::Rect::from_center_size(r.center_top()+egui::vec2(0.,25.),egui::vec2(51.,34.));
+                ui.painter().rect_stroke(screen,3.,egui::Stroke::new(1_f32,Color32::from_rgb(155,182,210)),egui::StrokeKind::Inside);
+                let content=match id {0=>egui::Rect::from_min_size(screen.min+egui::vec2(2.,2.),egui::vec2(30.,20.)),1=>egui::Rect::from_center_size(screen.center(),egui::vec2(47.,22.)),_=>screen.shrink(3.)};
+                ui.painter().rect_filled(content,2.,Color32::from_rgb(103,161,215));
+                ui.painter().text(r.center_bottom()-egui::vec2(0.,15.),egui::Align2::CENTER_CENTER,title,egui::FontId::proportional(13.),ui.visuals().text_color());
+                response.widget_info(||egui::WidgetInfo::selected(egui::WidgetType::RadioButton,true,*layout==id,title));
+                if response.on_hover_text(tip).clicked(){*layout=id;}
+            }
+        });
+}
+
 fn compact_toolbar(width: f32) -> bool {
     width < 396.
 }
 
+#[derive(Clone, Copy)]
 enum ToolbarIcon {
+    Layout, Keyboard, Privacy, Info, Refresh, Settings,
     Windows,
     Display,
     Quality,
@@ -749,12 +770,40 @@ fn toolbar_icon(
         egui::Button::new("").selected(active),
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, response.enabled(), label));
-    let pos = response.rect.center();
+    paint_toolbar_icon(ui.painter(), response.rect.center(), icon, ui.style().interact(&response).text_color());
+    response.on_hover_text(label)
+}
+
+fn paint_toolbar_icon(draw: &egui::Painter, pos: egui::Pos2, icon: ToolbarIcon, color: Color32) {
     let pt = |x, y| pos + egui::vec2(x, y);
-    let draw = ui.painter();
-    let stroke = egui::Stroke::new(1.4_f32, ui.style().interact(&response).text_color());
+    let stroke = egui::Stroke::new(1.4_f32, color);
     let line = |a, b| { draw.line_segment([a, b], stroke); };
     match icon {
+        ToolbarIcon::Layout => {
+            draw.rect_stroke(egui::Rect::from_min_max(pt(-8.,-6.),pt(8.,6.)),2.,stroke,egui::StrokeKind::Inside);
+            line(pt(-2.,-6.),pt(-2.,6.)); line(pt(-8.,-1.),pt(-2.,-1.));
+        }
+        ToolbarIcon::Keyboard => {
+            draw.rect_stroke(egui::Rect::from_min_max(pt(-8.,-5.),pt(8.,5.)),2.,stroke,egui::StrokeKind::Inside);
+            for x in [-5.,-2.,1.,4.] {for y in [-2.,1.] {draw.circle_filled(pt(x,y),0.65,color);}}
+            line(pt(-3.,3.),pt(4.,3.));
+        }
+        ToolbarIcon::Privacy => {
+            draw.rect_stroke(egui::Rect::from_min_max(pt(-5.,-1.),pt(5.,7.)),2.,stroke,egui::StrokeKind::Inside);
+            draw.add(egui::Shape::line(vec![pt(-3.,-1.),pt(-3.,-5.),pt(0.,-7.),pt(3.,-5.),pt(3.,-1.)],stroke));
+            draw.circle_filled(pt(0.,3.),1.,color);
+        }
+        ToolbarIcon::Info => {
+            draw.circle_stroke(pos,7.,stroke); draw.circle_filled(pt(0.,-3.),0.9,color);line(pt(0.,0.),pt(0.,4.));
+        }
+        ToolbarIcon::Refresh => {
+            draw.add(egui::Shape::line(vec![pt(-6.,0.),pt(-5.,-5.),pt(0.,-7.),pt(5.,-5.),pt(7.,0.)],stroke));
+            line(pt(7.,0.),pt(3.,-1.));line(pt(7.,0.),pt(8.,-4.));
+            draw.add(egui::Shape::line(vec![pt(6.,2.),pt(3.,6.),pt(-3.,6.),pt(-6.,2.)],stroke));
+        }
+        ToolbarIcon::Settings => {
+            for (y,x) in [(-5.,-3.),(0.,4.),(5.,-1.)] {line(pt(-8.,y),pt(8.,y));draw.circle_filled(pt(x,y),2.,color);}
+        }
         ToolbarIcon::Sound(on) => {
             draw.add(egui::Shape::closed_line(
                 vec![pt(-8.,-2.),pt(-5.,-2.),pt(-1.,-6.),pt(-1.,6.),pt(-5.,2.),pt(-8.,2.)], stroke));
@@ -784,7 +833,7 @@ fn toolbar_icon(
             line(pt(-2.5,-7.),pt(2.5,-7.));
             line(pt(-2.5,-1.),pt(2.5,-1.));
             line(pt(-2.5,2.),pt(2.5,2.));
-            if active { draw.circle_filled(pt(8.,-6.), 2., stroke.color); }
+
         }
         ToolbarIcon::More => {
             for x in [-6., 0., 6.] {
@@ -801,7 +850,21 @@ fn toolbar_icon(
             }
         }
     }
-    response.on_hover_text(label)
+}
+
+fn tool_tile(ui:&mut egui::Ui, icon:ToolbarIcon, title:&str, detail:&str, active:bool, width:f32)->egui::Response {
+    let (r,response)=ui.allocate_exact_size(egui::vec2(width,70.),egui::Sense::click());
+    let selected=active || response.hovered() || response.has_focus();
+    let fill=if selected {Color32::from_rgb(47,78,105)} else {Color32::from_rgb(43,55,70)};
+    ui.painter().rect_filled(r,9.,fill);
+    paint_toolbar_icon(ui.painter(),r.center_top()+egui::vec2(0.,15.),icon,Color32::from_rgb(181,213,245));
+    let label=ui.painter().layout_no_wrap(title.into(),egui::FontId::proportional(13.),Color32::from_rgb(239,245,252));
+    ui.painter().with_clip_rect(r).galley(egui::pos2(r.center().x-label.size().x/2.,r.top()+28.),label,Color32::WHITE);
+    if !detail.is_empty() {
+        ui.painter().with_clip_rect(r).text(egui::pos2(r.center().x,r.top()+52.),egui::Align2::CENTER_CENTER,detail,egui::FontId::proportional(11.),Color32::from_rgb(174,192,211));
+    }
+    response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,title));
+    response
 }
 
 #[test]
@@ -1671,15 +1734,11 @@ impl View {
         }
     }
 
-    fn layout_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
+    fn layout_menu(&mut self, ui: &mut egui::Ui, _p: &mut Panel) {
         ui.set_min_width(280.);
         let prior=if self.surface.pixel_exact{0}else if self.content_aspect.enabled(){2}else{1};
         let mut layout=prior;
-        ui.horizontal_wrapped(|ui|{
-            ui.selectable_value(&mut layout,0,"1:1");
-            ui.selectable_value(&mut layout,1,"适应窗口");
-            ui.selectable_value(&mut layout,2,"适应内容").on_hover_text("窗口按当前画面比例缩放，不调整远端显示器");
-        });
+        layout_cards(ui,&mut layout);
         if layout!=prior{
             self.surface.set_pixel_exact(layout==0);
             self.content_aspect.set_enabled(layout==2);
@@ -1691,6 +1750,10 @@ impl View {
             if self.surface.native_span.x<0.999 {ui.add(egui::Slider::new(&mut self.surface.pixel_pan.x,0.0..=1.0).show_value(false).text("横向位置"));}
             if self.surface.native_span.y<0.999 {ui.add(egui::Slider::new(&mut self.surface.pixel_pan.y,0.0..=1.0).show_value(false).text("纵向位置"));}
         }
+        if self.surface.crop.scale()>1. && ui.button("恢复默认屏幕比例").clicked(){self.surface.crop=Default::default();}
+    }
+
+    fn display_matching_controls(&mut self, ui:&mut egui::Ui,p:&mut Panel) {
         let mut mode = p.video.mode;
         if p.video.actual.screen_index.or(p.selected_screen).is_some_and(|id|self.monitor_manual.contains(&id)) {
             ui.weak("此显示器使用手动模式；下次连接将恢复自动匹配偏好。");
@@ -1709,7 +1772,6 @@ impl View {
             }
         }
         if mode!=p.video.mode {p.video.mode=mode;p.profile.mode=Some(mode);send(p,Action::Mode(mode));}
-        if self.surface.crop.scale()>1. && ui.button("恢复默认屏幕比例").clicked(){self.surface.crop=Default::default();}
     }
 
     fn display_menu(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
@@ -1761,6 +1823,9 @@ impl View {
     }
 
     fn monitors_menu(&mut self, ui:&mut egui::Ui,p:&mut Panel) {
+        self.display_matching_controls(ui,p);
+        if p.app_window {return;}
+        if p.owner_desktop && !p.android_host && !self.view_only {ui.separator();}
         if p.screens.is_empty(){ui.horizontal(|ui|{ui.spinner();ui.label("正在获取显示器…");});return;}
         let editable=p.owner_desktop && p.display_options_supported && !self.view_only && !p.app_window && !p.android_host && !p.switching;
         if !editable || self.monitor_expanded.is_some_and(|id|!p.screens.iter().any(|s|s.0==id)) {self.monitor_expanded=None;}
@@ -1770,7 +1835,7 @@ impl View {
             ui.push_id(("monitor-row",index),|ui|{
                 ui.horizontal(|ui|{
                     let caption=if confirmed{format!("✓ {name}")}else if requested{format!("{name} · 已请求")}else{name.clone()};
-                    let select=ui.selectable_label(confirmed || requested,caption);
+                    let select=ui.add_sized([ui.available_width().max(90.)-36.,42.],egui::Button::new(format!("▣   {caption}")).selected(confirmed || requested).corner_radius(8.));
                     #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-monitor-select",index)),select.rect));
                     if select.clicked() && !confirmed && try_send_action(p,Action::Screen(index)){
                         self.release_input(ui,p);p.selected_screen=Some(index);self.viewport_candidate=None;self.surface.crop=Default::default();
@@ -1868,32 +1933,44 @@ impl View {
 
     fn session_settings_panel(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         let Some(panel)=self.settings_panel else{return};
-        let title=match panel {SessionPanel::Layout=>"显示布局",SessionPanel::Quality=>"画质",SessionPanel::Monitors=>"远端显示器",SessionPanel::More=>"会话设置",SessionPanel::Clipboard=>"剪贴板"};
-        let width=(ui.ctx().content_rect().width()-36.).clamp(180.,440.);
-        let cap=match panel{SessionPanel::Layout=>360.,SessionPanel::Clipboard=>420.,SessionPanel::More=>460.,_=>500.};
-        let height=(ui.ctx().content_rect().height()-145.).clamp(100.,cap);
+        let title=match panel {SessionPanel::Layout=>"画面布局",SessionPanel::Quality=>"传输画质",SessionPanel::Monitors=>if p.app_window{"单应用显示"}else{"远端显示器"},SessionPanel::More=>"更多",SessionPanel::Clipboard=>"剪贴板",SessionPanel::Audio=>"声音",SessionPanel::Protection=>"操作与隐私",SessionPanel::Diagnostics=>"连接详情",SessionPanel::Toolbar=>"自定义工具栏"};
+        let width=(ui.ctx().content_rect().width()-36.).clamp(180.,350.);
+        let bounds=ui.ctx().content_rect();
+        let top=self.settings_anchor.map_or(bounds.top()+100.,|r|r.bottom()+12.).min(bounds.bottom()-150.);
+        let cap=match panel {SessionPanel::Layout=>240.,SessionPanel::Audio=>120.,SessionPanel::More=>330.,SessionPanel::Toolbar=>300.,_=>480.};
+        let height=(bounds.bottom()-top-66.).clamp(80.,cap);
         let root_id=ui.id().with("session-settings-panel");
-        let modal=egui::Modal::new(root_id).show(ui.ctx(),|ui|{
+        let mut modal=egui::Modal::new(root_id).backdrop_color(Color32::TRANSPARENT).frame(
+            egui::Frame::new().fill(Color32::from_rgb(31,42,56)).corner_radius(13.).inner_margin(12.)
+        );
+        if let Some(anchor)=self.settings_anchor {
+            let x=(anchor.center().x-width/2.).clamp(bounds.left()+6.,(bounds.right()-width-26.).max(bounds.left()+6.));
+            modal=modal.area(egui::Area::new(root_id).kind(egui::UiKind::Modal).order(egui::Order::Foreground).fixed_pos(egui::pos2(x,top)).movable(false));
+        }
+        let modal=modal.show(ui.ctx(),|ui|{
+            ui.style_mut().visuals=egui::Visuals::dark();
+            ui.spacing_mut().item_spacing=egui::vec2(6.,9.);
             ui.set_width(width);
-            ui.set_height(height+90.); // reserve actual hit-test geometry before expanding or receiving modes
             let mut done=false;
-            ui.horizontal(|ui|{ui.heading(title);ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{done=ui.button("完成").clicked();});});
-            if matches!(panel,SessionPanel::Layout|SessionPanel::Quality|SessionPanel::Monitors){
-                ui.horizontal_wrapped(|ui|{
-                    for (item,label) in [(SessionPanel::Layout,"布局"),(SessionPanel::Quality,"画质"),(SessionPanel::Monitors,"显示器")]{
-                        if item==SessionPanel::Monitors && (p.app_window || p.android_host){continue;}
-                        if ui.selectable_label(panel==item,label).clicked(){self.settings_panel=Some(item);}
-                    }
-                });
-            } else if panel==SessionPanel::Clipboard && ui.button("‹ 会话设置").clicked(){self.settings_panel=Some(SessionPanel::More);}
+            ui.horizontal(|ui|{
+                ui.heading(title);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{done=ui.button("完成").clicked();});
+            });
             ui.separator();
-            egui::ScrollArea::vertical().id_salt(panel).max_height(height).auto_shrink([false,false]).show(ui,|ui|{
+            // Keep the asynchronous monitor editor's hit-test region stable, but
+            // let short, static panels shrink to their contents.
+            if panel==SessionPanel::Monitors && !p.app_window {ui.set_height(height+54.);}
+            egui::ScrollArea::vertical().id_salt(panel).max_height(height).auto_shrink([false,true]).show(ui,|ui|{
                 match panel {
                     SessionPanel::Layout=>self.layout_menu(ui,p),
                     SessionPanel::Quality=>self.display_menu(ui,p),
                     SessionPanel::Monitors=>self.monitors_menu(ui,p),
-                    SessionPanel::More=>self.desktop_menu(ui,p,true),
+                    SessionPanel::More=>self.more_grid(ui,p),
                     SessionPanel::Clipboard=>self.clipboard_menu(ui,p),
+                    SessionPanel::Audio=>self.audio_menu(ui,p),
+                    SessionPanel::Protection=>self.desktop_menu(ui,p,true),
+                    SessionPanel::Diagnostics=>self.diagnostics_menu(ui,p),
+                    SessionPanel::Toolbar=>self.toolbar_preferences(ui,p),
                 }
             });done
         });
@@ -1907,9 +1984,7 @@ impl View {
 
     fn advanced_panel(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         let viewport_id = ui.id();
-        let tab_id = viewport_id.with("advanced-tab");
-        let mut active_tab: u8 = ui.ctx().data_mut(|d| d.get_temp(tab_id).unwrap_or(0));
-        if active_tab==1 {active_tab=0;}
+        // Input and keyboard share one vertically scrolling page, not tabs.
         let height = (ui.max_rect().height() - 120.).clamp(140., 360.);
         let modal = egui::Modal::new(viewport_id.with("advanced-toolbar")).show(ui.ctx(), |ui| {
             ui.set_width(320.);
@@ -1923,13 +1998,9 @@ impl View {
                 });
             });
             ui.add_space(4.);
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut active_tab, 0, "输入");
-                ui.selectable_value(&mut active_tab, 2, "快捷键");
-            });
             ui.separator();
             let mut mode = p.video.mode;
-            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| match active_tab {
+            egui::ScrollArea::vertical().max_height(height).show(ui, |ui| for active_tab in [0,2] {match active_tab {
                 0 => {
                     ui.strong("鼠标指针");
                     let mut selection = if mode.target_cursor {
@@ -1978,6 +2049,7 @@ impl View {
                     });
                 }
                 _ => {
+                    ui.separator();
                     #[cfg(windows)]
                     {
                         use shortcuts::Policy;
@@ -2044,7 +2116,7 @@ impl View {
                             }
                         });
                 }
-            });
+            }});
             if mode != p.video.mode {
                 p.video.mode = mode;
                 send(p, Action::Mode(mode));
@@ -2062,7 +2134,7 @@ impl View {
             }
             done
         });
-        ui.ctx().data_mut(|d| d.insert_temp(tab_id, active_tab));
+
         if modal.inner || modal.should_close() {
             self.advanced_open = false;
         }
@@ -2106,14 +2178,10 @@ impl View {
         ui.set_min_width(208.);
         if p.android_host {
             self.android_menu(ui,p);
-            home::toggle(ui,&mut self.show_stats,"性能浮窗");
-            if ui.button("刷新画面").clicked(){send(p,Action::Refresh);}
             return;
         }
         let _ = compact;
-        self.audio_menu(ui,p);
-        if !p.app_window && !self.view_only && !p.clip_closed && ui.button("剪贴板 ›").clicked(){self.settings_panel=Some(SessionPanel::Clipboard);}
-        ui.separator();
+        // Control and privacy only. Audio, clipboard, and diagnostics own panels.
         ui.strong("操作");
         let previous_view_only = self.view_only;
         if !p.app_window || p.app_window_interactive {ui.horizontal(|ui| {
@@ -2151,24 +2219,96 @@ impl View {
             ui.strong("隐私");
             self.privacy_menu(ui, p);
         }
-        ui.separator();
-        ui.strong("诊断与工具栏");
+    }
+
+    fn diagnostics_menu(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
         home::toggle(ui,&mut self.show_stats,"性能浮窗");
+        ui.add_space(6.);
+        egui::Frame::new().fill(Color32::from_rgb(22,32,45)).corner_radius(8.).inner_margin(10.).show(ui,|ui|{
+            ui.strong("实际传输");
+            ui.label(format!("{} · {} FPS",resolution(p.video.actual),p.video.actual.fps));
+            ui.weak(format!("{} Mbps · {}",p.video.actual.rate,codec(p.video.actual)));
+        });
         if ui.button("刷新画面").clicked(){send(p,Action::Refresh);}
-        ui.weak(format!("{} · {} FPS · {} Mbps",resolution(p.video.actual),p.video.actual.fps,p.video.actual.rate));
-        if self.prefs.bindings[2] != 0
-            && ui
-                .button(format!("隐藏工具栏 · {} 恢复", self.prefs.label(2)))
-                .clicked()
-        {
-            self.hidden = true;
-            self.settings_panel=None;
+    }
+
+    fn available_tool(&self,p:&Panel,tool:u8)->bool {
+        match tool {
+            1=>true,
+            2=>p.hot_switch && p.owner_desktop && !self.view_only && p.app_switch_intent.is_none() && (p.app_window || Self::desktop_allows_privacy(p)),
+            3=>!p.android_host,
+            4=>true,
+            5=>!p.android_host && (!p.app_window || p.audio_playback),
+            6=>!p.app_window && !p.android_host && !self.view_only && !p.clip_closed,
+            7=>!p.android_host,
+            _=>false,
         }
-        ui.separator();
-        if ui.button("输入与快捷键…").clicked() {
-            self.advanced_open = true;
-            self.quality_draft=None;
-            self.settings_panel=None;
+    }
+    fn tool_info(tool:u8)->(ToolbarIcon,&'static str) {
+        match tool {1=>(ToolbarIcon::Layout,"画面布局"),2=>(ToolbarIcon::Windows,"切换应用"),3=>(ToolbarIcon::Display,"远端显示器"),4=>(ToolbarIcon::Quality,"传输画质"),5=>(ToolbarIcon::Sound(true),"声音"),6=>(ToolbarIcon::Clipboard,"剪贴板"),7=>(ToolbarIcon::Keyboard,"输入与快捷键"),_=>(ToolbarIcon::More,"更多")}
+    }
+    fn tool_panel(tool:u8)->Option<SessionPanel> {
+        match tool {1=>Some(SessionPanel::Layout),3=>Some(SessionPanel::Monitors),4=>Some(SessionPanel::Quality),5=>Some(SessionPanel::Audio),6=>Some(SessionPanel::Clipboard),_=>None}
+    }
+    fn activate_tool(&mut self,ui:&mut egui::Ui,p:&mut Panel,tool:u8) {
+        self.quality_draft=None;
+        self.settings_panel=Self::tool_panel(tool);
+        if tool==2 {self.open_switch_picker(ui,p);}
+        if tool==7 {self.advanced_open=true;}
+    }
+    fn toolbar_preferences(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
+        ui.weak("选择三个常驻功能；更多、全屏及窗口控制固定。");
+        for i in 0..3 {
+            ui.horizontal(|ui|{
+                ui.label(format!("位置 {}",i+1));
+                let mut v=self.prefs.toolbar[i];
+                egui::ComboBox::from_id_salt(("toolbar-slot",i)).selected_text(Self::tool_info(v).1).show_ui(ui,|ui|{
+                    for id in 1..=7 {
+                        if self.prefs.toolbar.contains(&id) && id!=v {continue;}
+                        ui.selectable_value(&mut v,id,Self::tool_info(id).1);
+                    }
+                });
+                if v!=self.prefs.toolbar[i] {self.prefs.toolbar[i]=v;self.prefs.save();}
+                if !self.available_tool(p,v){ui.weak("当前设备不支持");}
+            });
+        }
+        if ui.button("恢复默认工具栏").clicked(){self.prefs.toolbar=[1,2,3];self.prefs.save();}
+        if self.prefs.bindings[2]!=0 && ui.button(format!("隐藏工具栏 · {} 恢复",self.prefs.label(2))).clicked(){
+            self.hidden=true;self.settings_panel=None;
+        }
+    }
+    fn more_grid(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
+        let mut tools:Vec<u8>=(1..=7).filter(|id|self.available_tool(p,*id)&&(!self.prefs.toolbar.contains(id) || !self.visible_tools.contains(id))).collect();
+        tools.extend([8,9,10,11]);
+        let width=((ui.available_width()-12.)/3.).max(50.);
+        let mut chosen=None;
+        egui::Grid::new("session-more-grid").num_columns(3).spacing([6.,6.]).show(ui,|ui|{
+            for (i,id) in tools.iter().enumerate(){
+                let (icon,title,detail,active)=match *id {
+                    4=>(ToolbarIcon::Quality,"画质",resolution(p.video.actual),false),
+                    5=>(ToolbarIcon::Sound(self.audio),"声音",if !self.audio{"关闭"}else if p.profile.sound_both{"两端"}else{"仅主控"}.to_owned(),self.audio),
+                    6=>(ToolbarIcon::Clipboard,"剪贴板",if p.clipboard & clipboard::TEXT != 0{"已同步"}else{"关闭"}.to_owned(),false),
+                    7=>(ToolbarIcon::Keyboard,"输入","快捷键".into(),false),
+                    8=>(ToolbarIcon::Privacy,if p.android_host{"权限"}else{"操作与隐私"},if self.view_only{"仅观看"}else if p.privacy_screen_pending{"等待确认"}else if p.privacy_screen_active{"隐私屏开启"}else{"远程控制"}.to_owned(),p.privacy_screen_active),
+                    9=>(ToolbarIcon::Info,"性能与连接",if self.show_stats{"浮窗开启"}else{"浮窗关闭"}.into(),self.show_stats),
+                    10=>(ToolbarIcon::Refresh,"刷新画面",String::new(),false),
+                    11=>(ToolbarIcon::Settings,"工具栏","自定义".into(),false),
+                    _=>{let (icon,title)=Self::tool_info(*id);(icon,title,String::new(),false)}
+                };
+                let response=tool_tile(ui,icon,title,&detail,active,width);
+                #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-more-tool",*id)),response.rect));
+                if response.clicked(){chosen=Some(*id);}
+                if i%3==2{ui.end_row();}
+            }
+        });
+        if let Some(id)=chosen {
+            match id {
+                8=>self.settings_panel=Some(SessionPanel::Protection),
+                9=>self.settings_panel=Some(SessionPanel::Diagnostics),
+                10=>{send(p,Action::Refresh);self.settings_panel=None;}
+                11=>self.settings_panel=Some(SessionPanel::Toolbar),
+                _=>self.activate_tool(ui,p,id),
+            }
         }
     }
 
@@ -2413,10 +2553,10 @@ impl View {
             if control == Close || hot {
                 ui.painter().rect_filled(rect, 5., if control == Close {
                     if hot { Color32::from_rgb(170, 45, 56) } else { theme::DANGER }
-                } else { Color32::from_rgb(222, 228, 237) });
+                } else if ui.visuals().dark_mode {Color32::from_rgb(61,77,95)} else { Color32::from_rgb(222,228,237) });
             }
             let painter = ui.painter();
-            let ink = if control == Close { Color32::WHITE } else { Color32::from_rgb(38, 43, 53) };
+            let ink = if control == Close || ui.visuals().dark_mode {Color32::WHITE} else {Color32::from_rgb(38,43,53)};
             let stroke = egui::Stroke::new(1.4_f32, ink);
             let icon = egui::Rect::from_center_size(rect.center(), egui::vec2(11., 11.));
             match control {
@@ -2546,33 +2686,25 @@ impl View {
     }
 
     fn toolbar_actions(&mut self, ui: &mut egui::Ui, p: &mut Panel, name: &str, full: bool, width:f32) {
-        let compact=compact_toolbar(width);
         let switching=p.switching || p.app_window && p.app_window_title.is_none() || !p.app_window && (p.app_park_requested || p.app_parked);
-        let switch=p.hot_switch && p.owner_desktop && !self.view_only && p.app_switch_intent.is_none() && !switching;
-        let monitors=!p.app_window && !p.android_host;
-        let show_sound=!p.android_host && (!p.app_window || p.audio_playback) && !compact && !switching;
-        let show_clip=!p.app_window && !p.android_host && !compact && !switching;
-        let count=2+usize::from(switch)+usize::from(monitors && !switching)+usize::from(!switching)+usize::from(show_sound)+usize::from(show_clip);
         let gap=4.;ui.spacing_mut().item_spacing.x=gap;
-        let title_width=(width-(32.+gap)*count as f32).clamp(0.,160.);
+        let budget=((width-72.)/36.).floor().clamp(0.,3.) as usize;
+        self.visible_tools=if switching {Vec::new()} else {self.prefs.toolbar.into_iter().filter(|id|self.available_tool(p,*id)).take(budget).collect()};
+        let count=2+self.visible_tools.len();
+        let title_width=(width-(32.+gap)*count as f32).clamp(0.,135.);
         let decorated=if p.owner_desktop && p.privacy_screen_active && title_width>=90. {format!("🔒 {name}")}else{name.to_owned()};
         if title_width>=32. {self.toolbar_title(ui,if switching {"正在切换…"}else{&decorated},title_width,full);}
-        if !switching {
-            if toolbar_icon(ui,ToolbarIcon::Quality,"显示与画质",matches!(self.settings_panel,Some(SessionPanel::Layout|SessionPanel::Quality))).clicked(){self.settings_panel=Some(SessionPanel::Quality);}
-            if monitors && toolbar_icon(ui,ToolbarIcon::Display,"远端显示器",self.settings_panel==Some(SessionPanel::Monitors)).clicked(){self.settings_panel=Some(SessionPanel::Monitors);}
-            if show_sound && toolbar_icon(ui,ToolbarIcon::Sound(self.audio),if self.audio{"关闭声音"}else{"开启声音"},self.audio).clicked(){self.audio=!self.audio;self.send_audio(p);}
-            if show_clip {
-                ui.add_enabled_ui(!self.view_only && !p.clip_closed,|ui|{
-                    let enabled=p.clipboard & clipboard::TEXT != 0;
-                    if toolbar_icon(ui,ToolbarIcon::Clipboard,"剪贴板",enabled).clicked(){self.settings_panel=Some(SessionPanel::Clipboard);}
-                });
-            }
-            if switch && ui.add_enabled_ui(p.app_window || Self::desktop_allows_privacy(p),|ui|toolbar_icon(ui,ToolbarIcon::Windows,"切换应用",self.picker_open)).inner.clicked(){self.settings_panel=None;self.open_switch_picker(ui,p);}
+        for tool in self.visible_tools.clone() {
+            let (mut icon,title)=Self::tool_info(tool);
+            if tool==5 {icon=ToolbarIcon::Sound(self.audio);}
+            let active=Self::tool_panel(tool).is_some_and(|panel| self.settings_panel==Some(panel)) || tool==2 && self.picker_open || tool==7 && self.advanced_open;
+            let response=ui.add_enabled_ui(tool!=2 || p.app_window || Self::desktop_allows_privacy(p),|ui|toolbar_icon(ui,icon,title,active)).inner;
+            if response.clicked(){self.settings_anchor=Some(response.rect);self.activate_tool(ui,p,tool);}
         }
+        let response=ui.add_enabled_ui(!switching,|ui|toolbar_icon(ui,ToolbarIcon::More,"更多",self.settings_panel==Some(SessionPanel::More))).inner;
+        if response.clicked(){self.settings_anchor=Some(response.rect);self.settings_panel=Some(SessionPanel::More);self.quality_draft=None;}
         let tip=if full{"退出全屏"}else{"全屏"};
         if toolbar_icon(ui,ToolbarIcon::Fullscreen(full),tip,full).clicked(){self.settings_panel=None;self.quality_draft=None;ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));}
-        let more_tip=if p.android_host {"屏幕共享权限与会话设置"}else if p.owner_desktop && p.privacy_screen_active {"会话设置 · 隐私屏已开启"}else{"会话设置"};
-        if ui.add_enabled_ui(!switching,|ui|toolbar_icon(ui,ToolbarIcon::More,more_tip,self.settings_panel==Some(SessionPanel::More)||p.privacy_screen_active)).inner.clicked(){self.settings_panel=Some(SessionPanel::More);}
     }
     fn remote_dragging(&self) -> bool {
         self.buttons.contains(&true) || self.finger.is_some()
@@ -2586,7 +2718,7 @@ impl View {
         full: bool,
         interactable: bool,
     ) -> egui::InnerResponse<egui::Rect> {
-        let width = (ui.max_rect().width() - 32.).clamp(0., 620.);
+        let width = (ui.max_rect().width() - 32.).clamp(0., if self.framed_window {380.}else{420.});
         let bounds = ui.max_rect();
         egui::Area::new(egui::Id::new(("session-toolbar", ui.ctx().viewport_id())))
             .order(egui::Order::Foreground)
@@ -2596,15 +2728,11 @@ impl View {
             .interactable(interactable)
             .show(ui.ctx(), |ui| {
                 egui::Frame::new()
-                    .fill(if cfg!(windows) {
-                        Color32::from_rgb(247, 248, 250)
-                    } else {
-                        Color32::from_white_alpha(244)
-                    })
-                    .stroke(egui::Stroke::new(1_f32, Color32::from_gray(212)))
-                    .corner_radius(if cfg!(windows) { 6 } else { 16 })
+                    .fill(Color32::from_rgba_unmultiplied(24,34,46,238))
+                    .corner_radius(14)
                     .inner_margin(8.)
                     .show(ui, |ui| {
+                        ui.style_mut().visuals=egui::Visuals::dark();
                         ui.set_width(width);
                         let (row,_)=ui.allocate_exact_size(egui::vec2(width,30.),egui::Sense::hover());
                         ui.scope_builder(egui::UiBuilder::new().max_rect(row).layout(egui::Layout::left_to_right(egui::Align::Center)),

@@ -996,14 +996,17 @@ public final class Main extends Activity {
         deviceDetails.setMinHeight(dp(48));
         deviceDetails.setPadding(dp(10),0,dp(4),0);
         deviceDetails.setOnClickListener(v->openLocalDeviceDetails());
-        LinearLayout accountActions=profileSection("账号与连接");
+        LinearLayout accountActions=profileSection("应用");
         profileAction(accountActions,Symbol.Kind.USER,"账号与设备","",this::openAccount);
-        profileAction(accountActions,Symbol.Kind.SETTINGS,"默认会话设置","",this::openConnectionDefaults);
         themeChoice=profileAction(accountActions,Symbol.Kind.SETTINGS,"外观主题",ThemePalette.LABELS[ThemePalette.mode(prefs.getInt(ThemePalette.PREF,ThemePalette.AUTO))],this::openThemeChoice);
-        profileAction(accountActions,Symbol.Kind.LOG,"连接日志","",this::openConnectionAudit);
-        profileAction(accountActions,Symbol.Kind.ROTATE,"重新连接","",this::restart);
+        LinearLayout defaults=profileSection("远程连接");
+        profileAction(defaults,Symbol.Kind.DISPLAY,"默认画面","",()->openDefaultSection(0));
+        profileAction(defaults,Symbol.Kind.KEYBOARD,"默认输入与声音","",()->openDefaultSection(1));
+        profileAction(defaults,Symbol.Kind.SHIELD,"默认连接与隐私","",()->openDefaultSection(2));
+        profileAction(defaults,Symbol.Kind.ROTATE,"重新连接","",this::restart);
 
-        LinearLayout helpActions=profileSection("帮助与更新");
+        LinearLayout helpActions=profileSection("系统");
+        profileAction(helpActions,Symbol.Kind.LOG,"连接日志","",this::openConnectionAudit);
         profileAction(helpActions,Symbol.Kind.HELP,"手势指南","",()->guide("手势指南",
             "鼠标指针","单指滑动移动指针，轻点左击，长按拖动。",
             "屏幕触控","轻点定位点击，单指滑动拖拽，长按右击。",
@@ -1015,16 +1018,22 @@ public final class Main extends Activity {
         profileAction(helpActions,Symbol.Kind.REFRESH,"软件更新","",()->detail("软件更新",updatePanel));
     }
 
-    private void openConnectionDefaults() { renderConnectionDefaults(0); }
+    private int defaultSection=0;
+    private void openDefaultSection(int section){defaultSection=section;renderConnectionDefaults(0);}
+    private void openConnectionDefaults() { openDefaultSection(0); }
 
     private void renderConnectionDefaults(int position) {
         guidePanel.removeAllViews();
-        detail("默认会话设置",guidePanel);
-
+        detail(new String[]{"默认画面","默认输入与声音","默认连接与隐私"}[defaultSection],guidePanel);
+        label(guidePanel,"新会话默认 · 保留设备独立设置",13,SUB);
         LinearLayout picture=lightCard(guidePanel);
         LinearLayout behavior=lightCard(guidePanel);
-        connectionSettings(picture,behavior,null,false,true,true,()->renderConnectionDefaults(scroll.getScrollY()));
-        profileAction(behavior,Symbol.Kind.REFRESH,"重置会话默认偏好","",()->{
+        LinearLayout privacy=lightCard(guidePanel);
+        connectionSettings(picture,behavior,privacy,null,false,true,true,()->renderConnectionDefaults(scroll.getScrollY()));
+        picture.setVisibility(defaultSection==0?View.VISIBLE:View.GONE);
+        behavior.setVisibility(defaultSection==1?View.VISIBLE:View.GONE);
+        privacy.setVisibility(defaultSection==2?View.VISIBLE:View.GONE);
+        profileAction(defaultSection==0?picture:defaultSection==1?behavior:privacy,Symbol.Kind.REFRESH,"重置会话默认偏好","",()->{
             new android.app.AlertDialog.Builder(this).setTitle("重置会话默认偏好？")
                 .setMessage("恢复全局默认值，保留账号、设备和设备专属设置。")
                 .setNegativeButton("取消",null).setPositiveButton("重置",(d,n)->{
@@ -1041,6 +1050,10 @@ public final class Main extends Activity {
      * skipped without removing stored values. Each edit writes only its field. */
     private void connectionSettings(LinearLayout picture,LinearLayout behavior,String key,
             boolean androidTarget,boolean windowsTarget,boolean macTarget,Runnable refresh) {
+        connectionSettings(picture,behavior,behavior,key,androidTarget,windowsTarget,macTarget,refresh);
+    }
+    private void connectionSettings(LinearLayout picture,LinearLayout behavior,LinearLayout privacy,String key,
+            boolean androidTarget,boolean windowsTarget,boolean macTarget,Runnable refresh) {
         String prefix=key==null?CONNECTION_DEFAULTS:"";
         String suffix=key==null?"":key;
         label(picture,"画面",13,SUB);
@@ -1053,12 +1066,13 @@ public final class Main extends Activity {
             settingChoice(picture,key,Symbol.Kind.SCALE,"远端显示缩放","displayDensity",DISPLAY_DENSITIES,0,refresh);
             settingChoice(picture,key,Symbol.Kind.COLOR,"色彩","color",COLORS,0,refresh);
         }
-        label(behavior,"连接与操作",13,SUB);
-        settingChoice(behavior,key,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0,refresh);
+        label(behavior,"输入与声音",13,SUB);
+        label(privacy,"连接",13,SUB);
+        settingChoice(privacy,key,Symbol.Kind.ROUTE,"连接线路","route",ROUTES,0,refresh);
         settingChoice(behavior,key,Symbol.Kind.MOUSE,"输入方式","direct",INPUT_MODES,androidTarget,refresh);
         if(!androidTarget){
             settingChoice(behavior,key,Symbol.Kind.MOUSE,"单应用输入方式","appDirect",INPUT_MODES,true,refresh);
-            settingChoice(behavior,key,Symbol.Kind.EYE,"操作权限","viewOnly",new String[]{"远程控制","仅观看"},false,refresh);
+            settingChoice(privacy,key,Symbol.Kind.EYE,"操作权限","viewOnly",new String[]{"远程控制","仅观看"},false,refresh);
             settingSwitch(behavior,key,"同步剪贴板","syncClipboard",connectionToggle(key,"syncClipboard",true));
             externalDeviceChoice(behavior,Symbol.Kind.KEYBOARD,"默认键盘类型",KEYBOARD_PREFERENCES,savedKeyboardType(key),n->{
                 prefs.edit().putInt(prefix+"sessionKeyboardType"+suffix,n).apply();refresh.run();
@@ -1072,13 +1086,13 @@ public final class Main extends Activity {
                 prefs.edit().putBoolean(prefix+"sound"+suffix,n!=0).putBoolean(prefix+"sound_both"+suffix,n==2).apply();
                 selectSegment(buttons[0],n,false);
             });
-            label(behavior,"隐私与安全",13,SUB);
-            settingSwitch(behavior,key,"连接时开启隐私屏","privacyScreen",connectionToggle(key,"privacyScreen",false));
-            settingSwitch(behavior,key,"断开时锁屏","lockAfter",connectionToggle(key,"lockAfter",false));
+            label(privacy,"隐私与安全",13,SUB);
+            settingSwitch(privacy,key,"连接时开启隐私屏","privacyScreen",connectionToggle(key,"privacyScreen",false));
+            settingSwitch(privacy,key,"断开时锁屏","lockAfter",connectionToggle(key,"lockAfter",false));
         }
-        label(behavior,"诊断",13,SUB);
-        settingSwitch(behavior,key,"性能浮窗","performanceHUD",connectionToggle(key,"performanceHUD",false));
-        if(windowsTarget)externalDeviceChoice(behavior,Symbol.Kind.CHIP,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(key),n->{
+        label(privacy,"诊断",13,SUB);
+        settingSwitch(privacy,key,"性能浮窗","performanceHUD",connectionToggle(key,"performanceHUD",false));
+        if(windowsTarget)externalDeviceChoice(picture,Symbol.Kind.CHIP,"Windows GPU 编码",NATIVE_GPU_CHOICES,nativeGPUChoice(key),n->{
             prefs.edit().putInt(prefix+"nativeGPUPolicy"+suffix,n).apply();refresh.run();
         });
     }
@@ -2206,7 +2220,7 @@ public final class Main extends Activity {
         if(androidTarget) ownerDesktop=false;
         autoRead=false;
         updateClipAction();
-        tools.setVisibility(View.GONE);
+        tools.setVisibility(View.VISIBLE);
         screens = new JSONArray();screenModeCapability=false;expandedScreen=-1;
         confirmedScreen=requestedScreen=-1;manualDisplayIDs.clear();
         if(sessionScroll!=null)sessionScroll.scrollTo(0,0);
@@ -2435,6 +2449,15 @@ public final class Main extends Activity {
     }
 
     private LinearLayout panel, sessionInputActions, androidNavigation;
+    private LinearLayout sessionHub,displayRows;
+    private String displayRowsKey="";
+    private final java.util.LinkedHashMap<String,LinearLayout> sessionPages=new java.util.LinkedHashMap<>();
+    private TextView sessionPanelTitle;
+    private Button sessionPanelBack;
+    private String sessionPage="more";
+    private Button[] qualityTiles,resolutionTiles,densityTiles,colorTiles;
+    private View hubSound,hubClipboard,hubInput,hubDisplay,hubLayout,hubRotate;
+
     private View menuBackdrop;
     private Button sessionDockFallback, sessionRotateFallback, advancedPictureToggle;
     private LinearLayout advancedPicturePanel;
@@ -2446,8 +2469,10 @@ public final class Main extends Activity {
     private Button sessionWatch;
     private Button[] layoutOptions, audioOptions, accessOptions;
     private LinearLayout audioModeRow, accessModeRow;
-    private Button sessionDisplays, sessionQuality, sessionResolution, sessionRemoteDisplay, sessionDensity, sessionColor;
+    private Button sessionDisplays, sessionRemoteDisplay;
+    private LinearLayout sessionQuality, sessionResolution, sessionDensity, sessionColor;
     private RateControl sessionBitrate;
+    private int draftQuality,draftResolution,draftGPU;
     private View appReading, refreshScreen, blackScreenHelp;
     private LinearLayout appActions;
     private View recoverControl, openFullDesktop;
@@ -2536,15 +2561,16 @@ public final class Main extends Activity {
     }
     private final class RateControl extends LinearLayout {
         final Switch automatic;final SeekBar slider;final TextView value;final boolean dark;final java.util.function.Supplier<String> key;final Runnable changed;
-        boolean syncing,dragging;
+        boolean syncing,dragging,draftMode; int localRate;
+        void storeRate(int rate){if(draftMode)localRate=rate;else saveBitrate(key.get(),rate);}
         RateControl(boolean dark,java.util.function.Supplier<String> key,Runnable changed){super(Main.this);this.dark=dark;this.key=key;this.changed=changed;setOrientation(VERTICAL);setPadding(dp(3),dp(4),dp(3),dp(4));
             LinearLayout line=row(this);TextView title=label(line,"码率上限",14,dark?Color.WHITE:TEXT);line.updateViewLayout(title,new LinearLayout.LayoutParams(0,-2,1));
             automatic=new Switch(Main.this);automatic.setText("自动");automatic.setTextColor(dark?Color.WHITE:TEXT);line.addView(automatic);
             value=label(this,"",13,dark?0xffcdd9ee:SUB);slider=new SeekBar(Main.this);slider.setMax(1000);addView(slider,new LinearLayout.LayoutParams(-1,dp(40)));
-            automatic.setOnCheckedChangeListener((v,on)->{if(syncing)return;int selected=on?0:GestureMotion.bitrateAt(slider.getProgress());saveBitrate(key.get(),selected);refresh();changed.run();});
-            slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar v){dragging=true;}public void onProgressChanged(SeekBar v,int progress,boolean fromUser){if(syncing)return;value.setText(GestureMotion.bitrateAt(progress)+" Mbps");if(fromUser&&!dragging&&!automatic.isChecked()){saveBitrate(key.get(),GestureMotion.bitrateAt(progress));changed.run();}}public void onStopTrackingTouch(SeekBar v){dragging=false;if(!automatic.isChecked()){saveBitrate(key.get(),GestureMotion.bitrateAt(v.getProgress()));changed.run();}}});refresh();
+            automatic.setOnCheckedChangeListener((v,on)->{if(syncing)return;int selected=on?0:GestureMotion.bitrateAt(slider.getProgress());storeRate(selected);refresh();changed.run();});
+            slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onStartTrackingTouch(SeekBar v){dragging=true;}public void onProgressChanged(SeekBar v,int progress,boolean fromUser){if(syncing)return;value.setText(GestureMotion.bitrateAt(progress)+" Mbps");if(fromUser&&!dragging&&!automatic.isChecked()){storeRate(GestureMotion.bitrateAt(progress));changed.run();}}public void onStopTrackingTouch(SeekBar v){dragging=false;if(!automatic.isChecked()){storeRate(GestureMotion.bitrateAt(v.getProgress()));changed.run();}}});refresh();
         }
-        void refresh(){if(dragging)return;syncing=true;int rate=bitrateLimit(key.get());automatic.setChecked(rate==0);slider.setEnabled(rate!=0);slider.setProgress(GestureMotion.bitratePosition(rate==0?6:rate));value.setText(rate==0?"自动 · 拥塞时降低码率":rate+" Mbps");syncing=false;}
+        void refresh(){if(dragging)return;syncing=true;int rate=draftMode?localRate:bitrateLimit(key.get());automatic.setChecked(rate==0);slider.setEnabled(rate!=0);slider.setProgress(GestureMotion.bitratePosition(rate==0?6:rate));value.setText(rate==0?"自动 · 拥塞时降低码率":rate+" Mbps");syncing=false;}
     }
     private void selectLocalLayout(int choice){pixelExact=choice==0;if(peer!=null)prefs.edit().putBoolean("pixelExact"+peer,pixelExact).apply();autoRead=portraitAutoCover=autoCoverApplied=false;pad.release();resetZoom();selectSegment(layoutOptions,choice,true);}
     private void selectAudioMode(int choice){if(peer==null)return;boolean on=choice!=0;audioBoth=choice==2;listening=on;prefs.edit().putBoolean("sound"+peer,on).putBoolean("sound_both"+peer,audioBoth).apply();sendAudio(on);updateControls();}
@@ -2559,7 +2585,7 @@ public final class Main extends Activity {
         sessionInputMode.setTooltipText(sessionInputMode.getContentDescription());
         sessionInputMode.setEnabled(!viewOnly);
         boolean dockAllowed=mac && direct && ownerDesktop && !singleApp;
-        boolean dockOnRail=dockAllowed && stage.getWidth()>=dp(410);
+        boolean dockOnRail=false;
         sessionDock.setVisibility(dockOnRail ? View.VISIBLE:View.GONE);
         if(sessionDockFallback!=null)sessionDockFallback.setVisibility(dockAllowed && !dockOnRail && !viewOnly?View.VISIBLE:View.GONE);
         sessionDock.setEnabled(!viewOnly);
@@ -2599,25 +2625,31 @@ public final class Main extends Activity {
         nextConnectionHint.setVisibility(singleApp && !appLiveMode?View.VISIBLE:View.GONE);
         sessionRemoteDisplay.setVisibility(!androidPeer.desktop() || singleApp || desktopApp!=null?View.GONE:View.VISIBLE);
         sessionDensity.setVisibility(androidPeer.desktop() && (singleApp || matchRemoteDisplay)?View.VISIBLE:View.GONE);
-        sessionDensity.setText("远端显示缩放 · "+DISPLAY_DENSITIES[displayDensityChoice(peer)]);
+
         if(android) {
             sessionColor.setVisibility(View.GONE);
             blackScreenHelp.setVisibility(View.GONE);
         }
-        clipAction.setVisibility(androidPeer.desktop() && !singleApp && desktopApp==null?View.VISIBLE:View.GONE);
+        clipAction.setVisibility(View.GONE);
         appReading.setVisibility(View.GONE);
         updateAppActions();
         updatePrivacyActions();
-        sessionDisplays.setVisibility(View.GONE); // display switch lives on the toolbar
-        sessionDisplayRail.setVisibility(androidPeer.desktop() && !singleApp?View.VISIBLE:View.GONE);
-        sessionDisplayRail.setEnabled(screens.length()>0);
-        sessionDisplayRail.setAlpha(screens.length()>0?1f:.45f);
-        sessionQuality.setText("画质 · "+QUALITY[Math.max(0,Math.min(QUALITY.length-1,quality))]);
+        if("display".equals(sessionPage))refreshDisplayRows();
+        sessionDisplayRail.setVisibility(androidPeer.desktop()?View.VISIBLE:View.GONE);
+        sessionDisplayRail.setEnabled(true);
+        sessionDisplayRail.setAlpha(1f);
+        selectSegment(qualityTiles,draftQuality,true);
+        selectSegment(resolutionTiles,draftResolution,true);
+        selectSegment(densityTiles,displayDensityChoice(peer),true);
+        selectSegment(colorTiles,color,true);
         manualDisplayHint.setVisibility(manualDisplayIDs.isEmpty()?View.GONE:View.VISIBLE);
         sessionBitrate.refresh();
-        sessionResolution.setText("传输分辨率 · "+RESOLUTIONS[resolution]);
         ((Switch)sessionRemoteDisplay).setChecked(matchRemoteDisplay);
-        sessionColor.setText("色彩 · "+COLORS[Math.max(0,Math.min(COLORS.length-1,color))]);
+        if(hubSound!=null)hubSound.setVisibility(audioModeRow.getVisibility());
+        if(hubClipboard!=null)hubClipboard.setVisibility(androidPeer.desktop() && !singleApp && !viewOnly && desktopApp==null?View.VISIBLE:View.GONE);
+        if(hubDisplay!=null)hubDisplay.setVisibility(View.GONE);
+        if(hubInput!=null)hubInput.setVisibility(androidPeer.desktop() && !viewOnly?View.VISIBLE:View.GONE);
+        if(hubRotate!=null)hubRotate.setVisibility(tablet()?View.GONE:View.VISIBLE);
         if(stage.getWidth()>0 && stage.getHeight()>0) layoutSessionControls(stage.getWidth(),stage.getHeight());
     }
 
@@ -2685,12 +2717,12 @@ public final class Main extends Activity {
 
     private void layoutSessionControls(int width,int height) {
         boolean dockAllowed=mac && pad.pointer.direct && ownerDesktop && !singleApp && !viewOnly;
-        boolean dockOnRail=dockAllowed && width>=dp(410);
+        boolean dockOnRail=false;
         sessionDock.setVisibility(dockOnRail?View.VISIBLE:View.GONE);
         if(sessionDockFallback!=null)sessionDockFallback.setVisibility(dockAllowed && !dockOnRail?View.VISIBLE:View.GONE);
-        boolean rotationOnRail=sessionRotate!=null && width>=dp(368);
+        boolean rotationOnRail=false;
         if(sessionRotate!=null)sessionRotate.setVisibility(rotationOnRail?View.VISIBLE:View.GONE);
-        if(sessionRotateFallback!=null)sessionRotateFallback.setVisibility(sessionRotate!=null && !rotationOnRail?View.VISIBLE:View.GONE);
+        if(sessionRotateFallback!=null)sessionRotateFallback.setVisibility(View.GONE);
         int count=0;for(int i=0;i<rail.getChildCount();i++)if(rail.getChildAt(i).getVisibility()!=View.GONE)count++;
         if(width==controlsWidth && height==controlsHeight && count==controlsCount) return;
         controlsWidth=width; controlsHeight=height; controlsCount=count;
@@ -2750,7 +2782,7 @@ public final class Main extends Activity {
     private void updatePerformanceHUD(){
         if(performanceHUD==null)return;
         boolean enabled=peer!=null && connectionToggle(peer,"performanceHUD",false);
-        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUChoice!=null){nativeGPUChoice.setText("Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)]);nativeGPUChoice.setVisibility(windowsHost && androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
+        if(performanceHUDToggle!=null){syncingPerformanceHUD=true;performanceHUDToggle.setChecked(enabled);if(nativeGPUChoice!=null){nativeGPUChoice.setText("Windows GPU 编码 · "+NATIVE_GPU_CHOICES[draftGPU]);nativeGPUChoice.setVisibility(windowsHost && androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);}syncingPerformanceHUD=false;}
         performanceHUD.setVisibility(enabled?View.VISIBLE:View.GONE);
         sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
     }
@@ -2808,19 +2840,9 @@ public final class Main extends Activity {
         sessionInputMode=railButton("鼠标",Symbol.Kind.MOUSE,this::toggleInput);
         sessionDock=railButton("Dock",Symbol.Kind.DOCK,()->chord(18,91,68));
         sessionDock.setVisibility(View.GONE);
-        sessionDisplayRail=railButton("切换显示器",Symbol.Kind.DISPLAY,this::pickSessionDisplay);
+        sessionDisplayRail=railButton("远端显示器",Symbol.Kind.DISPLAY,()->showSessionPanel("display"));
         sessionDisplayRail.setVisibility(View.GONE);
-        railButton("更多",Symbol.Kind.MORE,()->{
-            releaseHardwareKeys();
-            pad.release();
-            rail.setVisibility(View.GONE);
-            handle.setVisibility(View.GONE);
-            positionSessionPanel(stage.getWidth(),stage.getHeight());
-            menuBackdrop.setVisibility(View.VISIBLE);
-            panel.setVisibility(View.VISIBLE);
-            sessionTimer.removeCallbacks(refreshStats);
-            refreshStats.run();
-        });
+        railButton("更多",Symbol.Kind.MORE,()->showSessionPanel("more"));
         sessionRotate=null;
         if(!tablet())sessionRotate=railButton("旋转",Symbol.Kind.ROTATE,()->{
             foldRail();
@@ -2862,8 +2884,11 @@ public final class Main extends Activity {
         stage.addView(panel,layout);
         panel.setVisibility(View.GONE);
         LinearLayout head=row(panel);
-        TextView heading=label(head,"会话设置",16,Color.WHITE);
-        head.updateViewLayout(heading,new LinearLayout.LayoutParams(0,-2,1));
+        sessionPanelBack=button(head,"‹",()->selectSessionPage("more"));
+        sessionPanelBack.setTextColor(Color.WHITE);style(sessionPanelBack,TILE,10);
+        sessionPanelBack.setVisibility(View.GONE);
+        sessionPanelTitle=label(head,"更多",17,Color.WHITE);
+        head.updateViewLayout(sessionPanelTitle,new LinearLayout.LayoutParams(0,-2,1));
         Button close=button(head,"完成",this::expandRail);
         close.setTextColor(Color.WHITE);
         style(close,TILE,10);
@@ -2873,16 +2898,19 @@ public final class Main extends Activity {
         panel.addView(sessionScroll,new LinearLayout.LayoutParams(-1,0,1));
         LinearLayout content=column();
         sessionScroll.addView(content);
-        LinearLayout quick=row(content);
+        tools=column();content.addView(tools);
+        sessionPages.clear();
+        sessionHub=newSessionPage("more");
+        LinearLayout protection=newSessionPage("privacy");
+        LinearLayout quick=row(protection);
         sessionWatch=tile(quick,"仅观看",Symbol.Kind.EYE,this::toggleWatch);
-        audioModeRow=column();content.addView(audioModeRow);audioOptions=segments(audioModeRow,new String[]{"关闭声音","仅主控","两端播放"},1,true,this::selectAudioMode);
-        accessModeRow=column();content.addView(accessModeRow);accessOptions=segments(accessModeRow,new String[]{"远程控制","仅观看"},0,true,n->{if((n==1)!=viewOnly)toggleWatch();});
-        path=label(content,"",13,0xffcdd9ee);
-        path.setGravity(Gravity.CENTER);
-        tools=column();
-        content.addView(tools);
-        appActions=column();
-        tools.addView(appActions,-1,-2);
+        audioModeRow=newSessionPage("audio");
+        audioOptions=segments(audioModeRow,new String[]{"关闭","仅主控","两端播放"},1,true,this::selectAudioMode);
+        accessModeRow=column();protection.addView(accessModeRow);accessOptions=segments(accessModeRow,new String[]{"远程控制","仅观看"},0,true,n->{if((n==1)!=viewOnly)toggleWatch();});
+        LinearLayout diagnostic=newSessionPage("diagnostic");
+        path=label(diagnostic,"",13,0xffcdd9ee);path.setGravity(Gravity.CENTER);
+        LinearLayout inputPage=newSessionPage("input");
+        appActions=column();inputPage.addView(appActions,-1,-2);
         sessionHeading(appActions,"远程应用");
         appActionHint=label(appActions,"",12,0xffcdd9ee);
         recoverControl=sessionRow(appActions,"恢复窗口控制",Symbol.Kind.REFRESH,this::recoverAppFocus);
@@ -2890,17 +2918,98 @@ public final class Main extends Activity {
         returnToApp=sessionRow(appActions,"返回远程应用",Symbol.Kind.WINDOWS,()->confirmAppHandoff(true));
         appActions.setVisibility(View.GONE);
         toolbar(tools);
+        LinearLayout first=row(sessionHub);
+        menuTile(first,"画质",Symbol.Kind.IMAGE,()->selectSessionPage("quality"));
+        hubLayout=menuTile(first,"布局",Symbol.Kind.FIT,()->selectSessionPage("layout"));
+        hubSound=menuTile(first,"声音",Symbol.Kind.SOUND,()->selectSessionPage("audio"));
+        LinearLayout second=row(sessionHub);
+        hubClipboard=menuTile(second,"剪贴板",Symbol.Kind.CLIP,()->{expandRail();clipboard();});
+        hubInput=menuTile(second,"输入",Symbol.Kind.KEYBOARD,()->selectSessionPage("input"));
+        menuTile(second,"操作与隐私",Symbol.Kind.EYE,()->selectSessionPage("privacy"));
+        LinearLayout third=row(sessionHub);
+        menuTile(third,"性能与连接",Symbol.Kind.ROUTE,()->selectSessionPage("diagnostic"));
+        menuTile(third,"刷新",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
+        hubRotate=menuTile(third,"旋转",Symbol.Kind.ROTATE,()->{
+            foldRail();applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
+        });
+        hubDisplay=menuTile(row(sessionHub),"远端显示器",Symbol.Kind.DISPLAY,()->selectSessionPage("display"));
+        // Display has a first-level toolbar button; the fallback tile is
+        // reserved for narrow/capability-dependent variants.
+        hubDisplay.setVisibility(View.GONE);
+        selectSessionPage("more");
     }
 
-    private void pickSessionDisplay() {
-        if(screens.length()==0)return;
-        AppLibrary.Sheet sheet=new AppLibrary.Sheet(this,"远端显示器","",true);
-        expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenBadges.clear();
+    private LinearLayout newSessionPage(String key){
+        LinearLayout pane=column();tools.addView(pane,new LinearLayout.LayoutParams(-1,-2));sessionPages.put(key,pane);
+        return pane;
+    }
+    private LinearLayout sessionPane(String key){
+        LinearLayout pane=sessionPages.get(key);return pane!=null?pane:newSessionPage(key);
+    }
+    private View menuTile(LinearLayout row,String text,Symbol.Kind symbol,Runnable action){
+        LinearLayout tile=column();
+        LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(0,dp(78),1);
+        params.setMargins(dp(3),dp(4),dp(3),dp(4));row.addView(tile,params);
+        tile.setGravity(Gravity.CENTER);tile.setBackground(shape(TILE,12));tile.setClickable(true);tile.setFocusable(true);
+        android.widget.ImageView glyph=new android.widget.ImageView(this);
+        glyph.setImageDrawable(new Symbol(symbol,dp(24)));glyph.setColorFilter(0xffbad3ef);
+        tile.addView(glyph,new LinearLayout.LayoutParams(dp(24),dp(24)));
+        TextView title=label(tile,text,12,Color.WHITE);title.setGravity(Gravity.CENTER);title.setPadding(0,dp(5),0,0);
+        tile.setContentDescription(text);tile.setOnClickListener(v->action.run());
+        return tile;
+    }
+    private void showSessionPanel(String page){
+        releaseHardwareKeys();pad.release();rail.setVisibility(View.GONE);handle.setVisibility(View.GONE);
+        selectSessionPage(page);menuBackdrop.setVisibility(View.VISIBLE);panel.setVisibility(View.VISIBLE);
+        positionSessionPanel(stage.getWidth(),stage.getHeight());
+        sessionTimer.removeCallbacks(refreshStats);refreshStats.run();
+    }
+    private void selectSessionPage(String page){
+        if(!"display".equals(page)){expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenBadges.clear();displayRowsKey="";++screenModeRequest;}
+        if("quality".equals(page) && sessionBitrate!=null){draftQuality=quality;draftResolution=resolution;draftGPU=nativeGPUChoice(peer);sessionBitrate.localRate=bitrateLimit(peer);sessionBitrate.refresh();selectSegment(qualityTiles,draftQuality,true);selectSegment(resolutionTiles,draftResolution,true);updatePerformanceHUD();}
+        sessionPage=page;
+        if("display".equals(page))refreshDisplayRows();
+        sessionPages.forEach((key,pane)->pane.setVisibility(key.equals(page)?View.VISIBLE:View.GONE));
+        String title="更多";
+        switch(page){case "quality":title="传输画质";break;case "layout":title="画面布局";break;case "display":title="远端显示器";break;case "audio":title="声音";break;case "input":title="输入与快捷键";break;case "privacy":title="操作与隐私";break;case "diagnostic":title="性能与连接";break;}
+
+        sessionPanelTitle.setText(title);sessionPanelBack.setVisibility("more".equals(page)?View.GONE:View.VISIBLE);
+        if(sessionScroll!=null)sessionScroll.scrollTo(0,0);
+        if(stage!=null)positionSessionPanel(stage.getWidth(),stage.getHeight());
+    }
+    private Button[] menuChoices(LinearLayout pane,String title,String[] labels,int perRow,int selected,java.util.function.IntConsumer change){
+        label(pane,title,14,0xffdce7f5);
+        Button[] result=new Button[labels.length];
+        for(int first=0;first<labels.length;first+=perRow){
+            final int base=first;
+            String[] part=java.util.Arrays.copyOfRange(labels,first,Math.min(labels.length,first+perRow));
+            Button[] current=segments(pane,part,selected>=first && selected<first+part.length?selected-first:-1,true,i->{
+                change.accept(base+i);selectSegment(result,base+i,true);
+            });
+            System.arraycopy(current,0,result,first,current.length);
+        }
+        selectSegment(result,selected,true);return result;
+    }
+
+    private void pickSessionDisplay() {showSessionPanel("display");}
+    private void refreshDisplayRows(){
+        if(displayRows==null)return;
+        String key=singleApp?"single":screens.toString()+"|"+screenModeCapability+"|"+ownerDesktop+"|"+viewOnly;
+        if(key.equals(displayRowsKey)){refreshScreenBadges();return;}
+        displayRowsKey=key;displayRows.removeAllViews();
+        expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenBadges.clear();++screenModeRequest;
+        if(singleApp)return;
+        if(screens.length()==0){label(displayRows,"正在获取显示器…",14,0xffb8c7dd);return;}
         final long active=session;
         for(int i=0;i<screens.length();i++){
             JSONArray item=screens.optJSONArray(i);if(item==null)continue;
             long id=item.optLong(0,-1);if(id<0)continue;
-            LinearLayout row=sheet.entry(item.optString(1),"",()->{
+            LinearLayout row=row(displayRows);
+            Button displayButton=new Button(this);displayButton.setText(item.optString(1));displayButton.setTextColor(Color.WHITE);displayButton.setTextSize(14);displayButton.setAllCaps(false);
+            displayButton.setGravity(Gravity.CENTER_VERTICAL|Gravity.START);displayButton.setPadding(dp(10),0,dp(7),0);style(displayButton,TILE,10);
+            displayButton.setCompoundDrawablePadding(dp(6));displayButton.setCompoundDrawables(new Symbol(Symbol.Kind.DISPLAY,dp(18)),null,null,null);
+            row.addView(displayButton,new LinearLayout.LayoutParams(0,dp(44),1));
+            displayButton.setOnClickListener(v->{
                 if(active!=session)return;
                 if(id==confirmedScreen)return;
                 pad.release();resetZoom();
@@ -2935,12 +3044,8 @@ public final class Main extends Activity {
                 });
             }
             LinearLayout.LayoutParams params=new LinearLayout.LayoutParams(-1,-2);
-            params.bottomMargin=dp(6);sheet.body.addView(details,params);details.setVisibility(View.GONE);
+            params.bottomMargin=dp(6);displayRows.addView(details,params);details.setVisibility(View.GONE);
         }
-        screenModeButton(sheet.shell,"完成",sheet.dialog::dismiss,false);
-        screenDialog=sheet.dialog;
-        screenDialog.setOnDismissListener(d->{expandedScreen=-1;screenModePanel=null;screenModeArrow=null;screenDialog=null;screenBadges.clear();++screenModeRequest;});
-        dialog=screenDialog;sheet.show(null);
     }
 
     private void refreshScreenBadges() {
@@ -3000,7 +3105,7 @@ public final class Main extends Activity {
     }
     private void showScreenModes(JSONObject info){
         long id=info.optLong("index",-1);
-        if(screenModePanel==null || screenDialog==null || !screenDialog.isShowing() || id!=expandedScreen)return;
+        if(screenModePanel==null || panel==null || panel.getVisibility()!=View.VISIBLE || !"display".equals(sessionPage) || id!=expandedScreen)return;
         ++screenModeRequest;
         LinearLayout panel=screenModePanel;panel.removeAllViews();
         JSONArray current=info.optJSONArray("current"), modes=info.optJSONArray("modes");
@@ -3058,11 +3163,14 @@ public final class Main extends Activity {
     }
 
     private void toolbar(LinearLayout bar) {
-        sessionHeading(bar,"显示");
-        sessionDisplays=sessionRow(bar,"切换远端显示器",Symbol.Kind.DISPLAY,this::pickSessionDisplay);
+        LinearLayout layout=sessionPane("layout"),display=sessionPane("display"),picture=sessionPane("quality"),input=sessionPane("input"),privacy=sessionPane("privacy"),diagnostic=sessionPane("diagnostic");
+        displayRows=column();display.addView(displayRows);
+        sessionDisplays=sessionRow(displayRows,"正在获取显示器…",Symbol.Kind.DISPLAY,()->refreshDisplayRows());
+        sessionDisplays.setEnabled(false);
+        displayRowsKey="";
         appReading=new Button(this);appReading.setVisibility(View.GONE); // retired legacy control
-        layoutOptions=segments(bar,new String[]{"1:1","适应屏幕"},1,true,this::selectLocalLayout);
-        cursorModeGroup=column();bar.addView(cursorModeGroup,-1,-2);
+        layoutOptions=segments(layout,new String[]{"1:1","适应屏幕"},1,true,this::selectLocalLayout);
+        cursorModeGroup=column();input.addView(cursorModeGroup,-1,-2);
         label(cursorModeGroup,"鼠标指针",13,0xffb8c7dd);
         cursorModeOptions=segments(cursorModeGroup,new String[]{"智能","原始"},0,true,n->{
             if(peer==null)return;
@@ -3070,53 +3178,42 @@ public final class Main extends Activity {
             applyVideoMode();updateControls();
         });
         cursorModeGroup.setVisibility(View.GONE);
-        sessionHeading(bar,"画质");
-        nextConnectionHint=label(bar,"此应用暂不支持实时调整，下次连接生效。",12,0xffb8c7dd);
+        nextConnectionHint=label(picture,"此应用暂不支持实时调整，下次连接生效。",12,0xffb8c7dd);
         nextConnectionHint.setVisibility(View.GONE);
-        sessionQuality=sessionRow(bar,"画质",Symbol.Kind.IMAGE,()->choose("画质",QUALITY,quality,n->{
-            quality=n;
-            prefs.edit().putInt("quality"+peer,n).apply();
-            applyVideoMode();
-            updateControls();
-        }));
-        LinearLayout advancedPicture=column();advancedPicture.setVisibility(View.GONE);
-        advancedPicturePanel=advancedPicture;
-        advancedPictureToggle=sessionRow(bar,"高级画质  ›",Symbol.Kind.IMAGE,()->{
+        sessionQuality=column();picture.addView(sessionQuality);
+        qualityTiles=menuChoices(sessionQuality,"画质预设",new String[]{"流畅","标准","高清","高帧率","超清"},3,quality,n->{
+            draftQuality=n;
+        });
+        sessionResolution=column();picture.addView(sessionResolution);
+        resolutionTiles=menuChoices(sessionResolution,"传输分辨率",new String[]{"自动","768p","1080p","2K","4K"},3,resolution,n->{
+            draftResolution=n;
+        });
+        sessionBitrate=new RateControl(true,()->peer,()->{});sessionBitrate.draftMode=true;sessionBitrate.localRate=bitrateLimit(peer);picture.addView(sessionBitrate);
+        LinearLayout advancedPicture=column();advancedPicture.setVisibility(View.GONE);advancedPicturePanel=advancedPicture;
+        advancedPictureToggle=sessionRow(picture,"高级编码与色彩  ›",Symbol.Kind.IMAGE,()->{
             boolean visible=advancedPicture.getVisibility()!=View.VISIBLE;
             advancedPicture.setVisibility(visible?View.VISIBLE:View.GONE);
-            advancedPictureToggle.setText(visible?"高级画质  ⌄":"高级画质  ›");
-        });bar.addView(advancedPicture);
-        sessionBitrate=new RateControl(true,()->peer,()->{if(peer!=null)applyVideoMode();});advancedPicture.addView(sessionBitrate);
-        sessionResolution=sessionRow(advancedPicture,"传输分辨率",Symbol.Kind.DISPLAY,()->choose(
-                "传输分辨率",RESOLUTIONS,resolution,n->{
-            resolution=n;
-            saveResolution(peer,n);
-            applyVideoMode();
-            updateControls();
-        }));
-        Switch matchSwitch=new Switch(this);matchSwitch.setText("匹配本机分辨率");matchSwitch.setTextColor(Color.WHITE);matchSwitch.setMinHeight(dp(44));advancedPicture.addView(matchSwitch);sessionRemoteDisplay=matchSwitch;
+            advancedPictureToggle.setText(visible?"高级编码与色彩  ⌄":"高级编码与色彩  ›");positionSessionPanel(stage.getWidth(),stage.getHeight());
+        });picture.addView(advancedPicture);
+        Switch matchSwitch=new Switch(this);matchSwitch.setText("匹配本机分辨率");matchSwitch.setTextColor(Color.WHITE);matchSwitch.setMinHeight(dp(44));display.addView(matchSwitch);sessionRemoteDisplay=matchSwitch;
         matchSwitch.setOnClickListener(v->{matchRemoteDisplay=matchSwitch.isChecked();prefs.edit().putBoolean("matchRemoteDisplay"+peer,matchRemoteDisplay).apply();applyVideoMode();updateControls();});
-        manualDisplayHint=label(advancedPicture,"本次手动显示模式优先，下次连接恢复匹配设置。",12,0xffb8c7dd);
+        manualDisplayHint=label(display,"本次手动显示模式优先，下次连接恢复匹配设置。",12,0xffb8c7dd);
         manualDisplayHint.setVisibility(View.GONE);
-        sessionDensity=sessionRow(advancedPicture,"远端显示缩放",Symbol.Kind.SCALE,()->choose(
-                "远端显示缩放",DISPLAY_DENSITIES,displayDensityChoice(peer),n->{
+        sessionDensity=column();display.addView(sessionDensity);
+        densityTiles=menuChoices(sessionDensity,"远端显示缩放",new String[]{"自动","100%","125%","150%","175%","200%","250%","300%"},4,displayDensityChoice(peer),n->{
             if(peer==null)return;
             prefs.edit().putInt("displayDensity"+peer,n).apply();
             if(!singleApp || appViewportUpdates) {
                 activeDensityChoice=n;
-                if(singleApp && appViewportLayoutReady) updateViewportMode.run();
-                else if(!singleApp) applyVideoMode();
-            } else toast("显示缩放将在下次连接生效");
+                if(singleApp && appViewportLayoutReady)updateViewportMode.run();
+                else if(!singleApp)applyVideoMode();
+            }else toast("显示缩放将在下次连接生效");
             updateControls();
-        }));
-        sessionColor=sessionRow(advancedPicture,"色彩",Symbol.Kind.COLOR,()->choose("色彩",COLORS,color,n->{
-            color=n;
-            prefs.edit().putInt("color"+peer,n).apply();
-            sendColor();
-            updateControls();
-        }));
+        });
+        sessionColor=column();advancedPicture.addView(sessionColor);
+        colorTiles=menuChoices(sessionColor,"色彩",COLORS,4,color,n->{color=n;prefs.edit().putInt("color"+peer,n).apply();sendColor();updateControls();});
         androidNavigation=column();
-        bar.addView(androidNavigation,new LinearLayout.LayoutParams(-1,-2));
+        privacy.addView(androidNavigation,new LinearLayout.LayoutParams(-1,-2));
         sessionHeading(androidNavigation,"安卓导航");
         LinearLayout nav=row(androidNavigation);
         tile(nav,"返回",Symbol.Kind.BACK,()->androidNav("back"));
@@ -3124,7 +3221,7 @@ public final class Main extends Activity {
         tile(nav,"最近任务",Symbol.Kind.RECENTS,()->androidNav("recents"));
         androidNavigation.setVisibility(View.GONE);
         sessionInputActions=column();
-        bar.addView(sessionInputActions,new LinearLayout.LayoutParams(-1,-2));
+        input.addView(sessionInputActions,new LinearLayout.LayoutParams(-1,-2));
         sessionHeading(sessionInputActions,"操作");
         systemShortcut=sessionRow(sessionInputActions,"发送 Ctrl+Alt+Del",Symbol.Kind.KEYBOARD,()->{
             if(singleApp || viewOnly || !androidPeer.desktop())return;
@@ -3132,9 +3229,9 @@ public final class Main extends Activity {
             else if(ownerDesktop && canInput())sendInput("\"CtrlAltDel\"");
             foldRail();
         });
-        clipAction=sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,this::clipboard);
+        clipAction=sessionRow(sessionInputActions,"剪贴板",Symbol.Kind.CLIP,()->{expandRail();clipboard();});
         sessionDockFallback=sessionRow(sessionInputActions,"显示/隐藏 Dock",Symbol.Kind.DOCK,()->chord(18,91,68));
-        sessionRotateFallback=sessionRow(bar,"旋转屏幕",Symbol.Kind.ROTATE,()->{
+        sessionRotateFallback=sessionRow(layout,"旋转屏幕",Symbol.Kind.ROTATE,()->{
             foldRail();
             applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
         });
@@ -3146,35 +3243,44 @@ public final class Main extends Activity {
             if(mac) chord(17,38); else chord(91,9);
         });
         securityActions=column();
-        bar.addView(securityActions,new LinearLayout.LayoutParams(-1,-2));
+        privacy.addView(securityActions,new LinearLayout.LayoutParams(-1,-2));
         sessionHeading(securityActions,"安全");
         privacyAction=protectionSwitch(securityActions,"隐私屏",true);
         lockAction=protectionSwitch(securityActions,"断开时锁屏",false);
         updatePrivacyActions();
-        sessionHeading(bar,"排障");
+        sessionHeading(diagnostic,"诊断");
         performanceHUDToggle=new android.widget.Switch(this);
         performanceHUDToggle.setText("性能浮窗");performanceHUDToggle.setTextColor(Color.WHITE);
         performanceHUDToggle.setMinHeight(dp(44));performanceHUDToggle.setPadding(dp(8),dp(4),dp(8),dp(4));
-        bar.addView(performanceHUDToggle,new LinearLayout.LayoutParams(-1,-2));
+        diagnostic.addView(performanceHUDToggle,new LinearLayout.LayoutParams(-1,-2));
         performanceHUDToggle.setOnCheckedChangeListener((v,on)->{
             if(syncingPerformanceHUD || peer==null)return;
             prefs.edit().putBoolean("performanceHUD"+peer,on).apply();updatePerformanceHUD();
         });
-        nativeGPUChoice=sessionRow(bar,"Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)],Symbol.Kind.CHIP,()->{
+        nativeGPUChoice=sessionRow(advancedPicture,"Windows GPU 编码 · "+NATIVE_GPU_CHOICES[nativeGPUChoice(peer)],Symbol.Kind.CHIP,()->{
             if(peer==null || !windowsHost || singleApp)return;
             final String target=peer;
             dialog=new android.app.AlertDialog.Builder(this)
                 .setTitle("Windows GPU 编码")
-                .setSingleChoiceItems(NATIVE_GPU_CHOICES,nativeGPUChoice(target),(d,n)->{
-                    prefs.edit().putInt("nativeGPUPolicy"+target,n).apply();
+                .setSingleChoiceItems(NATIVE_GPU_CHOICES,draftGPU,(d,n)->{
                     d.dismiss();
-                    if(target.equals(peer)){updatePerformanceHUD();applyVideoMode();}
+                    if(target.equals(peer)){draftGPU=n;updatePerformanceHUD();}
                 }).setNegativeButton("取消",null).show();
         });
         nativeGPUChoice.setVisibility(windowsHost && androidPeer.desktop() && !singleApp ? View.VISIBLE:View.GONE);
-        statistics=label(bar,"正在统计视频…",12,MUTED);
-        refreshScreen=sessionRow(bar,"刷新画面",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
-        blackScreenHelp=sessionRow(bar,"黑屏帮助",Symbol.Kind.HELP,()->dialog=new android.app.AlertDialog.Builder(this)
+        sessionRow(picture,"应用画质",Symbol.Kind.IMAGE,()->{
+            if(peer==null)return;
+            boolean changed=false;
+            if(quality!=draftQuality){quality=draftQuality;prefs.edit().putInt("quality"+peer,quality).apply();changed=true;}
+            if(resolution!=draftResolution){resolution=draftResolution;saveResolution(peer,resolution);changed=true;}
+            if(bitrateLimit(peer)!=sessionBitrate.localRate){saveBitrate(peer,sessionBitrate.localRate);changed=true;}
+            if(windowsHost && !singleApp && nativeGPUChoice(peer)!=draftGPU){prefs.edit().putInt("nativeGPUPolicy"+peer,draftGPU).apply();changed=true;}
+            if(changed)applyVideoMode();
+            updateControls();
+        });
+        statistics=label(diagnostic,"正在统计视频…",12,MUTED);
+        refreshScreen=sessionRow(diagnostic,"刷新画面",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
+        blackScreenHelp=sessionRow(diagnostic,"黑屏帮助",Symbol.Kind.HELP,()->dialog=new android.app.AlertDialog.Builder(this)
             .setTitle("已连接但画面全黑？")
             .setMessage("远端显示器可能已休眠。切换到「鼠标指针」，轻滑唤醒；也可以刷新画面或切换远端显示器。")
             .setPositiveButton("知道了",null).show());
@@ -3856,7 +3962,9 @@ public final class Main extends Activity {
         if(sw<=0 || sh<=0 || panel==null)return;
         boolean narrow=sw<dp(480) && sh>sw;
         int panelWidth=narrow?Math.max(1,sw-dp(12)):Math.min(dp(348),Math.max(1,sw-dp(12)));
-        int panelHeight=Math.min(sh-dp(8),dp(540));
+        int ideal=490;
+        switch(sessionPage){case "more":ideal=320;break;case "audio":ideal=126;break;case "layout":ideal=150;break;case "display":ideal=500;break;case "privacy":ideal=390;break;case "diagnostic":ideal=310;break;}
+        int panelHeight=Math.min(sh-dp(8),dp(ideal));
         panelHeight=Math.max(1,panelHeight);
         int gravity=Gravity.TOP|(narrow?Gravity.CENTER_HORIZONTAL:railLeft?Gravity.LEFT:Gravity.RIGHT);
         int side=narrow?0:dp(6);

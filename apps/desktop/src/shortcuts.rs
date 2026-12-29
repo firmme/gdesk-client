@@ -30,24 +30,29 @@ impl Policy {
 }
 
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Preferences {
     pub policy: Policy,
     pub bindings: [u8; 3],
+    pub toolbar: [u8; 3],
 }
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             policy: Policy::Full,
             bindings: [8, 11, 12],
+            toolbar: [1,2,3],
         }
     }
 }
 impl Preferences {
     pub fn load() -> Self {
-        std::fs::read(crate::identity::home().join("shortcuts.json"))
+        let mut loaded:Self=std::fs::read(crate::identity::home().join("shortcuts.json"))
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if loaded.toolbar.iter().any(|v|!(1..=7).contains(v)) || loaded.toolbar[0]==loaded.toolbar[1] || loaded.toolbar[0]==loaded.toolbar[2] || loaded.toolbar[1]==loaded.toolbar[2] {loaded.toolbar=[1,2,3];}
+        loaded
     }
     pub fn save(&self) {
         let _ = crate::preferences::save("shortcuts.json", self);

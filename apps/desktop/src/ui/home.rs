@@ -704,17 +704,26 @@ fn desktop_and_app_window_never_reuse_each_others_session() {
 }
 
 fn connection_profile_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
-    ui.strong("显示");
-    ui.horizontal_wrapped(|ui|{
-        ui.selectable_value(&mut p.layout,0,"1:1");
-        ui.selectable_value(&mut p.layout,1,"适应窗口");
-        ui.selectable_value(&mut p.layout,2,"适应内容");
-    });
+    profile_display_controls(ui,p);
+    ui.separator();profile_input_controls(ui,p);
+    ui.separator();profile_privacy_controls(ui,p);
+}
+fn profile_display_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
+    ui.strong("画面布局");
+    super::layout_cards(ui,&mut p.layout);
+    ui.add_space(6.);
+    ui.strong("远端显示适配");
     toggle(ui,&mut p.match_remote_display,"匹配本机分辨率");
-    if p.match_remote_display {toggle(ui,&mut p.match_remote_window,"跟随远控窗口大小");super::density_menu(ui,&mut p.display_density);}
-    toggle(ui,&mut p.stats,"性能浮窗");
-    ui.separator();ui.strong("操作");
-    ui.horizontal(|ui|{ui.selectable_value(&mut p.watch,false,"远程控制");ui.selectable_value(&mut p.watch,true,"仅观看");});
+    if p.match_remote_display {
+        toggle(ui,&mut p.match_remote_window,"跟随远控窗口大小");
+        super::density_menu(ui,&mut p.display_density);
+    }
+    ui.separator();
+    ui.strong("色彩");
+    ui.horizontal_wrapped(|ui|{use tools::ColorMode::*;for value in [True,High,Indexed,Gray]{ui.selectable_value(&mut p.color,value,value.label());}});
+}
+fn profile_input_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
+    ui.strong("鼠标与触控板");
     ui.horizontal_wrapped(|ui|{ui.label("鼠标");ui.selectable_value(&mut p.mouse,MousePolicy::Auto,"自动");ui.selectable_value(&mut p.mouse,MousePolicy::Desktop,"桌面定位");ui.selectable_value(&mut p.mouse,MousePolicy::Game,"相对移动");});
     ui.horizontal_wrapped(|ui|{ui.label("触控板捏合");ui.selectable_value(&mut p.zoom,false,"本机画面");ui.selectable_value(&mut p.zoom,true,"远端内容");});
     toggle(ui,&mut p.arrow,"显示本机鼠标箭头");
@@ -725,9 +734,14 @@ fn connection_profile_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
     ui.separator();ui.strong("剪贴板");
     let mut sync=p.clipboard_flags & clipboard::TEXT != 0 || p.clipboard_files_on_paste;
     if toggle(ui,&mut sync,"同步剪贴板"){p.clipboard_flags=if sync{clipboard::TEXT}else{0};p.clipboard_files_on_paste=sync;}
-    ui.separator();ui.strong("隐私与安全");
-    toggle(ui,&mut p.privacy_screen,"连接时开启隐私屏");toggle(ui,&mut p.lock_on_disconnect,"断开时锁屏");
-    ui.collapsing("高级画质 · 色彩",|ui|{ui.horizontal_wrapped(|ui|{use tools::ColorMode::*;for value in [True,High,Indexed,Gray]{ui.selectable_value(&mut p.color,value,value.label());}});});
+}
+fn profile_privacy_controls(ui:&mut egui::Ui,p:&mut preferences::Profile){
+    ui.strong("操作与隐私");
+    ui.horizontal(|ui|{ui.selectable_value(&mut p.watch,false,"远程控制");ui.selectable_value(&mut p.watch,true,"仅观看");});
+    toggle(ui,&mut p.privacy_screen,"连接时开启隐私屏");
+    toggle(ui,&mut p.lock_on_disconnect,"断开时锁屏");
+    ui.separator();ui.strong("诊断");
+    toggle(ui,&mut p.stats,"性能浮窗");
 }
 
 fn connection_video_controls(ui:&mut egui::Ui,mode:&mut video::Settings,android:bool,windows:bool){
@@ -980,23 +994,24 @@ enum SettingsSection {
     Notifications,
     Host,
     Connection,
+    Input,
+    Privacy,
     Appearance,
     Updates,
 }
 
 impl SettingsSection {
-    const ALL: [Self; 7] = [
-        Self::Account,
-        Self::Logs,
-        Self::Notifications,
-        Self::Host,
-        Self::Connection,
-        Self::Appearance,
-        Self::Updates,
+    const ALL: [Self; 9] = [
+        Self::Account, Self::Appearance, Self::Notifications,
+        Self::Host, Self::Connection, Self::Input, Self::Privacy,
+        Self::Logs, Self::Updates,
     ];
+    fn group(self)->&'static str {
+        match self {Self::Account|Self::Appearance|Self::Notifications=>"应用",Self::Host|Self::Connection|Self::Input|Self::Privacy=>"远程连接",_=>"系统"}
+    }
 
     fn visible(self, elevated: bool) -> bool {
-        !elevated || !matches!(self,Self::Connection|Self::Appearance)
+        !elevated || !matches!(self,Self::Connection|Self::Input|Self::Privacy|Self::Appearance)
     }
 
     fn label(self) -> (&'static str, &'static str, Icon) {
@@ -1005,16 +1020,18 @@ impl SettingsSection {
             Self::Logs => ("日志", "日志与诊断", Icon::Terminal),
             Self::Notifications => ("通知", "通知", Icon::Check),
             Self::Host => ("被控端", "本机被控设置", Icon::Monitor),
-            Self::Connection => ("会话", "默认会话", Icon::Route),
+            Self::Connection => ("默认画面", "默认画面", Icon::Monitor),
+            Self::Input => ("输入与声音", "默认输入与声音", Icon::Settings),
+            Self::Privacy => ("连接与隐私", "默认连接与隐私", Icon::Route),
             Self::Appearance => ("外观", "外观与启动", Icon::Settings),
             Self::Updates => ("更新", "软件更新", Icon::Update),
         }
     }
 }
 
-fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection, selected:bool) -> egui::Response {
+fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection, selected:bool, vertical:bool) -> egui::Response {
     let (short, title, symbol) = section.label();
-    let (_, r) = ui.allocate_space(vec2(58., 44.));
+    let (_, r) = ui.allocate_space(vec2(if vertical{ui.available_width().max(140.)}else{78.}, if vertical{32.}else{44.}));
     let response = ui.interact(
         r,
         egui::Id::new(("settings-chapter-button", section)),
@@ -1024,6 +1041,12 @@ fn settings_nav_button(ui: &mut egui::Ui, section: SettingsSection, selected:boo
     let p = ui.painter();
     if selected || response.hovered() || response.has_focus() {
         p.rect_filled(r, 7., if cfg!(target_os = "macos") { Surface::Hover.get(ui.ctx()) } else { Color32::from_rgb(230, 241, 255) });
+    }
+    if vertical {
+        if selected{p.rect_filled(egui::Rect::from_min_size(r.min+vec2(0.,6.),vec2(3.,20.)),2.,accent(ui));}
+        icon(ui,r.left_center()+vec2(17.,0.),symbol,accent(ui));
+        p.text(r.left_center()+vec2(34.,0.),egui::Align2::LEFT_CENTER,title,egui::FontId::proportional(13.),ink(ui));
+        return response.on_hover_text(title);
     }
     icon(ui, r.center_top() + vec2(0., 13.), symbol, accent(ui));
     p.text(
@@ -1043,16 +1066,34 @@ fn settings_page(ui: &mut egui::Ui,elevated:bool,mut draw:impl FnMut(&mut egui::
     let mut query=ui.ctx().data_mut(|d|d.get_temp::<String>(query_id)).unwrap_or_default();
     ui.horizontal_wrapped(|ui|{ui.label(RichText::new("设置").size(25.).strong().color(ink(ui)));ui.add(egui::TextEdit::singleline(&mut query).hint_text("搜索设置").desired_width(144.));if !query.is_empty() && ui.small_button("×").on_hover_text("清空搜索").clicked(){query.clear();}});
     let keyword=query.trim().to_lowercase();
-    let matches=|s:SettingsSection|{let (_,title,_)=s.label();let extra=match s {SettingsSection::Account=>"账号 登录 设备 退出",SettingsSection::Logs=>"连接记录 操作日志 诊断 日志",SettingsSection::Notifications=>"系统通知 飞书",SettingsSection::Host=>"授权 被控 屏幕录制 辅助功能 虚拟屏 服务",SettingsSection::Connection=>"画质 分辨率 DPI 缩放 帧率 码率 声音 剪贴板 隐私 GPU 输入 路线 路由",SettingsSection::Appearance=>"无边框 后台 托盘 启动 外观",SettingsSection::Updates=>"GitHub Cloudflare 检查更新 下载 代理 版本"};format!("{title} {extra}").to_lowercase().contains(&keyword)};
+    let matches=|s:SettingsSection|{let (_,title,_)=s.label();let extra=match s {SettingsSection::Account=>"账号 登录 设备 退出",SettingsSection::Logs=>"连接记录 操作日志 诊断 日志",SettingsSection::Notifications=>"系统通知 飞书",SettingsSection::Host=>"授权 被控 屏幕录制 辅助功能 虚拟屏 服务",SettingsSection::Connection=>"布局 画质 分辨率 DPI 缩放 帧率 码率 GPU 色彩",SettingsSection::Input=>"鼠标 键盘 输入 声音 剪贴板 触控板",SettingsSection::Privacy=>"路线 路由 隐私 锁屏 控制 观看 性能",SettingsSection::Appearance=>"无边框 后台 托盘 启动 外观",SettingsSection::Updates=>"GitHub Cloudflare 检查更新 下载 代理 版本"};format!("{title} {extra}").to_lowercase().contains(&keyword)};
     let sections:Vec<_>=SettingsSection::ALL.into_iter().filter(|s|s.visible(elevated)&&matches(*s)).collect();
     if sections.is_empty(){ui.label("没有匹配的设置分类");ui.ctx().data_mut(|d|d.insert_temp(query_id,query));return;}
     if !sections.contains(&selected){selected=sections[0];}
-    egui::ScrollArea::horizontal().id_salt("settings-chapters").auto_shrink([false,true]).show(ui,|ui|{ui.horizontal(|ui|{
-        ui.spacing_mut().item_spacing.x=4.;for section in sections {if settings_nav_button(ui,section,section==selected).clicked(){selected=section;}}
-    });});
+    if ui.available_width()>=460. {
+        ui.horizontal_top(|ui|{
+            ui.vertical(|ui|{
+                ui.set_width(148.);
+                egui::ScrollArea::vertical().id_salt("settings-sidebar").auto_shrink([false,false]).show(ui,|ui|{
+                    ui.spacing_mut().item_spacing.y=2.;
+                    let mut group="";
+                    for section in sections.iter().copied(){
+                        if section.group()!=group {group=section.group();ui.add_space(4.);ui.weak(group);}
+                        if settings_nav_button(ui,section,section==selected,true).clicked(){selected=section;}
+                    }
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|draw(ui,selected));
+        });
+    } else {
+        egui::ScrollArea::horizontal().id_salt("settings-chapters").auto_shrink([false,true]).show(ui,|ui|{ui.horizontal(|ui|{
+            for section in sections {if settings_nav_button(ui,section,section==selected,false).clicked(){selected=section;}}
+        });});
+        ui.separator();
+        egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|draw(ui,selected));
+    }
     ui.ctx().data_mut(|d|{d.insert_temp(selected_id,selected);d.insert_temp(query_id,query);});
-    ui.separator();ui.add_space(5.);
-    egui::ScrollArea::vertical().id_salt(("settings-content",selected)).auto_shrink([false,false]).show(ui,|ui|draw(ui,selected));
 }
 
 #[test]
@@ -1081,14 +1122,14 @@ pub(super) fn toggle_with_hint(ui: &mut egui::Ui, value: &mut bool, title: &str,
     });
     let p = ui.painter();
     if response.hovered() || response.has_focus() {
-        p.rect_filled(r, 6., if cfg!(target_os = "macos") { Surface::Hover.get(ui.ctx()) } else { Color32::from_rgb(243, 248, 254) });
+        p.rect_filled(r, 6., if ui.visuals().dark_mode {Color32::from_rgb(52,66,83)} else if cfg!(target_os = "macos") { Surface::Hover.get(ui.ctx()) } else { Color32::from_rgb(243, 248, 254) });
     }
     p.text(
         r.left_center(),
         egui::Align2::LEFT_CENTER,
         title,
         egui::FontId::proportional(15.),
-        ink(ui),
+        if ui.visuals().dark_mode {ui.visuals().text_color()}else{ink(ui)},
     );
     let center = r.right_center() - vec2(21., 0.);
     let track = egui::Rect::from_center_size(center, vec2(40., 22.));
@@ -1409,7 +1450,7 @@ impl App {
                     #[cfg(windows)]
                     if ui.button("虚拟屏驱动与诊断").clicked() { self.home.diagnostics = true; }
                 }
-                SettingsSection::Connection => self.connection_settings(ui),
+                SettingsSection::Connection|SettingsSection::Input|SettingsSection::Privacy => self.connection_settings(ui,section),
                 SettingsSection::Appearance => self.appearance_settings(ui),
                 SettingsSection::Updates => self.update_settings(ui),
             });
@@ -1505,22 +1546,27 @@ impl App {
             m.save_preferences();
         }
     }
-    fn connection_settings(&mut self, ui:&mut egui::Ui){
+    fn connection_settings(&mut self, ui:&mut egui::Ui, section:SettingsSection){
         let mut m=self.state.lock().unwrap();
         let mut p = m.preferences.defaults;
         let mut route = m.preferences.default_route;
-        connection_profile_controls(ui, &mut p);
-        let routes = preferences::RouteChoice::ALL.map(|choice| (choice, choice.label().into()));
-        if let Some(index) = segmented_choice(ui, "连接线路", &route, &routes).inner {
-            route = routes[index].0;
-        }
-        ui.separator();
-        let mut auto = p.mode.is_none();
-        if toggle(ui, &mut auto, "自动选择画质") {
-            p.mode = (!auto).then(video::Settings::default);
-        }
-        if let Some(mode) = &mut p.mode {
-            connection_video_controls(ui, mode, false, true);
+        ui.weak("全局默认 · 新会话生效，保留设备独立设置");
+        ui.add_space(6.);
+        match section {
+            SettingsSection::Connection=>{
+                profile_display_controls(ui,&mut p);
+                ui.separator();ui.strong("传输画质");
+                let mut auto=p.mode.is_none();
+                if toggle(ui,&mut auto,"自动选择画质"){p.mode=(!auto).then(video::Settings::default);}
+                if let Some(mode)=&mut p.mode{connection_video_controls(ui,mode,false,false);ui.collapsing("Windows 被控端编码策略",|ui|super::native_gpu_controls(ui,mode));}
+            }
+            SettingsSection::Input=>profile_input_controls(ui,&mut p),
+            SettingsSection::Privacy=>{
+                let routes=preferences::RouteChoice::ALL.map(|choice|(choice,choice.label().into()));
+                if let Some(index)=segmented_choice(ui,"连接线路",&route,&routes).inner{route=routes[index].0;}
+                ui.separator();profile_privacy_controls(ui,&mut p);
+            }
+            _=>{}
         }
         let reset_id=ui.id().with("reset-default-profile");
         let mut reset=ui.ctx().data_mut(|d|d.get_temp::<bool>(reset_id)).unwrap_or(false);

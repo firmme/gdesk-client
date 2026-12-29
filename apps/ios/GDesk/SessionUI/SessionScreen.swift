@@ -17,7 +17,12 @@ private struct DeskGlass:ViewModifier {
         }
     }
 }
-private enum SessionPanel:String,Identifiable{case controls,clipboard,displays;var id:Self{self}}
+private enum SessionPanel:String,Identifiable{
+    case controls,clipboard,displays,layout,quality,audio,input,privacy,diagnostic
+    var id:Self{self}
+    var title:String{switch self{
+    case .controls:"更多";case .clipboard:"剪贴板";case .displays:"远端显示器";case .layout:"画面布局";case .quality:"传输画质";case .audio:"声音";case .input:"输入与快捷键";case .privacy:"操作与隐私";case .diagnostic:"性能与连接"}}
+}
 struct SessionScreen:View {
     @EnvironmentObject var store:DeskStore
     @Environment(\.displayScale) var scale
@@ -160,11 +165,13 @@ struct SessionScreen:View {
                     suspended:panel != nil || store.pickerShown || store.prompt != nil || store.notice != nil ||
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
                     visibleHeight:input.engine.camera.bottomOcclusion>0 ? max(0,input.engine.camera.visibleBottom+content.top-insets.top-6):nil){width in
-                    let showDisplays=s.android==nil && !s.app
+                    let showDisplays=s.android==nil
                     let baseCount=6+(showDisplays ? 1:0)
-                    let showRotate=orientation.manualRotationAvailable && width>=CGFloat(baseCount+1)*44+8
-                    let showDock=s.mac && s.direct && s.ownerDesktop && width>=CGFloat(baseCount+(showRotate ? 1:0)+1)*44+8
-                    let count=baseCount+(showDock ? 1:0)+(showRotate ? 1:0)
+                    // Six functional icons plus the collapse affordance.
+                    // Rotation and Dock remain directly reachable from More.
+                    let showRotate=false
+                    let showDock=false
+                    let count=baseCount
                     let slot=min(44,max(1,(width-8)/CGFloat(count)))
                     let availableTitle=max(0,min(96,width-8-CGFloat(count)*slot))
                     let titleRoom=s.android==nil && availableTitle>=40 ? availableTitle:0
@@ -222,7 +229,7 @@ struct SessionScreen:View {
                         }else{GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact,onKeyboardPreference:store.rememberKeyboard,onFloatingPreference:store.rememberFloatingKeyboard,width:slot)
                             .frame(width:slot,height:44).clipped().disabled(!store.inputEnabled)}
                         if showDisplays{
-                            DeskToolbarCommand(icon:"display.2",label:"切换显示器",identifier:"session.displays",enabled:!s.displays.isEmpty && !s.parking,interaction:toolbar.interact,action:{
+                            DeskToolbarCommand(icon:"display.2",label:"切换显示器",identifier:"session.displays",enabled:!s.parking,interaction:toolbar.interact,action:{
                                 toolbar.interact();input.closeKeyboard();panel = .displays
                             }).frame(width:slot,height:44).clipped().contentShape(Rectangle())
                         }
@@ -287,14 +294,33 @@ struct SessionScreen:View {
         .onChange(of:store.inputEnabled){_,ok in if !ok{
             if store.session?.android != nil{input.closeKeyboard()};input.releaseAll()
         }}
-        .sheet(item:$panel){p in
+        .sheet(isPresented:Binding(get:{panel != nil},set:{if !$0{panel=nil}})){
             NavigationStack{
-                switch p{
-                case .controls:SessionControls(input:input,orientation:orientation,clipboard:{panel = .clipboard},windows:{panel=nil;DispatchQueue.main.asyncAfter(deadline:.now()+0.3){store.openPicker()}})
-                case .clipboard:ClipboardPanel()
-                case .displays:
-                    DeskDisplayPicker{panel=nil}.navigationTitle("远端显示器").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){panel=nil}}}
-                        .accessibilityIdentifier("session.displays.sheet")
+                let page=panel ?? .controls
+                Group{
+                    switch page{
+                    case .controls:
+                        DeskSessionHub(orientation:orientation,open:{next in panel=next},close:{panel=nil},rotate:{
+                            input.closeKeyboard();panel=nil
+                            DispatchQueue.main.asyncAfter(deadline:.now()+0.3){_ = orientation.toggle()}
+                        })
+                    case .clipboard:ClipboardPanel()
+                    case .displays:
+                        DeskDisplayPicker{panel=nil}.accessibilityIdentifier("session.displays.sheet")
+                    case .quality:
+                        if let live=store.session{
+                            DeskQualityControls(preferences:store.preferences.effective(live.preferencesKey),showGPU:live.windowsHost && live.ownerDesktop && !live.app && live.android==nil,showColor:!live.app && live.android==nil,nextOnly:live.app && !live.liveAppMode)
+                                .id(live.preferencesKey)
+                        }
+                    default:
+                        SessionControls(input:input,orientation:orientation,page:page)
+                    }
+                }
+                .navigationTitle(page.title)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar{
+                    if page != .controls {ToolbarItem(placement:.cancellationAction){Button{panel = .controls}label:{Image(systemName:"chevron.left")}.accessibilityLabel("返回更多")}}
+                    ToolbarItem(placement:.confirmationAction){Button("完成"){panel=nil}}
                 }
             }.presentationDragIndicator(.visible).presentationDetents([.medium,.large])
         }
@@ -332,12 +358,28 @@ private struct DeskDisplayPicker:View {
     let close:()->Void
     @State private var expanded:UInt32?
     var body:some View{
-        List(store.session?.displays ?? []){display in
+        List{
+            if let s=store.session,s.android==nil{
+                let pref=store.preferences.effective(s.preferencesKey)
+                Section("远端显示适配"){
+                    if !s.app && s.ownerDesktop && !s.viewOnly{
+                        Toggle("匹配本机分辨率",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).matchDisplay ?? false},set:store.setMatchDisplay))
+                        if !s.manualDisplayIDs.isEmpty{Text("本次手动显示模式优先").font(.caption).foregroundStyle(.secondary)}
+                    }
+                    if s.app || pref.matchDisplay==true{
+                        DeskChoiceTiles(title:"远端显示缩放",choices:DeskDisplayDensity.allCases.map{($0,$0.title)},selection:Binding(get:{store.preferences.effective(s.preferencesKey).displayDensity ?? .automatic},set:store.setDisplayDensity),columns:4)
+                            .accessibilityIdentifier("session.displayDensity")
+                    }
+                }
+            }
+            if store.session?.app != true {
+            Section("显示器"){ForEach(store.session?.displays ?? []){display in
             VStack(alignment:.leading,spacing:8){
                 HStack {
                     Button{store.screen(display.id)}label:{
                         HStack {
-                            Label(display.title,systemImage:"display")
+                            Image(systemName:"display").font(.title2).foregroundStyle(Color.accentColor)
+                            Text(display.title).fontWeight(.medium)
                             Spacer(minLength:4)
                             if store.session?.currentScreen==display.id {
                                 Image(systemName:"checkmark").foregroundStyle(Color.accentColor).accessibilityLabel("当前显示器")
@@ -359,6 +401,8 @@ private struct DeskDisplayPicker:View {
                 if expanded==display.id {
                     DeskDisplayEditor(id:display.id).id(display.id)
                 }
+            }
+            }}
             }
         }
     }
@@ -438,116 +482,170 @@ private struct DeskPerformanceHUD:View {
     }
 }
 
+struct DeskChoiceTiles<Value:Equatable>:View{
+    let title:String
+    let choices:[(Value,String)]
+    @Binding var selection:Value
+    var columns:Int=3
+    var body:some View{
+        VStack(alignment:.leading,spacing:8){
+            Text(title).font(.subheadline.weight(.medium))
+            LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:6),count:columns),spacing:6){
+                ForEach(choices.indices,id:\.self){i in
+                    let item=choices[i]
+                    Button{selection=item.0}label:{
+                        Text(item.1).font(.caption.weight(.medium)).multilineTextAlignment(.center)
+                            .frame(maxWidth:.infinity,minHeight:44)
+                            .foregroundStyle(selection==item.0 ? Color.accentColor:Color.primary)
+                            .background(selection==item.0 ? Color.accentColor.opacity(0.15):Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:9))
+                    }.buttonStyle(.plain).accessibilityAddTraits(selection==item.0 ? .isSelected:[])
+                }
+            }
+        }
+    }
+}
+private struct DeskSessionHub:View{
+    @EnvironmentObject var store:DeskStore
+    @ObservedObject var orientation:DeskSessionOrientation
+    let open:(SessionPanel)->Void,close:()->Void,rotate:()->Void
+    private func tile(_ title:String,_ icon:String,_ detail:String="",active:Bool=false,action:@escaping()->Void)->some View{
+        Button(action:action){
+            VStack(alignment:.leading,spacing:5){
+                Image(systemName:icon).font(.system(size:21,weight:.medium)).frame(maxWidth:.infinity)
+                Text(title).font(.caption.weight(.semibold)).lineLimit(1)
+                if !detail.isEmpty{Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)}
+            }.padding(10).frame(maxWidth:.infinity,minHeight:76,alignment:.leading)
+                .background(active ? Color.accentColor.opacity(0.16):Color.primary.opacity(0.06),in:RoundedRectangle(cornerRadius:12))
+        }.buttonStyle(.plain)
+    }
+    var body:some View{
+        ScrollView{
+            if let s=store.session{
+                LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:3),spacing:8){
+                    if s.android==nil && !s.parking && !s.waitingUnlock && (s.controlReady || s.app){
+                        tile("画质","slider.horizontal.3",s.video.map{"\($0.codedH)p"} ?? ""){open(.quality)}
+                    }
+                    tile("布局","rectangle.inset.filled"){open(.layout)}
+                    if s.android==nil && (!s.app || s.audioPlayback){
+                        tile("声音",s.audio ? "speaker.wave.2":"speaker.slash",s.audio ? (s.audioBoth ? "两端播放":"仅主控"):"关闭",active:s.audio){open(.audio)}
+                    }
+                    if s.android==nil && !s.app && store.clipboardAvailable{tile("剪贴板","doc.on.clipboard"){open(.clipboard)}}
+                    if s.android==nil && (s.mac || s.recover){tile("输入","keyboard"){open(.input)}}
+                    tile(s.android==nil ? "操作与隐私":"共享权限","lock.shield",s.privacy ? "隐私屏开启":s.viewOnly ? "仅观看":"远程控制",active:s.privacy){open(.privacy)}
+                    tile("性能与连接","gauge.with.dots.needle.67percent",s.route){open(.diagnostic)}
+                    tile("刷新","arrow.clockwise"){store.refreshMedia();close()}
+                    if orientation.manualRotationAvailable{tile("旋转","rotate.right",action:rotate)}
+                }.padding(20)
+            }
+        }
+    }
+}
+private struct DeskQualityControls:View{
+    @EnvironmentObject var store:DeskStore
+    let initial:DeskPreference
+    let showGPU:Bool,showColor:Bool,nextOnly:Bool
+    @State private var quality:DeskQuality
+    @State private var resolution:DeskResolution
+    @State private var bitrate:DeskBitrate
+    @State private var gpu:DeskNativeGPUPolicy
+    init(preferences:DeskPreference,showGPU:Bool,showColor:Bool,nextOnly:Bool){
+        initial=preferences;self.showGPU=showGPU;self.showColor=showColor;self.nextOnly=nextOnly
+        _quality=State(initialValue:preferences.quality ?? .adaptive)
+        _resolution=State(initialValue:preferences.resolution ?? .quality)
+        _bitrate=State(initialValue:preferences.bitrate ?? .automatic)
+        _gpu=State(initialValue:preferences.effectiveNativeGPU)
+    }
+    var body:some View{
+        List{
+            if nextOnly{Text("当前应用不支持实时调整，下次连接生效。").font(.caption).foregroundStyle(.secondary)}
+            Section{
+                DeskChoiceTiles(title:"画质预设",choices:DeskQuality.allCases.map{($0,String($0.title.split(separator:"·").first ?? Substring($0.title)).trimmingCharacters(in:.whitespaces))},selection:$quality)
+                DeskChoiceTiles(title:"传输分辨率",choices:DeskResolution.allCases.map{($0,$0.title)},selection:$resolution)
+                    .accessibilityIdentifier("session.resolution")
+                DeskBitrateSlider(value:$bitrate).accessibilityIdentifier("session.bitrate")
+            }
+            if showGPU || showColor {
+                Section{
+                    if showGPU{
+                        Picker("Windows GPU 编码",selection:$gpu){ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}}.pickerStyle(.segmented).accessibilityIdentifier("session.nativeGPU")
+                    }
+                    if showColor,let s=store.session{
+                        Picker("色彩",selection:Binding(get:{store.preferences.effective(s.preferencesKey).color ?? .trueColor},set:store.setColor)){
+                            ForEach(DeskColor.allCases){Text($0.title).tag($0)}
+                        }.pickerStyle(.segmented)
+                    }
+                }header:{Text("高级编码与色彩")}
+            }
+            if let v=store.session?.video{Section("实际传输"){LabeledContent("传输画面",value:"\(v.codedW) × \(v.codedH)")}}
+            Section{
+                Button(nextOnly ? "保存下次画质":"应用画质"){
+                    guard let live=store.session else{return}
+                    let effective=store.preferences.effective(live.preferencesKey)
+                    store.setQualitySettings(quality:quality == (effective.quality ?? .adaptive) ? nil:quality,resolution:resolution == (effective.resolution ?? .quality) ? nil:resolution,bitrate:bitrate == (effective.bitrate ?? .automatic) ? nil:bitrate,gpu:showGPU && gpu != effective.effectiveNativeGPU ? gpu:nil)
+                }.buttonStyle(.borderedProminent).frame(maxWidth:.infinity)
+            }
+        }
+    }
+}
 private struct SessionControls:View {
     @EnvironmentObject var store:DeskStore
-    @Environment(\.dismiss) var dismiss
     @ObservedObject var input:GDeskInteractionController
     @ObservedObject var orientation:DeskSessionOrientation
-    let clipboard:()->Void,windows:()->Void
-    private func pixelTitle(_ size:CGSize)->String{"\(Int(size.width)) × \(Int(size.height))"}
+    let page:SessionPanel
     var body:some View{
         List{if let s=store.session{
-            let pref=store.preferences.effective(s.preferencesKey)
-            Section("画面"){
-                Picker("画面布局",selection:Binding(get:{input.canvasLayout == .pixel ? GDeskCanvasLayout.pixel:.fit},set:{layout in
-                    input.setCanvasLayout(layout);store.setPixelExact(layout == .pixel)
-                })){
-                    ForEach(GDeskCanvasLayout.visibleCases){mode in Text(mode.title).tag(mode)}
-                }.pickerStyle(.segmented).accessibilityIdentifier("session.canvas.layout")
-                if s.android==nil && !s.parking && !s.waitingUnlock && (s.controlReady || s.app) {
-                    Picker(s.app && !s.liveAppMode ? "画质（下次连接）":"画质",selection:Binding(get:{pref.quality ?? .adaptive},set:store.setQuality)){
-                        ForEach(DeskQuality.allCases){Text($0.title).tag($0)}
+            switch page{
+            case .layout:
+                Section{
+                    DeskChoiceTiles(title:"画面适配",choices:GDeskCanvasLayout.visibleCases.map{($0,$0.title)},selection:Binding(get:{input.canvasLayout == .pixel ? GDeskCanvasLayout.pixel:.fit},set:{layout in input.setCanvasLayout(layout);store.setPixelExact(layout == .pixel)}),columns:2)
+                        .accessibilityIdentifier("session.canvas.layout")
+                    if input.needsDefaultFit{Button("恢复默认屏幕比例"){input.restoreDefaultFit()}}
+                    if s.app && s.android==nil{
+                        Toggle("单应用防遮挡",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).avoidDisplayObstructions != false},set:store.setAvoidDisplayObstructions)).accessibilityIdentifier("session.avoidDisplayObstructions")
                     }
-                    if s.mac{
+                }
+            case .input:
+                if s.mac{
+                    Section("鼠标指针"){
                         Picker("鼠标指针",selection:Binding(get:{store.preferences.effective(s.preferencesKey).rawCursor == true},set:store.setRawCursor)){
                             Text("智能").tag(false);Text("原始").tag(true)
                         }.pickerStyle(.segmented).accessibilityIdentifier("session.cursor.mode")
                     }
-                    DisclosureGroup("高级画质"){
-                        DeskBitrateSlider(value:Binding(get:{store.preferences.effective(s.preferencesKey).bitrate ?? .automatic},set:store.setBitrate),label:s.app && !s.liveAppMode ? "码率上限（下次连接）":"码率上限")
-                            .accessibilityIdentifier("session.bitrate")
-                        Picker(s.app && !s.liveAppMode ? "传输分辨率（下次连接）":"传输分辨率",selection:Binding(get:{store.preferences.effective(s.preferencesKey).resolution ?? .quality},set:store.setResolution)){
-                            ForEach(DeskResolution.allCases){Text($0.title).tag($0)}
-                        }
-                        if !s.app{
-                            Toggle("匹配本机分辨率",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).matchDisplay ?? false},set:store.setMatchDisplay))
-                            if !s.manualDisplayIDs.isEmpty {
-                                Text("本次手动显示模式优先，下次连接恢复匹配设置。").font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                        if s.app || pref.matchDisplay == true{
-                            Picker("远端显示缩放",selection:Binding(get:{store.preferences.effective(s.preferencesKey).displayDensity ?? .automatic},set:store.setDisplayDensity)){
-                                ForEach(DeskDisplayDensity.allCases){Text($0.title).tag($0)}
-                            }.accessibilityIdentifier("session.displayDensity")
-                        }
-                        if !s.app{
-                            Picker("色彩",selection:Binding(get:{store.preferences.effective(s.preferencesKey).color ?? .trueColor},set:store.setColor)){
-                                ForEach(DeskColor.allCases){Text($0.title).tag($0)}
-                            }
-                        }else{
-                            Toggle("单应用防遮挡",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).avoidDisplayObstructions != false},set:store.setAvoidDisplayObstructions)).accessibilityIdentifier("session.avoidDisplayObstructions")
-                        }
-                    }
                 }
-            }
-            if let android=s.android{
-                Section("屏幕共享"){
-                    LabeledContent("当前权限",value:android.title)
-                    if android.confirmedHost{
-                        Button(android.requested == .control ? "改为仅查看":"请求远程控制"){
-                            store.requestAndroid(android.requested == .control ? .view:.control)
-                        }
-                    }
-                }
-            }else{
                 Section("操作"){
-                    Picker("操作权限",selection:Binding(get:{s.viewOnly},set:store.setWatch)){
-                        Text("远程控制").tag(false);Text("仅观看").tag(true)
-                    }.pickerStyle(.segmented)
-                    if !s.app {
-                        Button(action:clipboard){Label("剪贴板与文件",systemImage:"doc.on.clipboard")}.disabled(!store.clipboardAvailable)
-                    }
                     if s.blocked && s.recover{Button("恢复窗口控制"){store.recover()}}
-                    if s.mac && s.direct && s.ownerDesktop{
-                        Button{input.engine.chord([18,91,68])}label:{Label("显示/隐藏 Dock",systemImage:"dock.rectangle")}.disabled(!store.inputEnabled)
-                    }
+                    if s.mac && s.direct && s.ownerDesktop{Button{input.engine.chord([18,91,68])}label:{Label("显示/隐藏 Dock",systemImage:"dock.rectangle")}.disabled(!store.inputEnabled)}
                 }
-                if !s.app || s.audioPlayback{
-                    Section("声音"){
-                        Picker("播放位置",selection:Binding(get:{!s.audio ? 0:(s.audioPlayback && s.audioBoth ? 2:1)},set:store.setAudioMode)){
-                            Text("关闭").tag(0);Text("仅主控").tag(1);if s.audioPlayback{Text("两端播放").tag(2)}
+            case .audio:
+                Section{
+                    Picker("播放位置",selection:Binding(get:{!s.audio ? 0:(s.audioPlayback && s.audioBoth ? 2:1)},set:store.setAudioMode)){
+                        Text("关闭").tag(0);Text("仅主控").tag(1);if s.audioPlayback{Text("两端播放").tag(2)}
+                    }.pickerStyle(.segmented)
+                }
+            case .privacy:
+                if let android=s.android{
+                    Section("屏幕共享"){
+                        LabeledContent("当前权限",value:android.title)
+                        if android.confirmedHost{Button(android.requested == .control ? "改为仅查看":"请求远程控制"){store.requestAndroid(android.requested == .control ? .view:.control)}}
+                    }
+                }else{
+                    Section("操作权限"){
+                        Picker("操作权限",selection:Binding(get:{s.viewOnly},set:store.setWatch)){
+                            Text("远程控制").tag(false);Text("仅观看").tag(true)
                         }.pickerStyle(.segmented)
                     }
                 }
-            }
-            if s.ownerDesktop && (s.privacyAllowed || s.lockAllowed) {
-                Section("隐私与安全"){
-                    if s.privacyAllowed {
-                        Toggle(s.pendingPrivacy ? (s.lockedDesktop ? "隐私屏 · 等待解锁":"隐私屏 · 正在准备"):"隐私屏",isOn:Binding(get:{s.privacy},set:{value in if value != s.privacy{store.security(privacy:true)}})).disabled(s.pendingPrivacy || !store.inputEnabled)
-                    }
-                    if s.lockAllowed {
-                        Toggle(s.pendingLock ? "锁屏 · 等待确认":"断开时锁屏",isOn:Binding(get:{s.lock},set:{value in if value != s.lock{store.security(privacy:false)}})).disabled(s.pendingLock || !store.inputEnabled)
+                if s.ownerDesktop && (s.privacyAllowed || s.lockAllowed) {
+                    Section("隐私与安全"){
+                        if s.privacyAllowed{
+                            Toggle(s.pendingPrivacy ? (s.lockedDesktop ? "隐私屏 · 等待解锁":"隐私屏 · 正在准备"):"隐私屏",isOn:Binding(get:{s.privacy},set:{value in if value != s.privacy{store.security(privacy:true)}})).disabled(s.pendingPrivacy || !store.inputEnabled)
+                        }
+                        if s.lockAllowed{Toggle(s.pendingLock ? "锁屏 · 等待确认":"断开时锁屏",isOn:Binding(get:{s.lock},set:{value in if value != s.lock{store.security(privacy:false)}})).disabled(s.pendingLock || !store.inputEnabled)}
                     }
                 }
-            }
-            if orientation.manualRotationAvailable {
-                Section("屏幕方向"){
-                    Button{
-                        input.closeKeyboard();dismiss()
-                        DispatchQueue.main.asyncAfter(deadline:.now()+0.3){_ = orientation.toggle()}
-                    }label:{Label("旋转屏幕",systemImage:"rotate.right")}
-                }
-            }
-            Section("诊断"){
-                if s.android == nil && s.ownerDesktop && !s.app && s.windowsHost {
-                    Picker("Windows GPU 编码",selection:Binding(get:{store.preferences.effective(s.preferencesKey).effectiveNativeGPU},set:store.setNativeGPU)){
-                        ForEach(DeskNativeGPUPolicy.allCases){Text($0.title).tag($0)}
-                    }.accessibilityIdentifier("session.nativeGPU")
-                }
-                Toggle("性能浮窗",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).performanceHUD == true},set:store.setPerformanceHUD))
-                    .accessibilityIdentifier("session.performance.hud.toggle")
-                Button{store.refreshMedia()}label:{Label("刷新画面",systemImage:"arrow.clockwise")}
-                                DisclosureGroup("连接详情"){
+            case .diagnostic:
+                Section{
+                    Toggle("性能浮窗",isOn:Binding(get:{store.preferences.effective(s.preferencesKey).performanceHUD == true},set:store.setPerformanceHUD)).accessibilityIdentifier("session.performance.hud.toggle")
                     LabeledContent("连接",value:s.route.nonEmpty ?? s.status)
                     if let v=s.video{LabeledContent("传输画面",value:"\(v.codedW) × \(v.codedH)")}
                     if let ms=s.ping{LabeledContent("往返延迟",value:"\(ms) ms")}
@@ -559,8 +657,9 @@ private struct SessionControls:View {
                         LabeledContent("码率",value:String(format:"%.2f Mbps",t.videoMbps))
                     }
                 }
+            default:EmptyView()
             }
-        }}.navigationTitle("会话设置").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
+        }}
     }
 }
 
@@ -668,7 +767,7 @@ private struct ClipboardPanel:View{
                     if !store.sharedFiles.isEmpty{ShareLink(items:store.sharedFiles){Label("导出收到的文件（\(store.sharedFiles.count)）",systemImage:"square.and.arrow.up")}}
                 }
             }
-        }.navigationTitle("剪贴板").toolbar{ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
+        }
         .fileImporter(isPresented:$importing,allowedContentTypes:[.item],allowsMultipleSelection:true){r in
             if importSession != nil,importSession==store.session?.id,case .success(let urls)=r{store.importFiles(urls)};importSession=nil
         }

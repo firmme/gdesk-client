@@ -801,6 +801,17 @@ final class DeskStore: ObservableObject {
         guard let s=session else{return};var p=preferences.overrides[s.preferencesKey] ?? .init()
         p.pixelExact=enabled;p.coverCanvas=false;persist(p,device:s.preferencesKey)
     }
+    /// Apply the user's changed picture fields together, preserving inherited fields.
+    func setQualitySettings(quality:DeskQuality?,resolution:DeskResolution?,bitrate:DeskBitrate?,gpu:DeskNativeGPUPolicy?){
+        guard quality != nil || resolution != nil || bitrate != nil || gpu != nil else{return}
+        let windows=session?.windowsHost == true && session?.app == false && session?.android == nil
+        changeMode(forNextApp:true){p in
+            if let quality{p.quality=quality}
+            if let resolution{p.resolution=resolution}
+            if let bitrate{p.bitrate=bitrate}
+            if let gpu,windows{p.nativeGPUPolicy=gpu;p.nativeGPU=gpu == .experimental}
+        }
+    }
     func setQuality(_ q:DeskQuality){changeMode(forNextApp:true){$0.quality=q}}
     func setResolution(_ r:DeskResolution){changeMode(forNextApp:true){$0.resolution=r}}
     func setMatchDisplay(_ match:Bool){changeMode{$0.matchDisplay=match}}
