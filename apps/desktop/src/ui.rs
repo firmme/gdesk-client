@@ -851,19 +851,28 @@ fn paint_toolbar_icon(draw: &egui::Painter, pos: egui::Pos2, icon: ToolbarIcon, 
     }
 }
 
-fn tool_tile(ui:&mut egui::Ui, icon:ToolbarIcon, title:&str, detail:&str, active:bool, width:f32)->egui::Response {
-    let (r,response)=ui.allocate_exact_size(egui::vec2(width,70.),egui::Sense::click());
+fn tool_tile(ui:&mut egui::Ui, icon:ToolbarIcon, title:&str, detail:&str, active:bool, width:f32,height:f32)->egui::Response {
+    let (r,response)=ui.allocate_exact_size(egui::vec2(width,height),egui::Sense::click());
     let selected=active || response.hovered() || response.has_focus();
     let fill=if selected {Color32::from_rgb(47,78,105)} else {Color32::from_rgb(43,55,70)};
     ui.painter().rect_filled(r,9.,fill);
-    paint_toolbar_icon(ui.painter(),r.center_top()+egui::vec2(0.,15.),icon,Color32::from_rgb(181,213,245));
-    let label=ui.painter().layout_no_wrap(title.into(),egui::FontId::proportional(13.),Color32::from_rgb(239,245,252));
-    ui.painter().with_clip_rect(r).galley(egui::pos2(r.center().x-label.size().x/2.,r.top()+28.),label,Color32::WHITE);
-    if !detail.is_empty() {
-        ui.painter().with_clip_rect(r).text(egui::pos2(r.center().x,r.top()+52.),egui::Align2::CENTER_CENTER,detail,egui::FontId::proportional(11.),Color32::from_rgb(174,192,211));
+    let compact=height<64.;
+    let painter=ui.painter().with_clip_rect(r);
+    if compact{
+        let origin=r.left_center()+egui::vec2(15.,0.);
+        paint_toolbar_icon(&painter,origin,icon,Color32::from_rgb(181,213,245));
+        let label=painter.layout(title.into(),egui::FontId::proportional(12.),Color32::from_rgb(239,245,252),(width-32.).max(1.));
+        painter.galley(egui::pos2(origin.x+14.,r.center().y-label.size().y/2.),label,Color32::WHITE);
+    }else{
+        paint_toolbar_icon(&painter,r.center_top()+egui::vec2(0.,15.),icon,Color32::from_rgb(181,213,245));
+        let label=painter.layout_no_wrap(title.into(),egui::FontId::proportional(13.),Color32::from_rgb(239,245,252));
+        painter.galley(egui::pos2(r.center().x-label.size().x/2.,r.top()+28.),label,Color32::WHITE);
+        if !detail.is_empty() {
+            painter.text(egui::pos2(r.center().x,r.top()+52.),egui::Align2::CENTER_CENTER,detail,egui::FontId::proportional(11.),Color32::from_rgb(174,192,211));
+        }
     }
     response.widget_info(||egui::WidgetInfo::labeled(egui::WidgetType::Button,true,title));
-    response
+    if compact && !detail.is_empty(){response.on_hover_text(format!("{title} · {detail}"))}else{response}
 }
 
 #[test]
@@ -1936,12 +1945,27 @@ impl View {
     fn session_settings_panel(&mut self, ui: &mut egui::Ui, p: &mut Panel) {
         let Some(panel)=self.settings_panel else{return};
         let title=match panel {SessionPanel::Layout=>"画面布局",SessionPanel::Quality=>"传输画质",SessionPanel::Monitors=>if p.app_window{"单应用显示"}else{"远端显示器"},SessionPanel::More=>"更多",SessionPanel::Clipboard=>"剪贴板",SessionPanel::Audio=>"声音",SessionPanel::Input=>"输入方式",SessionPanel::Protection=>"操作与隐私",SessionPanel::Diagnostics=>"连接详情"};
-        let width=(ui.ctx().content_rect().width()-36.).clamp(180.,350.);
         let bounds=ui.ctx().content_rect();
-        let top=self.settings_anchor.map_or(bounds.top()+100.,|r|r.bottom()+12.).min(bounds.bottom()-150.);
+        let width=(bounds.width()-36.).clamp(140.,350.).min((bounds.width()-28.).max(1.));
+        let anchored=self.settings_anchor.map_or(bounds.top()+100.,|r|r.bottom()+12.);
+        let tools=(panel==SessionPanel::More).then(||self.more_tools(p));
+        let cols=if width>=255.{3}else{2};
+        let rows=tools.as_ref().map_or(0,|items|items.len().div_ceil(cols));
+        // A More panel is a finite grid, not free-flow content. Reserve its
+        // complete geometry on each opening, independently of the last modal.
+        // Compact tiles first; only scroll when the entire grid cannot fit even
+        // at the smallest useful tile height.
+        let min_grid=rows as f32*32.+rows.saturating_sub(1) as f32*6.;
+        let top=if tools.is_some(){
+            anchored.min(bounds.bottom()-min_grid-82.).max(bounds.top()+6.)
+        }else{anchored.min(bounds.bottom()-150.).max(bounds.top()+6.)};
         let cap=match panel {SessionPanel::Layout=>240.,SessionPanel::Audio=>120.,SessionPanel::More=>340.,_=>480.};
-        let height=(bounds.bottom()-top-66.).clamp(80.,cap);
-        let root_id=ui.id().with("session-settings-panel");
+        let height=(bounds.bottom()-top-80.).clamp(30.,cap);
+        let grid_space=height-rows.saturating_sub(1) as f32*6.;
+        let tile_height=if rows==0{70.}else{(grid_space/rows as f32).clamp(32.,70.)};
+        let grid_height=rows as f32*tile_height+rows.saturating_sub(1) as f32*6.;
+        let whole_grid=tools.is_some() && grid_height<=height+0.1;
+        let root_id=ui.id().with(("session-settings-panel",panel));
         let x=self.settings_anchor.map_or(bounds.center().x,|r|r.center().x)-width/2.;
         let x=x.clamp(bounds.left()+6.,(bounds.right()-width-26.).max(bounds.left()+6.));
         // An async monitor query can increase the content height between press
@@ -1966,7 +1990,8 @@ impl View {
             ui.spacing_mut().button_padding=egui::vec2(8.,5.);
             ui.spacing_mut().interact_size.y=28.;
             ui.set_width(width);
-            ui.set_max_height(height+48.);
+            if whole_grid {ui.set_height(grid_height+49.);}
+            else {ui.set_max_height(height+48.);}
             // Reserve header and body in that order. set_height after a
             // widget resets egui's vertical cursor to the containing rectangle,
             // making the first setting paint across the already drawn header.
@@ -1983,22 +2008,33 @@ impl View {
             });
             #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-header"),header.response.rect));
             ui.separator();
-            let body_height=if panel==SessionPanel::Quality{(height-44.).max(40.)}else{height};
-            let body=egui::ScrollArea::vertical().id_salt(panel).max_height(body_height).auto_shrink([false,true]).show(ui,|ui|{
-                match panel {
-                    SessionPanel::Layout=>self.layout_menu(ui,p),
-                    SessionPanel::Quality=>self.display_menu(ui,p),
-                    SessionPanel::Monitors=>self.monitors_menu(ui,p),
-                    SessionPanel::More=>self.more_grid(ui,p),
-                    SessionPanel::Clipboard=>self.clipboard_menu(ui,p),
-                    SessionPanel::Audio=>self.audio_menu(ui,p),
-                    SessionPanel::Input=>self.input_menu(ui,p),
-                    SessionPanel::Protection=>self.desktop_menu(ui,p,true),
-                    SessionPanel::Diagnostics=>self.diagnostics_menu(ui,p),
-                }
-            });
-            #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-body"),body.inner_rect));
-            #[cfg(not(test))] let _=(header,body);
+            let body_height=if panel==SessionPanel::Quality{(height-44.).max(30.)}else{height};
+            let body_rect=if whole_grid {
+                // Do not let ScrollArea remember a previous panel's measured
+                // size or shrink this grid to a single row.
+                ui.allocate_ui_with_layout(egui::vec2(width,grid_height),egui::Layout::top_down(egui::Align::Min),|ui|{
+                    ui.set_width(width);
+                    self.more_grid(ui,p,tools.as_deref().unwrap_or_default(),cols,tile_height);
+                }).response.rect
+            }else{
+                let mut scroll=egui::ScrollArea::vertical().id_salt(panel).max_height(body_height).auto_shrink([false,true]);
+                if tools.is_some(){scroll=scroll.scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible);}
+                scroll.show(ui,|ui|{
+                    match panel {
+                        SessionPanel::Layout=>self.layout_menu(ui,p),
+                        SessionPanel::Quality=>self.display_menu(ui,p),
+                        SessionPanel::Monitors=>self.monitors_menu(ui,p),
+                        SessionPanel::More=>self.more_grid(ui,p,tools.as_deref().unwrap_or_default(),cols,tile_height),
+                        SessionPanel::Clipboard=>self.clipboard_menu(ui,p),
+                        SessionPanel::Audio=>self.audio_menu(ui,p),
+                        SessionPanel::Input=>self.input_menu(ui,p),
+                        SessionPanel::Protection=>self.desktop_menu(ui,p,true),
+                        SessionPanel::Diagnostics=>self.diagnostics_menu(ui,p),
+                    }
+                }).inner_rect
+            };
+            #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-body"),body_rect));
+            #[cfg(not(test))] let _=(header,body_rect);
             if panel==SessionPanel::Quality {ui.separator();self.quality_actions(ui,p);}
             done
         });
@@ -2154,12 +2190,15 @@ impl View {
         self.settings_panel=Self::tool_panel(tool);
         if tool==2 {self.open_switch_picker(ui,p);}
     }
-    fn more_grid(&mut self,ui:&mut egui::Ui,p:&mut Panel) {
+    fn more_tools(&self,p:&Panel)->Vec<u8>{
         let mut tools:Vec<u8>=(1..=7).filter(|id|self.available_tool(p,*id)&&(!self.prefs.toolbar.contains(id) || !self.visible_tools.contains(id))).collect();
-        tools.extend([8,9]);
-        let width=((ui.available_width()-12.)/3.).max(50.);
+        tools.extend([8,9]);tools
+    }
+    fn more_grid(&mut self,ui:&mut egui::Ui,p:&mut Panel,tools:&[u8],cols:usize,tile_height:f32) {
+        ui.spacing_mut().item_spacing.y=6.;
+        let width=((ui.available_width()-6.*(cols-1) as f32)/cols as f32).max(1.);
         let mut chosen=None;
-        for row in tools.chunks(3){
+        for row in tools.chunks(cols){
             ui.horizontal(|ui|{
             for id in row {
                 let (icon,title,detail,active)=match *id {
@@ -2172,7 +2211,7 @@ impl View {
                     10=>(ToolbarIcon::Refresh,"刷新画面",String::new(),false),
                     _=>{let (icon,title)=Self::tool_info(*id);(icon,title,String::new(),false)}
                 };
-                let response=tool_tile(ui,icon,title,&detail,active,width);
+                let response=tool_tile(ui,icon,title,&detail,active,width,tile_height);
                 #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new(("qa-more-tool",*id)),response.rect));
                 if response.clicked(){chosen=Some(*id);}
             }
@@ -4388,6 +4427,33 @@ mod display_menu_tests {
         click(&ctx,&mut view,&mut p,egui::Id::new(("qa-more-tool",7u8)));
         assert_eq!(view.settings_panel,Some(SessionPanel::Input));
     }
+    #[test]
+    fn more_grid_reopens_without_losing_rows_at_real_window_sizes(){
+        let ctx=egui::Context::default();
+        let mut view=View{visible_tools:vec![1,2,3],..Default::default()};
+        let mut p=Panel::default();p.owner_desktop=true;p.enhanced=true;p.clipboard=clipboard::TEXT;p.clip_files=true;p.clip_copy.offers=true;
+        for (w,h) in [(800.,600.),(485.,241.),(800.,600.),(640.,360.),(485.,241.),(323.,161.),(1018.,698.)]{
+            view.settings_anchor=Some(egui::Rect::from_min_size(egui::pos2(w*0.58,5.),egui::vec2(32.,30.)));
+            for target in [Some(SessionPanel::More),Some(SessionPanel::Clipboard),None,Some(SessionPanel::More),None,Some(SessionPanel::More)] {
+                view.settings_panel=target;
+                for _ in 0..5 {
+                    let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(w,h))),..Default::default()},|ctx|{
+                        egui::CentralPanel::default().show(ctx,|ui|view.session_settings_panel(ui,&mut p));
+                    });
+                }
+                if target==Some(SessionPanel::More){
+                    let body:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-body"))).unwrap();
+                    let modal:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-modal"))).unwrap();
+                    assert!(modal.bottom()<=h+1. && modal.right()<=w+1.,"popup outside viewport {w}x{h}: {modal:?}");
+                    for id in [4u8,5,6,7,8,9]{
+                        let r:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new(("qa-more-tool",id)))).unwrap();
+                        assert!(body.expand(1.).contains_rect(r),"{w}x{h} More reopened: tile {id} {r:?} clipped by {body:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn modern_clipboard_hides_compatibility_actions(){
         let ctx=egui::Context::default();

@@ -495,9 +495,11 @@ fn native_session_menu_visuals()->AResult<()>{
     let desk=unsafe{CreateDesktopW(name.as_ptr(),null(),null(),0,0x01ff,null())};
     ensure!(!desk.is_null() && unsafe{SetThreadDesktop(desk)}!=0,"create isolated visual desktop");
     struct Visuals{view:View,p:Panel,which:usize,frames:u32,out:std::path::PathBuf,finished:Arc<AtomicUsize>}
-    const PAGES:[(SessionPanel,&str);5]=[
+    const PAGES:[(SessionPanel,&str);9]=[
         (SessionPanel::More,"more"),(SessionPanel::Quality,"quality"),(SessionPanel::Input,"input"),
-        (SessionPanel::Clipboard,"clipboard"),(SessionPanel::Monitors,"displays")
+        (SessionPanel::Clipboard,"clipboard"),(SessionPanel::Monitors,"displays"),
+        (SessionPanel::More,"more-reopened"),(SessionPanel::More,"more-small"),
+        (SessionPanel::Clipboard,"clipboard-small"),(SessionPanel::More,"more-small-reopened")
     ];
     impl eframe::App for Visuals{
         fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
@@ -514,10 +516,20 @@ fn native_session_menu_visuals()->AResult<()>{
                 let right=(modal.right()*ppp+3.).ceil().clamp((x+1) as f32,w as f32) as u32;
                 let bottom=(modal.bottom()*ppp+3.).ceil().clamp((y+1) as f32,h as f32) as u32;
                 ::image::imageops::crop_imm(&image,x,y,right-x,bottom-y).to_image().save(self.out.join(format!("{}.png",PAGES[self.which].1))).unwrap();
+                if PAGES[self.which].0==SessionPanel::More{
+                    let body:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-body"))).unwrap();
+                    for id in [4u8,5,6,7,8,9]{
+                        let tile:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new(("qa-more-tool",id)))).unwrap();
+                        assert!(body.expand(1.).contains_rect(tile),"native tile {id} clipped after reopening {:?}: {tile:?} vs {body:?}",PAGES[self.which]);
+                    }
+                }
                 self.which+=1;self.frames=0;self.finished.store(self.which,Ordering::SeqCst);
                 if self.which==PAGES.len(){ctx.send_viewport_cmd(egui::ViewportCommand::Close);return;}
+                if self.which==6{ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(485.,241.)));}
             }
             self.view.settings_panel=Some(PAGES[self.which].0);
+            let bounds=ctx.content_rect();
+            self.view.settings_anchor=Some(egui::Rect::from_min_size(egui::pos2(bounds.width()*0.58,5.),egui::vec2(32.,30.)));
             egui::CentralPanel::default().frame(egui::Frame::new().fill(Color32::from_rgb(63,72,82))).show(ctx,|ui|{
                 self.view.session_settings_panel(ui,&mut self.p);
             });
