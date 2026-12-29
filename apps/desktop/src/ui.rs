@@ -1940,28 +1940,36 @@ impl View {
         let cap=match panel {SessionPanel::Layout=>240.,SessionPanel::Audio=>120.,SessionPanel::More=>330.,SessionPanel::Toolbar=>300.,_=>480.};
         let height=(bounds.bottom()-top-66.).clamp(80.,cap);
         let root_id=ui.id().with("session-settings-panel");
-        let mut modal=egui::Modal::new(root_id).backdrop_color(Color32::TRANSPARENT).frame(
+        let x=self.settings_anchor.map_or(bounds.center().x,|r|r.center().x)-width/2.;
+        let x=x.clamp(bounds.left()+6.,(bounds.right()-width-26.).max(bounds.left()+6.));
+        // An async monitor query can increase the content height between press
+        // and release. Anchor the top-left corner even when there is no toolbar
+        // origin (e.g. keyboard entry), so controls never move under the pointer.
+        let modal=egui::Modal::new(root_id).backdrop_color(Color32::TRANSPARENT).frame(
             egui::Frame::new().fill(Color32::from_rgb(31,42,56)).corner_radius(13.).inner_margin(12.)
-        );
-        if let Some(anchor)=self.settings_anchor {
-            let x=(anchor.center().x-width/2.).clamp(bounds.left()+6.,(bounds.right()-width-26.).max(bounds.left()+6.));
-            modal=modal.area(egui::Area::new(root_id).kind(egui::UiKind::Modal).order(egui::Order::Foreground).fixed_pos(egui::pos2(x,top)).movable(false));
-        }
+        ).area(egui::Area::new(root_id).kind(egui::UiKind::Modal).order(egui::Order::Foreground).fixed_pos(egui::pos2(x,top)).movable(false));
         let modal=modal.show(ui.ctx(),|ui|{
             ui.style_mut().visuals=egui::Visuals::dark();
             ui.spacing_mut().item_spacing=egui::vec2(6.,9.);
             ui.set_width(width);
+            ui.set_max_height(height+48.);
+            // Reserve header and body in that order. set_height after a
+            // widget resets egui's vertical cursor to the containing rectangle,
+            // making the first setting paint across the already drawn header.
+            // Let each panel fit its actual contents, with a bounded scroll area.
             let mut done=false;
-            ui.horizontal(|ui|{
-                if panel!=SessionPanel::More && ui.small_button("‹").on_hover_text("返回更多").clicked(){self.settings_panel=Some(SessionPanel::More);self.quality_draft=None;}
+            let header=ui.allocate_ui_with_layout(egui::vec2(width,30.),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                if panel!=SessionPanel::More && ui.add_sized([26.,28.],egui::Button::new("‹")).on_hover_text("返回更多").clicked(){
+                    self.settings_panel=Some(SessionPanel::More);self.quality_draft=None;
+                }
                 ui.heading(title);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{done=ui.button("完成").clicked();});
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                    done=ui.add_sized([48.,28.],egui::Button::new("完成")).clicked();
+                });
             });
+            #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-header"),header.response.rect));
             ui.separator();
-            // Keep the asynchronous monitor editor's hit-test region stable, but
-            // let short, static panels shrink to their contents.
-            if panel==SessionPanel::Monitors && !p.app_window {ui.set_height(height+54.);}
-            egui::ScrollArea::vertical().id_salt(panel).max_height(height).auto_shrink([false,true]).show(ui,|ui|{
+            let body=egui::ScrollArea::vertical().id_salt(panel).max_height(height).auto_shrink([false,true]).show(ui,|ui|{
                 match panel {
                     SessionPanel::Layout=>self.layout_menu(ui,p),
                     SessionPanel::Quality=>self.display_menu(ui,p),
@@ -1973,7 +1981,10 @@ impl View {
                     SessionPanel::Diagnostics=>self.diagnostics_menu(ui,p),
                     SessionPanel::Toolbar=>self.toolbar_preferences(ui,p),
                 }
-            });done
+            });
+            #[cfg(test)] ui.ctx().data_mut(|d|d.insert_temp(egui::Id::new("qa-session-body"),body.inner_rect));
+            #[cfg(not(test))] let _=(header,body);
+            done
         });
         if self.settings_panel==Some(panel) {
             if modal.inner {self.apply_quality(p);if self.quality_draft.is_none(){self.settings_panel=None;}}
@@ -2422,68 +2433,68 @@ impl View {
                 p.profile.clipboard_files_on_paste = enabled;
             }
         }
-        if enabled && p.clip_copy.offers && p.clip_lazy {
-            ui.weak("大文件切换到目标端后传输，完成后粘贴。");
-            if p.clip_copy.deferred && p.clip_copy.active.is_some() && ui.button("立即取回大文件").clicked() {
-                p.clip_copy.local_target = true;
-            }
-        } else if enabled && p.clip_copy.negotiated && p.clip_lazy {
-            ui.weak("对端版本较旧。远端右键复制后请点「获取到本机」，更新两端后可自动同步。");
-            if p.clip_copy.deferred && ui.button("立即取回大文件").clicked() {
-                p.clip_copy.local_target = true;
-            }
-        } else if enabled {
-            ui.weak("本机粘贴时发送；远端内容点「获取到本机」。");
-        }
-        if cfg!(target_os = "macos") || p.mac_host {
-            ui.weak("Mac 需在系统设置中允许 GDesk 粘贴。");
-        }
+        let pending=p.clip_copy.deferred && p.clip_lazy;
+        // Help is discoverable on the actual control, not an always-visible
+        // paragraph. Show only live progress, actionable errors and status.
         if p.clip_bulk_busy {
-            ui.label(format!("已传输 {:.1} MiB", p.clip_bulk_bytes as f64 / 1_048_576.0));
-            if ui.button("取消传输").clicked() {
-                clipboard::cancel_bulk(p);
-                p.clip_status = "已取消传输".into();
-            }
+            ui.horizontal(|ui|{
+                ui.spinner();
+                ui.label(format!("已传输 {:.1} MiB",p.clip_bulk_bytes as f64/1_048_576.0));
+                if ui.small_button("取消").clicked(){
+                    clipboard::cancel_bulk(p);
+                    p.clip_status="已取消传输".into();
+                }
+            });
         }
-        if !p.clip_status.is_empty() {
-            ui.label(&p.clip_status);
+        if !p.clip_status.is_empty(){
+            ui.add(egui::Label::new(&p.clip_status).truncate()).on_hover_text(&p.clip_status);
         }
-        ui.separator();
-        if p.can_share_clipboard() && !p.app_window && !p.view_only
-            && ui.button(if p.mac_host { "远端粘贴（⌘V）" } else { "远端粘贴（Ctrl+V）" }).clicked()
-        {
-            self.explicit_paste = true;
-            ui.close();
-        }
+        ui.add_space(3.);
+        let half=((ui.available_width()-6.)/2.).max(70.);
         if p.enhanced {
             use clipboard::Request;
-            for (label, request) in [
-                ("发送到远端", Request::Send),
-                ("获取到本机", Request::Fetch),
-                ("测试剪贴板", Request::Test),
-            ] {
-                if ui.add_enabled(!p.clip_bulk_busy && (request == Request::Test || enabled), egui::Button::new(label)).clicked() {
-                    if !clipboard::queue_bulk(p, request) {
-                        p.clip_request = Some(request);
+            ui.horizontal(|ui|{
+                for (label,request,help) in [
+                    ("发送到远端",Request::Send,"发送本机剪贴板内容到远端"),
+                    ("取回本机",Request::Fetch,"读取远端剪贴板；旧版远端复制后使用此项"),
+                ] {
+                    if ui.add_enabled_ui(enabled && !p.clip_bulk_busy,|ui|ui.add_sized([half,36.],egui::Button::new(label)).on_hover_text(help)).inner.clicked(){
+                        if !clipboard::queue_bulk(p,request){p.clip_request=Some(request);}
+                        p.clip_status="正在处理…".into();
                     }
-                    p.clip_status = "正在处理…".into();
                 }
+            });
+            if pending && (!p.clip_copy.offers || p.clip_copy.active.is_some()) && ui.button("取回大文件").clicked(){
+                p.clip_copy.local_target=true;
             }
-            ui.weak("“测试剪贴板”仅检测双方可用格式，不会覆盖内容。");
-        } else {
-            ui.weak("旧版对端仅支持手动收发文本。");
-            if ui.button("发送剪贴板").clicked() {
-                match clipboard::legacy_read() {
-                    Ok(text) => {
-                        send(p, Action::Clipboard(text));
-                        p.clip_status = "已提交文本".into();
+            ui.horizontal(|ui|{
+                if p.can_share_clipboard() && !p.app_window && !p.view_only {
+                    let key=if p.mac_host{"⌘V"}else{"Ctrl+V"};
+                    if ui.button("远端粘贴").on_hover_text(format!("发送远端粘贴键 {key}")).clicked(){
+                        self.explicit_paste=true;ui.close();
                     }
-                    Err(e) => p.clip_status = e.to_string(),
                 }
-            }
-            if ui.button("获取剪贴板").clicked() {
-                send(p, Action::Copy);
-                p.clip_status = "等待旧版对端返回文本".into();
+                if ui.add_enabled(!p.clip_bulk_busy,egui::Button::new("检测")).on_hover_text(
+                    "检测双方支持的剪贴板格式，不覆盖内容。Mac 如遇粘贴权限问题，请在系统设置中允许 GDesk。"
+                ).clicked(){
+                    if !clipboard::queue_bulk(p,Request::Test){p.clip_request=Some(Request::Test);}
+                    p.clip_status="正在检测…".into();
+                }
+            });
+        }else{
+            ui.horizontal(|ui|{
+                if ui.add_sized([half,36.],egui::Button::new("发送文字")).on_hover_text("旧版仅支持文本").clicked(){
+                    match clipboard::legacy_read(){
+                        Ok(text)=>{send(p,Action::Clipboard(text));p.clip_status="已提交文本".into();}
+                        Err(e)=>p.clip_status=e.to_string(),
+                    }
+                }
+                if ui.add_sized([half,36.],egui::Button::new("取回文字")).clicked(){
+                    send(p,Action::Copy);p.clip_status="等待远端文本".into();
+                }
+            });
+            if p.can_share_clipboard() && !p.app_window && !p.view_only && ui.button("远端粘贴").clicked(){
+                self.explicit_paste=true;ui.close();
             }
         }
     }
@@ -4527,6 +4538,28 @@ mod display_menu_tests {
         view.quality_draft=Some(video::Settings{fps:30,rate:3,..mode});view.apply_quality(&mut p);
         assert_eq!(p.video.mode,mode);assert!(rx.try_recv().is_err());let after=view.profile(&p);let mut seen=None;
         View::remember_session_edit(&mut p,before,after,mode,&mut |_,_,_,next|seen=Some(next));assert_eq!(seen.unwrap().rate,3);
+    }
+    #[test]
+    fn anchored_session_header_never_overlaps_body(){
+        for (width,height,scale) in [(800.,840.,1.),(640.,480.,1.25),(420.,270.,1.5),(1280.,720.,2.)]{
+            let ctx=egui::Context::default();ctx.set_pixels_per_point(scale);
+            let mut view=View{settings_anchor:Some(egui::Rect::from_min_size(egui::pos2(width*0.5,12.),egui::vec2(38.,28.))),..Default::default()};
+            let mut p=Panel::default();p.owner_desktop=true;p.display_options_supported=true;
+            p.screens=vec![(0,"屏幕 1 (主屏) · 3840×2160".into()),(1,"屏幕 2 · 2560×1440".into())];p.video.actual.screen_index=Some(0);
+            p.enhanced=true;p.clipboard=clipboard::TEXT;p.clip_files=true;
+            for panel in [SessionPanel::More,SessionPanel::Monitors,SessionPanel::Clipboard,SessionPanel::Layout,SessionPanel::Quality,SessionPanel::Protection,SessionPanel::Audio,SessionPanel::Diagnostics,SessionPanel::Toolbar]{
+                view.settings_panel=Some(panel);
+                for _ in 0..4{
+                    let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(width,height))),..Default::default()},|ctx|{
+                        egui::CentralPanel::default().show(ctx,|ui|view.session_settings_panel(ui,&mut p));
+                    });
+                }
+                let head:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-header"))).unwrap();
+                let body:egui::Rect=ctx.data(|d|d.get_temp(egui::Id::new("qa-session-body"))).unwrap();
+                assert!(body.top()>=head.bottom(),"{panel:?} @ {width}x{height} scale {scale}: header {head:?} overlaps body {body:?}");
+                assert!(head.height()>=28. && body.height()>0.);
+            }
+        }
     }
     #[test]
     fn monitor_expand_and_resolution_list_keep_parent_open(){
