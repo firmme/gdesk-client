@@ -1953,6 +1953,7 @@ impl View {
             ui.set_width(width);
             let mut done=false;
             ui.horizontal(|ui|{
+                if panel!=SessionPanel::More && ui.small_button("‹").on_hover_text("返回更多").clicked(){self.settings_panel=Some(SessionPanel::More);self.quality_draft=None;}
                 ui.heading(title);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{done=ui.button("完成").clicked();});
             });
@@ -4493,6 +4494,22 @@ mod display_menu_tests {
     }
     fn frame(ctx:&egui::Context,view:&mut View,p:&mut Panel,events:Vec<egui::Event>){let _=ctx.run(egui::RawInput{screen_rect:Some(egui::Rect::from_min_size(egui::Pos2::ZERO,egui::vec2(800.,840.))),events,..Default::default()},|ctx|{egui::CentralPanel::default().show(ctx,|ui|view.session_settings_panel(ui,p));});}
     fn click(ctx:&egui::Context,view:&mut View,p:&mut Panel,id:egui::Id){let rect:egui::Rect=ctx.data(|d|d.get_temp(id)).unwrap();let pos=rect.center();frame(ctx,view,p,vec![egui::Event::PointerMoved(pos)]);for pressed in [true,false]{frame(ctx,view,p,vec![egui::Event::PointerMoved(pos),egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:egui::Modifiers::NONE}]);}frame(ctx,view,p,vec![]);}
+    #[test]
+    fn more_grid_opens_only_requested_panel(){
+        let ctx=egui::Context::default();let mut view=View{settings_panel:Some(SessionPanel::More),..Default::default()};let mut p=Panel::default();
+        for _ in 0..3{frame(&ctx,&mut view,&mut p,vec![]);}
+        click(&ctx,&mut view,&mut p,egui::Id::new(("qa-more-tool",4u8)));
+        assert_eq!(view.settings_panel,Some(SessionPanel::Quality));
+        view.settings_panel=Some(SessionPanel::More);
+        for _ in 0..3{frame(&ctx,&mut view,&mut p,vec![]);}
+        click(&ctx,&mut view,&mut p,egui::Id::new(("qa-more-tool",9u8)));
+        assert_eq!(view.settings_panel,Some(SessionPanel::Diagnostics));
+    }
+    #[test]
+    fn old_shortcut_preferences_keep_default_toolbar(){
+        let prefs:crate::shortcuts::Preferences=serde_json::from_str(r#"{"policy":"Remote","bindings":[8,11,12]}"#).unwrap();
+        assert_eq!(prefs.toolbar,[1,2,3]);assert_eq!(prefs.bindings,[8,11,12]);
+    }
     #[test]
     fn quality_menu_keeps_open_and_batches_actual_fps_choices(){
         let ctx=egui::Context::default();let mut view=View{settings_panel:Some(SessionPanel::Quality),..Default::default()};let mut p=Panel::default();p.video.mode.fps=30;

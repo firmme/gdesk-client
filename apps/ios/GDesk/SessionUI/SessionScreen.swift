@@ -18,10 +18,16 @@ private struct DeskGlass:ViewModifier {
     }
 }
 private enum SessionPanel:String,Identifiable{
-    case controls,clipboard,displays,layout,quality,audio,input,privacy,diagnostic
+    case controls,clipboard,displays,layout,quality,audio,input,privacy,diagnostic,toolbar
     var id:Self{self}
     var title:String{switch self{
-    case .controls:"更多";case .clipboard:"剪贴板";case .displays:"远端显示器";case .layout:"画面布局";case .quality:"传输画质";case .audio:"声音";case .input:"输入与快捷键";case .privacy:"操作与隐私";case .diagnostic:"性能与连接"}}
+    case .controls:"更多";case .clipboard:"剪贴板";case .displays:"远端显示器";case .layout:"画面布局";case .quality:"传输画质";case .audio:"声音";case .input:"输入与快捷键";case .privacy:"操作与隐私";case .diagnostic:"性能与连接";case .toolbar:"自定义工具栏"}}
+}
+private enum DeskToolbarPin:String,CaseIterable,Identifiable{
+    case displays,quality,layout,audio,diagnostic
+    var id:Self{self}
+    var panel:SessionPanel{switch self{case .displays:.displays;case .quality:.quality;case .layout:.layout;case .audio:.audio;case .diagnostic:.diagnostic}}
+    var icon:String{switch self{case .displays:"display.2";case .quality:"slider.horizontal.3";case .layout:"rectangle.inset.filled";case .audio:"speaker.wave.2";case .diagnostic:"gauge.with.dots.needle.67percent"}}
 }
 struct SessionScreen:View {
     @EnvironmentObject var store:DeskStore
@@ -30,6 +36,7 @@ struct SessionScreen:View {
     @StateObject private var input:GDeskInteractionController
     @StateObject private var orientation:DeskSessionOrientation
     @State private var panel:SessionPanel?
+    @AppStorage("session.toolbar.pin") private var toolbarPin:DeskToolbarPin = .displays
     @StateObject private var toolbar=DeskFloatingToolbarState()
     @State private var oldIdle=false
     init(input:GDeskInteractionController?=nil,orientation:DeskSessionOrientation?=nil){
@@ -165,8 +172,11 @@ struct SessionScreen:View {
                     suspended:panel != nil || store.pickerShown || store.prompt != nil || store.notice != nil ||
                         orientation.isRotating || (input.showing && input.kind != .external) || input.choosing || !orientation.activeScene,
                     visibleHeight:input.engine.camera.bottomOcclusion>0 ? max(0,input.engine.camera.visibleBottom+content.top-insets.top-6):nil){width in
-                    let showDisplays=s.android==nil
-                    let baseCount=6+(showDisplays ? 1:0)
+                    let canQuality=s.android==nil && !s.parking && !s.waitingUnlock && (s.controlReady || s.app)
+                    let canAudio=s.android==nil && (!s.app || s.audioPlayback)
+                    let configured=toolbarPin
+                    let effectivePin:DeskToolbarPin? = configured == .displays && s.android != nil || configured == .quality && !canQuality || configured == .audio && !canAudio ? nil : configured
+                    let baseCount=6+(effectivePin != nil ? 1:0)
                     // Six functional icons plus the collapse affordance.
                     // Rotation and Dock remain directly reachable from More.
                     let showRotate=false
@@ -228,9 +238,9 @@ struct SessionScreen:View {
                             .disabled(!store.inputEnabled || !s.text).accessibilityLabel("本机输入法")
                         }else{GDeskKeyboardButton(controller:input,onInteraction:toolbar.interact,onKeyboardPreference:store.rememberKeyboard,onFloatingPreference:store.rememberFloatingKeyboard,width:slot)
                             .frame(width:slot,height:44).clipped().disabled(!store.inputEnabled)}
-                        if showDisplays{
-                            DeskToolbarCommand(icon:"display.2",label:"切换显示器",identifier:"session.displays",enabled:!s.parking,interaction:toolbar.interact,action:{
-                                toolbar.interact();input.closeKeyboard();panel = .displays
+                        if let pin=effectivePin{
+                            DeskToolbarCommand(icon:pin.icon,label:pin.panel.title,identifier:pin == .displays ? "session.displays":"session.pin",enabled:!s.parking,interaction:toolbar.interact,action:{
+                                toolbar.interact();input.closeKeyboard();panel = pin.panel
                             }).frame(width:slot,height:44).clipped().contentShape(Rectangle())
                         }
                         DeskToolbarCommand(icon:"ellipsis",label:"会话工具",identifier:"session.tools",interaction:toolbar.interact,action:{toolbar.interact();input.closeKeyboard();panel = .controls})
@@ -300,10 +310,17 @@ struct SessionScreen:View {
                 Group{
                     switch page{
                     case .controls:
-                        DeskSessionHub(orientation:orientation,open:{next in panel=next},close:{panel=nil},rotate:{
+                        DeskSessionHub(orientation:orientation,pin:toolbarPin,open:{next in panel=next},close:{panel=nil},rotate:{
                             input.closeKeyboard();panel=nil
                             DispatchQueue.main.asyncAfter(deadline:.now()+0.3){_ = orientation.toggle()}
                         })
+                    case .toolbar:
+                        List{
+                            Section("常驻工具"){
+                                DeskChoiceTiles(title:"选择一个常用功能",choices:DeskToolbarPin.allCases.map{($0,$0.panel.title)},selection:$toolbarPin,columns:2)
+                            }
+                            Section{Button("恢复默认"){toolbarPin = .displays}}
+                        }
                     case .clipboard:ClipboardPanel()
                     case .displays:
                         DeskDisplayPicker{panel=nil}.accessibilityIdentifier("session.displays.sheet")
@@ -487,6 +504,7 @@ struct DeskChoiceTiles<Value:Equatable>:View{
     let choices:[(Value,String)]
     @Binding var selection:Value
     var columns:Int=3
+    var icons:[String]=[]
     var body:some View{
         VStack(alignment:.leading,spacing:8){
             Text(title).font(.subheadline.weight(.medium))
@@ -494,7 +512,7 @@ struct DeskChoiceTiles<Value:Equatable>:View{
                 ForEach(choices.indices,id:\.self){i in
                     let item=choices[i]
                     Button{selection=item.0}label:{
-                        Text(item.1).font(.caption.weight(.medium)).multilineTextAlignment(.center)
+                        VStack(spacing:4){if icons.indices.contains(i){Image(systemName:icons[i]).font(.system(size:20,weight:.medium))};Text(item.1).font(.caption.weight(.medium)).multilineTextAlignment(.center)}
                             .frame(maxWidth:.infinity,minHeight:44)
                             .foregroundStyle(selection==item.0 ? Color.accentColor:Color.primary)
                             .background(selection==item.0 ? Color.accentColor.opacity(0.15):Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:9))
@@ -507,6 +525,7 @@ struct DeskChoiceTiles<Value:Equatable>:View{
 private struct DeskSessionHub:View{
     @EnvironmentObject var store:DeskStore
     @ObservedObject var orientation:DeskSessionOrientation
+    let pin:DeskToolbarPin
     let open:(SessionPanel)->Void,close:()->Void,rotate:()->Void
     private func tile(_ title:String,_ icon:String,_ detail:String="",active:Bool=false,action:@escaping()->Void)->some View{
         Button(action:action){
@@ -522,19 +541,21 @@ private struct DeskSessionHub:View{
         ScrollView{
             if let s=store.session{
                 LazyVGrid(columns:Array(repeating:GridItem(.flexible(),spacing:8),count:3),spacing:8){
-                    if s.android==nil && !s.parking && !s.waitingUnlock && (s.controlReady || s.app){
+                    if pin != .quality && s.android==nil && !s.parking && !s.waitingUnlock && (s.controlReady || s.app){
                         tile("画质","slider.horizontal.3",s.video.map{"\($0.codedH)p"} ?? ""){open(.quality)}
                     }
-                    tile("布局","rectangle.inset.filled"){open(.layout)}
-                    if s.android==nil && (!s.app || s.audioPlayback){
+                    if pin != .layout{tile("布局","rectangle.inset.filled"){open(.layout)}}
+                    if pin != .displays && s.android==nil{tile("显示器","display.2"){open(.displays)}}
+                    if pin != .audio && s.android==nil && (!s.app || s.audioPlayback){
                         tile("声音",s.audio ? "speaker.wave.2":"speaker.slash",s.audio ? (s.audioBoth ? "两端播放":"仅主控"):"关闭",active:s.audio){open(.audio)}
                     }
                     if s.android==nil && !s.app && store.clipboardAvailable{tile("剪贴板","doc.on.clipboard"){open(.clipboard)}}
                     if s.android==nil && (s.mac || s.recover){tile("输入","keyboard"){open(.input)}}
                     tile(s.android==nil ? "操作与隐私":"共享权限","lock.shield",s.privacy ? "隐私屏开启":s.viewOnly ? "仅观看":"远程控制",active:s.privacy){open(.privacy)}
-                    tile("性能与连接","gauge.with.dots.needle.67percent",s.route){open(.diagnostic)}
+                    if pin != .diagnostic{tile("性能与连接","gauge.with.dots.needle.67percent",s.route){open(.diagnostic)}}
                     tile("刷新","arrow.clockwise"){store.refreshMedia();close()}
                     if orientation.manualRotationAvailable{tile("旋转","rotate.right",action:rotate)}
+                    tile("工具栏","slider.horizontal.2.square"){open(.toolbar)}
                 }.padding(20)
             }
         }
@@ -597,7 +618,7 @@ private struct SessionControls:View {
             switch page{
             case .layout:
                 Section{
-                    DeskChoiceTiles(title:"画面适配",choices:GDeskCanvasLayout.visibleCases.map{($0,$0.title)},selection:Binding(get:{input.canvasLayout == .pixel ? GDeskCanvasLayout.pixel:.fit},set:{layout in input.setCanvasLayout(layout);store.setPixelExact(layout == .pixel)}),columns:2)
+                    DeskChoiceTiles(title:"画面适配",choices:GDeskCanvasLayout.visibleCases.map{($0,$0.title)},selection:Binding(get:{input.canvasLayout == .pixel ? GDeskCanvasLayout.pixel:.fit},set:{layout in input.setCanvasLayout(layout);store.setPixelExact(layout == .pixel)}),columns:2,icons:GDeskCanvasLayout.visibleCases.map{$0 == .pixel ? "rectangle.dashed":"arrow.up.left.and.arrow.down.right"})
                         .accessibilityIdentifier("session.canvas.layout")
                     if input.needsDefaultFit{Button("恢复默认屏幕比例"){input.restoreDefaultFit()}}
                     if s.app && s.android==nil{

@@ -2456,7 +2456,41 @@ public final class Main extends Activity {
     private Button sessionPanelBack;
     private String sessionPage="more";
     private Button[] qualityTiles,resolutionTiles,densityTiles,colorTiles;
-    private View hubSound,hubClipboard,hubInput,hubDisplay,hubLayout,hubRotate;
+    private View hubSound,hubClipboard,hubInput,hubDisplay,hubLayout,hubRotate,hubQuality,hubDiagnostic;
+    private final java.util.ArrayList<View> hubTiles=new java.util.ArrayList<>();
+    private int hubMask=-1;
+    private void reflowHubTiles(){
+        if(sessionHub==null || hubTiles.isEmpty())return;
+        int mask=0;for(int i=0;i<hubTiles.size();i++)if(hubTiles.get(i).getVisibility()==View.VISIBLE)mask|=1<<i;
+        if(mask==hubMask)return;hubMask=mask;
+        for(View tile:hubTiles)if(tile.getParent() instanceof ViewGroup)((ViewGroup)tile.getParent()).removeView(tile);
+        sessionHub.removeAllViews();
+        int count=0;LinearLayout line=null;
+        for(View tile:hubTiles)if(tile.getVisibility()==View.VISIBLE){
+            if(count%3==0)line=row(sessionHub);
+            line.addView(tile);count++;
+        }
+        if(line!=null)while(count%3!=0){line.addView(new View(this),new LinearLayout.LayoutParams(0,1,1));count++;}
+    }
+    private static final String[] PIN_TITLES={"远端显示器","画质","布局","声音","性能与连接"};
+    private static final String[] PIN_PAGES={"display","quality","layout","audio","diagnostic"};
+    private static final Symbol.Kind[] PIN_ICONS={Symbol.Kind.DISPLAY,Symbol.Kind.IMAGE,Symbol.Kind.FIT,Symbol.Kind.SOUND,Symbol.Kind.ROUTE};
+    private int toolbarPin(){return Math.max(0,Math.min(PIN_PAGES.length-1,prefs.getInt("sessionToolbarPin",0)));}
+    private Button[] pinTiles;
+    private void updateToolbarPin(){
+        if(sessionDisplayRail==null)return;
+        int pin=toolbarPin();
+        boolean hasDisplay=androidPeer.desktop(),hasQuality=androidPeer.desktop()||androidPeer.android(),hasAudio=audioModeRow!=null&&audioModeRow.getVisibility()==View.VISIBLE;
+        boolean available=pin==0?hasDisplay:pin==1?hasQuality:pin==3?hasAudio:true;
+        sessionDisplayRail.setGlyph(PIN_ICONS[pin]);sessionDisplayRail.setContentDescription(PIN_TITLES[pin]);sessionDisplayRail.setTooltipText(PIN_TITLES[pin]);sessionDisplayRail.setVisibility(available?View.VISIBLE:View.GONE);
+        if(hubDisplay!=null)hubDisplay.setVisibility(hasDisplay&&pin!=0?View.VISIBLE:View.GONE);
+        if(hubQuality!=null)hubQuality.setVisibility(hasQuality&&pin!=1?View.VISIBLE:View.GONE);
+        if(hubLayout!=null)hubLayout.setVisibility(pin!=2?View.VISIBLE:View.GONE);
+        if(hubSound!=null)hubSound.setVisibility(hasAudio&&pin!=3?View.VISIBLE:View.GONE);
+        if(hubDiagnostic!=null)hubDiagnostic.setVisibility(pin!=4?View.VISIBLE:View.GONE);
+        if(pinTiles!=null)selectSegment(pinTiles,pin,true);
+        reflowHubTiles();
+    }
 
     private View menuBackdrop;
     private Button sessionDockFallback, sessionRotateFallback, advancedPictureToggle;
@@ -2635,7 +2669,7 @@ public final class Main extends Activity {
         updateAppActions();
         updatePrivacyActions();
         if("display".equals(sessionPage))refreshDisplayRows();
-        sessionDisplayRail.setVisibility(androidPeer.desktop()?View.VISIBLE:View.GONE);
+        updateToolbarPin();
         sessionDisplayRail.setEnabled(true);
         sessionDisplayRail.setAlpha(1f);
         selectSegment(qualityTiles,draftQuality,true);
@@ -2645,11 +2679,12 @@ public final class Main extends Activity {
         manualDisplayHint.setVisibility(manualDisplayIDs.isEmpty()?View.GONE:View.VISIBLE);
         sessionBitrate.refresh();
         ((Switch)sessionRemoteDisplay).setChecked(matchRemoteDisplay);
-        if(hubSound!=null)hubSound.setVisibility(audioModeRow.getVisibility());
+
         if(hubClipboard!=null)hubClipboard.setVisibility(androidPeer.desktop() && !singleApp && !viewOnly && desktopApp==null?View.VISIBLE:View.GONE);
-        if(hubDisplay!=null)hubDisplay.setVisibility(View.GONE);
+
         if(hubInput!=null)hubInput.setVisibility(androidPeer.desktop() && !viewOnly?View.VISIBLE:View.GONE);
         if(hubRotate!=null)hubRotate.setVisibility(tablet()?View.GONE:View.VISIBLE);
+        reflowHubTiles();
         if(stage.getWidth()>0 && stage.getHeight()>0) layoutSessionControls(stage.getWidth(),stage.getHeight());
     }
 
@@ -2840,7 +2875,7 @@ public final class Main extends Activity {
         sessionInputMode=railButton("鼠标",Symbol.Kind.MOUSE,this::toggleInput);
         sessionDock=railButton("Dock",Symbol.Kind.DOCK,()->chord(18,91,68));
         sessionDock.setVisibility(View.GONE);
-        sessionDisplayRail=railButton("远端显示器",Symbol.Kind.DISPLAY,()->showSessionPanel("display"));
+        sessionDisplayRail=railButton("远端显示器",Symbol.Kind.DISPLAY,()->showSessionPanel(PIN_PAGES[toolbarPin()]));
         sessionDisplayRail.setVisibility(View.GONE);
         railButton("更多",Symbol.Kind.MORE,()->showSessionPanel("more"));
         sessionRotate=null;
@@ -2899,12 +2934,12 @@ public final class Main extends Activity {
         LinearLayout content=column();
         sessionScroll.addView(content);
         tools=column();content.addView(tools);
-        sessionPages.clear();
+        sessionPages.clear();hubTiles.clear();hubMask=-1;
         sessionHub=newSessionPage("more");
         LinearLayout protection=newSessionPage("privacy");
         LinearLayout quick=row(protection);
         sessionWatch=tile(quick,"仅观看",Symbol.Kind.EYE,this::toggleWatch);
-        audioModeRow=newSessionPage("audio");
+        audioModeRow=column();newSessionPage("audio").addView(audioModeRow,new LinearLayout.LayoutParams(-1,-2));
         audioOptions=segments(audioModeRow,new String[]{"关闭","仅主控","两端播放"},1,true,this::selectAudioMode);
         accessModeRow=column();protection.addView(accessModeRow);accessOptions=segments(accessModeRow,new String[]{"远程控制","仅观看"},0,true,n->{if((n==1)!=viewOnly)toggleWatch();});
         LinearLayout diagnostic=newSessionPage("diagnostic");
@@ -2919,7 +2954,7 @@ public final class Main extends Activity {
         appActions.setVisibility(View.GONE);
         toolbar(tools);
         LinearLayout first=row(sessionHub);
-        menuTile(first,"画质",Symbol.Kind.IMAGE,()->selectSessionPage("quality"));
+        hubQuality=menuTile(first,"画质",Symbol.Kind.IMAGE,()->selectSessionPage("quality"));
         hubLayout=menuTile(first,"布局",Symbol.Kind.FIT,()->selectSessionPage("layout"));
         hubSound=menuTile(first,"声音",Symbol.Kind.SOUND,()->selectSessionPage("audio"));
         LinearLayout second=row(sessionHub);
@@ -2927,15 +2962,21 @@ public final class Main extends Activity {
         hubInput=menuTile(second,"输入",Symbol.Kind.KEYBOARD,()->selectSessionPage("input"));
         menuTile(second,"操作与隐私",Symbol.Kind.EYE,()->selectSessionPage("privacy"));
         LinearLayout third=row(sessionHub);
-        menuTile(third,"性能与连接",Symbol.Kind.ROUTE,()->selectSessionPage("diagnostic"));
+        hubDiagnostic=menuTile(third,"性能与连接",Symbol.Kind.ROUTE,()->selectSessionPage("diagnostic"));
         menuTile(third,"刷新",Symbol.Kind.REFRESH,()->command(session,"\"Refresh\""));
         hubRotate=menuTile(third,"旋转",Symbol.Kind.ROTATE,()->{
             foldRail();applyDirection(landscape()?SessionOrientationPolicy.Direction.PORTRAIT:SessionOrientationPolicy.Direction.LANDSCAPE);
         });
-        hubDisplay=menuTile(row(sessionHub),"远端显示器",Symbol.Kind.DISPLAY,()->selectSessionPage("display"));
+        LinearLayout fourth=row(sessionHub);
+        hubDisplay=menuTile(fourth,"远端显示器",Symbol.Kind.DISPLAY,()->selectSessionPage("display"));
+        menuTile(fourth,"工具栏",Symbol.Kind.MORE,()->selectSessionPage("toolbar"));
+        LinearLayout customize=newSessionPage("toolbar");
+        pinTiles=menuChoices(customize,"常驻工具",PIN_TITLES,2,toolbarPin(),n->{prefs.edit().putInt("sessionToolbarPin",n).apply();updateToolbarPin();});
+        sessionRow(customize,"恢复默认工具栏",Symbol.Kind.REFRESH,()->{prefs.edit().putInt("sessionToolbarPin",0).apply();updateToolbarPin();});
+
         // Display has a first-level toolbar button; the fallback tile is
         // reserved for narrow/capability-dependent variants.
-        hubDisplay.setVisibility(View.GONE);
+        updateToolbarPin();
         selectSessionPage("more");
     }
 
@@ -2955,7 +2996,7 @@ public final class Main extends Activity {
         glyph.setImageDrawable(new Symbol(symbol,dp(24)));glyph.setColorFilter(0xffbad3ef);
         tile.addView(glyph,new LinearLayout.LayoutParams(dp(24),dp(24)));
         TextView title=label(tile,text,12,Color.WHITE);title.setGravity(Gravity.CENTER);title.setPadding(0,dp(5),0,0);
-        tile.setContentDescription(text);tile.setOnClickListener(v->action.run());
+        tile.setContentDescription(text);tile.setOnClickListener(v->action.run());hubTiles.add(tile);
         return tile;
     }
     private void showSessionPanel(String page){
@@ -2971,7 +3012,7 @@ public final class Main extends Activity {
         if("display".equals(page))refreshDisplayRows();
         sessionPages.forEach((key,pane)->pane.setVisibility(key.equals(page)?View.VISIBLE:View.GONE));
         String title="更多";
-        switch(page){case "quality":title="传输画质";break;case "layout":title="画面布局";break;case "display":title="远端显示器";break;case "audio":title="声音";break;case "input":title="输入与快捷键";break;case "privacy":title="操作与隐私";break;case "diagnostic":title="性能与连接";break;}
+        switch(page){case "quality":title="传输画质";break;case "layout":title="画面布局";break;case "display":title="远端显示器";break;case "audio":title="声音";break;case "input":title="输入与快捷键";break;case "privacy":title="操作与隐私";break;case "diagnostic":title="性能与连接";break;case "toolbar":title="自定义工具栏";break;}
 
         sessionPanelTitle.setText(title);sessionPanelBack.setVisibility("more".equals(page)?View.GONE:View.VISIBLE);
         if(sessionScroll!=null)sessionScroll.scrollTo(0,0);
@@ -3963,7 +4004,7 @@ public final class Main extends Activity {
         boolean narrow=sw<dp(480) && sh>sw;
         int panelWidth=narrow?Math.max(1,sw-dp(12)):Math.min(dp(348),Math.max(1,sw-dp(12)));
         int ideal=490;
-        switch(sessionPage){case "more":ideal=320;break;case "audio":ideal=126;break;case "layout":ideal=150;break;case "display":ideal=500;break;case "privacy":ideal=390;break;case "diagnostic":ideal=310;break;}
+        switch(sessionPage){case "more":ideal=390;break;case "audio":ideal=126;break;case "layout":ideal=150;break;case "display":ideal=500;break;case "privacy":ideal=390;break;case "diagnostic":ideal=310;break;}
         int panelHeight=Math.min(sh-dp(8),dp(ideal));
         panelHeight=Math.max(1,panelHeight);
         int gravity=Gravity.TOP|(narrow?Gravity.CENTER_HORIZONTAL:railLeft?Gravity.LEFT:Gravity.RIGHT);

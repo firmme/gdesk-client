@@ -66,21 +66,20 @@ final class ControllerSmokeTests: XCTestCase {
         app.launch()
         let settings = element("nav.settings",app)
         XCTAssertTrue(settings.waitForExistence(timeout:6));settings.tap()
+        let picture=app.buttons["画面与显示"]
+        XCTAssertTrue(picture.waitForExistence(timeout:5));picture.tap()
         let resolution=element("preference.resolution",app)
         XCTAssertTrue(resolution.waitForExistence(timeout:5))
+        let fourK=app.buttons["4K（2160p）"]
+        XCTAssertTrue(fourK.waitForExistence(timeout:4));fourK.tap()
+        let reset=app.buttons["跟随画质"]
+        XCTAssertTrue(reset.waitForExistence(timeout:4));reset.tap()
+        if !element("preference.matchDisplay",app).isHittable {app.swipeUp()}
         XCTAssertTrue(element("preference.matchDisplay",app).exists)
         XCTAssertTrue(element("preference.color",app).exists)
-        resolution.tap()
-        let fourK=app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "4K（2160p）")).firstMatch
-        XCTAssertTrue(fourK.waitForExistence(timeout:4))
-        fourK.tap()
-        XCTAssertTrue(resolution.waitForExistence(timeout:4))
         let shot=XCTAttachment(screenshot:app.screenshot())
-        shot.name="Native transfer resolution and remote system display controls"
+        shot.name="Grouped native display preferences"
         shot.lifetime = .keepAlways; add(shot)
-        resolution.tap()
-        let reset=app.descendants(matching:.any).matching(NSPredicate(format:"label == %@", "跟随画质")).firstMatch
-        XCTAssertTrue(reset.waitForExistence(timeout:4));reset.tap()
     }
 
     func testOfflineAccountManagementAndAboutNavigation()throws{
