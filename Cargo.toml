@@ -15,3 +15,6 @@ futures-util="0.3"
 debug=0
 [profile.release]
 strip=true
+
+[patch.crates-io]
+winit = { path = "vendor/winit" }

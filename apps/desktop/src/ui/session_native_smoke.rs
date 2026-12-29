@@ -177,6 +177,7 @@ impl eframe::App for Fixture {
                     }),
                     min_pos: control_pos(WindowControl::Minimize),
                     max_pos: control_pos(WindowControl::Maximize),
+
                     dpi,
                     full,
                     maximized: ctx.input(|i|i.viewport().maximized==Some(true)),
@@ -240,6 +241,20 @@ fn wait_new_layout(mark:&Mutex<Mark>,h:HWND,i:usize,frames:usize,maximized:bool)
     })?;
     Ok(mark.lock().unwrap().clone())
 }
+fn assert_full_client(h: HWND) -> AResult<()> {
+    use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    ensure!(unsafe { GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info) != 0
+        && GetClientRect(h, &mut client) != 0 && ClientToScreen(h, &mut origin) != 0 });
+    let monitor = info.rcMonitor;
+    ensure!((origin.x, origin.y, client.right, client.bottom) ==
+        (monitor.left, monitor.top, monitor.right - monitor.left, monitor.bottom - monitor.top),
+        "fullscreen client must cover the whole monitor, including taskbar: {}x{} at {},{}",client.right, client.bottom, origin.x, origin.y);
+    println!("fullscreen client covers monitor: {}x{}",client.right,client.bottom);
+    Ok(())
+}
 fn drive(desk: usize, counter: Arc<AtomicUsize>, mark: Arc<Mutex<Mark>>) -> AResult<()> {
     unsafe {
         ensure!(
@@ -280,6 +295,7 @@ fn drive(desk: usize, counter: Arc<AtomicUsize>, mark: Arc<Mutex<Mark>>) -> ARes
         };
         if i % 4 == 2 {
             ensure!(m.full, "did not enter native fullscreen for {i}");
+            assert_full_client(h)?;
         }
         // Winit retains Win32 caption style bits for Aero Snap, but removes
         // the actual non-client area. Measure geometry instead of style bits.
@@ -296,11 +312,26 @@ fn drive(desk: usize, counter: Arc<AtomicUsize>, mark: Arc<Mutex<Mark>>) -> ARes
             continue;
         }
         ensure!(top_border<=5, "borderless window has native caption: {top_border}px");
-        if i==1 {
+        if i==1 || i==4 {
             click(h, m.max_pos.context("no maximize button")?)?;
             wait_for("maximize",|| unsafe{IsZoomed(h)!=0})?;
             m=wait_new_layout(&mark,h,i,m.frames,true)?;
             println!("maximized toolbar moved to {:?}",m.max_pos);
+            if i==4 {
+                message(h, WM_SETFOCUS, 0, 0)?;
+                message(h, WM_KEYDOWN, 0x7a, 0x570001)?;
+                thread::sleep(Duration::from_millis(60));
+                message(h, WM_KEYUP, 0x7a, 0xc0570001u32 as isize)?;
+                wait_for("maximized to fullscreen", || mark.lock().unwrap().full)?;
+                assert_full_client(h)?;
+                m=wait_new_layout(&mark,h,i,m.frames,true)?;
+                message(h, WM_KEYDOWN, 0x7a, 0x570001)?;
+                thread::sleep(Duration::from_millis(60));
+                message(h, WM_KEYUP, 0x7a, 0xc0570001u32 as isize)?;
+                wait_for("fullscreen to maximized", || !mark.lock().unwrap().full && unsafe{IsZoomed(h)!=0})?;
+                m=wait_new_layout(&mark,h,i,m.frames,true)?;
+                println!("fullscreen exited directly to maximized");
+            }
             click(h, m.max_pos.context("no restore button")?)?;
             wait_for("restore",|| unsafe{IsZoomed(h)==0})?;
             m=wait_new_layout(&mark,h,i,m.frames,false)?;
