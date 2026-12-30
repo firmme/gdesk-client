@@ -15,6 +15,7 @@ use windows_sys::Win32::{
 };
 
 const CALLBACK: u32 = WM_APP + 0x421;
+const MENU_DONE: u32 = WM_APP + 0x422;
 const SUBCLASS: usize = 0x474454;
 const TRAY_ICON: u32 = 1;
 // Dedicated timer for a non-modal remote title drag. Never queues historical
@@ -47,6 +48,7 @@ struct TrayState {
     icon: Cell<bool>,
     close_to_tray: Cell<bool>,
     quitting: Cell<bool>,
+    menu_busy: Cell<bool>,
     ending_session: Cell<bool>,
     taskbar_created: u32,
     remote_press: Cell<Option<DragAnchor>>,
@@ -92,6 +94,7 @@ impl Background {
                 icon: Cell::new(false),
                 close_to_tray: Cell::new(enabled),
                 quitting: Cell::new(false),
+                menu_busy: Cell::new(false),
                 ending_session: Cell::new(false),
                 taskbar_created,
                 remote_press: Cell::new(None),
@@ -114,7 +117,7 @@ impl Background {
     pub(super) fn visual_fixture(cc:&eframe::CreationContext<'_>,model:crate::Shared)->Self{
         use raw_window_handle::{HasWindowHandle,RawWindowHandle};
         let hwnd=cc.window_handle().ok().and_then(|handle| match handle.as_raw(){RawWindowHandle::Win32(handle)=>Some(handle.hwnd.get() as HWND),_=>None}).unwrap_or(std::ptr::null_mut());
-        Self{hwnd,tray:Rc::new(TrayState{model,icon:Cell::new(false),close_to_tray:Cell::new(true),quitting:Cell::new(false),ending_session:Cell::new(false),taskbar_created:0,remote_press:Cell::new(None),native_caption:Cell::new(None),dragging:Cell::new(false)}),enabled:true,autostart:false,subclassed:false}
+        Self{hwnd,tray:Rc::new(TrayState{model,icon:Cell::new(false),close_to_tray:Cell::new(true),quitting:Cell::new(false),menu_busy:Cell::new(false),ending_session:Cell::new(false),taskbar_created:0,remote_press:Cell::new(None),native_caption:Cell::new(None),dragging:Cell::new(false)}),enabled:true,autostart:false,subclassed:false}
     }
 
     pub(super) fn settings(&mut self, ui: &mut egui::Ui) -> anyhow::Result<()> {
@@ -296,41 +299,63 @@ fn restore(hwnd: HWND) {
     }
 }
 
+// A Win32 popup uses a nested modal message loop. Running it inside the
+// eframe/winit root window's subclass can re-enter rendering while a viewport
+// lock is held, and can leave all session windows unresponsive. Isolate the
+// modal loop in a short-lived native thread with its own owner HWND.
 fn menu(hwnd: HWND, state: &TrayState) {
+    if state.menu_busy.replace(true) {
+        return;
+    }
+    let root = hwnd as usize;
+    let status = crate::desktop::wide(&background_common::status(&state.model));
+    let mut at = POINT::default();
+    unsafe { GetCursorPos(&mut at) };
+    let (x, y) = (at.x, at.y);
+    let spawned = std::thread::Builder::new()
+        .name("gdesk-tray-menu".into())
+        .spawn(move || {
+            let choice = native_menu(status, x, y);
+            unsafe { PostMessageW(root as HWND, MENU_DONE, choice, 0) };
+        });
+    if spawned.is_err() {
+        state.menu_busy.set(false);
+    }
+}
+
+// The owner must have foreground activation for Windows to dismiss the menu
+// when the user clicks elsewhere. If activation is refused, do not leave an
+// orphan popup. The main application's thread is never blocked by this menu.
+fn native_menu(status: Vec<u16>, x: i32, y: i32) -> usize {
     unsafe {
+        let owner = CreateWindowExW(
+            WS_EX_TOOLWINDOW, windows_sys::core::w!("STATIC"),
+            windows_sys::core::w!("GDesk tray menu"), WS_POPUP,
+            x, y, 1, 1, std::ptr::null_mut(), std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null_mut(),
+        );
+        if owner.is_null() { return 0; }
         let menu = CreatePopupMenu();
         if menu.is_null() {
-            restore(hwnd);
-            return;
+            DestroyWindow(owner);
+            return 0;
         }
-        let mut at = POINT::default();
-        let _ = GetCursorPos(&mut at);
-        let status = crate::desktop::wide(&background_common::status(&state.model));
         AppendMenuW(menu, MF_GRAYED, 0, status.as_ptr());
         AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
         AppendMenuW(menu, MF_STRING, OPEN, windows_sys::core::w!("打开 GDesk"));
         AppendMenuW(menu, MF_STRING, EXIT, windows_sys::core::w!("退出"));
-        let _ = SetForegroundWindow(hwnd);
-        let choice = TrackPopupMenu(
-            menu,
-            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
-            at.x,
-            at.y,
-            0,
-            hwnd,
-            std::ptr::null(),
-        ) as usize;
-        let _ = DestroyMenu(menu);
-        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
-        match choice {
-            OPEN => restore(hwnd),
-            EXIT => {
-                state.quitting.set(true);
-                restore(hwnd);
-                let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            }
-            _ => {}
-        }
+        ShowWindow(owner, SW_SHOWNOACTIVATE);
+        let activated = SetForegroundWindow(owner) != 0 || GetForegroundWindow() == owner;
+        #[cfg(test)]
+        eprintln!("tray owner activation={activated}, foreground={:?}, owner={:?}", GetForegroundWindow(), owner);
+        let choice = if activated {
+            TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                x, y, 0, owner, std::ptr::null()) as usize
+        } else { 0 };
+        DestroyMenu(menu);
+        PostMessageW(owner, WM_NULL, 0, 0);
+        DestroyWindow(owner);
+        choice
     }
 }
 
@@ -454,6 +479,20 @@ unsafe extern "system" fn tray_callback(
         }
         _ => {}
     }
+    if message == MENU_DONE {
+        if state.menu_busy.replace(false) {
+            match wparam {
+                OPEN => restore(hwnd),
+                EXIT => {
+                    state.quitting.set(true);
+                    restore(hwnd);
+                    unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+                }
+                _ => {}
+            }
+        }
+        return 0;
+    }
     if message == CALLBACK && wparam == TRAY_ICON as usize {
         match lparam as u32 {
             WM_LBUTTONUP | WM_LBUTTONDBLCLK => restore(hwnd),
@@ -523,6 +562,7 @@ mod tests {
                 icon: Cell::new(false),
                 close_to_tray: Cell::new(true),
                 quitting: Cell::new(false),
+                menu_busy: Cell::new(false),
                 ending_session: Cell::new(false),
                 taskbar_created: 0,
                 remote_press: Cell::new(None),
@@ -712,6 +752,48 @@ mod tests {
                     "tray did not restore root",
                 )?;
                 anyhow::ensure!(find("GDesk") == root, "creator window was replaced");
+                // A real native popup must not suspend root/child rendering. This
+                // also catches a nested popup accidentally owned by the UI thread.
+                for _ in 0..2 {
+                    // A posted fixture message is not a user gesture. Activate the
+                    // test-owned visible window with a single native click if needed.
+                    unsafe {
+                        SetForegroundWindow(root);
+                        if GetForegroundWindow() != root {
+                            let mut rect = windows_sys::Win32::Foundation::RECT::default();
+                            let mut cursor = POINT::default();
+                            GetCursorPos(&mut cursor);
+                            GetWindowRect(root, &mut rect);
+                            let point = POINT { x: rect.left + 20, y: rect.top + 15 };
+                            SetWindowPos(root, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            let hit = WindowFromPoint(point) == root;
+                            if hit {
+                                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{mouse_event, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP};
+                                SetCursorPos(point.x, point.y);
+                                mouse_event(MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0);
+                                mouse_event(MOUSEEVENTF_LEFTUP, 0, 0, 0, 0);
+                                std::thread::sleep(Duration::from_millis(120));
+                                SetCursorPos(cursor.x, cursor.y);
+                            }
+                            SetWindowPos(root, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                            anyhow::ensure!(hit && GetForegroundWindow() == root, "fixture foreground denied");
+                        }
+                        PostMessageW(root, CALLBACK, TRAY_ICON as usize, WM_RBUTTONUP as LPARAM);
+                    }
+                    wait(|| !find("GDesk tray menu").is_null(), "native tray menu owner")?;
+                    let owner = find("GDesk tray menu");
+                    let root_thread = unsafe { GetWindowThreadProcessId(root, std::ptr::null_mut()) };
+                    let menu_thread = unsafe { GetWindowThreadProcessId(owner, std::ptr::null_mut()) };
+                    anyhow::ensure!(root_thread != menu_thread, "modal menu runs on UI thread");
+                    let frame = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                    wait(|| ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) > frame,
+                        "root repaint while native menu is open")?;
+                    anyhow::ensure!(find("GDesk tray menu") == owner, "menu vanished before repaint");
+                    unsafe { PostMessageW(owner, WM_CANCELMODE, 0, 0); }
+                    wait(|| find("GDesk tray menu").is_null(), "cancel native tray menu")?;
+                    std::thread::sleep(Duration::from_millis(100));
+                }
                 unsafe {
                     PostMessageW(child, WM_CLOSE, 0, 0);
                 }

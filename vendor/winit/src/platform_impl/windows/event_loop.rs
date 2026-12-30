@@ -1321,7 +1321,8 @@ unsafe fn public_window_callback_inner(
             // user asked for redraw during `RedrawRequested` event handling and request it again
             // after marking `WM_PAINT` as handled.
             result = ProcResult::Value(unsafe { DefWindowProcW(window, msg, wparam, lparam) });
-            if userdata.window_state_lock().redraw_requested {
+            let redraw_requested = userdata.window_state_lock().redraw_requested;
+            if redraw_requested {
                 schedule_redraw(window);
             }
         },
@@ -2478,9 +2479,11 @@ unsafe fn public_window_callback_inner(
                 // Windows suppresses WM_PAINT on hidden HWNDs. Complete outstanding
                 // redraws so the application can return from Poll to Wait. Consume
                 // the flag before dispatch, just like WM_PAINT, to coalesce requests.
-                if !userdata.event_loop_runner.should_buffer()
-                    && std::mem::take(&mut userdata.window_state_lock().redraw_requested)
-                {
+                // Release the WindowState mutex before executing the application
+                // callback: it may itself request another redraw or change visibility.
+                let redraw = !userdata.event_loop_runner.should_buffer()
+                    && std::mem::take(&mut userdata.window_state_lock().redraw_requested);
+                if redraw {
                     userdata.send_event(Event::WindowEvent {
                         window_id: RootWindowId(WindowId(window)),
                         event: WindowEvent::RedrawRequested,
