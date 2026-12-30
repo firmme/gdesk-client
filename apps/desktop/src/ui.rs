@@ -121,6 +121,18 @@ fn show_window(
         width,
         height,
     });
+    // All deferred windows share this render thread. Waiting for a closed or
+    // occluded DXGI swap-chain can block every other session.
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+        present_mode: wgpu::PresentMode::AutoNoVsync,
+        desired_maximum_frame_latency: Some(1),
+        ..Default::default()
+    };
+    #[cfg(windows)]
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backend_options.dx12.latency_waitable_object =
+            wgpu::wgt::Dx12UseFrameLatencyWaitableObject::DontWait;
+    }
     let options = eframe::NativeOptions {
         // The interactive Windows regression drives the *real* root + session UI
         // from libtest's isolated worker, without contacting the coordination service.
@@ -130,11 +142,7 @@ fn show_window(
             builder.with_any_thread(true);
         })),
         vsync: false,
-        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-            present_mode: wgpu::PresentMode::AutoNoVsync,
-            desired_maximum_frame_latency: Some(1),
-            ..Default::default()
-        },
+        wgpu_options,
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon.clone())
             .with_visible(!start_hidden)
@@ -1428,6 +1436,13 @@ impl eframe::App for App {
                     .with_drag_and_drop(true)
                     .with_inner_size([initial.x,initial.y]),
                 move |ctx, _| {
+                    // A close event may already have been processed by the parent
+                    // or network thread. Never feed another video frame to this
+                    // retired viewport while waiting for the parent to prune it.
+                    if !state.lock().unwrap().panels.contains_key(&sid) {
+                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                        return;
+                    }
                     if ctx.input(|i| i.viewport().close_requested()) {
                         if assistance_view(&state,&sid) {
                             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1580,6 +1595,9 @@ fn assistance_view(state:&Shared,sid:&str)->bool {
 }
 fn finish_viewer(ctx:&egui::Context, state:&Shared, sid:&str) {
     remove_session(state,sid);
+    // The parent removes the viewport (and its swap-chain) on the next frame.
+    // Do not hide a live DXGI swap-chain just before eframe paints it.
+    #[cfg(not(windows))]
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
@@ -1601,8 +1619,11 @@ fn close_session_viewport(ctx: &egui::Context, state: &Shared, sid: &str, view: 
         view.ports_hidden = true;
         view.focus_after_restore = None;
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    } else {
+        #[cfg(not(windows))]
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     ctx.request_repaint_of(egui::ViewportId::ROOT);
 }
 
@@ -1649,7 +1670,9 @@ fn closing_port_viewport_preserves_only_running_mappings() {
             close_session_viewport(ctx, &state, sid, &view);
         });
         let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-        assert!(commands.contains(&egui::ViewportCommand::Visible(false)));
+        // A live port tunnel keeps a hidden viewport. A terminated one is
+        // pruned by the parent without hiding a live DXGI swap-chain.
+        assert_eq!(commands.contains(&egui::ViewportCommand::Visible(false)), running || !cfg!(windows));
         assert_eq!(commands.contains(&egui::ViewportCommand::CancelClose), running);
         assert_eq!(view.lock().unwrap().ports_hidden, running);
         {

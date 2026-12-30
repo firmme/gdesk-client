@@ -2481,13 +2481,21 @@ unsafe fn public_window_callback_inner(
                 // the flag before dispatch, just like WM_PAINT, to coalesce requests.
                 // Release the WindowState mutex before executing the application
                 // callback: it may itself request another redraw or change visibility.
-                let redraw = !userdata.event_loop_runner.should_buffer()
-                    && std::mem::take(&mut userdata.window_state_lock().redraw_requested);
-                if redraw {
-                    userdata.send_event(Event::WindowEvent {
-                        window_id: RootWindowId(WindowId(window)),
-                        event: WindowEvent::RedrawRequested,
-                    });
+                if userdata.event_loop_runner.should_buffer() {
+                    // The message arrived inside an event handler's nested
+                    // native loop. Leave the bit set and retry once after it.
+                    let pending = userdata.window_state_lock().redraw_requested;
+                    if pending {
+                        unsafe { PostMessageW(window, HIDDEN_REDRAW_MSG_ID.get(), 0, 0) };
+                    }
+                } else {
+                    let redraw = std::mem::take(&mut userdata.window_state_lock().redraw_requested);
+                    if redraw {
+                        userdata.send_event(Event::WindowEvent {
+                            window_id: RootWindowId(WindowId(window)),
+                            event: WindowEvent::RedrawRequested,
+                        });
+                    }
                 }
                 result = ProcResult::Value(0);
             } else if msg == DESTROY_MSG_ID.get() {

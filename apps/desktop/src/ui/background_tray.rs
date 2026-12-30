@@ -802,6 +802,53 @@ mod tests {
                     "child close did not clear session",
                 )?;
                 anyhow::ensure!(unsafe { IsWindowVisible(root) != 0 }, "child closed root");
+
+                // Two full remote-viewer viewports using the real hardware
+                // painter. Feed 1080p NV12 frames (not empty tool windows).
+                let dual = [("qa-dual-a", "GDesk QA Desktop A"), ("qa-dual-b", "GDesk QA Desktop B")];
+                let frame = || crate::renderer::Frame {
+                    decoded_at: Instant::now(), size: [1920, 1080],
+                    source_size: Some([1920, 1080]), data: vec![128; 1920 * 1080 * 3 / 2],
+                };
+                {
+                    let mut m = model.lock().unwrap();
+                    for (sid, name) in dual {
+                        m.sessions.insert(sid.into(), name.into());
+                        m.panels.insert(sid.into(), Arc::new(Mutex::new(Panel {
+                            kind: Some(protocol::Kind::Desktop),
+                            requested_kind: Some(protocol::Kind::Desktop),
+                            frame: Some(frame()), view_only: true, ..Default::default()
+                        })));
+                    }
+                }
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                wait(|| dual.iter().all(|(_, name)| !find(name).is_null()), "two desktop windows opened")?;
+                let surviving = model.lock().unwrap().panels[dual[1].0].clone();
+                let closing = model.lock().unwrap().panels[dual[0].0].clone();
+                let repaint = |p: &Arc<Mutex<Panel>>| {
+                    let mut p = p.lock().unwrap();
+                    p.frame = Some(frame());
+                    if let Some((ctx, id)) = &p.repaint { ctx.request_repaint_of(*id); }
+                };
+                for _ in 0..10 {
+                    repaint(&closing); repaint(&surviving);
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                let survivor_id = egui::ViewportId::from_hash_of(&dual[1].0.to_owned());
+                let before = ctx.cumulative_frame_nr_for(survivor_id);
+                let before_root = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+                unsafe { PostMessageW(find(dual[0].1), WM_CLOSE, 0, 0); }
+                wait(|| find(dual[0].1).is_null(), "closed desktop native window removed")?;
+                repaint(&surviving);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                wait(|| ctx.cumulative_frame_nr_for(survivor_id) > before
+                    && ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) > before_root,
+                    "remaining desktop and root repaint after first close")?;
+                anyhow::ensure!(model.lock().unwrap().sessions.contains_key(dual[1].0),
+                    "remaining desktop session lost");
+                unsafe { PostMessageW(find(dual[1].1), WM_CLOSE, 0, 0); }
+                wait(|| find(dual[1].1).is_null(), "remaining desktop window removed")?;
+
                 unsafe {
                     PostMessageW(root, WM_CLOSE, 0, 0);
                 }

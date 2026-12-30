@@ -151,8 +151,13 @@ impl Window {
     #[inline]
     pub fn request_redraw(&self) {
         // NOTE: mark that we requested a redraw to handle requests during `WM_PAINT` handling.
-        self.window_state.lock().unwrap().redraw_requested = true;
-        event_loop::schedule_redraw(self.hwnd());
+        let already_requested =
+            std::mem::replace(&mut self.window_state.lock().unwrap().redraw_requested, true);
+        // A native WM_PAINT is coalesced by Windows, but custom hidden redraw
+        // messages are not. Keep at most one hidden redraw outstanding.
+        if !already_requested || unsafe { IsWindowVisible(self.hwnd()) != 0 } {
+            event_loop::schedule_redraw(self.hwnd());
+        }
     }
 
     #[inline]
