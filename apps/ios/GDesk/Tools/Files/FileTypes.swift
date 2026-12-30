@@ -130,6 +130,7 @@ struct ReadyDirectory: Identifiable {
 
 /// Strip transfer metadata from the UI thread (a large folder queue can exceed 1 MB).
 enum RemoteFileEvent {
+    case job(RemoteFileJob)
     case hello(RemoteFileHello), page(RemoteFilePage), jobs([RemoteFileJob]), group(DirectoryQueueReply), done(RemoteFileDone)
     case text(String,String), invalid(String,String)
     static func parse(_ name:String,_ payload:String)->Self {
@@ -139,6 +140,7 @@ enum RemoteFileEvent {
             switch name {
             case "fileReady":return .hello(try decode(RemoteFileHello.self))
             case "filePage":return .page(try decode(RemoteFilePage.self))
+            case "fileJob":return .job(try decode(RemoteFileJob.self))
             case "fileTransfers":return .jobs(try decode([RemoteFileJob].self))
             case "fileDownloadQueued":return .group(try decode(DirectoryQueueReply.self))
             case "fileDownloadReady":return .done(try decode(RemoteFileDone.self))

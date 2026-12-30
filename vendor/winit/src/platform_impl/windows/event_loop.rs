@@ -44,7 +44,7 @@ use windows_sys::Win32::UI::Input::Touch::{
 use windows_sys::Win32::UI::Input::{RAWINPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMenu, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
+    GetMenu, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW,
     RegisterClassExW, RegisterWindowMessageA, SetCursor, SetWindowPos, TranslateMessage,
     CREATESTRUCTW, GIDC_ARRIVAL, GIDC_REMOVAL, GWL_STYLE, GWL_USERDATA, HTCAPTION, HTCLIENT,
     MINMAXINFO, MNC_CLOSE, MSG, MWMO_INPUTAVAILABLE, NCCALCSIZE_PARAMS, PM_REMOVE, PT_PEN,
@@ -58,8 +58,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
     WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
     WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_SHOWWINDOW, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH,
+    WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 
@@ -897,12 +897,26 @@ static EXEC_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::ExecMsg\0");
 // Message sent by a `Window` when it wants to be destroyed by the main thread.
 // WPARAM and LPARAM are unused.
 pub(crate) static DESTROY_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::DestroyMsg\0");
+static HIDDEN_REDRAW_MSG_ID: LazyMessageId = LazyMessageId::new("Winit::HiddenRedraw\0");
 // WPARAM is a bool specifying the `WindowFlags::MARKER_RETAIN_STATE_ON_SIZE` flag. See the
 // documentation in the `window_state` module for more information.
 pub(crate) static SET_RETAIN_STATE_ON_SIZE_MSG_ID: LazyMessageId =
     LazyMessageId::new("Winit::SetRetainMaximized\0");
 static THREAD_EVENT_TARGET_WINDOW_CLASS: Lazy<Vec<u16>> =
     Lazy::new(|| util::encode_wide("Winit Thread Event Target"));
+
+// RDW_INTERNALPAINT alone cannot wake a hidden window. Use the same delivery
+// path for requests made while WM_PAINT itself is being processed.
+pub(super) fn schedule_redraw(window: HWND) {
+    unsafe {
+        if IsWindowVisible(window) == 0 {
+            PostMessageW(window, HIDDEN_REDRAW_MSG_ID.get(), 0, 0);
+        } else {
+            RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT);
+        }
+    }
+}
+
 /// When the taskbar is created, it registers a message with the "TaskbarCreated" string and then
 /// broadcasts this message to all top-level windows <https://docs.microsoft.com/en-us/windows/win32/shell/taskbar#taskbar-creation-notification>
 pub(crate) static TASKBAR_CREATED: LazyMessageId = LazyMessageId::new("TaskbarCreated\0");
@@ -1281,6 +1295,13 @@ unsafe fn public_window_callback_inner(
             result = ProcResult::Value(0);
         },
 
+        WM_SHOWWINDOW if wparam == 0 => {
+            // A visible window may be hidden after request_redraw but before WM_PAINT.
+            // Defer until ShowWindow has returned, outside any window-state lock.
+            unsafe { PostMessageW(window, HIDDEN_REDRAW_MSG_ID.get(), 0, 0) };
+            result = ProcResult::DefWindowProc(wparam);
+        },
+
         WM_PAINT => {
             userdata.window_state_lock().redraw_requested =
                 userdata.event_loop_runner.should_buffer();
@@ -1300,8 +1321,8 @@ unsafe fn public_window_callback_inner(
             // user asked for redraw during `RedrawRequested` event handling and request it again
             // after marking `WM_PAINT` as handled.
             result = ProcResult::Value(unsafe { DefWindowProcW(window, msg, wparam, lparam) });
-            if std::mem::take(&mut userdata.window_state_lock().redraw_requested) {
-                unsafe { RedrawWindow(window, ptr::null(), 0, RDW_INTERNALPAINT) };
+            if userdata.window_state_lock().redraw_requested {
+                schedule_redraw(window);
             }
         },
         WM_WINDOWPOSCHANGING => {
@@ -2453,7 +2474,20 @@ unsafe fn public_window_callback_inner(
         },
 
         _ => {
-            if msg == DESTROY_MSG_ID.get() {
+            if msg == HIDDEN_REDRAW_MSG_ID.get() {
+                // Windows suppresses WM_PAINT on hidden HWNDs. Complete outstanding
+                // redraws so the application can return from Poll to Wait. Consume
+                // the flag before dispatch, just like WM_PAINT, to coalesce requests.
+                if !userdata.event_loop_runner.should_buffer()
+                    && std::mem::take(&mut userdata.window_state_lock().redraw_requested)
+                {
+                    userdata.send_event(Event::WindowEvent {
+                        window_id: RootWindowId(WindowId(window)),
+                        event: WindowEvent::RedrawRequested,
+                    });
+                }
+                result = ProcResult::Value(0);
+            } else if msg == DESTROY_MSG_ID.get() {
                 unsafe { DestroyWindow(window) };
                 result = ProcResult::Value(0);
             } else if msg == SET_RETAIN_STATE_ON_SIZE_MSG_ID.get() {

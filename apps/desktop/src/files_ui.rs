@@ -413,7 +413,7 @@ impl FilesView {
             self.remote_load_more_offset = None;
         }
         if !remote_loading
-            && (!remote_has_more
+            && (remote_error.is_some() || !remote_has_more
                 || self
                     .remote_load_more_offset
                     .is_some_and(|off| off != remote_entries.len()))
@@ -501,6 +501,21 @@ impl FilesView {
 
         ui.separator();
 
+        let preparing = session.lock().unwrap().preparing.clone();
+        if let Some(prep) = preparing {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                let count = prep.scanned.load(std::sync::atomic::Ordering::Relaxed);
+                ui.label(format!("正在准备{}…", prep.label));
+                if count > 0 { ui.weak(format!("已扫描 {count} 项")); }
+                if ui.small_button("取消").clicked() {
+                    let st = session.lock().unwrap();
+                    if st.preparing.as_ref().is_some_and(|p| Arc::ptr_eq(&p.scanned, &prep.scanned)) {
+                        prep.cancel.send_replace(true);
+                    }
+                }
+            });
+        }
         let total_height = ui.available_height().max(260.0);
         let queue_height = if transfers.is_empty() {
             32.0
@@ -579,7 +594,7 @@ impl FilesView {
         ui.separator();
 
         ui.allocate_ui(vec2(full_width, queue_height), |ui| {
-            self.show_transfer_queue(ui, &transfers, &cmd_tx);
+            self.show_transfer_queue(ui, session, &transfers, &cmd_tx);
         });
 
         if self.modal.is_some() {
@@ -726,6 +741,7 @@ impl FilesView {
                 self.local_total,
                 self.local_has_more,
                 local_loading,
+                false,
                 remote_ready && !remote_dir.is_empty(),
             );
             self.apply_pane_action(
@@ -898,6 +914,7 @@ impl FilesView {
                 remote_total,
                 remote_has_more,
                 remote_load_busy,
+                remote_error.is_some(),
                 ready && !self.local_loading && !self.local_dir.is_empty(),
             );
             self.apply_pane_action(
@@ -1090,6 +1107,7 @@ impl FilesView {
         total: usize,
         has_more: bool,
         loading: bool,
+        retry: bool,
         can_transfer: bool,
     ) -> Option<PaneAction> {
         let mut action = None;
@@ -1409,13 +1427,13 @@ impl FilesView {
             });
 
         let near_bottom = has_more
-            && !loading
+            && !retry && !loading
             && scroll.content_size.y > 0.0
             && (scroll.state.offset.y + scroll.inner_rect.height()) >= (scroll.content_size.y - 40.0);
         if has_more {
             ui.horizontal(|ui| {
                 ui.weak(format!("已加载 {} / {} 项", entries.len(), total));
-                if (ui.add_enabled(!loading, egui::Button::new("加载更多")).clicked() || near_bottom)
+                if (ui.add_enabled(!loading, egui::Button::new(if retry { "重试加载" } else { "加载更多" })).clicked() || near_bottom)
                     && action.is_none()
                 {
                     action = Some(PaneAction::LoadMore);
@@ -1583,13 +1601,14 @@ impl FilesView {
     ) {
         let Some(tx) = cmd_tx else { return };
         if self.local_loading { return; }
-        let remote_items: Vec<(String, bool)> = remote_entries
+        let remote_items: Vec<(String, bool, Option<u64>)> = remote_entries
             .iter()
             .filter(|e| self.remote_selected.contains(&e.name))
             .map(|e| {
                 (
                     files::path_join_for_platform(remote_dir, &e.name, remote_platform),
                     e.is_dir,
+                    e.size,
                 )
             })
             .collect();
@@ -1605,6 +1624,7 @@ impl FilesView {
     fn show_transfer_queue(
         &mut self,
         ui: &mut egui::Ui,
+        session: &Mutex<FileSessionState>,
         transfers: &[files::TransferItem],
         cmd_tx: &Option<tokio::sync::mpsc::UnboundedSender<FileCmd>>,
     ) {
@@ -1613,7 +1633,7 @@ impl FilesView {
             .filter(|j| {
                 matches!(
                     j.status,
-                    TransferStatus::Running | TransferStatus::AwaitingConflict { .. }
+                    TransferStatus::Running | TransferStatus::Verifying | TransferStatus::Saving | TransferStatus::AwaitingConflict { .. }
                 )
             })
             .count();
@@ -1691,6 +1711,8 @@ impl FilesView {
                         );
 
                         match &job.status {
+                            TransferStatus::Verifying => { ui.weak("校验中…"); }
+                            TransferStatus::Saving => { ui.weak("正在保存…"); }
                             TransferStatus::Queued => {
                                 ui.weak("等待中…");
                             }
@@ -1731,11 +1753,10 @@ impl FilesView {
                                 job.status,
                                 TransferStatus::Queued
                                     | TransferStatus::Running
+                                    | TransferStatus::Verifying
                                     | TransferStatus::AwaitingConflict { .. }
-                            ) && ui.small_button("取消").clicked()
-                                && let Some(tx) = cmd_tx
-                            {
-                                let _ = tx.send(FileCmd::CancelTransfer { job_id: job.id });
+                            ) && ui.small_button("取消").clicked() {
+                                session.lock().unwrap().cancel_transfer(job.id);
                             }
                             if matches!(
                                 job.status,
@@ -2039,7 +2060,7 @@ impl FilesView {
                         ui.colored_label(
                             Color32::from_rgb(175, 45, 45),
                             format!(
-                                "即将覆盖「{file_name}」以及本次队列中后续所有重名文件，原有内容将被替换。"
+                                "即将覆盖「{file_name}」以及本批次后续所有重名文件，原有内容将被替换。"
                             ),
                         );
                         ui.horizontal(|ui| {
@@ -2102,22 +2123,21 @@ impl FilesView {
             ui.label(format!("文件：{}", job.display_name));
             ui.weak(format!(
                 "源文件大小：{}  ·  目标现有：{}（修改时间 {}）",
-                files::format_size(Some(job.total_bytes)),
+                files::format_size(job.size_known.then_some(job.total_bytes)),
                 files::format_size(*existing_size),
                 files::format_time(*existing_modified),
             ));
             ui.separator();
-            ui.horizontal(|ui| {
-                ui.label("另存为名称：");
+            ui.collapsing("自定义副本名称", |ui| {
                 crate::ui::edit_menu(
                     ui,
-                    egui::TextEdit::singleline(&mut self.conflict_save_as).desired_width(260.0),
+                    egui::TextEdit::singleline(&mut self.conflict_save_as).desired_width(300.0),
                     false,
                 );
             });
             ui.checkbox(
                 &mut self.conflict_apply_all,
-                "对本次队列后续重名文件执行相同操作",
+                "应用到本批次其余重名文件",
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -2150,7 +2170,7 @@ impl FilesView {
                         });
                     }
                 }
-                if ui.button("另存为").clicked()
+                if ui.button("保留两份").clicked()
                     && let Some(tx) = cmd_tx
                 {
                     let name = self.conflict_save_as.trim().to_owned();

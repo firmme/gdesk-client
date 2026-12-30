@@ -70,7 +70,10 @@ impl TerminalView {
             active_tab_id,
             cmd_tx,
         ) = {
-            let st = session.lock().unwrap();
+            let mut st = session.lock().unwrap();
+            if std::mem::take(&mut st.input_warning) {
+                self.toast("输入未送达，请检查连接并核对命令");
+            }
             (
                 st.ready,
                 st.incompatible.clone(),
@@ -127,11 +130,11 @@ impl TerminalView {
                         .last_sent_size
                         .map(|(_, r, c)| (r, c))
                         .unwrap_or((30, 100));
-                    let _ = tx.send(TermCmd::OpenTab {
+                    if tx.try_send(TermCmd::OpenTab {
                         shell_id: self.selected_shell.clone(),
                         rows,
                         cols,
-                    });
+                    }).is_err() { self.toast("终端繁忙，操作未发送"); }
                     self.scrollback = 0;
                     self.selection = None;
                 }
@@ -152,10 +155,10 @@ impl TerminalView {
                 .clicked()
                 && let (Some(tx), Some(tab_id)) = (&cmd_tx, active_tab_id)
             {
-                let _ = tx.send(TermCmd::Input {
+                if tx.try_send(TermCmd::Input {
                     tab_id,
                     bytes: vec![0x03],
-                });
+                }).is_err() { self.toast("终端繁忙，操作未发送"); }
             }
             if ui
                 .add_enabled(active_running, egui::Button::new("粘贴"))
@@ -174,7 +177,7 @@ impl TerminalView {
                 let mut bytes = Vec::new();
                 append_paste(&mut bytes, &text, bracketed);
                 self.scrollback = 0;
-                let _ = tx.send(TermCmd::Input { tab_id, bytes });
+                if tx.try_send(TermCmd::Input { tab_id, bytes }).is_err() { self.toast("终端繁忙，操作未发送"); }
             }
             if ui.small_button("A-").on_hover_text("缩小字号").clicked() {
                 self.font_size = (self.font_size - 1.0).clamp(11.0, 22.0);
@@ -271,7 +274,7 @@ impl TerminalView {
         if let Some(id) = close_tab
             && let Some(tx) = &cmd_tx
         {
-            let _ = tx.send(TermCmd::CloseTab { tab_id: id });
+            if tx.try_send(TermCmd::CloseTab { tab_id: id }).is_err() { self.toast("终端繁忙，操作未发送"); }
             self.selection = None;
         }
 
@@ -354,11 +357,11 @@ impl TerminalView {
                 Some((pid, r, c, since)) if pid == tab_id && r == fit_rows && c == fit_cols => {
                     if since.elapsed() >= Duration::from_millis(60) {
                         if let Some(tx) = &cmd_tx {
-                            let _ = tx.send(TermCmd::Resize {
+                            if tx.try_send(TermCmd::Resize {
                                 tab_id,
                                 rows: fit_rows,
                                 cols: fit_cols,
-                            });
+                            }).is_err() { self.toast("终端繁忙，操作未发送"); }
                         }
                         self.last_sent_size = Some((tab_id, fit_rows, fit_cols));
                         self.pending_resize = None;
@@ -518,10 +521,10 @@ impl TerminalView {
             && let Some(tx) = &cmd_tx
         {
             self.scrollback = 0;
-            let _ = tx.send(TermCmd::Input {
+            if tx.try_send(TermCmd::Input {
                 tab_id,
                 bytes: outgoing,
-            });
+            }).is_err() { self.toast("终端繁忙，操作未发送"); }
         }
 
         // Right-click context menu on terminal canvas
@@ -547,7 +550,7 @@ impl TerminalView {
                     let mut buf = Vec::new();
                     append_paste(&mut buf, &text, bracketed_paste);
                     self.scrollback = 0;
-                    let _ = tx.send(TermCmd::Input { tab_id, bytes: buf });
+                    if tx.try_send(TermCmd::Input { tab_id, bytes: buf }).is_err() { self.toast("终端繁忙，操作未发送"); }
                 }
                 ui.close();
             }
@@ -560,10 +563,10 @@ impl TerminalView {
                 .clicked()
             {
                 if let Some(tx) = &cmd_tx {
-                    let _ = tx.send(TermCmd::Input {
+                    if tx.try_send(TermCmd::Input {
                         tab_id,
                         bytes: vec![0x03],
-                    });
+                    }).is_err() { self.toast("终端繁忙，操作未发送"); }
                 }
                 ui.close();
             }
@@ -575,10 +578,10 @@ impl TerminalView {
                 .clicked()
             {
                 if let Some(tx) = &cmd_tx {
-                    let _ = tx.send(TermCmd::Input {
+                    if tx.try_send(TermCmd::Input {
                         tab_id,
                         bytes: vec![0x0c],
-                    });
+                    }).is_err() { self.toast("终端繁忙，操作未发送"); }
                 }
                 ui.close();
             }

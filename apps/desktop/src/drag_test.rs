@@ -206,6 +206,7 @@ async fn live(run: Arc<Mutex<Run>>, peer: String) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         tx.send(Msg::Open {
+            request_id: None,
             peer: id,
             kind: Kind::Desktop,
         })

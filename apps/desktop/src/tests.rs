@@ -138,13 +138,16 @@ async fn pty_echo() -> Result<()> {
     });
     let wait = async {
         loop {
-            if panel.lock().unwrap().output.contains("99687") {
+            let session = panel.lock().unwrap().terminal.clone();
+            if session.is_some_and(|st| st.lock().unwrap().tabs.iter().any(|tab| {
+                tab.parser.lock().unwrap().screen().contents().contains("99687")
+            })) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     };
-    tokio::select! {res=terminal(true,&c,&panel,&mut rx)=>{res?;anyhow::bail!("early exit")},res=timeout(Duration::from_secs(7),wait)=>{if res.is_err(){eprintln!("test terminal bytes {:?}",panel.lock().unwrap().output.as_bytes().iter().take(96).collect::<Vec<_>>());}res?}}
+    tokio::select! {res=terminal(true,&c,&panel,&mut rx)=>{res?;anyhow::bail!("early exit")},res=timeout(Duration::from_secs(7),wait)=>{res?}}
     serve.abort();
     Ok(())
 }

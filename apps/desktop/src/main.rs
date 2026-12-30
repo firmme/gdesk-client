@@ -137,6 +137,7 @@ struct Model {
     updates: updates::Updates,
     account_ready: bool,
     feature_permissions_supported: bool,
+    feature_patch_supported: bool,
     cross_assist_supported: bool,
     self_permissions: FeaturePermissions,
     audit: audit::Model,
@@ -148,8 +149,12 @@ struct Model {
     assist: assist::Access,
     codes: HashMap<String, String>,
     benchmarks: HashMap<String, String>,
+    preference_writer: Option<std::sync::mpsc::SyncSender<()>>,
     preferences: preferences::Store,
-    connecting_viewport: Option<[u32; 3]>,
+    request_ids_supported: bool,
+    pending_ids: HashMap<String, u64>,
+    pending_viewports: HashMap<String, [u32; 3]>,
+    session_viewports: HashMap<String, [u32; 3]>,
     app_window_pending: HashMap<String, AppIntent>,
     app_window_requests: HashMap<String, AppIntent>,
     app_unlock_peer: Option<(String, AppIntent)>,
@@ -457,6 +462,7 @@ fn main() -> Result<()> {
                 v.online = false;
                 v.account_ready = false;
                 v.feature_permissions_supported = false;
+                v.feature_patch_supported = false;
                 v.self_permissions = FeaturePermissions::default();
                 v.audit = audit::Model::default();
                 if res.is_err() && (!v.outbound_sessions.is_empty() || !v.pending.is_empty()) {
@@ -470,6 +476,10 @@ fn main() -> Result<()> {
                 if res.is_ok() { v.restart_wait.clear(); }
                 v.sessions.clear();
                 v.controller = None;
+                v.request_ids_supported = false;
+                v.pending_ids.clear();
+                v.pending_viewports.clear();
+                v.session_viewports.clear();
                 v.pending.clear();
                 v.pending_kind.clear();
                 v.app_window_pending.clear();
@@ -535,6 +545,7 @@ fn main() -> Result<()> {
                         sample = Some(Instant::now());
                         let _ = tx
                             .send(Msg::Open {
+                                request_id: None,
                                 peer: p.id,
                                 kind: if preview {
                                     Kind::Desktop
@@ -611,7 +622,10 @@ fn main() -> Result<()> {
             }
         });
     } else {
-        let result = ui::show(state, tx, id, task.abort_handle());
+        let writer = preferences::start_writer(&state)?;
+        let result = ui::show(state.clone(), tx, id, task.abort_handle());
+        state.lock().unwrap().preference_writer.take();
+        let _ = writer.join();
         task.abort();
         drop(_guard);
         rt.shutdown_timeout(Duration::from_secs(2));
@@ -632,6 +646,7 @@ fn remove_session(state: &Shared, sid: &str) -> Option<String> {
     v.live_links.remove(sid);
     v.panels.remove(sid);
     v.outbound_sessions.remove(sid);
+    v.session_viewports.remove(sid);
     v.app_window_sessions.remove(sid);
     v.android_control_sessions.remove(sid);
     v.app_window_requests.remove(sid);
@@ -661,6 +676,52 @@ fn session_hint(reason: &str) -> &'static str {
         "会话中断，请在对端确认连接请求、访问权限与网络状态。"
     }
 }
+impl Model {
+    fn track_request(&mut self, key: String, kind: Kind, id: Option<u64>) {
+        self.pending.insert(key.clone(), Instant::now());
+        self.pending_kind.insert(key.clone(), kind);
+        if let Some(id) = id { self.pending_ids.insert(key, id); }
+    }
+
+    fn matches_request(&self, key: &str, kind: Kind, id: Option<u64>) -> bool {
+        self.pending_kind.get(key) == Some(&kind)
+            && self.pending.contains_key(key)
+            && self.pending_ids.get(key).copied() == id
+    }
+
+    fn clear_request(&mut self, key: &str, reason: &str) {
+        self.pending.remove(key);
+        self.pending_kind.remove(key);
+        self.pending_ids.remove(key);
+        self.pending_viewports.remove(key);
+        self.pending_android_control.remove(key);
+        self.desktop_request_pending.remove(key);
+        self.reconnect_watch.remove(key);
+        self.codes.remove(key);
+        if self.app_window_pending.remove(key) == Some(AppIntent::Scan)
+            && matches!(self.app_catalogs.get(key), Some(AppCatalogState::Loading))
+        {
+            self.app_catalogs.insert(key.into(), AppCatalogState::Error(reason.into()));
+        }
+    }
+}
+
+#[test]
+fn pending_replies_are_scoped_and_late_attempts_are_rejected() {
+    let mut m = Model::default();
+    m.track_request("a".into(), Kind::Files, Some(1));
+    m.track_request("b".into(), Kind::Desktop, Some(2));
+    m.app_window_pending.insert("b".into(), AppIntent::Scan);
+    m.clear_request("a", "offline");
+    assert!(m.matches_request("b", Kind::Desktop, Some(2)));
+    assert!(m.app_window_pending.get("b") == Some(&AppIntent::Scan));
+    m.clear_request("b", "timeout");
+    m.track_request("b".into(), Kind::Desktop, Some(3));
+    assert!(!m.matches_request("b", Kind::Desktop, Some(2)));
+    assert!(!m.matches_request("b", Kind::Desktop, None));
+    assert!(!m.matches_request("b", Kind::Terminal, Some(3)));
+}
+
 fn target_names<'a>(model: &Model, peers: impl Iterator<Item = &'a str>) -> String {
     let mut names: Vec<_> = peers.map(|id| model.peers.iter().find(|d| d.id == id)
         .map(|d| d.name.clone())
@@ -794,6 +855,8 @@ async fn run(
             v.audit.supported = audit_supported;
             v.audit.feishu_toggle_supported = feishu_toggle_supported;
             v.feature_permissions_supported = perms_supported;
+            v.feature_patch_supported = supports_feature_patch(&nonce);
+            v.request_ids_supported = supports_request_ids(&nonce);
             v.cross_assist_supported = supports_cross_assist(&nonce);
             Msg::Hello{id:hex::encode(key.verifying_key()),name:name.into(),sig:sign(&key,&format!("udphole/1/{nonce}/{name}")),version:1,app_version:Some(env!("CARGO_PKG_VERSION").into()),form_factor:device_form_factor().map(str::to_owned),assistance:true,controller_roster:true,desktop_presence:true,lan_hints:lan_supported.then(||lan_hints.clone()),lan_probe:supports_lan_probe(&nonce)&&!diag&&!interactive_admin(),cross_assist:!interactive_admin() && !diag}
         },
@@ -885,7 +948,8 @@ async fn run(
             if allowed&&!diag&&!interactive_admin(){probes.start(sid,peer,caller,key.clone(),out.clone());}
             continue
         }
-        Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only,lan_fast,lan_preferred}=>{
+        Msg::Prepare{sid,peer,kind,caller,ticket,confirm_only,lan_fast,lan_preferred,request_id}=>{
+        let request_key = if confirm_only { assist_pending_key(&assist::machine(&peer)) } else { peer.clone() };
         let cross_valid = !confirm_only || (kind == Kind::Assist
             && !interactive_admin() && !diag
             && {
@@ -912,7 +976,7 @@ async fn run(
             operation_log::record(session_log.as_ref(), "connect", "denied", Default::default());
             Msg::Closed(sid)
         } else {
-        let code=if caller && kind==Kind::Assist {state.lock().unwrap().codes.remove(&peer)}else{None};
+        let code;
         let (tx,rx)=mpsc::channel(8);let v=state.clone();let id=sid.clone();let done=out.clone();
         let route=std::env::var("UH_ROUTE").unwrap_or_else(|_| {
             if caller {state.lock().unwrap().preferences.route(&peer).wire().into()} else {"auto".into()}
@@ -922,19 +986,22 @@ async fn run(
         handles.insert(sid.clone(),(tx,r.peer.clone(),confirm_only));
         {
             let mut model=state.lock().unwrap();
+            if caller && !diag && !model.matches_request(&request_key, kind, request_id) {
+                handles.remove(&sid);
+                let _ = out.try_send(Msg::Closed(sid));
+                continue;
+            }
+            code = if caller && kind == Kind::Assist { model.codes.remove(&r.peer) } else { None };
             model.cancellations.insert(sid.clone(),cancel);
             model.session_peers.insert(sid.clone(),r.peer.clone());
             if caller {
-                let name = if confirm_only {
-                    let machine = assist::machine(&r.peer);
-                    let key = assist_pending_key(&machine);
-                    model.pending.remove(&key);
-                    model.pending_kind.remove(&key);
-                    machine
-                } else {
+                let name = if confirm_only { assist::machine(&r.peer) } else {
                     model.peers.iter().find(|d|d.id==r.peer).map(|d|d.name.clone()).unwrap_or_else(||r.peer.clone())
                 };
-                let request_key = if confirm_only { assist_pending_key(&assist::machine(&r.peer)) } else { r.peer.clone() };
+                model.pending_ids.remove(&request_key);
+                if let Some(viewport) = model.pending_viewports.remove(&request_key) {
+                    model.session_viewports.insert(sid.clone(), viewport);
+                }
                 if kind.is_desktop() && model.pending_android_control.remove(&request_key) {
                     model.android_control_sessions.insert(sid.clone());
                 }
@@ -954,9 +1021,8 @@ async fn run(
                     model.app_window_requests.insert(sid.clone(), intent);
                 }
                 let label=format!("{name} · {feature} · 正在连接…");
-                model.pending.remove(&r.peer);
-                model.pending_kind.remove(&r.peer);
-                model.failure=None;
+                model.pending.remove(&request_key);
+                model.pending_kind.remove(&request_key);
                 model.outbound_sessions.insert(sid.clone(), (r.peer.clone(), kind));
                 model.sessions.insert(sid,label);
             }
@@ -1039,8 +1105,11 @@ async fn run(
         m@Msg::Route{..}|m@Msg::LanOffer{..}|m@Msg::LanResult{..}|m@Msg::Start(_)=>{let sid=match &m{Msg::Start(s)|Msg::Route{sid:s,..}|Msg::LanOffer{sid:s,..}|Msg::LanResult{sid:s,..}=>s,_=>unreachable!()};
         if sid.starts_with("probe-"){probes.deliver(sid,m.clone());continue}
         if let Some((ch,_,_))=handles.get(sid){let _=ch.try_send(m);}continue}
-        Msg::Conflict{peer,affected}=>{
+        Msg::Conflict{peer,affected,request_id}=>{
             let mut v=state.lock().unwrap();
+            if !v.matches_request(&peer,Kind::Desktop,request_id) { continue; }
+            v.pending_ids.remove(&peer);
+            v.pending_viewports.remove(&peer);
             v.pending.remove(&peer);
             v.pending_kind.remove(&peer);
             v.pending_android_control.remove(&peer);
@@ -1057,26 +1126,24 @@ async fn run(
             }
             continue
         }
-        Msg::Error(e)=>{
+        error @ (Msg::Error(_) | Msg::RequestError { .. })=>{
             let mut v=state.lock().unwrap();
-            let request_targets=target_names(&v,v.pending.keys().map(String::as_str));
-            v.reconnect_watch.clear();
-            v.pending.clear();
-            v.pending_kind.clear();
-            v.pending_android_control.clear();
-            v.desktop_request_pending.clear();
-            let pending_apps: Vec<_> = v.app_window_pending.drain().collect();
-            for (peer, intent) in pending_apps {
-                if intent == AppIntent::Scan
-                    && matches!(v.app_catalogs.get(&peer), Some(AppCatalogState::Loading))
-                {
-                    v.app_catalogs.insert(
-                        peer,
-                        AppCatalogState::Error("扫描应用请求失败，请重试。".into()),
-                    );
+            let (key, e) = match error {
+                Msg::RequestError { request_id, message } => {
+                    let Some(key) = v.pending_ids.iter().find_map(|(key, id)| (*id == request_id).then(|| key.clone())) else { continue };
+                    (Some(key), message)
                 }
-            }
-            v.codes.clear();
+                // Legacy hubs cannot identify which concurrent request failed.
+                Msg::Error(message) => {
+                    let key = if !v.request_ids_supported && v.pending.len() == 1 {
+                        v.pending.keys().next().cloned()
+                    } else { None };
+                    (key, message)
+                }
+                _ => unreachable!(),
+            };
+            let request_targets = target_names(&v, key.as_deref().into_iter());
+            if let Some(key) = key { v.clear_request(&key, "扫描应用请求失败，请重试。"); }
             let hint:String=match e.as_str(){
                 "等待旧桌面断开超时"=>"切换超时，请在原被控端断开桌面并检查网络后重试。".into(),
                 "客户端版本不兼容"=>"请先更新双方客户端再使用远程协助或端口映射。".into(),
@@ -1114,9 +1181,12 @@ async fn run(
         if !perms_supported
             && matches!(
                 m,
-                Msg::SubscribePermissions | Msg::SetDevicePermissions { .. }
+                Msg::SubscribePermissions | Msg::SetDevicePermissions { .. } | Msg::SetDeviceFeature { .. }
             )
         {
+            continue;
+        }
+        if matches!(m, Msg::SetDeviceFeature { .. }) && !state.lock().unwrap().feature_patch_supported {
             continue;
         }
         if let Msg::Stop(sid) = &m {

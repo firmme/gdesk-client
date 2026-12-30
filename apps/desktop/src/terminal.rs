@@ -255,6 +255,12 @@ async fn write_frame(s: &mut SendStream, kind: u8, payload: &[u8]) -> Result<()>
     Ok(())
 }
 
+// Keep the in-flight read inside the stream. Losing a select branch must
+// never drop a partially consumed header or payload.
+fn frames(b: &mut RecvStream) -> impl futures_util::Stream<Item = Result<Option<(u8, Vec<u8>)>>> {
+    futures_util::stream::unfold(b, |b| async move { Some((read_frame(b).await, b)) })
+}
+
 async fn read_frame(b: &mut RecvStream) -> Result<Option<(u8, Vec<u8>)>> {
     let mut header = [0u8; 5];
     match b.read_exact(&mut header).await {
@@ -415,6 +421,8 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream, log: Option<crate::o
         }
     });
 
+    let incoming = frames(&mut b);
+    tokio::pin!(incoming);
     loop {
         tokio::select! {
             chunk = out_rx.recv() => {
@@ -437,7 +445,7 @@ async fn serve_v2_tab(mut s: SendStream, mut b: RecvStream, log: Option<crate::o
                     }
                 }
             }
-            frame = read_frame(&mut b) => {
+            Some(frame) = futures_util::StreamExt::next(&mut incoming) => {
                 match frame {
                     Ok(Some((FRAME_DATA, bytes))) => {
                         if in_tx.send(bytes).await.is_err() {
@@ -589,7 +597,6 @@ pub enum TabStatus {
 
 pub enum TabMsg {
     Input(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
     Close,
 }
 
@@ -600,10 +607,12 @@ pub struct TermTab {
     pub rows: u16,
     pub cols: u16,
     pub parser: Arc<Mutex<vt100::Parser>>,
+    resize: tokio::sync::watch::Sender<(u16, u16)>,
     pub tx: Option<mpsc::Sender<TabMsg>>,
     pub version: u64,
 }
 
+#[derive(Debug)]
 pub enum TermCmd {
     OpenTab {
         shell_id: String,
@@ -634,7 +643,8 @@ pub struct TermSessionState {
     pub default_shell: String,
     pub tabs: Vec<TermTab>,
     pub active_tab: Option<u64>,
-    pub cmd_tx: Option<mpsc::UnboundedSender<TermCmd>>,
+    pub cmd_tx: Option<mpsc::Sender<TermCmd>>,
+    pub input_warning: bool,
 }
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
@@ -659,7 +669,7 @@ pub async fn run_controller(
     p: &PanelRef,
     legacy_rx: &mut mpsc::Receiver<Action>,
 ) -> Result<()> {
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<TermCmd>();
+    let (cmd_tx, mut cmd_rx) = mpsc::channel::<TermCmd>(256);
     let state = Arc::new(Mutex::new(TermSessionState {
         cmd_tx: Some(cmd_tx.clone()),
         ..Default::default()
@@ -701,7 +711,7 @@ pub async fn run_controller(
     };
 
     // Open initial tab automatically
-    let _ = cmd_tx.send(TermCmd::OpenTab {
+    let _ = cmd_tx.try_send(TermCmd::OpenTab {
         shell_id: default_shell,
         rows: 30,
         cols: 100,
@@ -719,7 +729,9 @@ pub async fn run_controller(
                 if let Action::Text(text) = a {
                     let active = state.lock().unwrap().active_tab;
                     if let Some(tab_id) = active {
-                        let _ = cmd_tx.send(TermCmd::Input { tab_id, bytes: text.into_bytes() });
+                        if cmd_tx.try_send(TermCmd::Input { tab_id, bytes: text.into_bytes() }).is_err() {
+                            state.lock().unwrap().input_warning = true;
+                        }
                     }
                 }
             }
@@ -731,6 +743,7 @@ pub async fn run_controller(
                         let cols = cols.clamp(20, 400);
                         let tab_id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
                         let (in_tx, in_rx) = mpsc::channel::<TabMsg>(256);
+                        let (resize, sizes) = tokio::sync::watch::channel((rows, cols));
                         let parser = Arc::new(Mutex::new(vt100::Parser::new(rows, cols, SCROLLBACK_LINES)));
                         let title = {
                             let mut st = state.lock().unwrap();
@@ -747,6 +760,7 @@ pub async fn run_controller(
                                 rows,
                                 cols,
                                 parser: parser.clone(),
+                                resize,
                                 tx: Some(in_tx),
                                 version: 0,
                             });
@@ -768,6 +782,7 @@ pub async fn run_controller(
                                 cols,
                                 parser,
                                 in_rx,
+                                sizes,
                             )
                             .await;
                         });
@@ -802,27 +817,17 @@ pub async fn run_controller(
                                 .find(|t| t.id == tab_id && t.status == TabStatus::Running)
                                 .and_then(|t| t.tx.clone())
                         };
-                        if let Some(tx) = tx {
-                            // Never queue unbounded commands if disconnected or stalled.
-                            let _ = tx.try_send(TabMsg::Input(bytes));
-                        }
+                        let sent = if let Some(tx) = tx {
+                            tx.send_timeout(TabMsg::Input(bytes), Duration::from_secs(2)).await.is_ok()
+                        } else { false };
+                        if !sent { state.lock().unwrap().input_warning = true; }
                     }
                     TermCmd::Resize { tab_id, rows, cols } => {
                         let rows = rows.clamp(6, 200);
                         let cols = cols.clamp(20, 400);
-                        let tx = {
-                            let mut st = state.lock().unwrap();
-                            if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
-                                tab.rows = rows;
-                                tab.cols = cols;
-                                tab.parser.lock().unwrap().screen_mut().set_size(rows, cols);
-                                tab.tx.clone()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(tx) = tx {
-                            let _ = tx.try_send(TabMsg::Resize { rows, cols });
+                        let st = state.lock().unwrap();
+                        if let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) {
+                            tab.resize.send_replace((rows, cols));
                         }
                     }
                 }
@@ -857,6 +862,7 @@ async fn run_controller_tab(
     cols: u16,
     parser: Arc<Mutex<vt100::Parser>>,
     mut in_rx: mpsc::Receiver<TabMsg>,
+    mut sizes: tokio::sync::watch::Receiver<(u16, u16)>,
 ) {
     let log = panel.lock().unwrap().log_context.clone();
     let mut history = crate::operation_log::Span::start(log, "tab", Default::default());
@@ -904,8 +910,26 @@ async fn run_controller_tab(
     history.record("tab_open", "success", Default::default());
     let mut exit_status: Option<TabStatus> = None;
 
+    let incoming = frames(&mut b);
+    tokio::pin!(incoming);
     loop {
         tokio::select! {
+            Ok(()) = sizes.changed() => {
+                let (rows, cols) = *sizes.borrow_and_update();
+                let mut payload = [0u8; 4];
+                payload[0..2].copy_from_slice(&rows.to_be_bytes());
+                payload[2..4].copy_from_slice(&cols.to_be_bytes());
+                if write_frame(&mut s, FRAME_RESIZE, &payload).await.is_err() {
+                    exit_status = Some(TabStatus::Disconnected("调整尺寸失败".into()));
+                    break;
+                }
+                let mut st = state.lock().unwrap();
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.rows = rows;
+                    tab.cols = cols;
+                    tab.parser.lock().unwrap().screen_mut().set_size(rows, cols);
+                }
+            }
             msg = in_rx.recv() => {
                 match msg {
                     Some(TabMsg::Input(bytes)) => {
@@ -919,15 +943,6 @@ async fn run_controller_tab(
                             break;
                         }
                     }
-                    Some(TabMsg::Resize { rows, cols }) => {
-                        let mut payload = [0u8; 4];
-                        payload[0..2].copy_from_slice(&rows.to_be_bytes());
-                        payload[2..4].copy_from_slice(&cols.to_be_bytes());
-                        if write_frame(&mut s, FRAME_RESIZE, &payload).await.is_err() {
-                            exit_status = Some(TabStatus::Disconnected("调整尺寸失败".into()));
-                            break;
-                        }
-                    }
                     Some(TabMsg::Close) | None => {
                         let _ = write_frame(&mut s, FRAME_CLOSE, &[]).await;
                         let _ = s.finish();
@@ -936,11 +951,10 @@ async fn run_controller_tab(
                     }
                 }
             }
-            frame = read_frame(&mut b) => {
+            Some(frame) = futures_util::StreamExt::next(&mut incoming) => {
                 match frame {
                     Ok(Some((FRAME_DATA, bytes))) => {
-                        let is_active = state.lock().unwrap().active_tab == Some(tab_id);
-                        let (dsr_reply, contents) = {
+                        let dsr_reply = {
                             let mut p = parser.lock().unwrap();
                             p.process(&bytes);
                             let dsr = if bytes.windows(4).any(|w| w == b"\x1b[6n") {
@@ -949,22 +963,15 @@ async fn run_controller_tab(
                             } else {
                                 None
                             };
-                            let text = is_active.then(|| p.screen().contents());
-                            (dsr, text)
+                            dsr
                         };
                         if let Some(reply) = dsr_reply {
                             let _ = write_frame(&mut s, FRAME_DATA, reply.as_bytes()).await;
                         }
                         {
                             let mut st = state.lock().unwrap();
-                            let still_active = st.active_tab == Some(tab_id);
                             if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                                 tab.version = tab.version.wrapping_add(1);
-                            }
-                            if still_active
-                                && let Some(text) = contents
-                            {
-                                panel.lock().unwrap().output = text;
                             }
                         }
                     }
@@ -1016,6 +1023,25 @@ mod tests {
         assert_eq!(encode_key(Key::Tab, Modifiers::SHIFT, false), Some(b"\x1b[Z".to_vec()));
         assert_eq!(encode_key(Key::ArrowUp, Modifiers::NONE, false), Some(b"\x1b[A".to_vec()));
         assert_eq!(encode_key(Key::ArrowUp, Modifiers::NONE, true), Some(b"\x1bOA".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn fragmented_frame_survives_competing_events() -> Result<()> {
+        use futures_util::StreamExt;
+        let (_a, _b, client, host) = crate::tests::pair().await?;
+        let mut sender = client.open_uni().await?;
+        sender.write_all(&[FRAME_DATA, 0]).await?;
+        let mut recv = host.accept_uni().await?;
+        let stream = frames(&mut recv);
+        tokio::pin!(stream);
+        for chunk in [&[0u8, 0, 3, 1][..], &[2, 3]] {
+            assert!(tokio::time::timeout(Duration::from_millis(20), stream.next()).await.is_err());
+            sender.write_all(chunk).await?;
+        }
+        sender.finish()?;
+        let next = tokio::time::timeout(Duration::from_secs(2), stream.next()).await?;
+        assert_eq!(next.unwrap()?, Some((FRAME_DATA, vec![1, 2, 3])));
+        Ok(())
     }
 
     fn pid_is_alive(pid: u32) -> bool {
@@ -1100,7 +1126,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(800)).await;
 
         // 1. Test Resize (cols=132, rows=42)
-        cmd_tx.send(TermCmd::Resize {
+        cmd_tx.try_send(TermCmd::Resize {
             tab_id: tab1,
             rows: 42,
             cols: 132,
@@ -1112,7 +1138,7 @@ mod tests {
         } else {
             "echo \"SZ=$(tput cols)x$(tput lines) MYPID=$$\"\r"
         };
-        cmd_tx.send(TermCmd::Input {
+        cmd_tx.try_send(TermCmd::Input {
             tab_id: tab1,
             bytes: size_cmd.as_bytes().to_vec(),
         })?;
@@ -1137,7 +1163,7 @@ mod tests {
         } else {
             "printf '\\033[32m中文终端测试OK\\033[0m\\n'\r"
         };
-        cmd_tx.send(TermCmd::Input {
+        cmd_tx.try_send(TermCmd::Input {
             tab_id: tab1,
             bytes: ansi_cmd.as_bytes().to_vec(),
         })?;
@@ -1150,14 +1176,14 @@ mod tests {
         } else {
             "echo WAIT_\"START\"; sleep 30; echo NEVER_\"REACHED\"\r"
         };
-        cmd_tx.send(TermCmd::Input {
+        cmd_tx.try_send(TermCmd::Input {
             tab_id: tab1,
             bytes: loop_cmd.as_bytes().to_vec(),
         })?;
         wait_text(tab1, "WAIT_START").await?;
         tokio::time::sleep(Duration::from_millis(250)).await;
         // Send Ctrl+C!
-        cmd_tx.send(TermCmd::Input {
+        cmd_tx.try_send(TermCmd::Input {
             tab_id: tab1,
             bytes: vec![0x03],
         })?;
@@ -1167,7 +1193,7 @@ mod tests {
         } else {
             "echo AFTER_\"CTRL_C_OK\"\r"
         };
-        cmd_tx.send(TermCmd::Input {
+        cmd_tx.try_send(TermCmd::Input {
             tab_id: tab1,
             bytes: after_cmd.as_bytes().to_vec(),
         })?;
@@ -1177,7 +1203,7 @@ mod tests {
 
         // 4. Open a second independent tab (e.g. cmd on Windows or sh on Unix)
         let second_shell = if cfg!(windows) { "cmd" } else { "sh" };
-        cmd_tx.send(TermCmd::OpenTab {
+        cmd_tx.try_send(TermCmd::OpenTab {
             shell_id: second_shell.into(),
             rows: 24,
             cols: 80,
@@ -1196,7 +1222,7 @@ mod tests {
         assert_ne!(tab1, tab2);
 
         // 5. Close tab1 -> verify remote shell PID is actually terminated!
-        cmd_tx.send(TermCmd::CloseTab { tab_id: tab1 })?;
+        cmd_tx.try_send(TermCmd::CloseTab { tab_id: tab1 })?;
         tokio::time::timeout(Duration::from_secs(6), async {
             while pid_is_alive(shell_pid) {
                 tokio::time::sleep(Duration::from_millis(100)).await;

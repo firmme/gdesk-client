@@ -5,7 +5,7 @@ use anyhow::{Result, bail, ensure};
 use quinn::Connection;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -44,6 +44,7 @@ struct TransferJob {
     final_path: Option<String>,
     conflict_info: Option<Value>,
     conflict_mode: String,
+    batch: Arc<Mutex<Option<String>>>,
     save_as_name: Option<String>,
     cancelled: watch::Sender<bool>,
 }
@@ -157,9 +158,19 @@ async fn rpc_v2(c: &Connection, req: Value, priority: i32) -> Result<Value> {
     }
 }
 
-fn emit_queue(jobs: &Arc<Mutex<Vec<TransferJob>>>, ev_tx: &mpsc::UnboundedSender<String>) {
-    let arr: Vec<Value> = jobs.lock().unwrap().iter().map(TransferJob::to_json).collect();
+// IDs increase with enqueue order. Index by ID so progress events don't scan the queue.
+type Jobs = Arc<Mutex<BTreeMap<u64, TransferJob>>>;
+
+fn emit_queue(jobs: &Jobs, ev_tx: &mpsc::UnboundedSender<String>) {
+    let list = jobs.lock().unwrap();
+    let arr: Vec<Value> = list.values().map(TransferJob::to_json).collect();
     let _ = ev_tx.send(format!("fileTransfers {}", Value::Array(arr)));
+}
+
+fn emit_job(jobs: &Jobs, ev_tx: &mpsc::UnboundedSender<String>, id: u64) {
+    if let Some(job) = jobs.lock().unwrap().get(&id) {
+        let _ = ev_tx.send(format!("fileJob {}", job.to_json()));
+    }
 }
 
 pub async fn run(
@@ -206,46 +217,47 @@ pub async fn run(
     };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<String>();
-    let jobs: Arc<Mutex<Vec<TransferJob>>> = Arc::new(Mutex::new(Vec::new()));
+    let jobs = Jobs::default();
     let pending_conflicts: Arc<Mutex<HashMap<u64, oneshot::Sender<(String, Option<String>, bool)>>>> =
         Arc::new(Mutex::new(HashMap::new()));
-    let batch_conflict: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let (xfer_tx, mut xfer_rx) = mpsc::unbounded_channel::<u64>();
 
-    // Initial directory page
-    let init_dir = remote_home.clone();
-    let init_conn = c.clone();
-    let init_ev = ev_tx.clone();
-    tokio::spawn(async move {
-        match rpc_v2(
-            &init_conn,
-            json!({
-                "ListPage": {
-                    "dir": init_dir,
-                    "sort": {"column": "Name", "ascending": true},
-                    "offset": 0,
-                    "limit": 200
+    // Android requests its saved sort on fileReady. iOS expects an automatic home page.
+    #[cfg(not(target_os = "android"))]
+    {
+        let init_dir = remote_home.clone();
+        let init_conn = c.clone();
+        let init_ev = ev_tx.clone();
+        tokio::spawn(async move {
+            match rpc_v2(
+                &init_conn,
+                json!({
+                    "ListPage": {
+                        "dir": init_dir,
+                        "sort": {"column": "Name", "ascending": true},
+                        "offset": 0,
+                        "limit": 200
+                    }
+                }),
+                0,
+            )
+            .await
+            {
+                Ok(mut page) => {
+                    page["append"] = json!(false);
+                    let _ = init_ev.send(format!("filePage {page}"));
                 }
-            }),
-            0,
-        )
-        .await
-        {
-            Ok(mut page) => {
-                page["append"] = json!(false);
-                let _ = init_ev.send(format!("filePage {page}"));
+                Err(e) => {
+                    let _ = init_ev.send(format!("fileError {e}"));
+                }
             }
-            Err(e) => {
-                let _ = init_ev.send(format!("fileError {e}"));
-            }
-        }
-    });
+        });
+    }
 
     // Dedicated background transfer worker
     let w_conn = c.clone();
     let w_jobs = jobs.clone();
     let w_conflicts = pending_conflicts.clone();
-    let w_batch = batch_conflict.clone();
     let w_ev = ev_tx.clone();
     let worker = tokio::spawn(async move {
         let mut q = VecDeque::new();
@@ -255,12 +267,11 @@ pub async fn run(
                 q.push_back(next);
             }
             while let Some(job_id) = q.pop_front() {
-                run_transfer_job(&w_conn, &w_jobs, &w_conflicts, &w_batch, &w_ev, job_id).await;
+                run_transfer_job(&w_conn, &w_jobs, &w_conflicts, &w_ev, job_id).await;
                 while let Ok(next) = xfer_rx.try_recv() {
                     q.push_back(next);
                 }
             }
-            *w_batch.lock().unwrap() = None;
         }
     });
 
@@ -283,6 +294,7 @@ pub async fn run(
                         let asc = cmd["ascending"].as_bool().unwrap_or(true);
                         let offset = cmd["offset"].as_u64().unwrap_or(0) as usize;
                         let limit = cmd["limit"].as_u64().unwrap_or(200) as usize;
+                        let request = cmd["request"].as_u64();
                         let append = cmd["append"].as_bool().unwrap_or(false);
                         let conn = c.clone();
                         let ev = ev_tx.clone();
@@ -301,9 +313,16 @@ pub async fn run(
                             ).await {
                                 Ok(mut page) => {
                                     page["append"] = json!(append);
+                                    if let Some(id) = request { page["request"] = json!(id); }
                                     let _ = ev.send(format!("filePage {page}"));
                                 }
-                                Err(e) => { let _ = ev.send(format!("fileError {e}")); }
+                                Err(e) => {
+                                    let msg = match request {
+                                        Some(id) => format!("fileListError {id} {e}"),
+                                        None => format!("fileError {e}"),
+                                    };
+                                    let _ = ev.send(msg);
+                                }
                             }
                         });
                     }
@@ -358,6 +377,7 @@ pub async fn run(
                             .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect())
                             .unwrap_or_default();
                         let items: Vec<Value> = cmd["items"].as_array().cloned().unwrap_or_default();
+                        let batch = Arc::new(Mutex::new(None));
                         let conflict_mode = cmd["conflict"].as_str().unwrap_or("Ask").to_owned();
                         let conn = c.clone();
                         let jobs_ref = jobs.clone();
@@ -377,7 +397,7 @@ pub async fn run(
                                     let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
                                     let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
                                     ids.push(id);
-                                    list.push(TransferJob {
+                                    list.insert(id, TransferJob {
                                         id,
                                         upload: true,
                                         src_path: local,
@@ -394,6 +414,7 @@ pub async fn run(
                                         final_path: None,
                                         conflict_info: None,
                                         conflict_mode: conflict_mode.clone(),
+                                        batch: batch.clone(),
                                         save_as_name: None,
                                         cancelled: watch::channel(false).0,
                                     });
@@ -411,6 +432,7 @@ pub async fn run(
                         // Optional controller-local correlation; this field is never sent over QUIC.
                         let request = cmd["request"].as_str().filter(|s| s.len() <= 64).map(str::to_owned);
                         let is_batch = cmd["is_batch"].as_bool().unwrap_or(items.len() > 1);
+                        let batch = Arc::new(Mutex::new(None));
                         let conflict_mode = cmd["conflict"].as_str().unwrap_or("Ask").to_owned();
                         let conn = c.clone();
                         let plat = remote_platform.clone();
@@ -475,7 +497,7 @@ pub async fn run(
                                                     let rel = format!("{leaf}/{}", segs.join("/"));
                                                     let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
                                                     ids.push(id);
-                                                    list.push(TransferJob {
+                                                    list.insert(id, TransferJob {
                                                         id,
                                                         upload: false,
                                                         src_path: r_src,
@@ -492,6 +514,7 @@ pub async fn run(
                                                         final_path: None,
                                                         conflict_info: None,
                                                         conflict_mode: conflict_mode.clone(),
+                                                        batch: batch.clone(),
                                                         save_as_name: None,
                                                         cancelled: watch::channel(false).0,
                                                     });
@@ -510,7 +533,7 @@ pub async fn run(
                                     let l_dst = local_dir.join(&leaf);
                                     let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
                                     ids.push(id);
-                                    jobs_ref.lock().unwrap().push(TransferJob {
+                                    jobs_ref.lock().unwrap().insert(id, TransferJob {
                                         id,
                                         upload: false,
                                         src_path: remote,
@@ -527,6 +550,7 @@ pub async fn run(
                                         final_path: None,
                                         conflict_info: None,
                                         conflict_mode: conflict_mode.clone(),
+                                        batch: batch.clone(),
                                         save_as_name: None,
                                         cancelled: watch::channel(false).0,
                                     });
@@ -559,23 +583,24 @@ pub async fn run(
                         }
                         {
                             let mut list = jobs.lock().unwrap();
-                            if let Some(j) = list.iter_mut().find(|j| j.id == id) {
+                            if let Some(j) = list.get_mut(&id) {
                                 j.cancelled.send_replace(true);
-                                if j.status == "queued" || j.status == "conflict" {
+                                if j.status == "queued" {
                                     j.status = "cancelled".into();
                                 }
                             }
                         }
-                        emit_queue(&jobs, &ev_tx);
+                        emit_job(&jobs, &ev_tx, id);
                     }
                     "retry" => {
                         let id = cmd["job_id"].as_u64().unwrap_or(0);
                         let requeue = {
                             let mut list = jobs.lock().unwrap();
-                            if let Some(j) = list.iter_mut().find(|j| j.id == id)
+                            if let Some(j) = list.get_mut(&id)
                                 && (j.status == "failed" || j.status == "cancelled")
                             {
                                 j.cancelled.send_replace(false);
+                                j.batch = Arc::default();
                                 j.status = "queued".into();
                                 j.error = None;
                                 j.note = None;
@@ -586,12 +611,12 @@ pub async fn run(
                             }
                         };
                         if requeue {
-                            emit_queue(&jobs, &ev_tx);
+                            emit_job(&jobs, &ev_tx, id);
                             let _ = xfer_tx.send(id);
                         }
                     }
                     "clear_finished" => {
-                        jobs.lock().unwrap().retain(|j| {
+                        jobs.lock().unwrap().retain(|_, j| {
                             j.status == "queued" || j.status == "running" || j.status == "conflict"
                         });
                         emit_queue(&jobs, &ev_tx);
@@ -610,17 +635,19 @@ pub async fn run(
 
 async fn run_transfer_job(
     c: &Connection,
-    jobs: &Arc<Mutex<Vec<TransferJob>>>,
+    jobs: &Jobs,
     pending_conflicts: &Arc<Mutex<HashMap<u64, oneshot::Sender<(String, Option<String>, bool)>>>>,
-    batch_conflict: &Arc<Mutex<Option<String>>>,
     ev_tx: &mpsc::UnboundedSender<String>,
     job_id: u64,
 ) {
     let snapshot = {
         let mut list = jobs.lock().unwrap();
-        let Some(j) = list.iter_mut().find(|j| j.id == job_id) else {
+        let Some(j) = list.get_mut(&job_id) else {
             return;
         };
+        if j.status != "queued" {
+            return;
+        }
         if *j.cancelled.borrow() {
             j.status = "cancelled".into();
             return;
@@ -630,8 +657,9 @@ async fn run_transfer_job(
         j.conflict_info = None;
         j.clone()
     };
-    emit_queue(jobs, ev_tx);
+    emit_job(jobs, ev_tx, job_id);
 
+    let batch_conflict = &snapshot.batch;
     let effective_conflict = batch_conflict
         .lock()
         .unwrap()
@@ -665,7 +693,7 @@ async fn run_transfer_job(
     let mut download_ready_event = None;
     {
         let mut list = jobs.lock().unwrap();
-        if let Some(j) = list.iter_mut().find(|j| j.id == job_id) {
+        if let Some(j) = list.get_mut(&job_id) {
             j.speed_bps = 0.0;
             j.conflict_info = None;
             match result {
@@ -706,7 +734,7 @@ async fn run_transfer_job(
             }
         }
     }
-    emit_queue(jobs, ev_tx);
+    emit_job(jobs, ev_tx, job_id);
     if let Some(ev) = download_ready_event {
         let _ = ev_tx.send(ev);
     }
@@ -722,7 +750,7 @@ enum Outcome {
 }
 
 async fn wait_conflict(
-    jobs: &Arc<Mutex<Vec<TransferJob>>>,
+    jobs: &Jobs,
     pending_conflicts: &Arc<Mutex<HashMap<u64, oneshot::Sender<(String, Option<String>, bool)>>>>,
     batch_conflict: &Arc<Mutex<Option<String>>>,
     ev_tx: &mpsc::UnboundedSender<String>,
@@ -730,15 +758,20 @@ async fn wait_conflict(
     info: Value,
 ) -> (String, Option<String>) {
     let (tx, rx) = oneshot::channel();
-    pending_conflicts.lock().unwrap().insert(job_id, tx);
     {
+        let mut pending = pending_conflicts.lock().unwrap();
+        pending.insert(job_id, tx);
         let mut list = jobs.lock().unwrap();
-        if let Some(j) = list.iter_mut().find(|j| j.id == job_id) {
+        if let Some(j) = list.get_mut(&job_id) {
+            if *j.cancelled.borrow() {
+                pending.remove(&job_id);
+                return ("Cancel".into(), None);
+            }
             j.status = "conflict".into();
             j.conflict_info = Some(info);
         }
     }
-    emit_queue(jobs, ev_tx);
+    emit_job(jobs, ev_tx, job_id);
 
     let (decision, save_as, apply_all) = rx.await.unwrap_or(("Cancel".into(), None, false));
     if apply_all && matches!(decision.as_str(), "Skip" | "Overwrite" | "SaveAs") {
@@ -746,18 +779,18 @@ async fn wait_conflict(
     }
     {
         let mut list = jobs.lock().unwrap();
-        if let Some(j) = list.iter_mut().find(|j| j.id == job_id) {
+        if let Some(j) = list.get_mut(&job_id) {
             j.status = "running".into();
             j.conflict_info = None;
         }
     }
-    emit_queue(jobs, ev_tx);
+    emit_job(jobs, ev_tx, job_id);
     (decision, save_as)
 }
 
 async fn execute_upload(
     c: &Connection,
-    jobs: &Arc<Mutex<Vec<TransferJob>>>,
+    jobs: &Jobs,
     pending_conflicts: &Arc<Mutex<HashMap<u64, oneshot::Sender<(String, Option<String>, bool)>>>>,
     batch_conflict: &Arc<Mutex<Option<String>>>,
     ev_tx: &mpsc::UnboundedSender<String>,
@@ -777,7 +810,7 @@ async fn execute_upload(
         let modified_ns = meta.modified().ok().and_then(system_time_to_unix_ns);
         {
             let mut list = jobs.lock().unwrap();
-            if let Some(j) = list.iter_mut().find(|j| j.id == snapshot.id) {
+            if let Some(j) = list.get_mut(&snapshot.id) {
                 j.total_bytes = size;
             }
         }
@@ -887,12 +920,12 @@ async fn execute_upload(
 
         {
             let mut list = jobs.lock().unwrap();
-            if let Some(j) = list.iter_mut().find(|j| j.id == snapshot.id) {
+            if let Some(j) = list.get_mut(&snapshot.id) {
                 j.done_bytes = done;
                 j.note = note.clone();
             }
         }
-        emit_queue(jobs, ev_tx);
+        emit_job(jobs, ev_tx, snapshot.id);
 
         while left > 0 {
             let n = (left as usize).min(buf.len());
@@ -906,12 +939,12 @@ async fn execute_upload(
                 let speed = sent_bytes as f64 / start_at.elapsed().as_secs_f64().max(0.001);
                 {
                     let mut list = jobs.lock().unwrap();
-                    if let Some(j) = list.iter_mut().find(|j| j.id == snapshot.id) {
+                    if let Some(j) = list.get_mut(&snapshot.id) {
                         j.done_bytes = done;
                         j.speed_bps = speed;
                     }
                 }
-                emit_queue(jobs, ev_tx);
+                emit_job(jobs, ev_tx, snapshot.id);
                 last_emit = Instant::now();
             }
         }
@@ -949,7 +982,7 @@ async fn wait_transfer_cancel(cancel: &watch::Sender<bool>) {
 
 async fn execute_download(
     c: &Connection,
-    jobs: &Arc<Mutex<Vec<TransferJob>>>,
+    jobs: &Jobs,
     pending_conflicts: &Arc<Mutex<HashMap<u64, oneshot::Sender<(String, Option<String>, bool)>>>>,
     batch_conflict: &Arc<Mutex<Option<String>>>,
     ev_tx: &mpsc::UnboundedSender<String>,
@@ -1047,7 +1080,7 @@ async fn execute_download(
     let modified_ns = meta["modified_ns"].as_i64().map(i128::from);
     {
         let mut list = jobs.lock().unwrap();
-        if let Some(j) = list.iter_mut().find(|j| j.id == snapshot.id) {
+        if let Some(j) = list.get_mut(&snapshot.id) {
             j.total_bytes = size;
         }
     }
@@ -1175,12 +1208,12 @@ async fn execute_download(
 
     {
         let mut list = jobs.lock().unwrap();
-        if let Some(j) = list.iter_mut().find(|j| j.id == snapshot.id) {
+        if let Some(j) = list.get_mut(&snapshot.id) {
             j.done_bytes = start_offset;
             j.note = note.clone();
         }
     }
-    emit_queue(jobs, ev_tx);
+    emit_job(jobs, ev_tx, snapshot.id);
 
     let mut done = start_offset;
     let mut left = size
@@ -1205,12 +1238,12 @@ async fn execute_download(
             let speed = recv_bytes as f64 / start_at.elapsed().as_secs_f64().max(0.001);
             {
                 let mut list = jobs.lock().unwrap();
-                if let Some(j) = list.iter_mut().find(|j| j.id == snapshot.id) {
+                if let Some(j) = list.get_mut(&snapshot.id) {
                     j.done_bytes = done;
                     j.speed_bps = speed;
                 }
             }
-            emit_queue(jobs, ev_tx);
+            emit_job(jobs, ev_tx, snapshot.id);
             last_emit = Instant::now();
         }
     }

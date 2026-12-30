@@ -15,6 +15,8 @@ final class FilesModel: ObservableObject {
     @Published private(set) var path=RemoteFilePath(windows:false)
     @Published private(set) var entries=[RemoteFileEntry]()
     @Published private(set) var jobs=[RemoteFileJob]()
+    private var jobIndex=[UInt64:Int]()
+    private var uploadCount=0, uploadsNeedingStage=0
     @Published private(set) var exports=[UInt64:URL]()
     @Published private(set) var total=0
     @Published private(set) var offset=0
@@ -88,6 +90,15 @@ final class FilesModel: ObservableObject {
     func event(_ name:String,_ payload:String) {
         apply(.parse(name,payload))
     }
+    private func needsStage(_ job:RemoteFileJob) -> Bool {
+        job.direction=="upload" && job.status != "completed" && job.status != "skipped"
+    }
+    private func uploadsChanged(completed:Bool) {
+        if !preparing && uploadCount>0 && uploadsNeedingStage==0 {
+            collectStaging(ifCountAtLeast:uploadCount)
+        }
+        if completed && ready { if waiting != nil {refreshWhenFree=true} else {refresh()} }
+    }
     private func apply(_ event:RemoteFileEvent) {
         do {
             switch event {
@@ -116,18 +127,31 @@ final class FilesModel: ObservableObject {
                 total=page.total;offset=page.offset+page.entries.count;more=page.has_more && !page.entries.isEmpty
                 message="已加载 \(offset) / \(total) 项"
                 if refreshWhenFree {refreshWhenFree=false;refresh()}
-            case .jobs(let new):
-                let previous=Dictionary(jobs.map{($0.id,$0.status)},uniquingKeysWith:{a,_ in a})
-                let finishedUpload=new.contains{$0.direction=="upload" && $0.status=="completed" && previous[$0.id] != "completed"}
-                jobs=new
-                // When all uploads succeeded/skipped there is no retry that needs a staged input.
-                if !preparing && new.contains(where:{$0.direction=="upload"}) &&
-                    new.filter({$0.direction=="upload"}).allSatisfy({["completed","skipped"].contains($0.status)}) {
-                    // Keep ambiguous not-yet-enqueued batches until the core acknowledges them.
-                    let count=new.filter({$0.direction=="upload"}).count
-                    collectStaging(ifCountAtLeast:count)
+            case .job(let job):
+                guard let index=jobIndex[job.id],jobs[index].direction==job.direction else{return}
+                let old=jobs[index]
+                jobs[index]=job
+                if job.direction=="upload" && old.status != job.status {
+                    uploadsNeedingStage += (needsStage(job) ? 1 : 0) - (needsStage(old) ? 1 : 0)
+                    uploadsChanged(completed:job.status=="completed")
                 }
-                if finishedUpload,ready { if waiting != nil {refreshWhenFree=true} else {refresh()} }
+            case .jobs(let new):
+                var finishedUpload=false
+                var indices=[UInt64:Int]()
+                uploadCount=0
+                uploadsNeedingStage=0
+                for (index,job) in new.enumerated() {
+                    indices[job.id]=index
+                    guard job.direction=="upload" else{continue}
+                    uploadCount+=1
+                    if needsStage(job) {uploadsNeedingStage+=1}
+                    if job.status=="completed" && jobIndex[job.id].map({jobs[$0].status}) != "completed" {
+                        finishedUpload=true
+                    }
+                }
+                jobIndex=indices
+                jobs=new
+                uploadsChanged(completed:finishedUpload)
             case .group(let group):
                 guard var expected=awaitingGroups[group.request], expected.names.remove(group.name) != nil else{return}
                 if expected.names.isEmpty {awaitingGroups.removeValue(forKey:group.request)}

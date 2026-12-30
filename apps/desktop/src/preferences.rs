@@ -80,7 +80,7 @@ pub fn display_density_label(setting:u16)->String {
 
 macro_rules! profile_overrides {
     ($($field:ident: $ty:ty),+ $(,)?) => {
-        #[derive(Default, Serialize, Deserialize)]
+        #[derive(Clone, Default, Serialize, Deserialize)]
         #[serde(default)]
         pub struct ProfileOverrides {
             #[serde(skip_serializing_if = "VideoOverrides::is_empty")]
@@ -142,7 +142,7 @@ profile_overrides! {
     mouse: ui::MousePolicy,
 }
 
-#[derive(Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct VideoOverrides {
     // Preset and its aspect-fit metadata describe a single setting.
@@ -231,7 +231,7 @@ impl RouteChoice {
         }
     }
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Store {
     // Invert the persisted flag so existing installations remain borderless.
@@ -390,10 +390,53 @@ fn connection_preset(mode: video::Settings) -> video::Settings {
 
 impl Model {
     pub fn save_preferences(&mut self) {
-        if let Err(e) = save("connections.json", &self.preferences) {
-            self.failure = Some(format!("连接设置保存失败 · {e}"));
+        // A queued signal already covers the latest values in the model.
+        if let Some(tx) = &self.preference_writer
+            && let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(())
+        {
+            self.failure = Some("连接设置保存失败，请重新启动客户端".into());
         }
     }
+}
+
+pub fn start_writer(state: &Shared) -> Result<std::thread::JoinHandle<()>> {
+    spawn_writer(state, |snapshot| save("connections.json", snapshot))
+}
+
+fn spawn_writer(state: &Shared, write: impl Fn(&Store) -> Result<()> + Send + 'static)
+    -> Result<std::thread::JoinHandle<()>>
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let model = state.clone();
+    let worker = std::thread::Builder::new().name("connection-settings".into()).spawn(move || {
+        while rx.recv().is_ok() {
+            // Disconnect on shutdown ends the debounce immediately and flushes the last snapshot.
+            while rx.recv_timeout(std::time::Duration::from_millis(300)).is_ok() {}
+            let snapshot = model.lock().unwrap().preferences.clone();
+            if let Err(e) = write(&snapshot) {
+                model.lock().unwrap().failure = Some(format!("连接设置保存失败 · {e}"));
+            }
+        }
+    })?;
+    state.lock().unwrap().preference_writer = Some(tx);
+    Ok(worker)
+}
+
+#[test]
+fn settings_coalesce_and_flush_on_shutdown() {
+    let model = Shared::default();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = spawn_writer(&model, move |s| { tx.send(s.defaults.gain)?; Ok(()) }).unwrap();
+    {
+        let mut state = model.lock().unwrap();
+        for i in 1..=20 {
+            state.preferences.defaults.gain = Some(i as f32 / 10.);
+            state.save_preferences();
+        }
+        state.preference_writer.take();
+    }
+    worker.join().unwrap();
+    assert_eq!(rx.iter().collect::<Vec<_>>(), vec![Some(2.)]);
 }
 
 #[cfg(test)]

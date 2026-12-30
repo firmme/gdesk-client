@@ -404,8 +404,6 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
 
 pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     use eframe::egui::Button;
-    ui.separator();
-    ui.strong("虚拟屏驱动");
     if !cfg!(target_arch = "x86_64") {
         ui.label("一键安装仅支持 Windows 10 / 11 x64。");
         return;
@@ -435,45 +433,34 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
     }
     let (_, present, active, spare) = state.detected.unwrap_or((std::time::Instant::now(), false, false, false));
     ui.label(if state.detected.is_none() {
-        "正在检测虚拟屏驱动状态…"
+        "正在检测…"
     } else if spare {
-        "虚拟屏已就绪，远程应用将自动使用。"
+        "已就绪 · 可用于远程应用"
     } else if active {
-        "虚拟屏已开启，可断开闲置虚拟屏。"
+        "使用中"
     } else if present {
-        "虚拟屏当前为主屏，无法单独用于远程应用。请在驱动工具中新增一块副屏。"
+        "当前为主屏，请在管理工具中添加副屏。"
     } else {
-        "未安装虚拟屏驱动（单应用将回退原窗口模式）。"
+        "未安装 · 远程应用将使用原窗口"
     });
-    let install = ui
-        .add_enabled(
-            !state.busy && !present && !active,
-            Button::new("一键安装虚拟屏驱动"),
-        )
-        .clicked();
-    let manage = ui
-        .add_enabled(
-            !state.busy,
-            Button::new("打开虚拟屏管理工具"),
-        )
-        .clicked();
     let local = maintenance_available(has_sessions);
-    let configure = present && !managed_modes() && ui.add_enabled(!state.busy && local,
-        Button::new("扩展虚拟屏至 5K")).clicked();
     let mut disconnect = false;
     let mut uninstall = false;
-    if ui
-        .add_enabled(!state.busy && active && local, Button::new("断开闲置虚拟屏"))
-        .clicked()
-    {
-        state.pending_confirm = Some(PendingDriverAction::Disconnect);
-    }
-    if ui
-        .add_enabled(!state.busy && present && local, Button::new("卸载虚拟屏驱动"))
-        .clicked()
-    {
-        state.pending_confirm = Some(PendingDriverAction::Uninstall);
-    }
+    let (install, manage, configure) = ui.horizontal_wrapped(|ui| {
+        let install = !present && !active && ui.add_enabled(
+            !state.busy && state.detected.is_some(), Button::new("安装驱动"),
+        ).clicked();
+        let manage = ui.add_enabled(!state.busy, Button::new("管理工具")).clicked();
+        let configure = present && !managed_modes() && ui.add_enabled(!state.busy && local,
+            Button::new("扩展至 5K")).clicked();
+        if active && ui.add_enabled(!state.busy && local, Button::new("断开闲置屏")).clicked() {
+            state.pending_confirm = Some(PendingDriverAction::Disconnect);
+        }
+        if present && ui.add_enabled(!state.busy && local, Button::new("卸载驱动")).clicked() {
+            state.pending_confirm = Some(PendingDriverAction::Uninstall);
+        }
+        (install, manage, configure)
+    }).inner;
     if let Some(pending) = state.pending_confirm {
         let prompt = match pending {
             PendingDriverAction::Disconnect => "断开闲置扩展虚拟屏？（窗口将移回主屏，不卸载驱动）",
@@ -540,7 +527,7 @@ pub fn diagnostics(ui: &mut eframe::egui::Ui, has_sessions: bool) {
             state.message = error.to_string();
         }
     }
-    ui.weak(&state.message);
+    if !state.message.is_empty() { ui.weak(&state.message); }
     ui.ctx().request_repaint_after(Duration::from_secs(3));
 }
 

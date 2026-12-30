@@ -59,6 +59,7 @@ final class Workbench {
     private final List<String> fileRoots = new ArrayList<>();
     private JSONArray fileLocations = new JSONArray();
     private String fileDir = "";
+    private long fileRequest;
     private final Deque<String> fileBack = new ArrayDeque<>();
     private final Deque<String> fileForward = new ArrayDeque<>();
     private String fileSortCol = "Name";
@@ -75,7 +76,9 @@ final class Workbench {
     private LinearLayout fileMultiBar;
     private ListView fileListView;
     private FileAdapter fileAdapter;
-    private LinearLayout fileQueueBox;
+    private ListView fileQueueBox;
+    private int runningJobs, failedJobs, doneJobs;
+    private final Map<Long,Integer> transferIndex = new HashMap<>();
     private TextView fileQueueHeader;
     private final List<JSONObject> fileTransfers = new ArrayList<>();
     private long activeConflictJobId = -1;
@@ -85,7 +88,6 @@ final class Workbench {
     private final Deque<JSONObject> singleDownloadQueue = new ArrayDeque<>();
     private JSONObject singleDownloadToSave = null;
     private Uri savedDownloadTreeUri = null;
-    private String lastFileQueueJson = "";
 
     private boolean portReady = false;
     private boolean portDisconnected = false;
@@ -159,7 +161,9 @@ final class Workbench {
         singleDownloadQueue.clear();
         singleDownloadToSave = null;
         savedDownloadTreeUri = null;
-        lastFileQueueJson = "";
+        fileRequest++;
+        fileDir = "";
+        transferIndex.clear();
         activeConflictJobId = -1;
         fileMultiSelect = false;
         fileListView = null;
@@ -626,13 +630,12 @@ final class Workbench {
         app.grow(fileQueueHeader);
         toolButton(qHdrRow, "清除已完成", () -> sendFileCmd(new JSONObject(), "clear_finished"));
 
-        ScrollView qScroll = new ScrollView(app);
-        fileQueueBox = app.column();
-        qScroll.addView(fileQueueBox);
-        qScroll.setBackground(app.shape(Main.SURFACE, 16));
-        qScroll.setClipToOutline(true);
-        page.addView(qScroll, new LinearLayout.LayoutParams(-1, app.dp(116)));
-        qScroll.setVisibility(View.GONE);
+        fileQueueBox = new ListView(app);
+        fileQueueBox.setAdapter(new TransferAdapter());
+        fileQueueBox.setBackground(app.shape(Main.SURFACE, 16));
+        fileQueueBox.setClipToOutline(true);
+        page.addView(fileQueueBox, new LinearLayout.LayoutParams(-1, app.dp(116)));
+        fileQueueBox.setVisibility(View.GONE);
     }
 
     private void showFileMenu(String[] labels, Runnable[] actions) {
@@ -651,6 +654,7 @@ final class Workbench {
         try {
             JSONObject req = new JSONObject()
                     .put("op", "list")
+                    .put("request", ++fileRequest)
                     .put("dir", targetDir)
                     .put("column", fileSortCol)
                     .put("ascending", fileSortAsc)
@@ -658,6 +662,7 @@ final class Workbench {
                     .put("limit", 200)
                     .put("append", append);
             app.sendTool(req.toString());
+            fileLoadMoreBtn.setEnabled(false);
             status.setText("正在加载目录…");
         } catch (JSONException ignored) {}
     }
@@ -849,7 +854,7 @@ final class Workbench {
         });
         toolButton(fileMultiBar, "删除选中", () -> {
             if (fileSelected.isEmpty()) return;
-            confirmDeleteFiles(new ArrayList<>(fileSelected));
+            confirmDeleteFiles(fileDir, new ArrayList<>(fileSelected));
         });
         toolButton(fileMultiBar, "复制路径", () -> {
             StringBuilder sb = new StringBuilder();
@@ -884,7 +889,8 @@ final class Workbench {
         JSONObject e = fileEntries.get(pos);
         String name = e.optString("name");
         boolean isDir = e.optBoolean("is_dir");
-        String fullPath = remoteJoin(fileDir, name, filePlatform);
+        final String fileDirAtOpen = fileDir;
+        String fullPath = remoteJoin(fileDirAtOpen, name, filePlatform);
 
         List<String> opts = new ArrayList<>();
         if (isDir) opts.add("进入目录");
@@ -899,18 +905,18 @@ final class Workbench {
                     if ("进入目录".equals(chosen)) {
                         navigateFileDir(fullPath, true);
                     } else if (chosen.startsWith("下载")) {
-                        enqueueSingleDownload(e);
+                        enqueueSingleDownload(e, fullPath);
                     } else if ("重命名".equals(chosen)) {
-                        promptRenameFile(name);
+                        promptRenameFile(fileDirAtOpen, name);
                     } else if ("删除".equals(chosen)) {
-                        confirmDeleteFiles(Collections.singletonList(name));
+                        confirmDeleteFiles(fileDirAtOpen, Collections.singletonList(name));
                     } else if ("复制路径".equals(chosen)) {
                         copyTextToClipboard(fullPath, "已复制路径");
                     }
                 },null);
     }
 
-    private void promptRenameFile(String oldName) {
+    private void promptRenameFile(String dir, String oldName) {
         EditText field = new EditText(app);
         field.setSingleLine();
         field.setText(oldName);
@@ -922,28 +928,28 @@ final class Workbench {
                     if (!validLeaf(next) || next.equals(oldName)) return;
                     try {
                         sendFileCmd(new JSONObject()
-                                .put("src", remoteJoin(fileDir, oldName, filePlatform))
-                                .put("dst", remoteJoin(fileDir, next, filePlatform)), "rename");
+                                .put("src", remoteJoin(dir, oldName, filePlatform))
+                                .put("dst", remoteJoin(dir, next, filePlatform)), "rename");
                     } catch (JSONException ignored) {}
                 })
                 .setNegativeButton("取消", null)
                 .show();
     }
 
-    private void confirmDeleteFiles(List<String> names) {
+    private void confirmDeleteFiles(String dir, List<String> names) {
+        final JSONArray paths = new JSONArray();
+        for (String name : names) paths.put(remoteJoin(dir, name, filePlatform));
         StringBuilder msg = new StringBuilder("将永久删除远端 " + names.size() + " 项（目录将连同内容一并删除）：\n");
         for (int i = 0; i < Math.min(names.size(), 6); i++) {
-            msg.append("• ").append(names.get(i)).append('\n');
+            msg.append("• ").append(paths.optString(i)).append('\n');
         }
         if (names.size() > 6) msg.append("… 以及其余 ").append(names.size() - 6).append(" 项");
         app.dialog = new AlertDialog.Builder(app)
                 .setTitle(names.size() > 1 ? "确认批量删除？" : "确认永久删除？")
                 .setMessage(msg.toString())
                 .setPositiveButton("确认删除", (d, i) -> {
-                    JSONArray arr = new JSONArray();
-                    for (String n : names) arr.put(remoteJoin(fileDir, n, filePlatform));
                     try {
-                        sendFileCmd(new JSONObject().put("paths", arr), "delete");
+                        sendFileCmd(new JSONObject().put("paths", paths), "delete");
                     } catch (JSONException ignored) {}
                     fileSelected.clear();
                     updateFileMultiBar();
@@ -952,12 +958,12 @@ final class Workbench {
                 .show();
     }
 
-    private void enqueueSingleDownload(JSONObject entry) {
+    private void enqueueSingleDownload(JSONObject entry, String fullPath) {
         try {
             File stage = new File(ensureStagingDir(), "dl-" + System.currentTimeMillis());
             stage.mkdirs();
             JSONArray items = new JSONArray().put(new JSONObject()
-                    .put("remote", remoteJoin(fileDir, entry.optString("name"), filePlatform))
+                    .put("remote", fullPath)
                     .put("is_dir", entry.optBoolean("is_dir"))
                     .put("name", entry.optString("name"))
                     .put("size", entry.optLong("size", 0)));
@@ -1001,26 +1007,45 @@ final class Workbench {
 
     private void renderFileQueue() {
         if (fileQueueBox == null || fileQueueHeader == null) return;
-        fileQueueBox.removeAllViews();
-        ((View) fileQueueBox.getParent()).setVisibility(fileTransfers.isEmpty() ? View.GONE : View.VISIBLE);
-        int running = 0, failed = 0, done = 0;
-        for (JSONObject j : fileTransfers) {
-            String st = j.optString("status");
-            if ("queued".equals(st) || "running".equals(st) || "conflict".equals(st)) running++;
-            else if ("failed".equals(st)) failed++;
-            else if ("completed".equals(st) || "skipped".equals(st)) done++;
-        }
-        fileQueueHeader.setText(fileTransfers.isEmpty() ? "传输队列 · 暂无任务"
-                : "传输队列 · 进行中 " + running + " · 完成 " + done + " · 失败 " + failed);
+        fileQueueBox.setVisibility(fileTransfers.isEmpty() ? View.GONE : View.VISIBLE);
+        ((TransferAdapter) fileQueueBox.getAdapter()).notifyDataSetChanged();
+        updateQueueHeader();
+    }
 
-        JSONObject conflictJob = null;
-        for (int i = fileTransfers.size() - 1; i >= 0; i--) {
-            final JSONObject j = fileTransfers.get(i);
+    private void countStatus(String status, int delta) {
+        switch (status) {
+            case "queued": case "running": case "conflict": runningJobs += delta; break;
+            case "failed": failedJobs += delta; break;
+            case "completed": case "skipped": doneJobs += delta; break;
+        }
+    }
+
+    private void updateQueueHeader() {
+        fileQueueHeader.setText(fileTransfers.isEmpty() ? "传输队列 · 暂无任务"
+                : "传输队列 · 进行中 " + runningJobs + " · 完成 " + doneJobs + " · 失败 " + failedJobs);
+    }
+
+    private final class TransferAdapter extends BaseAdapter {
+        public int getCount() { return fileTransfers.size(); }
+        public JSONObject getItem(int pos) { return fileTransfers.get(getCount() - 1 - pos); }
+        public long getItemId(int pos) { return getItem(pos).optLong("id"); }
+        public boolean hasStableIds() { return true; }
+
+        public View getView(int pos, View recycled, ViewGroup parent) {
+            LinearLayout row = (LinearLayout) recycled;
+            if (row == null) {
+                row = new LinearLayout(app);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                app.grow(app.label(row, "", 12, Main.TEXT));
+                toolButton(row, "取消", () -> {});
+            }
+            bind(row, getItem(pos));
+            return row;
+        }
+
+        void bind(LinearLayout row, JSONObject j) {
             final long jobId = j.optLong("id");
             String st = j.optString("status");
-            if ("conflict".equals(st) && conflictJob == null) conflictJob = j;
-
-            LinearLayout row = app.row(fileQueueBox);
             String arrow = "upload".equals(j.optString("direction")) ? "↑ " : "↓ ";
             long total = j.optLong("total_bytes", 0);
             long doneBytes = j.optLong("done_bytes", 0);
@@ -1045,20 +1070,18 @@ final class Workbench {
             }
             if (!note.isEmpty()) info.append(" (").append(note).append(")");
 
-            TextView tv = app.label(row, info.toString(), 12, "failed".equals(st) ? DANGER : Main.TEXT);
-            app.grow(tv);
-            if ("queued".equals(st) || "running".equals(st) || "conflict".equals(st)) {
-                toolButton(row, "取消", () -> {
-                    try { sendFileCmd(new JSONObject().put("job_id", jobId), "cancel"); } catch (JSONException ignored) {}
-                });
-            } else if ("failed".equals(st) || "cancelled".equals(st)) {
-                toolButton(row, "重试", () -> {
-                    try { sendFileCmd(new JSONObject().put("job_id", jobId), "retry"); } catch (JSONException ignored) {}
-                });
-            }
-        }
-        if (conflictJob != null && conflictJob.optLong("id") != activeConflictJobId) {
-            showConflictDialog(conflictJob);
+            TextView tv = (TextView) row.getChildAt(0);
+            tv.setText(info);
+            tv.setTextColor("failed".equals(st) ? DANGER : Main.TEXT);
+            Button action = (Button) row.getChildAt(1);
+            boolean cancel = "queued".equals(st) || "running".equals(st) || "conflict".equals(st);
+            boolean retry = "failed".equals(st) || "cancelled".equals(st);
+            action.setVisibility(cancel || retry ? View.VISIBLE : View.GONE);
+            action.setText(cancel ? "取消" : "重试");
+            action.setOnClickListener(v -> {
+                try { sendFileCmd(new JSONObject().put("job_id", jobId), cancel ? "cancel" : "retry"); }
+                catch (JSONException ignored) {}
+            });
         }
     }
 
@@ -1079,10 +1102,18 @@ final class Workbench {
         saveAsEdit.setSingleLine();
         saveAsEdit.setText(suggested);
         saveAsEdit.setHint("另存为名称");
+        saveAsEdit.setVisibility(View.GONE);
+        CheckBox customName = new CheckBox(app);
+        customName.setText("自定义副本名称");
+        customName.setOnCheckedChangeListener((button, checked) -> {
+            saveAsEdit.setVisibility(checked ? View.VISIBLE : View.GONE);
+            if (!checked) saveAsEdit.setText(suggested);
+        });
+        box.addView(customName);
         box.addView(saveAsEdit);
 
         CheckBox applyAll = new CheckBox(app);
-        applyAll.setText("对本次队列后续重名项执行相同操作");
+        applyAll.setText("应用到本批次其余重名文件");
         applyAll.setOnCheckedChangeListener((b, c) -> fileConflictApplyAll = c);
         box.addView(applyAll);
 
@@ -1094,7 +1125,7 @@ final class Workbench {
                     if (fileConflictApplyAll) {
                         app.dialog = new AlertDialog.Builder(app)
                                 .setTitle("确认全部覆盖？")
-                                .setMessage("即将覆盖当前及后续所有重名文件，原有内容将被替换。")
+                                .setMessage("即将覆盖本批次剩余重名文件，原有内容将被替换。")
                                 .setPositiveButton("确认覆盖", (d2, i2) -> sendConflictDecision(jobId, "Overwrite", "", true))
                                 .setNegativeButton("返回", (d2, i2) -> {
                                     activeConflictJobId = -1;
@@ -1104,7 +1135,7 @@ final class Workbench {
                         sendConflictDecision(jobId, "Overwrite", "", false);
                     }
                 })
-                .setNeutralButton("另存为", (d, i) -> sendConflictDecision(jobId, "SaveAs", saveAsEdit.getText().toString().trim(), fileConflictApplyAll))
+                .setNeutralButton("保留两份", (d, i) -> sendConflictDecision(jobId, "SaveAs", saveAsEdit.getText().toString().trim(), fileConflictApplyAll))
                 .setNegativeButton("跳过", (d, i) -> sendConflictDecision(jobId, "Skip", "", fileConflictApplyAll))
                 .show();
     }
@@ -1834,6 +1865,10 @@ final class Workbench {
             refreshTermTabStrip();
             return true;
         }
+        if (s.startsWith("termNotice ") && "Terminal".equals(kind)) {
+            app.toast(s.substring("termNotice ".length()));
+            return true;
+        }
         if (s.startsWith("termIncompatible ") && "Terminal".equals(kind)) {
             termDisconnected = true;
             retainedNotice = true;
@@ -1900,6 +1935,7 @@ final class Workbench {
                 for (int i = 0; i < r.length(); i++) fileRoots.add(r.getString(i));
             }
             status.setText("已连接 · " + platformLabel(filePlatform));
+            requestFilePage(fileHome, 0, false);
             return true;
         }
         if (s.startsWith("fileIncompatible ") && "Files".equals(kind)) {
@@ -1914,9 +1950,29 @@ final class Workbench {
             status.setText(s.substring(17));
             return true;
         }
+        if (s.startsWith("fileListError ") && "Files".equals(kind)) {
+            String[] parts = s.split(" ", 3);
+            if (parts.length == 3 && Long.toString(fileRequest).equals(parts[1])) {
+                fileLoadMoreBtn.setEnabled(true);
+                status.setText("加载失败 · " + parts[2]);
+            }
+            return true;
+        }
         if (s.startsWith("filePage ") && "Files".equals(kind)) {
             JSONObject pageObj = new JSONObject(s.substring(9));
-            fileDir = pageObj.optString("dir", fileDir);
+            if (pageObj.optLong("request", -1) != fileRequest) return true;
+            fileLoadMoreBtn.setEnabled(true);
+            String dir = pageObj.optString("dir", fileDir);
+            if (pageObj.optBoolean("append") && (!dir.equals(fileDir)
+                    || pageObj.optInt("offset", -1) != fileEntries.size())) {
+                requestFilePage(fileDir, 0, false);
+                return true;
+            }
+            if (!dir.equals(fileDir)) {
+                fileSelected.clear();
+                updateFileMultiBar();
+            }
+            fileDir = dir;
             fileTotal = pageObj.optInt("total", 0);
             fileHasMore = pageObj.optBoolean("has_more", false);
             boolean append = pageObj.optBoolean("append", false);
@@ -1935,13 +1991,35 @@ final class Workbench {
             return true;
         }
         if (s.startsWith("fileTransfers ") && "Files".equals(kind)) {
-            String payload = s.substring(14);
-            if (payload.equals(lastFileQueueJson)) return true;
-            lastFileQueueJson = payload;
-            JSONArray arr = new JSONArray(payload);
+            JSONArray arr = new JSONArray(s.substring(14));
             fileTransfers.clear();
-            for (int i = 0; i < arr.length(); i++) fileTransfers.add(arr.getJSONObject(i));
+            transferIndex.clear();
+            runningJobs = failedJobs = doneJobs = 0;
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject job = arr.getJSONObject(i);
+                fileTransfers.add(job);
+                transferIndex.put(job.getLong("id"), i);
+                countStatus(job.optString("status"), 1);
+            }
             renderFileQueue();
+            return true;
+        }
+        if (s.startsWith("fileJob ") && "Files".equals(kind)) {
+            JSONObject job = new JSONObject(s.substring(8));
+            long id = job.getLong("id");
+            Integer index = transferIndex.get(id);
+            if (index == null || fileQueueBox == null) return true;
+            JSONObject old = fileTransfers.set(index, job);
+            if (!old.optString("status").equals(job.optString("status"))) {
+                countStatus(old.optString("status"), -1);
+                countStatus(job.optString("status"), 1);
+                updateQueueHeader();
+            }
+            int pos = fileTransfers.size() - 1 - index - fileQueueBox.getFirstVisiblePosition();
+            if (pos >= 0 && pos < fileQueueBox.getChildCount()) {
+                ((TransferAdapter) fileQueueBox.getAdapter()).bind((LinearLayout) fileQueueBox.getChildAt(pos), job);
+            }
+            if ("conflict".equals(job.optString("status")) && id != activeConflictJobId) showConflictDialog(job);
             return true;
         }
         if (s.startsWith("fileDownloadReady ") && "Files".equals(kind)) {

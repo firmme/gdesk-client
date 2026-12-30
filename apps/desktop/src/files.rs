@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering},
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -983,10 +983,14 @@ async fn prepare_receiver_part(
     Ok((f, resume_offset, resume_hash, None, restarted_note))
 }
 
-fn walk_local_tree(root: &Path) -> Result<Vec<TreeItem>> {
+fn walk_local_tree(root: &Path, progress: Option<&Preparation>) -> Result<Vec<TreeItem>> {
     let mut out = Vec::new();
     let mut stack: Vec<(PathBuf, Vec<String>)> = vec![(root.to_path_buf(), Vec::new())];
     while let Some((cur, rel)) = stack.pop() {
+        if let Some(p) = progress {
+            ensure!(!*p.cancel.borrow(), "已取消");
+            p.scanned.fetch_add(1, AtomicOrdering::Relaxed);
+        }
         ensure!(out.len() < MAX_WALK_ITEMS, "目录项过多（超过 {MAX_WALK_ITEMS} 项）");
         let meta = std::fs::symlink_metadata(&cur)?;
         if is_link(&meta) {
@@ -1137,7 +1141,7 @@ pub(crate) async fn serve_v2(cache: DirectoryCache, req: Request, mut s: SendStr
             }
         }
         Request::WalkTree { path } => {
-            let res = tokio::task::spawn_blocking(move || walk_local_tree(Path::new(&path)))
+            let res = tokio::task::spawn_blocking(move || walk_local_tree(Path::new(&path), None))
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("{e}")));
             match res {
@@ -1391,6 +1395,8 @@ pub enum TransferDirection {
 pub enum TransferStatus {
     Queued,
     Running,
+    Verifying,
+    Saving,
     AwaitingConflict {
         existing_size: Option<u64>,
         existing_modified: Option<i64>,
@@ -1425,11 +1431,24 @@ pub struct TransferItem {
     pub status: TransferStatus,
     pub note: Option<String>,
     pub conflict_mode: ConflictMode,
+    // Only items from a single enqueue operation share this choice.
+    batch: Arc<Mutex<Option<ConflictMode>>>,
+    pub size_known: bool,
     pub save_as_name: Option<String>,
-    pub cancelled: Arc<AtomicBool>,
+    pub cancelled: tokio::sync::watch::Sender<bool>,
 }
 
 impl TransferItem {
+    fn cancel(&mut self) {
+        if matches!(self.status, TransferStatus::Queued | TransferStatus::Running
+            | TransferStatus::Verifying | TransferStatus::AwaitingConflict { .. }) {
+            self.cancelled.send_replace(true);
+            if matches!(self.status, TransferStatus::Queued) {
+                self.status = TransferStatus::Cancelled;
+            }
+        }
+    }
+
     pub fn progress(&self) -> f32 {
         if self.total_bytes == 0 {
             if matches!(self.status, TransferStatus::Completed { .. }) {
@@ -1524,7 +1543,7 @@ pub enum FileCmd {
         conflict: ConflictMode,
     },
     EnqueueDownload {
-        remote_items: Vec<(String, bool)>,
+        remote_items: Vec<(String, bool, Option<u64>)>,
         local_dir: PathBuf,
         conflict: ConflictMode,
     },
@@ -1533,13 +1552,23 @@ pub enum FileCmd {
         decision: ConflictDecision,
         apply_all: bool,
     },
-    CancelTransfer {
-        job_id: u64,
-    },
     RetryTransfer {
         job_id: u64,
     },
     ClearFinished,
+}
+
+#[derive(Clone)]
+pub struct Preparation {
+    pub label: &'static str,
+    pub scanned: Arc<AtomicU64>,
+    pub cancel: tokio::sync::watch::Sender<bool>,
+}
+
+impl Preparation {
+    fn new(label: &'static str) -> Self {
+        Self { label, scanned: Arc::default(), cancel: tokio::sync::watch::channel(false).0 }
+    }
 }
 
 #[derive(Default)]
@@ -1557,12 +1586,22 @@ pub struct FileSessionState {
     pub remote_total: usize,
     pub remote_has_more: bool,
     pub remote_loading: bool,
+    pub preparing: Option<Preparation>,
     pub remote_error: Option<String>,
     pub remote_sort: SortSpec,
     pub transfers: Arc<Vec<TransferItem>>,
     pub status: String,
     pub cmd_tx: Option<mpsc::UnboundedSender<FileCmd>>,
     pub local_refresh_nonce: u64,
+}
+
+impl FileSessionState {
+    // Do not queue cancellation behind an unrelated, potentially slow directory RPC.
+    pub fn cancel_transfer(&mut self, id: u64) {
+        if let Some(job) = Arc::make_mut(&mut self.transfers).iter_mut().find(|j| j.id == id) {
+            job.cancel();
+        }
+    }
 }
 
 static NEXT_JOB_ID: AtomicU64 = AtomicU64::new(1);
@@ -1572,15 +1611,17 @@ async fn rpc_v2<T: serde::de::DeserializeOwned>(
     req: &Request,
     priority: i32,
 ) -> Result<T> {
-    let (mut s, mut b) = c.open_bi().await?;
-    let _ = s.set_priority(priority);
-    tools::write(&mut s, &Action::FileV2(req.clone())).await?;
-    s.finish()?;
-    let res: WireResult<T> = tools::read(&mut b).await?;
-    match res {
-        WireResult::Ok(v) => Ok(v),
-        WireResult::Err(msg) => bail!("{msg}"),
-    }
+    tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        let (mut s, mut b) = c.open_bi().await?;
+        let _ = s.set_priority(priority);
+        tools::write(&mut s, &Action::FileV2(req.clone())).await?;
+        s.finish()?;
+        let res: WireResult<T> = tools::read(&mut b).await?;
+        match res {
+            WireResult::Ok(v) => Ok(v),
+            WireResult::Err(msg) => bail!("{msg}"),
+        }
+    }).await.context("文件操作超时，请刷新确认结果")?
 }
 
 pub async fn run_host(c: &Connection, p: &PanelRef) -> Result<()> {
@@ -1685,13 +1726,11 @@ pub async fn run_controller(
     let (xfer_tx, mut xfer_rx) = mpsc::unbounded_channel::<u64>();
     let pending_conflicts: Arc<Mutex<std::collections::HashMap<u64, oneshot::Sender<(ConflictDecision, bool)>>>> =
         Arc::new(Mutex::new(std::collections::HashMap::new()));
-    let batch_conflict: Arc<Mutex<Option<ConflictMode>>> = Arc::new(Mutex::new(None));
 
     // Spawn dedicated background transfer worker.
     let worker_conn = c.clone();
     let worker_state = state.clone();
     let worker_conflicts = pending_conflicts.clone();
-    let worker_batch = batch_conflict.clone();
     let worker_cmd_tx = cmd_tx.clone();
     let worker_log = log.clone();
     // Dropping the controller (including a losing select branch) cancels the worker.
@@ -1708,7 +1747,6 @@ pub async fn run_controller(
                     &worker_conn,
                     &worker_state,
                     &worker_conflicts,
-                    &worker_batch,
                     id,
                     worker_log.clone(),
                 )
@@ -1717,8 +1755,6 @@ pub async fn run_controller(
                     queue.push_back(next_id);
                 }
             }
-            // Reset batch-wide conflict override once the queue drains.
-            *worker_batch.lock().unwrap() = None;
             // Refresh remote & local panes after batch completes.
             let (dir, sort) = {
                 let mut st = worker_state.lock().unwrap();
@@ -1733,6 +1769,54 @@ pub async fn run_controller(
                     limit: DEFAULT_PAGE_SIZE,
                     mode: PageMode::Refresh,
                 });
+            }
+        }
+    });
+
+    // Keep preparations ordered, without blocking navigation, cancellation or conflict replies.
+    let (prep_tx, mut prep_rx) = mpsc::channel::<FileCmd>(16);
+    let prep_conn = c.clone();
+    let prep_state = state.clone();
+    let prep_platform = remote_platform.clone();
+    let ready_tx = xfer_tx.clone();
+    transfer_tasks.spawn(async move {
+        while let Some(cmd) = prep_rx.recv().await {
+            let label = if matches!(cmd, FileCmd::EnqueueUpload { .. }) { "上传" } else { "下载" };
+            let progress = Preparation::new(label);
+            let mut stop = progress.cancel.subscribe();
+            prep_state.lock().unwrap().preparing = Some(progress.clone());
+            let expand = async {
+                match cmd {
+                    FileCmd::EnqueueUpload { local_paths, remote_dir, conflict } =>
+                        expand_uploads(&prep_conn, &local_paths, &remote_dir, &prep_platform, conflict, &progress).await,
+                    FileCmd::EnqueueDownload { remote_items, local_dir, conflict } =>
+                        expand_downloads(&prep_conn, &remote_items, &local_dir, &prep_platform, conflict, &progress).await,
+                    _ => unreachable!(),
+                }
+            };
+            let result = tokio::select! {
+                biased;
+                _ = stop.wait_for(|v| *v) => None,
+                jobs = expand => Some(jobs),
+            };
+            let mut st = prep_state.lock().unwrap();
+            st.preparing = None;
+            if *progress.cancel.borrow() {
+                st.status = format!("已取消准备{label}");
+                continue;
+            }
+            match result {
+                Some(Ok(items)) => {
+                    st.status = format!("已加入 {} 个{label}任务", items.len());
+                    let transfers = Arc::make_mut(&mut st.transfers);
+                    for item in items {
+                        let id = item.id;
+                        transfers.push(item);
+                        let _ = ready_tx.send(id);
+                    }
+                }
+                Some(Err(err)) => st.status = format!("准备{label}失败：{err}"),
+                None => {}
             }
         }
     });
@@ -1853,50 +1937,9 @@ pub async fn run_controller(
                                 mode: PageMode::Refresh,
                             });
                         }
-                        FileCmd::EnqueueUpload { local_paths, remote_dir, conflict } => {
-                            let jobs = expand_uploads(c, &local_paths, &remote_dir, &remote_platform, conflict).await;
-                            match jobs {
-                                Ok(items) => {
-                                    let count = items.len();
-                                    let mut ids = Vec::with_capacity(count);
-                                    {
-                                        let mut st = state.lock().unwrap();
-                                        for item in items {
-                                            ids.push(item.id);
-                                            Arc::make_mut(&mut st.transfers).push(item);
-                                        }
-                                        st.status = format!("已加入 {count} 个上传任务");
-                                    }
-                                    for id in ids {
-                                        let _ = xfer_tx.send(id);
-                                    }
-                                }
-                                Err(e) => {
-                                    state.lock().unwrap().status = format!("准备上传失败：{e}");
-                                }
-                            }
-                        }
-                        FileCmd::EnqueueDownload { remote_items, local_dir, conflict } => {
-                            let jobs = expand_downloads(c, &remote_items, &local_dir, &remote_platform, conflict).await;
-                            match jobs {
-                                Ok(items) => {
-                                    let count = items.len();
-                                    let mut ids = Vec::with_capacity(count);
-                                    {
-                                        let mut st = state.lock().unwrap();
-                                        for item in items {
-                                            ids.push(item.id);
-                                            Arc::make_mut(&mut st.transfers).push(item);
-                                        }
-                                        st.status = format!("已加入 {count} 个下载任务");
-                                    }
-                                    for id in ids {
-                                        let _ = xfer_tx.send(id);
-                                    }
-                                }
-                                Err(e) => {
-                                    state.lock().unwrap().status = format!("准备下载失败：{e}");
-                                }
+                        cmd @ (FileCmd::EnqueueUpload { .. } | FileCmd::EnqueueDownload { .. }) => {
+                            if prep_tx.try_send(cmd).is_err() {
+                                state.lock().unwrap().status = "准备队列已满，请稍后重试".into();
                             }
                         }
                         FileCmd::ResolveConflict { job_id, decision, apply_all } => {
@@ -1904,24 +1947,13 @@ pub async fn run_controller(
                                 let _ = tx.send((decision, apply_all));
                             }
                         }
-                        FileCmd::CancelTransfer { job_id } => {
-                            if let Some(tx) = pending_conflicts.lock().unwrap().remove(&job_id) {
-                                let _ = tx.send((ConflictDecision::Cancel, false));
-                            }
-                            let mut st = state.lock().unwrap();
-                            if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
-                                job.cancelled.store(true, AtomicOrdering::SeqCst);
-                                if matches!(job.status, TransferStatus::Queued | TransferStatus::AwaitingConflict { .. }) {
-                                    job.status = TransferStatus::Cancelled;
-                                }
-                            }
-                        }
                         FileCmd::RetryTransfer { job_id } => {
                             let requeue = {
                                 let mut st = state.lock().unwrap();
                                 if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
                                     if matches!(job.status, TransferStatus::Failed(_) | TransferStatus::Cancelled) {
-                                        job.cancelled.store(false, AtomicOrdering::SeqCst);
+                                        job.cancelled.send_replace(false);
+                                        job.batch = Arc::default();
                                         job.status = TransferStatus::Queued;
                                         job.speed_bps = 0.0;
                                         job.note = None;
@@ -1954,15 +1986,18 @@ pub async fn run_controller(
     transfer_tasks.shutdown().await;
     {
         let mut st = state.lock().unwrap();
+        if let Some(prep) = st.preparing.take() { prep.cancel.send_replace(true); }
         st.disconnected = Some("文件会话已断开".into());
         for job in Arc::make_mut(&mut st.transfers) {
             if matches!(
                 job.status,
                 TransferStatus::Queued
                     | TransferStatus::Running
+                    | TransferStatus::Verifying
+                    | TransferStatus::Saving
                     | TransferStatus::AwaitingConflict { .. }
             ) {
-                job.cancelled.store(true, AtomicOrdering::SeqCst);
+                job.cancelled.send_replace(true);
                 job.status = TransferStatus::Failed("连接已断开".into());
             }
         }
@@ -1976,7 +2011,9 @@ async fn expand_uploads(
     remote_dir: &str,
     remote_platform: &str,
     conflict: ConflictMode,
+    progress: &Preparation,
 ) -> Result<Vec<TransferItem>> {
+    let batch = Arc::new(Mutex::new(None));
     let mut items = Vec::new();
     for root in local_paths {
         let name = root
@@ -1992,9 +2029,11 @@ async fn expand_uploads(
         if meta.is_dir() {
             rpc_v2::<bool>(c, &Request::Mkdir { path: remote_root.clone() }, -10).await?;
             let root_clone = root.clone();
-            let tree = tokio::task::spawn_blocking(move || walk_local_tree(&root_clone))
+            let scan = progress.clone();
+            let tree = tokio::task::spawn_blocking(move || walk_local_tree(&root_clone, Some(&scan)))
                 .await
                 .unwrap_or_else(|e| Err(anyhow!("{e}")))?;
+            let mut levels = std::collections::BTreeMap::<usize, Vec<String>>::new();
             for node in tree {
                 let mut r_dst = remote_root.clone();
                 let mut l_src = root.clone();
@@ -2004,7 +2043,7 @@ async fn expand_uploads(
                     l_src.push(seg);
                 }
                 if node.is_dir {
-                    rpc_v2::<bool>(c, &Request::Mkdir { path: r_dst }, -10).await?;
+                    levels.entry(node.rel_path.len()).or_default().push(r_dst);
                 } else {
                     let display = format!("{name}/{}", node.rel_path.join("/"));
                     items.push(TransferItem {
@@ -2014,15 +2053,26 @@ async fn expand_uploads(
                         dst_path: r_dst,
                         display_name: display,
                         total_bytes: node.size,
+                        size_known: true,
+                        batch: batch.clone(),
                         done_bytes: 0,
                         speed_bps: 0.0,
                         status: TransferStatus::Queued,
                         note: None,
                         conflict_mode: conflict,
                         save_as_name: None,
-                        cancelled: Arc::new(AtomicBool::new(false)),
+                        cancelled: tokio::sync::watch::channel(false).0,
                     });
                 }
+            }
+            // Parent levels must exist first. Leave host stream capacity for interactive operations.
+            use futures_util::{StreamExt, TryStreamExt};
+            for paths in levels.into_values() {
+                futures_util::stream::iter(paths).map(Ok::<_, anyhow::Error>)
+                    .try_for_each_concurrent(4, |path| async move {
+                        rpc_v2::<bool>(c, &Request::Mkdir { path }, -10).await?;
+                        Ok(())
+                    }).await?;
             }
         } else if meta.is_file() {
             items.push(TransferItem {
@@ -2032,13 +2082,15 @@ async fn expand_uploads(
                 dst_path: remote_root,
                 display_name: name.to_owned(),
                 total_bytes: meta.len(),
+                size_known: true,
+                batch: batch.clone(),
                 done_bytes: 0,
                 speed_bps: 0.0,
                 status: TransferStatus::Queued,
                 note: None,
                 conflict_mode: conflict,
                 save_as_name: None,
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancelled: tokio::sync::watch::channel(false).0,
             });
         }
     }
@@ -2047,14 +2099,16 @@ async fn expand_uploads(
 
 async fn expand_downloads(
     c: &Connection,
-    remote_items: &[(String, bool)],
+    remote_items: &[(String, bool, Option<u64>)],
     local_dir: &Path,
     remote_platform: &str,
     conflict: ConflictMode,
+    progress: &Preparation,
 ) -> Result<Vec<TransferItem>> {
+    let batch = Arc::new(Mutex::new(None));
     let mut items = Vec::new();
     let local_plat = local_platform();
-    for (remote_path, is_dir) in remote_items {
+    for (remote_path, is_dir, size) in remote_items {
         let leaf = remote_path
             .rsplit(['/', '\\'])
             .find(|s| !s.is_empty())
@@ -2072,6 +2126,7 @@ async fn expand_downloads(
             )
             .await?;
             for node in tree {
+                progress.scanned.fetch_add(1, AtomicOrdering::Relaxed);
                 let mut r_src = remote_path.clone();
                 let mut l_dst = local_root.clone();
                 for seg in &node.rel_path {
@@ -2090,13 +2145,15 @@ async fn expand_downloads(
                         dst_path: l_dst.to_string_lossy().into_owned(),
                         display_name: display,
                         total_bytes: node.size,
+                        size_known: true,
+                        batch: batch.clone(),
                         done_bytes: 0,
                         speed_bps: 0.0,
                         status: TransferStatus::Queued,
                         note: None,
                         conflict_mode: conflict,
                         save_as_name: None,
-                        cancelled: Arc::new(AtomicBool::new(false)),
+                        cancelled: tokio::sync::watch::channel(false).0,
                     });
                 }
             }
@@ -2107,18 +2164,31 @@ async fn expand_downloads(
                 src_path: remote_path.clone(),
                 dst_path: local_root.to_string_lossy().into_owned(),
                 display_name: leaf.to_owned(),
-                total_bytes: 0,
+                total_bytes: size.unwrap_or_default(),
+                size_known: size.is_some(),
+                batch: batch.clone(),
                 done_bytes: 0,
                 speed_bps: 0.0,
                 status: TransferStatus::Queued,
                 note: None,
                 conflict_mode: conflict,
                 save_as_name: None,
-                cancelled: Arc::new(AtomicBool::new(false)),
+                cancelled: tokio::sync::watch::channel(false).0,
             });
         }
     }
     Ok(items)
+}
+
+// Serialize the commit boundary with cancel_transfer under the same state lock.
+fn advance_transfer(state: &Mutex<FileSessionState>, id: u64, status: TransferStatus) -> bool {
+    let mut st = state.lock().unwrap();
+    let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == id) else {
+        return false;
+    };
+    if *job.cancelled.borrow() { return false; }
+    job.status = status;
+    true
 }
 
 async fn run_transfer_job(
@@ -2127,7 +2197,6 @@ async fn run_transfer_job(
     pending_conflicts: &Arc<
         Mutex<std::collections::HashMap<u64, oneshot::Sender<(ConflictDecision, bool)>>>,
     >,
-    batch_conflict: &Arc<Mutex<Option<ConflictMode>>>,
     job_id: u64,
     log: Option<crate::operation_log::Context>,
 ) {
@@ -2136,7 +2205,11 @@ async fn run_transfer_job(
         let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) else {
             return;
         };
-        if job.cancelled.load(AtomicOrdering::SeqCst) {
+        // Cancel + retry can leave the original ID in the queue.
+        if !matches!(job.status, TransferStatus::Queued) {
+            return;
+        }
+        if *job.cancelled.borrow() {
             job.status = TransferStatus::Cancelled;
             return;
         }
@@ -2147,43 +2220,43 @@ async fn run_transfer_job(
     let action = match snapshot.direction { TransferDirection::Upload => "upload", TransferDirection::Download => "download" };
     let mut history = crate::operation_log::Span::start(log, action, crate::operation_log::Detail { bytes: Some(snapshot.total_bytes), ..Default::default() });
 
+    let batch_conflict = &snapshot.batch;
     let effective_conflict = batch_conflict
         .lock()
         .unwrap()
         .unwrap_or(snapshot.conflict_mode);
 
-    let result = match snapshot.direction {
-        TransferDirection::Upload => {
-            execute_upload(
-                c,
-                state,
-                pending_conflicts,
-                batch_conflict,
-                job_id,
-                &snapshot,
-                effective_conflict,
-            )
-            .await
-        }
-        TransferDirection::Download => {
-            execute_download(
-                c,
-                state,
-                pending_conflicts,
-                batch_conflict,
-                job_id,
-                &snapshot,
-                effective_conflict,
-            )
-            .await
+    let mut stop = snapshot.cancelled.subscribe();
+    let mut staged = None;
+    let transfer = async {
+        match snapshot.direction {
+            TransferDirection::Upload => execute_upload(
+                c, state, pending_conflicts, batch_conflict, job_id, &snapshot, effective_conflict,
+            ).await,
+            TransferDirection::Download => execute_download(
+                c, state, pending_conflicts, batch_conflict, job_id, &snapshot, effective_conflict,
+                &mut staged,
+            ).await,
         }
     };
+    let result = tokio::select! {
+        biased;
+        _ = stop.wait_for(|v| *v) => Ok(TransferOutcome::Cancelled),
+        result = transfer => result,
+    };
+    if *snapshot.cancelled.borrow() {
+        pending_conflicts.lock().unwrap().remove(&job_id);
+        if let Some((part, meta)) = staged {
+            let _ = tokio::fs::remove_file(part).await;
+            let _ = tokio::fs::remove_file(meta).await;
+        }
+    }
 
     history.finish(match &result {
         Ok(TransferOutcome::Completed { .. }) => "success",
         Ok(TransferOutcome::Skipped) => "skipped",
         Ok(TransferOutcome::Cancelled) => "cancelled",
-        Err(_) if snapshot.cancelled.load(AtomicOrdering::SeqCst) => "cancelled",
+        Err(_) if *snapshot.cancelled.borrow() => "cancelled",
         Err(_) => "failed",
     });
     let mut st = state.lock().unwrap();
@@ -2204,7 +2277,7 @@ async fn run_transfer_job(
                 job.status = TransferStatus::Cancelled;
             }
             Err(e) => {
-                if job.cancelled.load(AtomicOrdering::SeqCst) {
+                if *job.cancelled.borrow() {
                     job.status = TransferStatus::Cancelled;
                 } else {
                     job.status = TransferStatus::Failed(e.to_string());
@@ -2235,10 +2308,15 @@ async fn wait_conflict_decision(
     suggested_name: String,
 ) -> (ConflictDecision, bool) {
     let (tx, rx) = oneshot::channel();
-    pending_conflicts.lock().unwrap().insert(job_id, tx);
     {
+        let mut pending = pending_conflicts.lock().unwrap();
+        pending.insert(job_id, tx);
         let mut st = state.lock().unwrap();
         if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
+            if *job.cancelled.borrow() {
+                pending.remove(&job_id);
+                return (ConflictDecision::Cancel, false);
+            }
             job.status = TransferStatus::AwaitingConflict {
                 existing_size,
                 existing_modified,
@@ -2282,7 +2360,7 @@ async fn execute_upload(
     let mut save_as_name = snapshot.save_as_name.clone();
 
     loop {
-        if snapshot.cancelled.load(AtomicOrdering::SeqCst) {
+        if *snapshot.cancelled.borrow() {
             return Ok(TransferOutcome::Cancelled);
         }
         let mut file = tokio::fs::File::open(&snapshot.src_path).await?;
@@ -2392,7 +2470,7 @@ async fn execute_upload(
                 }
 
                 while left > 0 {
-                    if snapshot.cancelled.load(AtomicOrdering::SeqCst) {
+                    if *snapshot.cancelled.borrow() {
                         let _ = s.reset(1u32.into());
                         return Ok(TransferOutcome::Cancelled);
                     }
@@ -2415,6 +2493,10 @@ async fn execute_upload(
                     }
                 }
 
+                // Sending the digest authorizes the remote to publish the upload.
+                if !advance_transfer(state, job_id, TransferStatus::Saving) {
+                    return Ok(TransferOutcome::Cancelled);
+                }
                 s.write_all(hasher.finalize().as_bytes()).await?;
                 s.finish()?;
                 let finish: WireResult<String> = tools::read(&mut b).await?;
@@ -2442,6 +2524,7 @@ async fn execute_download(
     job_id: u64,
     snapshot: &TransferItem,
     initial_conflict: ConflictMode,
+    staged: &mut Option<(PathBuf, PathBuf)>,
 ) -> Result<TransferOutcome> {
     let mut conflict = initial_conflict;
     let mut target = PathBuf::from(&snapshot.dst_path);
@@ -2511,7 +2594,7 @@ async fn execute_download(
     }
     let _ = conflict;
 
-    if snapshot.cancelled.load(AtomicOrdering::SeqCst) {
+    if *snapshot.cancelled.borrow() {
         return Ok(TransferOutcome::Cancelled);
     }
 
@@ -2534,11 +2617,13 @@ async fn execute_download(
         let mut st = state.lock().unwrap();
         if let Some(job) = Arc::make_mut(&mut st.transfers).iter_mut().find(|j| j.id == job_id) {
             job.total_bytes = meta.size;
+            job.size_known = true;
         }
     }
 
     let (mut part_file, resume_offset, resume_hash, resume_hasher, mut note) =
         prepare_receiver_part(&target, meta.size, meta.modified_ns).await?;
+    *staged = Some(part_paths(&target));
     tools::write(&mut s, &(resume_offset, resume_hash)).await?;
 
     let decision: ResumeDecision = tools::read(&mut b).await?;
@@ -2590,13 +2675,6 @@ async fn execute_download(
     let mut bytes_since_start = 0u64;
 
     while left > 0 {
-        if snapshot.cancelled.load(AtomicOrdering::SeqCst) {
-            drop(part_file);
-            let _ = tokio::fs::remove_file(&part_path).await;
-            let _ = tokio::fs::remove_file(&meta_path).await;
-            let _ = s.reset(1u32.into());
-            return Ok(TransferOutcome::Cancelled);
-        }
         let n = (left as usize).min(buf.len());
         b.read_exact(&mut buf[..n]).await?;
         hasher.update(&buf[..n]);
@@ -2616,6 +2694,9 @@ async fn execute_download(
         }
     }
 
+    if !advance_transfer(state, job_id, TransferStatus::Verifying) {
+        return Ok(TransferOutcome::Cancelled);
+    }
     let mut expected_hash = [0u8; 32];
     b.read_exact(&mut expected_hash).await?;
     if &expected_hash != hasher.finalize().as_bytes() {
@@ -2627,6 +2708,9 @@ async fn execute_download(
     }
     part_file.sync_all().await?;
     drop(part_file);
+    if !advance_transfer(state, job_id, TransferStatus::Saving) {
+        return Ok(TransferOutcome::Cancelled);
+    }
     commit_part_file(&part_path, &meta_path, &target, overwrite).await?;
     let _ = tools::write(&mut s, &true).await;
     let _ = s.finish();
@@ -3009,7 +3093,7 @@ mod tests {
         std::fs::write(&dl_meta, b"corrupt")?;
 
         cmd_tx.send(FileCmd::EnqueueDownload {
-            remote_items: vec![(remote_dir.join("中文目录").to_string_lossy().into_owned(), true)],
+            remote_items: vec![(remote_dir.join("中文目录").to_string_lossy().into_owned(), true, None)],
             local_dir: local_dl.clone(),
             conflict: ConflictMode::Overwrite,
         })?;
@@ -3058,6 +3142,171 @@ mod tests {
             assert!(!log.contains("local_src"));
             assert!(!log.contains("remote_dir"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_directory_preparation_allows_browsing_retry_and_cancel() -> Result<()> {
+        let (_a, _b, caller, host) = crate::tests::pair().await?;
+        let panel = PanelRef::default();
+        let (_keep, mut legacy) = mpsc::channel(1);
+        let root = tempfile::tempdir()?;
+        let scenario = async {
+            let (mut s, mut b) = host.accept_bi().await?;
+            let _: Action = tools::read(&mut b).await?;
+            tools::write(&mut s, &WireResult::Ok(HandshakeResponse {
+                version: FILES_PROTOCOL_VERSION, platform: "unix".into(), home: "/home".into(),
+                roots: vec![], locations: vec![],
+            })).await?;
+            s.finish()?;
+            let (mut s, mut b) = host.accept_bi().await?;
+            let _: Action = tools::read(&mut b).await?;
+            let page = PageResponse {
+                dir: "/home".into(), total: 0, offset: 0, has_more: false, entries: vec![],
+            };
+            tools::write(&mut s, &WireResult::Ok(page.clone())).await?;
+            s.finish()?;
+            let state = panel.lock().unwrap().files.clone().unwrap();
+            let tx = state.lock().unwrap().cmd_tx.clone().unwrap();
+            tx.send(FileCmd::EnqueueDownload {
+                remote_items: vec![("/home/slow".into(), true, None)],
+                local_dir: root.path().to_owned(), conflict: ConflictMode::Ask,
+            })?;
+            let (_hold, mut tree) = host.accept_bi().await?;
+            assert!(matches!(tools::read::<Action>(&mut tree).await?, Action::FileV2(Request::WalkTree { .. })));
+            for fail in [true, false] {
+                let sort = state.lock().unwrap().remote_sort;
+                tx.send(FileCmd::ListPage {
+                    dir: "/home".into(), sort, offset: 0, limit: 200, mode: PageMode::Append,
+                })?;
+                let (mut s, mut b) = host.accept_bi().await?;
+                assert!(matches!(tools::read::<Action>(&mut b).await?, Action::FileV2(Request::ListPage { .. })));
+                let reply = if fail { WireResult::Err("retry".into()) } else { WireResult::Ok(page.clone()) };
+                tools::write(&mut s, &reply).await?;
+                s.finish()?;
+                loop {
+                    let ready = {
+                        let st = state.lock().unwrap();
+                        !st.remote_loading && st.remote_error.is_some() == fail
+                    };
+                    if ready { break; }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+            state.lock().unwrap().preparing.as_ref().unwrap().cancel.send_replace(true);
+            while state.lock().unwrap().preparing.is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(state.lock().unwrap().transfers.is_empty());
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::select! {
+            res = run_controller(&caller, &panel, &mut legacy) => { res?; bail!("early controller exit") },
+            result = tokio::time::timeout(Duration::from_secs(5), scenario) => result?,
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_directory_scan_stops_before_building_a_batch() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let progress = Preparation::new("上传");
+        progress.cancel.send_replace(true);
+        assert!(walk_local_tree(root.path(), Some(&progress)).is_err());
+        assert_eq!(progress.scanned.load(AtomicOrdering::Relaxed), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancel_while_waiting_for_final_digest_keeps_original_and_removes_parts() -> Result<()> {
+        let (_a, _b, caller, host) = crate::tests::pair().await?;
+        let folder = tempfile::tempdir()?;
+        let target = folder.path().join("first");
+        std::fs::write(&target, b"original")?;
+        let jobs = expand_downloads(&caller, &[("first".into(), false, Some(3))],
+            folder.path(), "unix", ConflictMode::Overwrite, &Preparation::new("下载")).await?;
+        let id = jobs[0].id;
+        let state = Arc::new(Mutex::new(FileSessionState {
+            transfers: Arc::new(jobs), ..Default::default()
+        }));
+        let server = async {
+            let (mut s, mut b) = host.accept_bi().await?;
+            let _: Action = tools::read(&mut b).await?;
+            tools::write(&mut s, &WireResult::Ok(GetInitMeta {size:3, modified_ns:None})).await?;
+            let _: (u64, Option<String>) = tools::read(&mut b).await?;
+            tools::write(&mut s, &ResumeDecision::Resume {offset:0}).await?;
+            s.write_all(b"new").await?;
+            loop {
+                if matches!(state.lock().unwrap().transfers[0].status, TransferStatus::Verifying) { break; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            state.lock().unwrap().cancel_transfer(id);
+            let _ = s.write_all(blake3::hash(b"new").as_bytes()).await;
+            Ok::<_, anyhow::Error>(())
+        };
+        let conflicts = Arc::default();
+        let task = run_transfer_job(&caller, &state, &conflicts, id, None);
+        let (_, result) = tokio::time::timeout(Duration::from_secs(4), async {
+            tokio::join!(task, server)
+        }).await?;
+        result?;
+        assert!(matches!(state.lock().unwrap().transfers[0].status, TransferStatus::Cancelled));
+        assert_eq!(std::fs::read(&target)?, b"original");
+        let (part, meta) = part_paths(&target);
+        assert!(!part.exists() && !meta.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancellation_interrupts_stalled_receive_and_respects_commit_boundary() -> Result<()> {
+        let (_a, _b, caller, _host) = crate::tests::pair().await?;
+        let folder = tempfile::tempdir()?;
+        let target = folder.path().join("first");
+        std::fs::write(&target, b"original")?;
+        let jobs = expand_downloads(&caller, &[("first".into(), false, None)],
+            folder.path(), "unix", ConflictMode::Overwrite, &Preparation::new("下载")).await?;
+        let id = jobs[0].id;
+        let state = Arc::new(Mutex::new(FileSessionState {
+            transfers: Arc::new(jobs), ..Default::default()
+        }));
+        let conflicts = Arc::default();
+        let task = run_transfer_job(&caller, &state, &conflicts, id, None);
+        tokio::pin!(task);
+        assert!(tokio::time::timeout(Duration::from_millis(40), &mut task).await.is_err());
+        state.lock().unwrap().cancel_transfer(id);
+        tokio::time::timeout(Duration::from_secs(1), task).await?;
+        assert!(!advance_transfer(&state, id, TransferStatus::Saving));
+        assert_eq!(std::fs::read(target)?, b"original");
+        let mut st = state.lock().unwrap();
+        let job = &mut Arc::make_mut(&mut st.transfers)[0];
+        assert!(matches!(job.status, TransferStatus::Cancelled));
+        job.cancelled.send_replace(false);
+        job.status = TransferStatus::Saving;
+        job.cancel();
+        assert!(!*job.cancelled.borrow());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn conflicts_are_scoped_to_one_enqueue_and_stale_queue_ids_are_ignored() -> Result<()> {
+        let (_a, _b, caller, _host) = crate::tests::pair().await?;
+        let folder = tempfile::tempdir()?;
+        let files = [("first".into(), false, Some(77)), ("second".into(), false, None)];
+        let progress = Preparation::new("下载");
+        let expand = || expand_downloads(&caller, &files, folder.path(), "unix", ConflictMode::Ask, &progress);
+        let mut first = expand().await?;
+        let second = expand().await?;
+        *first[0].batch.lock().unwrap() = Some(ConflictMode::Overwrite);
+        assert!(matches!(*first[1].batch.lock().unwrap(), Some(ConflictMode::Overwrite)));
+        assert!(second[0].batch.lock().unwrap().is_none());
+        assert!(first[0].size_known && first[0].total_bytes == 77 && !first[1].size_known);
+        let id = first[0].id;
+        first[0].status = TransferStatus::Completed { final_path: "first".into() };
+        let state = Arc::new(Mutex::new(FileSessionState {
+            transfers: Arc::new(first), ..Default::default()
+        }));
+        tokio::time::timeout(Duration::from_secs(1),
+            run_transfer_job(&caller, &state, &Arc::default(), id, None)).await?;
+        assert!(matches!(state.lock().unwrap().transfers[0].status, TransferStatus::Completed { .. }));
         Ok(())
     }
 

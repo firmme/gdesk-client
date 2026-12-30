@@ -368,12 +368,12 @@ async fn coordinate(
                     requested=Some(peer.clone());
                     mode=settings;
                     route_mode=path;
-                    if let Some(machine) = machine {Msg::OpenAssist{machine}}
-                    else if kind==Kind::Desktop {Msg::Connect{peer,replace:vec![]}} else {Msg::Open{peer,kind}}
+                    if let Some(machine) = machine {Msg::OpenAssist{request_id: None, machine}}
+                    else if kind==Kind::Desktop {Msg::Connect{request_id: None, peer,replace:vec![]}} else {Msg::Open{request_id: None, peer,kind}}
                 } else if cmd=="confirm" {
                     let Some(replace)=pending.take() else {continue};
                     let Some(peer)=requested.clone() else {continue};
-                    Msg::Connect{peer,replace}
+                    Msg::Connect{request_id: None, peer,replace}
                 } else {
                     if session.is_some() && incoming.is_none() {
                         if cmd.starts_with("repeat-key ") {
@@ -451,7 +451,7 @@ async fn coordinate(
                         if feishu_toggle_supported {event(&format!("account-feishu-error {}",json!({"user":user,"message":message})),&[])?;}
                         continue
                     },
-                    Msg::Conflict{peer,affected} if requested_kind==Kind::Desktop && requested.as_ref()==Some(&peer) && session.is_none()=>{
+                    Msg::Conflict{peer,affected,..} if requested_kind==Kind::Desktop && requested.as_ref()==Some(&peer) && session.is_none()=>{
                         ensure!(mode["app_catalog"] != true, "远端已有桌面会话，扫描不会将其断开。请稍后再试。");
                         event(&format!("conflict {}",serde_json::to_string(&affected)?),&[])?;
                         pending=Some(affected.into_iter().map(|(id,_)|id).collect());
@@ -514,7 +514,7 @@ async fn coordinate(
                         if app_account.is_some()&&online.contains_key(&peer){probes.start(sid,peer,caller,key.clone(),out.clone());}
                         continue
                     }
-                    Msg::Prepare{sid:id,peer,ticket,kind,caller:true,confirm_only,lan_fast,lan_preferred} if kind==requested_kind
+                    Msg::Prepare{sid:id,peer,ticket,kind,caller:true,confirm_only,lan_fast,lan_preferred,..} if kind==requested_kind
                         && session.is_none() && confirm_only==requested_confirm_only
                         && requested.as_ref().is_some_and(|expected| {
                             if confirm_only && expected.len()==12 { expected.eq_ignore_ascii_case(&blake3::hash(peer.as_bytes()).to_hex()[..12]) }
@@ -526,7 +526,7 @@ async fn coordinate(
                         session=Some(Box::pin(outbound(request,receiver,actions.take().unwrap(),mode.take(),event,confirm_only,cancel_bulk.clone(),observed.clone())));
                         continue
                     }
-                    Msg::Prepare{sid:id,peer,ticket,kind,caller:false,confirm_only,lan_fast,lan_preferred}
+                    Msg::Prepare{sid:id,peer,ticket,kind,caller:false,confirm_only,lan_fast,lan_preferred,..}
                         if !id.is_empty() && id.len()<=128 && peer.len()==64 && peer.bytes().all(|b|b.is_ascii_hexdigit())
                         && session.is_none() && requested.is_none() && peer!=hex::encode(key.verifying_key())
                         && android_host::inbound_allowed(host.is_some(),app_account.is_some(),online.contains_key(&peer),cross_supported,kind,confirm_only) => {

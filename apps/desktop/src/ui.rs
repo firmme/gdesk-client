@@ -99,6 +99,17 @@ pub fn show(
     id: String,
     connection: tokio::task::AbortHandle,
 ) -> Result<()> {
+    let start_hidden = autostart::is_autostart() && autostart::supported();
+    show_window(state, tx, id, connection, start_hidden)
+}
+
+fn show_window(
+    state: Shared,
+    tx: mpsc::Sender<Msg>,
+    id: String,
+    connection: tokio::task::AbortHandle,
+    start_hidden: bool,
+) -> Result<()> {
     let icon = image::load_from_memory_with_format(
         include_bytes!("../assets/gdesk-64.png"),
         image::ImageFormat::Png,
@@ -110,7 +121,6 @@ pub fn show(
         width,
         height,
     });
-    let start_hidden = autostart::is_autostart() && autostart::supported();
     let options = eframe::NativeOptions {
         // The interactive Windows regression drives the *real* root + session UI
         // from libtest's isolated worker, without contacting the coordination service.
@@ -187,7 +197,11 @@ pub fn show(
             });
             let mut background = background_tray::Background::new(cc, state.clone());
             if start_hidden {
-                if !background.start_hidden() {
+                if background.start_hidden() {
+                    // eframe shows the root after presenting its first frame.
+                    #[cfg(windows)]
+                    cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                } else {
                     cc.egui_ctx
                         .send_viewport_cmd(egui::ViewportCommand::Visible(true));
                     cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1221,6 +1235,24 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        // Workers can add an incoming session without posting a window event.
+        // Keep the state check, but skip the device list and service polling.
+        #[cfg(windows)]
+        let in_tray = ctx.cumulative_frame_nr() > 0 && self.background.hidden_in_tray();
+        #[cfg(not(windows))]
+        let in_tray = false;
+        #[cfg(windows)]
+        if in_tray && self.views.is_empty() && self.preview.is_none() {
+            let m = self.state.lock().unwrap();
+            if m.panels.is_empty() && m.controller.is_none() && m.pending.is_empty()
+                && m.restart_wait.is_empty() && m.pending_app_switch.is_none() && m.auth_url.is_none()
+            {
+                drop(m);
+                self.controller_notice(ctx, None);
+                ctx.request_repaint_after(Duration::from_millis(500));
+                return;
+            }
+        }
         let (online, peers, sessions, session_peers, panels, revoked) = {
             let m = self.state.lock().unwrap();
             (
@@ -1237,12 +1269,12 @@ impl eframe::App for App {
             self.notice = None;
         }
         #[cfg(windows)]
-        if self.ffmpeg_setup.tick(ctx, !revoked && self.notice.is_none() && self.preview.is_none()) {
+        if !in_tray && self.ffmpeg_setup.tick(ctx, !revoked && self.notice.is_none() && self.preview.is_none()) {
             self.install_source = None;
             self.home.invalidate_ffmpeg_cache();
         }
         #[cfg(windows)]
-        if let Some(message) = self.notice.clone() {
+        if !in_tray && let Some(message) = self.notice.clone() {
             egui::Modal::new("service_offer".into()).show(ctx, |ui| {
                 ui.set_width(390.);
                 ui.heading("Windows 后台服务");
@@ -1313,7 +1345,7 @@ impl eframe::App for App {
             .filter(|(_, panel)| has_running_ports(&panel.lock().unwrap()))
             .map(|(sid, _)| sid.clone())
             .collect();
-        self.home(ctx, &peers, &sessions, &session_peers, online, revoked, &running_ports);
+        self.home(ctx, &peers, &sessions, &session_peers, online, revoked, &running_ports, in_tray);
         #[cfg(target_os = "macos")]
         drop(home_style);
         #[cfg(not(target_os = "macos"))]
@@ -1455,11 +1487,13 @@ impl eframe::App for App {
                         Kind::Files => {
                             let active = p.files.as_ref().is_some_and(|s| {
                                 let st = s.lock().unwrap();
-                                st.remote_loading
+                                st.remote_loading || st.preparing.is_some()
                                     || st.transfers.iter().any(|j| {
                                         matches!(
                                             j.status,
                                             files::TransferStatus::Running
+                                                | files::TransferStatus::Verifying
+                                                | files::TransferStatus::Saving
                                                 | files::TransferStatus::Queued
                                                 | files::TransferStatus::AwaitingConflict { .. }
                                         )
@@ -1487,18 +1521,31 @@ impl eframe::App for App {
                     if kind == Kind::Desktop {
                         central = central.frame(egui::Frame::NONE.fill(Color32::BLACK));
                     }
-                    central.show(ctx, |ui| match kind {
-                        Kind::Desktop => view.desktop_contents(ui,&gpu,&mut p,&name,|before,after,mode,current| {
-                            let mut m=state.lock().unwrap();
-                            if !peer.is_empty() && m.preferences.record(&peer,before,after,Some((mode,current))) {m.save_preferences();}
-                        }),
-                        Kind::Terminal => view.terminal(ui, &p),
-                        Kind::Files => view.files(ui, &p),
-                        Kind::Tcp => view.ports(ui, &p),
-                        _ => {}
-                    });
+                    let assist = p.requested_kind == Some(Kind::Assist);
+                    if kind == Kind::Terminal {
+                        let session = p.terminal.clone();
+                        drop(p);
+                        central.show(ctx, |ui| {
+                            if let Some(session) = &session {
+                                view.terminal_ui.show(ui, session);
+                            } else {
+                                ui.label("正在初始化终端会话…");
+                            }
+                        });
+                    } else {
+                        central.show(ctx, |ui| match kind {
+                            Kind::Desktop => view.desktop_contents(ui,&gpu,&mut p,&name,|before,after,mode,current| {
+                                let mut m=state.lock().unwrap();
+                                if !peer.is_empty() && m.preferences.record(&peer,before,after,Some((mode,current))) {m.save_preferences();}
+                            }),
+                            Kind::Files => view.files(ui, &p),
+                            Kind::Tcp => view.ports(ui, &p),
+                            _ => {}
+                        });
+                        drop(p);
+                    }
                     paint_window_edge(ctx);
-                    if view.disconnect && p.requested_kind==Some(Kind::Assist) {
+                    if view.disconnect && assist {
                         view.disconnect=false;view.confirm_assist_end=true;
                     }
                     if view.confirm_assist_end {
@@ -1514,7 +1561,6 @@ impl eframe::App for App {
                     }
                     if view.disconnect {
                         // Publish the end locally without waiting for a peer/decoder ack.
-                        drop(p);
                         drop(view);
                         finish_viewer(ctx,&state,&sid);
                     }
@@ -1629,34 +1675,18 @@ fn has_running_ports(panel: &Panel) -> bool {
 }
 
 impl View {
-    fn terminal(&mut self, ui: &mut egui::Ui, p: &Panel) {
-        if let Some(session) = &p.terminal {
-            self.terminal_ui.show(ui, session);
-        } else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("正在初始化终端会话…");
-            });
-        }
-    }
     fn files(&mut self, ui: &mut egui::Ui, p: &Panel) {
         if let Some(session) = &p.files {
             self.files_ui.show(ui, session);
         } else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("正在初始化文件管理会话…");
-            });
+            ui.label("正在初始化文件管理会话…");
         }
     }
     fn ports(&mut self, ui: &mut egui::Ui, p: &Panel) {
         if let Some(session) = &p.ports {
             self.port_ui.show(ui, session);
         } else {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label("正在初始化端口映射会话…");
-            });
+            ui.label("正在初始化端口映射会话…");
         }
     }
     fn release_input(&mut self, ui: &egui::Ui, p: &Panel) {
@@ -2153,9 +2183,13 @@ impl View {
         home::toggle(ui,&mut self.show_stats,"性能浮窗");
         ui.add_space(6.);
         egui::Frame::new().fill(Color32::from_rgb(22,32,45)).corner_radius(8.).inner_margin(10.).show(ui,|ui|{
-            ui.strong("实际传输");
-            ui.label(format!("{} · {} FPS",resolution(p.video.actual),p.video.actual.fps));
-            ui.weak(format!("{} Mbps · {}",p.video.actual.rate,codec(p.video.actual)));
+            let v = &p.video;
+            ui.strong("当前传输");
+            ui.label(format!("{} · {}", v.path.description(), codec(v.actual)));
+            ui.label(format!("{:.0} FPS · {:.2} Mbps", v.fps, v.mbps));
+            ui.separator();
+            ui.strong("目标画质");
+            ui.weak(format!("{} · {} FPS · 上限 {} Mbps", resolution(v.actual), v.actual.fps, v.actual.rate));
         });
         if !p.android_host && home::toggle_with_hint(ui,&mut p.video.software,"CPU 解码",Some("硬件解码异常时使用；仅本次连接")){send(p,Action::Refresh);}
         ui.separator();

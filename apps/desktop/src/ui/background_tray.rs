@@ -207,6 +207,10 @@ impl Background {
         true
     }
 
+    pub(super) fn hidden_in_tray(&self) -> bool {
+        self.tray.icon.get() && !self.hwnd.is_null() && unsafe { IsWindowVisible(self.hwnd) == 0 }
+    }
+
     /// A close is only intercepted when a usable native tray icon exists.
     pub(super) fn keep_on_close(&mut self) -> bool {
         if self.hwnd.is_null()
@@ -575,6 +579,34 @@ mod tests {
             eprintln!("tray QA passed: {label}");
             Ok(())
         }
+        fn check_idle(ctx: &egui::Context, label: &str) -> anyhow::Result<()> {
+            use windows_sys::Win32::{
+                Foundation::FILETIME,
+                System::Threading::{GetCurrentProcess, GetProcessTimes},
+            };
+            fn cpu_ticks() -> anyhow::Result<u64> {
+                let mut times = [FILETIME::default(); 4];
+                let [created, exited, kernel, user] = &mut times;
+                anyhow::ensure!(unsafe {
+                    GetProcessTimes(GetCurrentProcess(), created, exited, kernel, user)
+                } != 0);
+                let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+                Ok(ticks(kernel) + ticks(user))
+            }
+            // Allow the visibility transition and pending paints to settle.
+            std::thread::sleep(Duration::from_millis(800));
+            let frames = || ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+            let first = frames();
+            let start = Instant::now();
+            let initial = cpu_ticks()?;
+            std::thread::sleep(Duration::from_millis(1500));
+            let cores = (cpu_ticks()? - initial) as f64 / 10_000_000.0 / start.elapsed().as_secs_f64();
+            let count = frames() - first;
+            eprintln!("tray QA {label}: {:.2}% of one core, {count} root frames", cores * 100.);
+            anyhow::ensure!(count < 30, "{label}: unexpected continuous repaint");
+            anyhow::ensure!(cores < 0.35, "{label}: UI loop did not go idle");
+            Ok(())
+        }
         fn find(title: &str) -> HWND {
             // Find only this test process; other production windows are never operated.
             unsafe extern "system" fn search(w: HWND, data: LPARAM) -> i32 {
@@ -645,6 +677,10 @@ mod tests {
             let child = find(title);
             // If this test fails, the controller requests process shutdown after reporting.
             let result = (|| -> anyhow::Result<()> {
+                wait(|| unsafe { IsWindowVisible(child) != 0 }, "child not ready")?;
+                anyhow::ensure!(unsafe { IsWindowVisible(root) == 0 }, "startup did not stay hidden");
+                unsafe { PostMessageW(root, CALLBACK, TRAY_ICON as usize, WM_LBUTTONUP as LPARAM); }
+                wait(|| unsafe { IsWindowVisible(root) != 0 }, "restore after hidden startup")?;
                 unsafe { PostMessageW(root, WM_SYSCOMMAND, SC_MINIMIZE as usize, 0); }
                 wait(|| unsafe { IsIconic(root) != 0 && IsWindowVisible(root) != 0 },
                     "minimize must keep a taskbar window")?;
@@ -658,7 +694,10 @@ mod tests {
                     || unsafe { IsWindowVisible(root) == 0 },
                     "root did not hide",
                 )?;
-                std::thread::sleep(Duration::from_millis(450));
+                let panel = model.lock().unwrap().panels[sid].clone();
+                let ctx = panel.lock().unwrap().repaint.as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("child never painted"))?.0.clone();
+                check_idle(&ctx, "hidden with child")?;
                 anyhow::ensure!(
                     unsafe { IsWindowVisible(child) != 0 }
                         && find(title) == child
@@ -688,6 +727,24 @@ mod tests {
                     || unsafe { IsWindowVisible(root) == 0 },
                     "second close did not hide",
                 )?;
+                check_idle(&ctx, "hidden without child")?;
+                let frame = ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT);
+                ctx.request_repaint_of(egui::ViewportId::ROOT);
+                wait(
+                    || ctx.cumulative_frame_nr_for(egui::ViewportId::ROOT) > frame,
+                    "background repaint not delivered",
+                )?;
+                check_idle(&ctx, "background wake while hidden")?;
+                anyhow::ensure!(unsafe { IsWindowVisible(root) == 0 }, "repaint reopened root");
+                // A network worker can attach a controller without any UI event.
+                model.lock().unwrap().controller = Some(("fixture".into(), "local test".into()));
+                wait(|| {
+                    let notice = find("远程访问");
+                    !notice.is_null() && unsafe { IsWindowVisible(notice) != 0 }
+                }, "missing incoming control notice")?;
+                anyhow::ensure!(unsafe { IsWindowVisible(root) == 0 }, "notice reopened root");
+                model.lock().unwrap().controller = None;
+                wait(|| find("远程访问").is_null(), "stale control notice")?;
                 crate::instance::wake_for_consent();
                 wait(
                     || unsafe { IsWindowVisible(root) != 0 },
@@ -706,7 +763,7 @@ mod tests {
             }
             result
         });
-        crate::ui::show(state, tx, "tray-fixture".into(), abort)?;
+        crate::ui::show_window(state, tx, "tray-fixture".into(), abort, true)?;
         pilot.join().expect("lifecycle driver panicked")?;
         Ok(())
     }

@@ -56,6 +56,16 @@ pub const CROSS_ASSIST_MARKER: &str = "audit1:feishu2:perms1:assist2:";
 pub const DESKTOP_PRESENCE_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:";
 pub const LAN_FAST_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:lan1:";
 pub const LAN_PROBE_MARKER: &str = "audit1:feishu2:perms1:assist2:presence1:lan1:probe1:";
+pub const FEATURE_PATCH_SUFFIX: &str = "patch1:";
+pub const REQUEST_ID_SUFFIX: &str = "req1:";
+pub fn supports_request_ids(challenge: &str) -> bool {
+    challenge.strip_prefix(LAN_PROBE_MARKER)
+        .and_then(|s| s.strip_prefix(FEATURE_PATCH_SUFFIX))
+        .is_some_and(|s| s.starts_with(REQUEST_ID_SUFFIX))
+}
+pub fn supports_feature_patch(challenge: &str) -> bool {
+    challenge.strip_prefix(LAN_PROBE_MARKER).is_some_and(|s| s.starts_with(FEATURE_PATCH_SUFFIX))
+}
 pub fn supports_lan_probe(challenge: &str) -> bool { challenge.starts_with(LAN_PROBE_MARKER) }
 pub fn supports_lan_fast(challenge: &str) -> bool { challenge.starts_with(LAN_FAST_MARKER) }
 /// Ephemeral interface hints only; never authorize a connection using an address.
@@ -349,21 +359,31 @@ pub enum Msg {
     AuthError(String),
     Peers(Vec<Device>),
     Open {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         peer: String,
         kind: Kind,
     },
     OpenAssist {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         machine: String,
     },
     Connect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         peer: String,
         replace: Vec<String>,
     },
     Conflict {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         peer: String,
         affected: Vec<(String, String)>,
     },
     Prepare {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
         sid: String,
         peer: String,
         kind: Kind,
@@ -424,6 +444,7 @@ pub enum Msg {
     },
     SubscribePermissions,
     SelfPermissions(FeaturePermissions),
+    SetDeviceFeature { device: String, kind: Kind, enabled: bool },
     SetDevicePermissions {
         device: String,
         permissions: FeaturePermissions,
@@ -436,6 +457,7 @@ pub enum Msg {
     DesktopDisconnected(String),
     Stop(String),
     Closed(String),
+    RequestError { request_id: u64, message: String },
     Error(String),
     Revoked,
     Ping,

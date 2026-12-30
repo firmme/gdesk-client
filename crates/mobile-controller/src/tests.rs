@@ -610,22 +610,18 @@ async fn files_v2_paging_streaming_upload_conflict_and_verified_resume() -> Resu
                 })
                 .to_string(),
             )?;
-        } else if let Some(rest) = s.strip_prefix("fileTransfers ") {
-            let list: Value = serde_json::from_str(rest)?;
-            if let Some(arr) = list.as_array() {
-                for item in arr {
-                    if item["status"] == "conflict" && !resolved.get() {
-                        resolved.set(true);
-                        let id = item["id"].as_u64().unwrap();
-                        tx.try_send(
-                            json!({"op":"conflict","job_id":id,"decision":"SaveAs","save_as":"中文报告 (1).bin","apply_all":false})
-                                .to_string(),
-                        )?;
-                    } else if item["status"] == "completed" {
-                        ensure!(item["note"].as_str().unwrap_or("").contains("续传"));
-                        completed.set(true);
-                    }
-                }
+        } else if let Some(rest) = s.strip_prefix("fileJob ") {
+            let item: Value = serde_json::from_str(rest)?;
+            if item["status"] == "conflict" && !resolved.get() {
+                resolved.set(true);
+                let id = item["id"].as_u64().unwrap();
+                tx.try_send(
+                    json!({"op":"conflict","job_id":id,"decision":"SaveAs","save_as":"中文报告 (1).bin","apply_all":false})
+                        .to_string(),
+                )?;
+            } else if item["status"] == "completed" {
+                ensure!(item["note"].as_str().unwrap_or("").contains("续传"));
+                completed.set(true);
             }
         }
         Ok(())
@@ -1417,19 +1413,17 @@ async fn files_v2_mobile_cancel_stalled_download_without_publishing() -> Result<
     let event = |msg: &str, _: &[u8]| -> Result<()> {
         if msg.starts_with("filePage ") && !requested.replace(true) {
             sender.borrow().as_ref().unwrap().try_send(json!({"op":"download","local_dir":dir.0,"items":[{"name":name,"remote":"/fixture/cancel.bin","size":1048576,"is_dir":false}]}).to_string())?;
-        } else if let Some(body)=msg.strip_prefix("fileTransfers ") {
-            let jobs: Vec<Value> = serde_json::from_str(body)?;
-            for j in jobs {
-                if j["direction"]=="download" && j["status"]=="running" && j["done_bytes"].as_u64().unwrap_or(0)>=256*1024 && !cancel_sent.replace(true) {
-                    ensure!(part.exists() && meta.exists() && !dst.exists(), "partial state missing or prematurely published");
-                    sender.borrow().as_ref().unwrap().try_send(json!({"op":"cancel","job_id":j["id"]}).to_string())?;
-                }
-                if j["direction"]=="download" && j["status"]=="cancelled" {
-                    ensure!(cancel_sent.get() && !part.exists() && !meta.exists() && !dst.exists(), "cancel did not clean temporary artifacts");
-                    finished.set(true);
-                    let _=done_tx.try_send(());
-                    sender.borrow_mut().take();
-                }
+        } else if let Some(body)=msg.strip_prefix("fileJob ") {
+            let j: Value = serde_json::from_str(body)?;
+            if j["direction"]=="download" && j["status"]=="running" && j["done_bytes"].as_u64().unwrap_or(0)>=256*1024 && !cancel_sent.replace(true) {
+                ensure!(part.exists() && meta.exists() && !dst.exists(), "partial state missing or prematurely published");
+                sender.borrow().as_ref().unwrap().try_send(json!({"op":"cancel","job_id":j["id"]}).to_string())?;
+            }
+            if j["direction"]=="download" && j["status"]=="cancelled" {
+                ensure!(cancel_sent.get() && !part.exists() && !meta.exists() && !dst.exists(), "cancel did not clean temporary artifacts");
+                finished.set(true);
+                let _=done_tx.try_send(());
+                sender.borrow_mut().take();
             }
         } else if msg.starts_with("fileDownloadReady ") {
             bail!("cancelled fixture was published");
@@ -1475,9 +1469,9 @@ async fn files_v2_mobile_cancel_stalled_upload_before_commit() -> Result<()> {
     let event = |msg: &str, _: &[u8]| -> Result<()> {
         if msg.starts_with("filePage ") && !requested.replace(true) {
             sender.borrow().as_ref().unwrap().try_send(json!({"op":"upload","items":[{"name":"upload.bin","local":local,"remote":"/fixture/upload.bin"}]}).to_string())?;
-        } else if let Some(body) = msg.strip_prefix("fileTransfers ") {
-            let jobs: Vec<Value> = serde_json::from_str(body)?;
-            for j in jobs.into_iter().filter(|j| j["direction"]=="upload") {
+        } else if let Some(body) = msg.strip_prefix("fileJob ") {
+            let j: Value = serde_json::from_str(body)?;
+            if j["direction"]=="upload" {
                 match j["status"].as_str() {
                     Some("running") => job_id.set(j["id"].as_u64().unwrap()),
                     Some("completed") => bail!("upload reported committed without Ready"),

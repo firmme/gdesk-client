@@ -23,7 +23,7 @@ fn roster_auth_and_consent_match_the_shared_wire() {
     assert_eq!(online_hosts, ["QA Windows service","QA Mac host"]);
     assert!(matches!(&all[7], Msg::Connect {replace,..} if replace.is_empty()));
     assert!(matches!(&all[8], Msg::Conflict {affected,..} if affected.len()==1));
-    assert!(matches!(&all[9], Msg::OpenAssist{machine} if machine.len()==12));
+    assert!(matches!(&all[9], Msg::OpenAssist{machine,..} if machine.len()==12));
     assert!(matches!(&all[10], Msg::Prepare{kind:Kind::Assist,caller:true,confirm_only:true,..}));
     assert!(matches!(&all[11], Msg::Stop(sid) if sid=="test-assist-session"));
     assert!(matches!(&all[12], Msg::Revoked));

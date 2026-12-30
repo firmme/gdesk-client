@@ -143,7 +143,10 @@ final class FilesParityTests:XCTestCase {
         let msg=try cmd(sent[0]);XCTAssertEqual(msg["op"] as? String,"conflict");XCTAssertEqual(msg["job_id"] as? Int,412)
         XCTAssertEqual(msg["decision"] as? String,"SaveAs");XCTAssertEqual(msg["save_as"] as? String,"照片2.heic");XCTAssertEqual(msg["apply_all"] as? Bool,true)
         m.cancel(j);XCTAssertEqual(try cmd(sent[1])["op"] as? String,"cancel")
-        job["status"]="failed";m.event("fileTransfers",try Self.json([job]));m.retry(try XCTUnwrap(m.jobs.first))
+        job["status"]="failed";m.event("fileJob",try Self.json(job))
+        XCTAssertEqual(m.jobs.first?.status,"failed")
+        job["id"]=999;m.event("fileJob",try Self.json(job));XCTAssertEqual(m.jobs.count,1)
+        m.retry(try XCTUnwrap(m.jobs.first))
         XCTAssertEqual(try cmd(sent[2])["op"] as? String,"retry")
         m.clearFinished();XCTAssertEqual(try cmd(sent[3])["op"] as? String,"clear_finished")
     }

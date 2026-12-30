@@ -63,6 +63,8 @@ private struct TerminalWelcome:Decodable { let version:Int; let shells:[Terminal
             defaultShell=w.default_shell; ready=true; notice=""
         case "termIncompatible","termDisconnected","closed","error","revoked":
             end(event.payload)
+        case "termNotice":
+            if !ended { notice=event.payload }
         case "termTab":
             guard !ended, let tab=decode(TerminalTab.self,event.payload), tab.id>0,
                   !retired.contains(tab.id), ["connecting","running","closed","disconnected","exited"].contains(tab.status) else { return }

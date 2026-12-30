@@ -116,6 +116,66 @@ fn session_and_pending_requests_are_scoped_to_the_service_id() {
     assert!(existing_session(&model, "win", Kind::Tcp).is_none());
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum DiagnosticPage {
+    #[default]
+    Overview,
+    Sessions,
+    Tools,
+}
+
+fn diagnostic_tabs(ui: &mut egui::Ui, page: &mut DiagnosticPage, count: usize) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().button_padding = vec2(10., 7.);
+        ui.selectable_value(page, DiagnosticPage::Overview, "状态概览");
+        ui.selectable_value(page, DiagnosticPage::Sessions, format!("当前会话  {count}"));
+        ui.selectable_value(page, DiagnosticPage::Tools, "工具与日志");
+    });
+    ui.add_space(8.);
+}
+
+#[test]
+fn diagnostics_fit_small_and_regular_windows() {
+    for width in [280., 480.] {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(width, 500.),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    diagnostic_tabs(ui, &mut DiagnosticPage::default(), 12);
+                    card(ui, Icon::Monitor, "Windows 被控服务", |ui| {
+                        diagnostic_row(ui, "当前账号", "已绑定，可被控", positive(ui));
+                    });
+                    assert!(ui.min_rect().right() <= width + 0.5);
+                });
+            },
+        );
+    }
+}
+
+fn diagnostic_row(ui: &mut egui::Ui, title: &str, status: &str, color: Color32) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new(title).color(ink(ui)));
+        let width = ui
+            .painter()
+            .layout_no_wrap(
+                status.into(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                color,
+            )
+            .size()
+            .x;
+        ui.add_space((ui.available_width() - width - 12.).max(0.));
+        ui.colored_label(color, status);
+    });
+}
+
 #[derive(Default)]
 pub(super) struct Home {
     local_name: String,
@@ -127,6 +187,9 @@ pub(super) struct Home {
     pins: HashSet<String>,
     shortcuts: shortcuts::Preferences,
     diagnostics: bool,
+    diagnostic_page: DiagnosticPage,
+    permission_wait: HashMap<String, (Kind, bool, Instant)>,
+    permission_confirm: Option<(String, Kind, bool, Msg)>,
     feishu: crate::audit::FeishuSettings,
     #[cfg(target_os = "macos")]
     permissions: Option<(Instant, bool)>,
@@ -212,7 +275,7 @@ fn control_caption(ui: &egui::Ui, local: bool) -> (&'static str, Color32) {
     } else { Color32::from_rgb(161, 83, 10) }) }
 }
 fn online(d: &Device) -> &'static str {
-    if d.online { "在线" } else { "离线" }
+    if d.online { "在线" } else if d.role.as_deref() == Some("svc") { "服务离线" } else { "离线" }
 }
 fn role(d: &Device) -> &'static str {
     if d.is_android_host() { return "Android 屏幕共享"; }
@@ -1362,34 +1425,104 @@ impl App {
         device_id: &str,
         current: FeaturePermissions,
     ) {
-        let (supported, signed_in) = {
+        let (supported, signed_in, patch) = {
             let m = self.state.lock().unwrap();
-            (m.feature_permissions_supported, m.user.is_some())
+            (
+                m.feature_permissions_supported,
+                m.user.is_some(),
+                m.feature_patch_supported,
+            )
         };
         ui.collapsing("功能权限", |ui| {
-            if !signed_in {
-                ui.weak("登录后可管理此设备的文件、终端和端口映射权限。");
-                return;
-            }
-            if !supported {
-                ui.weak("当前服务器暂不支持权限管理。");
-                return;
-            }
-            let mut next = current;
-            ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut next.files, "文件管理");
-                ui.checkbox(&mut next.terminal, "远程终端");
-                ui.checkbox(&mut next.tcp, "端口映射");
-            });
-            ui.weak("关闭后将立即断开该类型的现有会话。");
-            if next != current {
-                let _ = self.tx.try_send(Msg::SetDevicePermissions {
-                    device: device_id.to_owned(),
-                    permissions: next,
+            if !signed_in || !supported {
+                ui.weak(if !signed_in {
+                    "登录后可管理权限"
+                } else {
+                    "请更新协调服务"
                 });
+                return;
+            }
+            self.home.permission_wait.retain(|id, (kind, value, sent)| {
+                if id != device_id {
+                    return true;
+                }
+                let waiting = current.allows(*kind) != *value;
+                if waiting && sent.elapsed() >= Duration::from_secs(8) {
+                    self.state.lock().unwrap().failure =
+                        Some("权限修改尚未确认，请检查连接。".into());
+                    return false;
+                }
+                waiting
+            });
+            let pending = self.home.permission_wait.get(device_id).copied();
+            if pending.is_some() {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+            }
+            for (kind, label) in [
+                (Kind::Files, "文件管理"),
+                (Kind::Terminal, "远程终端"),
+                (Kind::Tcp, "端口映射"),
+            ] {
+                let mut enabled = pending
+                    .filter(|p| p.0 == kind)
+                    .map_or(current.allows(kind), |p| p.1);
+                let changed = ui
+                    .add_enabled_ui(pending.is_none(), |ui| {
+                        toggle_with_hint(ui, &mut enabled, label, Some("关闭会断开此类会话"))
+                    })
+                    .inner;
+                if !changed {
+                    continue;
+                }
+                let device = device_id.to_owned();
+                let msg = if patch {
+                    Msg::SetDeviceFeature {
+                        device,
+                        kind,
+                        enabled,
+                    }
+                } else {
+                    let mut permissions = current;
+                    match kind {
+                        Kind::Files => permissions.files = enabled,
+                        Kind::Terminal => permissions.terminal = enabled,
+                        Kind::Tcp => permissions.tcp = enabled,
+                        _ => unreachable!(),
+                    }
+                    Msg::SetDevicePermissions {
+                        device,
+                        permissions,
+                    }
+                };
+                if !enabled
+                    && existing_session(&self.state.lock().unwrap(), device_id, kind).is_some()
+                {
+                    self.home.permission_confirm =
+                        Some((format!("关闭{label}并断开当前会话？"), kind, enabled, msg));
+                } else {
+                    self.send_permission(msg, kind, enabled);
+                }
+                break;
             }
         });
     }
+
+    fn send_permission(&mut self, msg: Msg, kind: Kind, enabled: bool) {
+        let device = match &msg {
+            Msg::SetDevicePermissions { device, .. } | Msg::SetDeviceFeature { device, .. } => {
+                device.clone()
+            }
+            _ => return,
+        };
+        if self.tx.try_send(msg).is_err() {
+            self.state.lock().unwrap().failure = Some("权限修改发送失败，请重试。".into());
+        } else {
+            self.home
+                .permission_wait
+                .insert(device, (kind, enabled, Instant::now()));
+        }
+    }
+
     fn access_settings(&mut self, ui: &mut egui::Ui) {
         if cfg!(windows) {
             ui.label("Windows 服务接收协助请求。绑定用户须在已解锁的桌面上逐次确认。");
@@ -1454,6 +1587,20 @@ impl App {
         account_content(ui,&mut m,&mut self.home,&self.tx);
     }
     fn account_confirm_modal(&mut self, ctx: &egui::Context) {
+        if let Some((prompt, kind, value, msg)) = self.home.permission_confirm.clone() {
+            let result = egui::Modal::new("permission-confirm".into()).show(ctx, |ui| {
+                ui.heading(prompt);
+                ui.horizontal(|ui| {
+                    if ui.add(super::theme::danger_button("关闭并断开")).clicked() {
+                        self.send_permission(msg, kind, value);
+                        self.home.permission_confirm = None;
+                    }
+                    if ui.button("取消").clicked() { self.home.permission_confirm = None; }
+                });
+            });
+            if result.should_close() { self.home.permission_confirm = None; }
+            return;
+        }
         let Some((text, msg)) = self.home.confirm.clone() else {
             return;
         };
@@ -1519,7 +1666,10 @@ impl App {
                     ui.separator();
                     let path=crate::identity::home().join("client.log");
                     if ui.button("复制本地操作日志路径").on_hover_text(path.display().to_string()).clicked(){ui.ctx().copy_text(path.display().to_string());}
-                    if ui.button("连接诊断 ›").clicked(){self.home.diagnostics=true;}
+                    if ui.button("连接诊断 ›").clicked() {
+                        self.home.diagnostic_page = DiagnosticPage::Tools;
+                        self.home.diagnostics = true;
+                    }
                 },
                 SettingsSection::Notifications => {
                     #[cfg(target_os = "macos")]
@@ -1534,7 +1684,10 @@ impl App {
                 SettingsSection::Host => {
                     crate::headless::settings(ui);
                     #[cfg(windows)]
-                    if ui.button("虚拟屏驱动与诊断").clicked() { self.home.diagnostics = true; }
+                    if ui.button("虚拟屏驱动与诊断").clicked() {
+                        self.home.diagnostic_page = DiagnosticPage::Overview;
+                        self.home.diagnostics = true;
+                    }
                 }
                 SettingsSection::Connection|SettingsSection::Input|SettingsSection::Privacy => self.connection_settings(ui,section),
                 SettingsSection::Appearance => self.appearance_settings(ui),
@@ -1905,12 +2058,13 @@ impl App {
                 } else if m.pending.contains_key(&key) {
                     ui.weak("正在发起协助，等待对方确认…");
                 } else if start && online {
-                    if self.tx.try_send(Msg::OpenAssist { machine: input }).is_ok() {
+                    let request_id = m.request_ids_supported.then(rand::random);
+                    if self.tx.try_send(Msg::OpenAssist { machine: input, request_id }).is_ok() {
                         if self.home.assist_android_access == protocol::AndroidAccess::Control { m.pending_android_control.insert(key.clone()); }
                         else { m.pending_android_control.remove(&key); }
-                        m.connecting_viewport = if m.preferences.profile(&key).match_remote_window {initial_window_monitor(ui.ctx())}else{monitor_pixels(ui.ctx())};
-                        m.pending.insert(key.clone(), Instant::now());
-                        m.pending_kind.insert(key, Kind::Assist);
+                        let viewport = if m.preferences.profile(&key).match_remote_window {initial_window_monitor(ui.ctx())}else{monitor_pixels(ui.ctx())};
+                        if let Some(viewport) = viewport { m.pending_viewports.insert(key.clone(), viewport); }
+                        m.track_request(key, Kind::Assist, request_id);
                         m.failure = None;
                     } else {
                         m.failure = Some("发送协助请求失败，请检查网络后重试。".into());
@@ -2123,13 +2277,20 @@ impl App {
             m.failure = Some("此设备仅可发起连接".into());
             return false;
         }
+        if m.pending.contains_key(peer) {
+            m.failure = Some("该设备正在连接，请稍候。".into());
+            return false;
+        }
+        let request_id = m.request_ids_supported.then(rand::random);
         let msg = if kind == Kind::Desktop {
             Msg::Connect {
+                request_id,
                 peer: peer.into(),
                 replace,
             }
         } else {
             Msg::Open {
+                request_id,
                 peer: peer.into(),
                 kind,
             }
@@ -2160,19 +2321,98 @@ impl App {
         }
         m.failure = None;
         if kind.is_desktop() && !app_window {
-            m.connecting_viewport = if m.preferences.profile(peer).match_remote_window {initial_window_monitor(ctx)}else{monitor_pixels(ctx)};
+            let viewport = if m.preferences.profile(peer).match_remote_window {initial_window_monitor(ctx)}else{monitor_pixels(ctx)};
+            if let Some(viewport) = viewport { m.pending_viewports.insert(peer.to_owned(), viewport); }
         }
         if kind == Kind::Desktop && !app_window {
             m.desktop_request_pending.insert(peer.to_owned());
         }
         if android && android_access == protocol::AndroidAccess::Control { m.pending_android_control.insert(peer.to_owned()); }
         else { m.pending_android_control.remove(peer); }
-        m.pending.insert(peer.to_owned(), Instant::now());
-        m.pending_kind.insert(peer.to_owned(), kind);
+        m.track_request(peer.to_owned(), kind, request_id);
         if scan {
             m.app_catalogs.insert(peer.to_owned(), AppCatalogState::Loading);
         }
         true
+    }
+
+    pub(super) fn controller_notice(&mut self, ctx: &egui::Context, controller: Option<(String, String)>) {
+        if controller.is_none() {
+            self.home.notice = None;
+        }
+        if let Some((sid, name)) = controller {
+            let (started, interacting) = match &self.home.notice {
+                Some((id, when, hold)) if id == &sid => (*when, hold.clone()),
+                _ => {
+                    let now = Instant::now();
+                    let hold = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
+                    self.home.notice = Some((sid.clone(), now, hold.clone()));
+                    (now, hold)
+                }
+            };
+            // Do not destroy the child under the pointer just before button-up.
+            if started.elapsed() < Duration::from_secs(10) || interacting.load(std::sync::atomic::Ordering::Relaxed) {
+                let state = self.state.clone();
+                ctx.show_viewport_deferred(
+                    egui::ViewportId::from_hash_of("controlled"),
+                    egui::ViewportBuilder::default()
+                        .with_title("远程访问")
+                        .with_has_shadow(true)
+                        .with_always_on_top()
+                        .with_active(false)
+                        .with_decorations(false)
+                        .with_inner_size([258., 36.])
+                        .with_position([24., 60.])
+                        .with_resizable(false),
+                    move |ctx, _| {
+                        let bounds=ctx.viewport_rect();
+                        interacting.store(ctx.input(|i| i.pointer.any_down() || i.pointer.hover_pos().is_some_and(|pos|bounds.contains(pos))), std::sync::atomic::Ordering::Relaxed);
+                        paint_window_edge(ctx);
+                        egui::CentralPanel::default()
+                            .frame(
+                                Frame::new()
+                                    .fill(Color32::from_rgb(255, 242, 229))
+                                    .inner_margin(4.),
+                            )
+                            .show(ctx, |ui| {
+                                ui.horizontal(|ui| {
+                                    let label = format!("● {:.9} 正在控制本机", name);
+                                    let response = ui.add_sized(
+                                        [182., 28.],
+                                        egui::Label::new(RichText::new(label).strong())
+                                            .truncate()
+                                            .sense(egui::Sense::click_and_drag()),
+                                    );
+                                    if response.drag_started() {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                                    } else if response.clicked() {
+                                        ctx.send_viewport_cmd_to(
+                                            egui::ViewportId::ROOT,
+                                            egui::ViewportCommand::Visible(true),
+                                        );
+                                        ctx.send_viewport_cmd_to(
+                                            egui::ViewportId::ROOT,
+                                            egui::ViewportCommand::Minimized(false),
+                                        );
+                                        ctx.send_viewport_cmd_to(
+                                            egui::ViewportId::ROOT,
+                                            egui::ViewportCommand::Focus,
+                                        );
+                                    }
+                                    if ui.button("断开").clicked()
+                                        || ctx.input(|i| i.viewport().close_requested())
+                                    {
+                                        remove_session(&state, &sid);
+                                        interacting.store(false, std::sync::atomic::Ordering::Relaxed);
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                                        ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                    }
+                                });
+                            });
+                    },
+                );
+            }
+        }
     }
 
     pub(super) fn home(
@@ -2184,6 +2424,7 @@ impl App {
         online_local: bool,
         revoked: bool,
         running_ports: &std::collections::HashSet<String>,
+        in_tray: bool,
     ) {
         self.refresh_app_switch(ctx);
         let waiting={
@@ -2208,7 +2449,7 @@ impl App {
                 self.state.lock().unwrap().reconnect_watch.remove(&r.peer);
             }
         }
-        if !waiting.1.is_empty() {
+        if !in_tray && !waiting.1.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(400));
             egui::Window::new("等待远端更新").id("update-reconnect".into()).collapsible(false).resizable(false).show(ctx,|ui|{
                 for r in &waiting.1 {
@@ -2229,7 +2470,7 @@ impl App {
             let prompt = m.updates.prompt.then(|| m.updates.status.clone());
             (m.account_ready && m.user.is_none(), prompt)
         };
-        if let Some(status) = update_prompt {
+        if !in_tray && let Some(status) = update_prompt {
             let mut dismiss = false;
             egui::Modal::new("update".into()).show(ctx, |ui| {
                 ui.heading(&status);
@@ -2263,21 +2504,8 @@ impl App {
                 .collect();
             if !expired.is_empty() {
                 for peer in &expired {
-                    m.pending.remove(peer);
-                    m.reconnect_watch.remove(peer);
-                    m.pending_kind.remove(peer);
-                    m.desktop_request_pending.remove(peer);
-                    if let Some(intent) = m.app_window_pending.remove(peer)
-                        && intent == AppIntent::Scan
-                        && matches!(m.app_catalogs.get(peer), Some(AppCatalogState::Loading))
-                    {
-                        m.app_catalogs.insert(
-                            peer.clone(),
-                            AppCatalogState::Error("等待应用列表超时，请重新扫描。".into()),
-                        );
-                    }
+                    m.clear_request(peer, "等待应用列表超时，请重新扫描。");
                 }
-                m.codes.clear();
                 let names = crate::target_names(&m, expired.iter().map(String::as_str));
                 m.failure = Some(format!("{names}：连接超时，请检查网络并确认对端已在线。"));
             }
@@ -2288,6 +2516,11 @@ impl App {
                 m.pending.clone(),
             )
         };
+        if in_tray {
+            // The remote-access indicator is an independent, visible viewport.
+            self.controller_notice(ctx, controller);
+            return;
+        }
         if let Some(request) = switch {
             let response = egui::Modal::new("switch".into()).show(ctx, |ui| {
                 ui.set_width(380.);
@@ -2395,6 +2628,7 @@ impl App {
                             .on_hover_text("可控制其他设备，本机未启用被控服务；点击查看诊断")
                             .clicked()
                         {
+                            self.home.diagnostic_page = DiagnosticPage::Overview;
                             self.home.diagnostics = true;
                         }
                     }
@@ -2499,6 +2733,7 @@ impl App {
                             egui::Button::new("诊断")
                         };
                         if ui.add(button).on_hover_text(summary).clicked() {
+                            self.home.diagnostic_page = DiagnosticPage::Overview;
                             self.home.diagnostics = true;
                         }
                         if !cfg!(windows) {
@@ -2550,82 +2785,7 @@ impl App {
                     });
                 }
             });
-        if controller.is_none() {
-            self.home.notice = None;
-        }
-        if let Some((sid, name)) = controller {
-            let (started, interacting) = match &self.home.notice {
-                Some((id, when, hold)) if id == &sid => (*when, hold.clone()),
-                _ => {
-                    let now = Instant::now();
-                    let hold = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
-                    self.home.notice = Some((sid.clone(), now, hold.clone()));
-                    (now, hold)
-                }
-            };
-            // Do not destroy the child under the pointer just before button-up.
-            if started.elapsed() < Duration::from_secs(10) || interacting.load(std::sync::atomic::Ordering::Relaxed) {
-                let state = self.state.clone();
-                ctx.show_viewport_deferred(
-                    egui::ViewportId::from_hash_of("controlled"),
-                    egui::ViewportBuilder::default()
-                        .with_title("远程访问")
-                        .with_has_shadow(true)
-                        .with_always_on_top()
-                        .with_active(false)
-                        .with_decorations(false)
-                        .with_inner_size([258., 36.])
-                        .with_position([24., 60.])
-                        .with_resizable(false),
-                    move |ctx, _| {
-                        let bounds=ctx.viewport_rect();
-                        interacting.store(ctx.input(|i| i.pointer.any_down() || i.pointer.hover_pos().is_some_and(|pos|bounds.contains(pos))), std::sync::atomic::Ordering::Relaxed);
-                        paint_window_edge(ctx);
-                        egui::CentralPanel::default()
-                            .frame(
-                                Frame::new()
-                                    .fill(Color32::from_rgb(255, 242, 229))
-                                    .inner_margin(4.),
-                            )
-                            .show(ctx, |ui| {
-                                ui.horizontal(|ui| {
-                                    let label = format!("● {:.9} 正在控制本机", name);
-                                    let response = ui.add_sized(
-                                        [182., 28.],
-                                        egui::Label::new(RichText::new(label).strong())
-                                            .truncate()
-                                            .sense(egui::Sense::click_and_drag()),
-                                    );
-                                    if response.drag_started() {
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-                                    } else if response.clicked() {
-                                        ctx.send_viewport_cmd_to(
-                                            egui::ViewportId::ROOT,
-                                            egui::ViewportCommand::Visible(true),
-                                        );
-                                        ctx.send_viewport_cmd_to(
-                                            egui::ViewportId::ROOT,
-                                            egui::ViewportCommand::Minimized(false),
-                                        );
-                                        ctx.send_viewport_cmd_to(
-                                            egui::ViewportId::ROOT,
-                                            egui::ViewportCommand::Focus,
-                                        );
-                                    }
-                                    if ui.button("断开").clicked()
-                                        || ctx.input(|i| i.viewport().close_requested())
-                                    {
-                                        remove_session(&state, &sid);
-                                        interacting.store(false, std::sync::atomic::Ordering::Relaxed);
-                                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                                        ctx.request_repaint_of(egui::ViewportId::ROOT);
-                                    }
-                                });
-                            });
-                    },
-                );
-            }
-        }
+        self.controller_notice(ctx, controller);
         let local = Device {
             id: self.id.clone(),
             machine: self.machine.clone(),
@@ -2703,7 +2863,7 @@ impl App {
                                         self.home.page == Page::Devices && self.home.selected == id;
                                     let local = d.id == self.id;
                                     let readonly = local || d.controller_only();
-                                    let available = group.iter().any(|x| x.online);
+                                    let available = d.online;
                                     let (connecting, active_desktop) = {
                                         let m = self.state.lock().unwrap();
                                         let busy = group.iter().any(|d| {
@@ -2752,7 +2912,8 @@ impl App {
                                         .and_then(|d| d.desktop_session.as_ref())
                                         .map(|s| control_caption(ui, s.local))
                                         .or_else(|| (available && active_desktop).then(|| control_caption(ui, true)));
-                                    let y = if controller || control.is_some() { -10. } else { 0. };
+                                    let service_offline = !local && !available && d.role.as_deref() == Some("svc");
+                                    let y = if controller || service_offline || control.is_some() { -10. } else { 0. };
                                     let color = if available { positive(ui) } else { muted(ui) };
                                     text.circle_filled(body.left_center() + vec2(53., y), 3.5, color);
                                     let origin=body.left_center()+vec2(64.,y);
@@ -2765,9 +2926,9 @@ impl App {
                                         text.text(body.left_center() + vec2(64., 12.),
                                             egui::Align2::LEFT_CENTER, caption,
                                             egui::FontId::proportional(13.), tint);
-                                    } else if controller {
+                                    } else if controller || service_offline {
                                         text.text(body.left_center() + vec2(64., 12.),
-                                            egui::Align2::LEFT_CENTER, "仅主控",
+                                            egui::Align2::LEFT_CENTER, if service_offline { "服务离线" } else { "仅主控" },
                                             egui::FontId::proportional(13.), muted(ui));
                                     }
                                     let mut action = ui.new_child(
@@ -3113,8 +3274,10 @@ impl App {
             let mut open = true;
             egui::Window::new("诊断")
                 .open(&mut open)
-                .default_width(510.)
-                .vscroll(true)
+                .default_width(480.)
+                .max_width((ctx.content_rect().width() - 48.).max(250.))
+                .max_height((ctx.content_rect().height() - 92.).max(180.))
+                .default_height(500.)
                 .show(ctx, |ui| {
                     self.diagnostic_contents(ui, online_local, sessions);
                 });
@@ -3128,41 +3291,84 @@ impl App {
         online_local: bool,
         sessions: &HashMap<String, String>,
     ) {
-        ui.heading("权限与服务");
-        ui.colored_label(
-            if online_local {
-                positive(ui)
-            } else {
-                negative(ui)
-            },
-            if online_local {
-                "●  协调服务已连接"
-            } else {
-                "○  协调服务离线"
-            },
-        );
-        #[cfg(windows)]
-        {
-            ui.colored_label(
-                if self.service_state.1 == "运行中" {
+        diagnostic_tabs(ui, &mut self.home.diagnostic_page, sessions.len());
+        let page = self.home.diagnostic_page;
+        egui::ScrollArea::vertical()
+            .id_salt(("diagnostic-body", page as u8))
+            .auto_shrink([false, false])
+            .show(ui, |ui| match page {
+                DiagnosticPage::Overview => self.diagnostic_overview(ui, online_local, sessions),
+                DiagnosticPage::Sessions => self.diagnostic_sessions(ui, sessions),
+                DiagnosticPage::Tools => self.diagnostic_tools(ui),
+            });
+    }
+
+    fn diagnostic_overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        online_local: bool,
+        sessions: &HashMap<String, String>,
+    ) {
+        card(ui, Icon::Route, "连接状态", |ui| {
+            diagnostic_row(
+                ui,
+                "协调服务",
+                if online_local {
+                    "●  已连接"
+                } else {
+                    "●  离线"
+                },
+                if online_local {
                     positive(ui)
                 } else {
-                    Color32::from_rgb(153, 94, 0)
+                    negative(ui)
                 },
-                format!("Windows 服务 · {}", self.service_state.1),
             );
-            service::maintenance_controls(ui, &self.service_state.1, !sessions.is_empty());
-            ui.weak("登录、锁屏和 UAC 桌面由 Windows 服务提供。文件、终端、端口映射和远程应用需要绑定用户登录并解锁。");
+            let signed_in = self.state.lock().unwrap().user.is_some();
+            diagnostic_row(
+                ui,
+                "GDesk 账号",
+                if signed_in { "已登录" } else { "未登录" },
+                if signed_in { positive(ui) } else { muted(ui) },
+            );
+        });
+        #[cfg(windows)]
+        card(ui, Icon::Monitor, "Windows 被控服务", |ui| {
             let service_running = self.service_state.1.starts_with("运行中");
             let (paired, signed_in, auth_error) = {
                 let m = self.state.lock().unwrap();
-                (self.local_host(&m.peers).is_some(), m.user.is_some(), m.auth_error.clone())
+                (
+                    self.local_host(&m.peers).is_some(),
+                    m.user.is_some(),
+                    m.auth_error.clone(),
+                )
             };
-            if paired && service_running {
-                ui.colored_label(positive(ui), "后台服务已绑定当前账号，可被控");
-            } else if !paired && service_running && signed_in && online_local {
-                ui.colored_label(Color32::from_rgb(153, 94, 0),
-                    "服务已启动，但未确认绑定到当前账号");
+            diagnostic_row(
+                ui,
+                "服务状态",
+                &self.service_state.1,
+                if service_running {
+                    positive(ui)
+                } else {
+                    muted(ui)
+                },
+            );
+            if service_running {
+                let binding = if !online_local {
+                    "等待联网"
+                } else if !signed_in {
+                    "等待登录"
+                } else if paired {
+                    "已绑定，可被控"
+                } else {
+                    "未确认绑定"
+                };
+                diagnostic_row(
+                    ui,
+                    "当前账号",
+                    binding,
+                    if paired { positive(ui) } else { muted(ui) },
+                );
             }
             let wrong_account = auth_error.starts_with("Windows 服务已绑定其他账号");
             if wrong_account && !paired {
@@ -3173,28 +3379,43 @@ impl App {
                 } else if started.elapsed() < Duration::from_secs(90) {
                     ui.weak("等待管理员确认及服务配对……");
                 } else {
-                    ui.colored_label(Color32::from_rgb(153, 94, 0), "尚未收到配对成功结果，请检查安装提示后重试。");
+                    ui.colored_label(
+                        Color32::from_rgb(153, 94, 0),
+                        "尚未收到配对成功结果，请检查安装提示后重试。",
+                    );
                 }
             }
-            let can_transfer = signed_in && online_local && !paired
+            let can_transfer = signed_in
+                && online_local
+                && !paired
                 && (service_running || self.service_state.1 == "已停止")
                 && crate::virtual_driver::maintenance_available(!sessions.is_empty());
-            if can_transfer && ui.button("解绑并切换到当前账号").clicked() {
-                self.service_transfer = true;
-                self.notice = Some("切换将重启本机 GDesk 服务、断开现有远控连接并取消旧账号对本机后台服务的访问。确认后将绑定当前账号，需要管理员授权。".into());
+            ui.horizontal_wrapped(|ui| {
+                if can_transfer && ui.button("切换服务账号").clicked() {
+                    self.service_transfer = true;
+                    self.notice = Some("切换将重启本机 GDesk 服务、断开现有远控连接并取消旧账号对本机后台服务的访问。确认后将绑定当前账号，需要管理员授权。".into());
+                }
+                let install = if self.service_state.1 == "未安装" { "安装服务" } else { "更新服务" };
+                let install_button = if service_running && paired { egui::Button::new(install) } else { primary(install) };
+                if ui.add(install_button).on_hover_text("支持登录、锁屏和 UAC 桌面。使用文件、终端和远程应用需先登录并解锁。").clicked() {
+                    self.service_transfer = false;
+                    self.notice = service::startup_notice()
+                        .unwrap_or_else(|e| {
+                            note(&self.state, format!("检查服务失败：{e}"));
+                            None
+                        })
+                        .or_else(|| Some("重新安装将断开现有服务连接，保留服务身份。".into()));
+                }
+            });
+            if service_running || matches!(self.service_state.1.as_str(), "已停止" | "已暂停")
+            {
+                ui.collapsing("服务管理", |ui| {
+                    service::maintenance_controls(ui, &self.service_state.1, !sessions.is_empty());
+                });
             }
-            if ui.button("安装或更新服务").clicked() {
-                self.service_transfer = false;
-                self.notice = service::startup_notice()
-                    .unwrap_or_else(|e| {
-                        note(&self.state, format!("检查服务失败：{e}"));
-                        None
-                    })
-                    .or_else(|| Some("重新安装将断开现有服务连接，保留服务身份。".into()));
-            }
-        }
+        });
         #[cfg(target_os = "macos")]
-        {
+        card(ui, Icon::Lock, "系统权限", |ui| {
             let screen = service::screen_status();
             let color = match screen {
                 service::ScreenStatus::Verified => positive(ui),
@@ -3203,72 +3424,97 @@ impl App {
             };
             ui.colored_label(color, screen.label());
             if let Some((_, input)) = self.home.permissions {
-                ui.colored_label(if input { positive(ui) } else { negative(ui) },
-                    if input { "辅助功能 · 已授权" } else { "辅助功能 · 未授权" });
+                ui.colored_label(
+                    if input { positive(ui) } else { negative(ui) },
+                    if input {
+                        "辅助功能 · 已授权"
+                    } else {
+                        "辅助功能 · 未授权"
+                    },
+                );
             }
             service::privacy_permission_ui(ui);
             self.checks.button(ui);
-        }
-        ui.separator();
+        });
         #[cfg(windows)]
-        crate::virtual_driver::diagnostics(ui, !sessions.is_empty());
+        card(ui, Icon::Monitor, "虚拟屏", |ui| {
+            crate::virtual_driver::diagnostics(ui, !sessions.is_empty());
+        });
         #[cfg(target_os = "macos")]
-        ui.weak("远程应用优先使用临时虚拟屏，需要屏幕录制和辅助功能权限。系统不支持时使用原窗口。");
-        ui.separator();
-        ui.strong(format!("当前会话 · {}", sessions.len()));
-        for (sid, label) in sessions {
+        let _ = sessions;
+    }
+
+    fn diagnostic_sessions(&mut self, ui: &mut egui::Ui, sessions: &HashMap<String, String>) {
+        if sessions.is_empty() {
+            card(ui, Icon::Monitor, "暂无连接", |_| {});
+            return;
+        }
+        let mut rows: Vec<_> = sessions.iter().collect();
+        rows.sort_by_key(|(sid, _)| *sid);
+        for (sid, label) in rows {
             ui.push_id(sid, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(label);
-                    if ui.button("断开").clicked() {
+                card(ui, Icon::Monitor, label, |ui| {
+                    let panel = self.state.lock().unwrap().panels.get(sid).cloned();
+                    if let Some(panel) = panel
+                        && let Ok(p) = panel.try_lock()
+                        && p.video.started.is_some()
+                    {
+                        let v = &p.video;
+                        ui.label(format!(
+                            "{} · {} · {} · {}解码",
+                            v.path.description(),
+                            resolution(v.actual),
+                            codec(v.actual),
+                            if v.software { "软件" } else { "硬件" }
+                        ));
+                        diagnostic_row(
+                            ui,
+                            "显示 / 目标",
+                            &format!("{:.0} / {} FPS", v.fps, v.actual.fps),
+                            ink(ui),
+                        );
+                        diagnostic_row(
+                            ui,
+                            "接收 / 上限",
+                            &format!("{:.2} / {} Mbps", v.mbps, v.actual.rate),
+                            ink(ui),
+                        );
+                        diagnostic_row(
+                            ui,
+                            "网络往返",
+                            &format!("{} ms", v.rtt.as_millis()),
+                            ink(ui),
+                        );
+                        let delay = v
+                            .delay_ms
+                            .map_or_else(|| "等待采样".into(), |ms| format!("{ms} ms"));
+                        diagnostic_row(ui, "采集到解码", &delay, ink(ui));
+                    }
+                    if ui.button("断开连接").clicked() {
                         remove_session(&self.state, sid);
                     }
                 });
-                let panel = self.state.lock().unwrap().panels.get(sid).cloned();
-                if let Some(panel) = panel
-                    && let Ok(p) = panel.try_lock()
-                    && p.video.started.is_some()
-                {
-                    let v = &p.video;
-                    ui.small(format!(
-                        "{} · {} · {}解码",
-                        resolution(v.actual),
-                        codec(v.actual),
-                        if v.software { "软件" } else { "硬件" }
-                    ));
-                    ui.small(format!(
-                        "绘制 {:.0} / {} FPS   接收 {:.2} Mbps   当前上限 {} Mbps",
-                        v.fps, v.mode.fps, v.mbps, v.actual.rate
-                    ));
-                    let delay = v
-                        .delay_ms
-                        .map_or_else(|| "等待采样".into(), |ms| format!("{ms} ms"));
-                    ui.small(format!(
-                        "网络往返 {} ms   采集到解码 {delay}",
-                        v.rtt.as_millis()
-                    ));
-                    ui.weak("静止画面会跳过重复帧，帧率和码率会随画面变化。");
-                }
             });
         }
-        ui.separator();
-        ui.collapsing("本机标识与管理", |ui| {
-            if let Some(machine) = &self.machine {
-                ui.label(format!("设备 ID  {machine}"));
-                if ui.button("复制设备 ID").clicked() {
-                    ui.ctx().copy_text(machine.clone());
+    }
+
+    fn diagnostic_tools(&mut self, ui: &mut egui::Ui) {
+        card(ui, Icon::Settings, "本机信息", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(machine) = &self.machine {
+                    if ui.button("复制设备 ID").on_hover_text(machine).clicked() {
+                        ui.ctx().copy_text(machine.clone());
+                    }
                 }
-            }
-            ui.label("前台公钥");
-            ui.monospace(&self.id);
-            if ui.button("复制公钥").clicked() {
-                ui.ctx().copy_text(self.id.clone());
-            }
-            if !admin::elevated() {
-                ui.hyperlink_to("设备管理后台", "https://gdeskapi.gblg.fun/nimda");
-            }
+                if ui.button("复制前台公钥").on_hover_text(&self.id).clicked() {
+                    ui.ctx().copy_text(self.id.clone());
+                }
+                if !admin::elevated() {
+                    ui.hyperlink_to("设备管理后台", "https://gdeskapi.gblg.fun/nimda");
+                }
+            });
         });
-        ui.collapsing("FFmpeg 与编码器", |ui| {
+        card(ui, Icon::Speed, "FFmpeg 与编码器", |ui| {
             let cached = self
                 .home
                 .ffmpeg_cache
@@ -3286,11 +3532,12 @@ impl App {
             if ui.small_button("重新检测").clicked() {
                 self.home.ffmpeg_cache = None;
             }
-            ui.weak("会话设置 › 诊断 可查看当前画质。");
         });
-        ui.separator();
-        ui.collapsing("连接日志 · 最新在前", |ui| {
+        card(ui, Icon::Terminal, "连接日志", |ui| {
             let log = self.state.lock().unwrap().log.clone();
+            if log.is_empty() {
+                ui.weak("暂无日志");
+            }
             for line in log.iter().rev() {
                 ui.small(line);
             }

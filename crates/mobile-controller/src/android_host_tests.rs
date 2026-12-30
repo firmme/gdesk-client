@@ -366,6 +366,7 @@ async fn mobile_registration_authenticates_host_role_and_rejects_unentitled_prep
         ensure!(name.starts_with("Android|android-host|"));
         protocol::verify(&id, &protocol::hello_proof(challenge, &name), &sig)?;
         let prepare = |sid: &str, kind: Kind, confirm_only| Msg::Prepare {
+            request_id: None,
             sid: sid.into(),
             peer: peer.clone(),
             ticket: "not-a-production-ticket".into(),

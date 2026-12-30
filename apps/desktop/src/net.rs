@@ -29,6 +29,14 @@ impl PathBadge {
             _ => Self::P2p,
         }
     }
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Connecting => "连接中",
+            Self::Lan => "局域网直连",
+            Self::P2p => "点对点直连",
+            Self::Relay => "服务器中继",
+        }
+    }
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Connecting => "连接中",
@@ -990,7 +998,7 @@ mod fast_lan_tests {
                         ws.send(Message::Text(serde_json::to_string(&Msg::Ping)?.into())).await?;
                         if caller&&confirmed_at.is_some_and(|t:Instant|t.elapsed()>Duration::from_millis(350))&&actual.is_none(){
                             confirmed_at=None;
-                            ws.send(Message::Text(serde_json::to_string(&Msg::Open{peer:peer.clone(),kind:Kind::Benchmark})?.into())).await?;
+                            ws.send(Message::Text(serde_json::to_string(&Msg::Open{request_id: None, peer:peer.clone(),kind:Kind::Benchmark})?.into())).await?;
                         }
                     }
                     Some(m)=outgoing.recv()=>{

@@ -31,10 +31,14 @@ static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
 enum TabMsg {
     Input(Vec<u8>),
-    Resize { rows: u16, cols: u16 },
     Scroll(usize),
     Refresh,
     Close,
+}
+
+struct TabSender {
+    input: mpsc::Sender<TabMsg>,
+    size: tokio::sync::watch::Sender<(u16, u16)>,
 }
 
 enum OutEvent {
@@ -52,6 +56,12 @@ async fn write_frame(s: &mut SendStream, kind: u8, payload: &[u8]) -> Result<()>
         s.write_all(payload).await?;
     }
     Ok(())
+}
+
+// Keep the in-flight read inside the stream. Losing a select branch must
+// never drop a partially consumed header or payload.
+fn frames(b: &mut RecvStream) -> impl futures_util::Stream<Item = Result<Option<(u8, Vec<u8>)>>> {
+    futures_util::stream::unfold(b, |b| async move { Some((read_frame(b).await, b)) })
 }
 
 async fn read_frame(b: &mut RecvStream) -> Result<Option<(u8, Vec<u8>)>> {
@@ -255,11 +265,11 @@ pub async fn run(
     };
 
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<OutEvent>();
-    let mut tab_txs: HashMap<u64, mpsc::Sender<TabMsg>> = HashMap::new();
+    let mut tab_txs: HashMap<u64, TabSender> = HashMap::new();
     let mut tab_tasks = tokio::task::JoinSet::new();
     let active_tab = Arc::new(Mutex::new(0u64));
 
-    let spawn_tab = |tab_txs: &mut HashMap<u64, mpsc::Sender<TabMsg>>,
+    let spawn_tab = |tab_txs: &mut HashMap<u64, TabSender>,
                      tab_tasks: &mut tokio::task::JoinSet<()>,
                      shell_id: String,
                      rows: u16,
@@ -268,13 +278,14 @@ pub async fn run(
         let rows = rows.clamp(6, 200);
         let cols = cols.clamp(20, 400);
         let (in_tx, in_rx) = mpsc::channel::<TabMsg>(256);
-        tab_txs.insert(tab_id, in_tx);
+        let (size, sizes) = tokio::sync::watch::channel((rows, cols));
+        tab_txs.insert(tab_id, TabSender { input: in_tx, size });
         *active_tab.lock().unwrap() = tab_id;
         let conn = c.clone();
         let out = ev_tx.clone();
         let active_ref = active_tab.clone();
         tab_tasks.spawn(async move {
-            run_tab(conn, out, active_ref, tab_id, shell_id, rows, cols, in_rx).await;
+            run_tab(conn, out, active_ref, tab_id, shell_id, rows, cols, in_rx, sizes).await;
         });
         tab_id
     };
@@ -300,7 +311,9 @@ pub async fn run(
                     // Fallback plain text input to active tab
                     let tid = *active_tab.lock().unwrap();
                     if let Some(tx) = tab_txs.get(&tid) {
-                        let _ = tx.try_send(TabMsg::Input(line.into_bytes()));
+                        if tx.input.send_timeout(TabMsg::Input(line.into_bytes()), Duration::from_secs(2)).await.is_err() {
+                            event("termNotice 输入未送达，请检查连接并核对命令", &[])?;
+                        }
                     }
                     continue;
                 };
@@ -314,14 +327,14 @@ pub async fn run(
                     "close" => {
                         let tid = cmd["tab_id"].as_u64().unwrap_or(0);
                         if let Some(tx) = tab_txs.remove(&tid) {
-                            let _ = tx.try_send(TabMsg::Close);
+                            let _ = tx.input.try_send(TabMsg::Close);
                         }
                     }
                     "active" => {
                         let tid = cmd["tab_id"].as_u64().unwrap_or(0);
                         *active_tab.lock().unwrap() = tid;
                         if let Some(tx) = tab_txs.get(&tid) {
-                            let _ = tx.try_send(TabMsg::Refresh);
+                            let _ = tx.input.try_send(TabMsg::Refresh);
                         }
                     }
                     "input" => {
@@ -334,7 +347,9 @@ pub async fn run(
                         if !bytes.is_empty()
                             && let Some(tx) = tab_txs.get(&tid)
                         {
-                            let _ = tx.try_send(TabMsg::Input(bytes));
+                            if tx.input.send_timeout(TabMsg::Input(bytes), Duration::from_secs(2)).await.is_err() {
+                                event("termNotice 输入未送达，请检查连接并核对命令", &[])?;
+                            }
                         }
                     }
                     "resize" => {
@@ -342,14 +357,14 @@ pub async fn run(
                         let rows = cmd["rows"].as_u64().unwrap_or(28) as u16;
                         let cols = cmd["cols"].as_u64().unwrap_or(64) as u16;
                         if let Some(tx) = tab_txs.get(&tid) {
-                            let _ = tx.try_send(TabMsg::Resize { rows, cols });
+                            tx.size.send_replace((rows, cols));
                         }
                     }
                     "scroll" => {
                         let tid = cmd["tab_id"].as_u64().unwrap_or_else(|| *active_tab.lock().unwrap());
                         let offset = cmd["offset"].as_u64().unwrap_or(0) as usize;
                         if let Some(tx) = tab_txs.get(&tid) {
-                            let _ = tx.try_send(TabMsg::Scroll(offset));
+                            let _ = tx.input.try_send(TabMsg::Scroll(offset));
                         }
                     }
                     _ => {}
@@ -375,6 +390,7 @@ async fn run_tab(
     mut rows: u16,
     mut cols: u16,
     mut in_rx: mpsc::Receiver<TabMsg>,
+    mut sizes: tokio::sync::watch::Receiver<(u16, u16)>,
 ) {
     let _ = out.send(OutEvent::Text(format!(
         "termTab {}",
@@ -421,8 +437,29 @@ async fn run_tab(
     let mut dirty = true;
     let mut tick = tokio::time::interval(Duration::from_millis(33));
 
+    let incoming = frames(&mut b);
+    tokio::pin!(incoming);
     loop {
         tokio::select! {
+            Ok(()) = sizes.changed() => {
+                let (r, c) = *sizes.borrow_and_update();
+                let r = r.clamp(6, 200);
+                let c = c.clamp(20, 400);
+                rows = r;
+                cols = c;
+                parser.screen_mut().set_size(r, c);
+                let mut payload = [0u8; 4];
+                payload[0..2].copy_from_slice(&r.to_be_bytes());
+                payload[2..4].copy_from_slice(&c.to_be_bytes());
+                if write_frame(&mut s, FRAME_RESIZE, &payload).await.is_err() {
+                    let _ = out.send(OutEvent::Text(format!(
+                        "termTab {}",
+                        json!({"id": tab_id, "title": label, "status": "disconnected", "error": "连接已断开", "rows": rows, "cols": cols})
+                    )));
+                    return;
+                }
+                dirty = true;
+            }
             msg = in_rx.recv() => {
                 match msg {
                     Some(TabMsg::Input(bytes)) => {
@@ -436,24 +473,6 @@ async fn run_tab(
                                 return;
                             }
                         }
-                    }
-                    Some(TabMsg::Resize { rows: r, cols: c }) => {
-                        let r = r.clamp(6, 200);
-                        let c = c.clamp(20, 400);
-                        rows = r;
-                        cols = c;
-                        parser.screen_mut().set_size(r, c);
-                        let mut payload = [0u8; 4];
-                        payload[0..2].copy_from_slice(&r.to_be_bytes());
-                        payload[2..4].copy_from_slice(&c.to_be_bytes());
-                        if write_frame(&mut s, FRAME_RESIZE, &payload).await.is_err() {
-                            let _ = out.send(OutEvent::Text(format!(
-                                "termTab {}",
-                                json!({"id": tab_id, "title": label, "status": "disconnected", "error": "连接已断开", "rows": rows, "cols": cols})
-                            )));
-                            return;
-                        }
-                        dirty = true;
                     }
                     Some(TabMsg::Scroll(offset)) => {
                         parser.screen_mut().set_scrollback(offset.min(SCROLLBACK_LINES));
@@ -473,7 +492,7 @@ async fn run_tab(
                     }
                 }
             }
-            frame = read_frame(&mut b) => {
+            Some(frame) = futures_util::StreamExt::next(&mut incoming) => {
                 match frame {
                     Ok(Some((FRAME_DATA, bytes))) => {
                         parser.process(&bytes);
