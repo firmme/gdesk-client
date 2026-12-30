@@ -1124,7 +1124,7 @@ dependencies = [
 
 [[package]]
 name = "gdesk-android"
-version = "0.6.32"
+version = "0.6.33"
 dependencies = [
  "anyhow",
  "gdesk-mobile-controller",
@@ -1134,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "gdesk-desktop"
-version = "0.6.32"
+version = "0.6.33"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1182,7 +1182,7 @@ dependencies = [
 
 [[package]]
 name = "gdesk-ios-bridge"
-version = "0.6.32"
+version = "0.6.33"
 dependencies = [
  "anyhow",
  "gdesk-mobile-controller",
@@ -1194,7 +1194,7 @@ dependencies = [
 
 [[package]]
 name = "gdesk-mobile-controller"
-version = "0.6.32"
+version = "0.6.33"
 dependencies = [
  "anyhow",
  "blake3",
