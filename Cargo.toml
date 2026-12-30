@@ -17,4 +17,5 @@ debug=0
 strip=true
 
 [patch.crates-io]
+egui-wgpu = { path = "vendor/egui-wgpu" }
 winit = { path = "vendor/winit" }

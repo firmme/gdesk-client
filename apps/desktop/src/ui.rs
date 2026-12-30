@@ -12,6 +12,8 @@ mod session_chrome;
 mod session_aspect;
 #[cfg(all(test, windows))]
 mod session_native_smoke;
+#[cfg(all(test, windows))]
+mod memory_probe;
 #[cfg(target_os = "macos")]
 mod mac_glass;
 pub mod theme;
@@ -189,6 +191,25 @@ fn show_window_with_lifecycle(
     };
     #[cfg(windows)]
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut wgpu_options.wgpu_setup {
+        // The default DX12 allocator reserves 320 MiB for the first two heaps,
+        // even if the device-list UI only needs a few MiB. Keep live GPU uploads
+        // bounded as well, so a slow or occluded compositor cannot accumulate
+        // staging buffers. Never re-enable the blocking DXGI wait.
+        #[cfg(test)]
+        let mode = memory_probe::mode();
+        #[cfg(not(test))]
+        let mode = String::new();
+        if mode != "baseline" && mode != "poll" {
+            let base = setup.device_descriptor.clone();
+            setup.device_descriptor = Arc::new(move |adapter| {
+                let mut desc = base(adapter);
+                desc.memory_hints = wgpu::MemoryHints::MemoryUsage;
+                desc
+            });
+        }
+        if mode != "baseline" && mode != "compact" && mode != "poll" {
+            wgpu_options.maximum_in_flight_submissions = Some(3);
+        }
         setup.instance_descriptor.backend_options.dx12.latency_waitable_object =
             wgpu::wgt::Dx12UseFrameLatencyWaitableObject::DontWait;
     }
@@ -274,7 +295,10 @@ fn show_window_with_lifecycle(
                 s.spacing.item_spacing = egui::vec2(10., 10.);
                 s.spacing.button_padding = egui::vec2(12., 7.);
             });
+            #[cfg(not(all(test, windows)))]
             let mut background = background_tray::Background::new(cc, state.clone());
+            #[cfg(all(test, windows))]
+            let mut background = if memory_probe::active(){background_tray::Background::visual_fixture(cc,state.clone())}else{background_tray::Background::new(cc,state.clone())};
             if start_hidden {
                 if background.start_hidden() {
                     // eframe shows the root after presenting its first frame.
@@ -1283,6 +1307,11 @@ impl eframe::App for App {
     fn clear_color(&self, _: &egui::Visuals) -> [f32; 4] { [0.; 4] }
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        #[cfg(all(test, windows))]
+        {
+            if memory_probe::mode() == "poll" {let _=self.gpu.device.poll(wgpu::PollType::Poll);}
+            memory_probe::observe(&self.gpu,ctx,&self.views);
+        }
         recover_window(ctx, HOME_WINDOW_MIN, [1020., 700.]);
         #[cfg(windows)]
         if let Some(cycle) = &self.tray_cycle {
