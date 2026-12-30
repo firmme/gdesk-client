@@ -5,3 +5,16 @@
 - A real Open still uses fresh ports and verifies peer identity; where the verified preferred address is still advertised it gets a 30ms head start over alternate LAN candidates. Forced relay/public still excludes direct LAN for actual sessions. Old clients and missing/expired cache retain the existing path.
 - Isolated actual GUI7/MacBook test: server on loopback, signaling forwarded over existing SSH, UDP directly between 192.168.11.137 and 192.168.11.177. Both probes authenticated 27ms caller /31ms host; coordinator cache contained verified peer IPs and zero session/relay tickets. New Open selected same candidate and freshly authenticated 34ms caller /38ms host, RTT 6/3ms. These are Prepare-to-transport figures in isolated signaling, not production Open RTT or first frame. Test required no screen capture. First fixture attempt using direct private TCP timed out; second had one endpoint test exit race; final both real endpoints and coordinator passed.
 - Cache tests cover account isolation, legacy peers, duplicate suppression, address changes, stale replies, expiry, negative fallback and cleanup. Same-IP Wi-Fi changes without reconnect are not reliably detectable using IPv4 enumeration; the actual authenticated session and fallback remain authoritative.
+
+## 2026-12-31 follow-up
+
+GUI7 and Notebook shared a private /24, but successive real 0.6.32
+sessions selected LAN, P2P and LAN. The fast-LAN failure branch had
+removed the ordinary fallback LAN head start. Preserve this priority
+on fresh sockets even after fast-LAN failure. Limit the LAN-only
+initial QUIC RTT estimate to 30ms so a lost initial packet can be
+retried within the existing 400ms LAN probe budget. Explicit public
+and relay modes and unrelated subnets retain their existing behavior.
+Windows desktop and shared mobile net regression: 13 passed each,
+including five authenticated exchanges on a real local interface.
+The two-device production reconnection check remains pending.

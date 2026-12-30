@@ -248,7 +248,12 @@ async fn fast_lan(r:&Request,rx:&mut mpsc::Receiver<Msg>,state:&Shared)->Result<
         let mut roots=rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(hex::decode(cert)?))?;
         let mut cfg=quinn::TransportConfig::default();
-        cfg.keep_alive_interval(Some(Duration::from_secs(2)))
+        // The LAN-only phase has a 400ms budget. QUIC's default 333ms
+        // initial RTT makes a lost first handshake packet take longer than
+        // that whole phase to retransmit. Use a conservative LAN estimate;
+        // RTT measurement takes over once the handshake succeeds.
+        cfg.initial_rtt(Duration::from_millis(30))
+            .keep_alive_interval(Some(Duration::from_secs(2)))
             .max_idle_timeout(Some(Duration::from_secs(8).try_into()?)).mtu_discovery_config(None);
         let cfg=Arc::new(cfg);
         let mut server=quinn::ServerConfig::with_single_cert(vec![der],PrivatePkcs8KeyDer::from(private).into())?;
@@ -429,6 +434,13 @@ fn lan_head_start(route: &str, local: &[SocketAddr], peer: &[SocketAddr]) -> u64
     if same_private_subnet || same_gateway { LAN_HEAD_START_MS } else { 0 }
 }
 
+// A failed fast LAN attempt is not evidence that LAN is permanently
+// unreachable. The fallback uses fresh sockets and candidates, so keep its
+// ordinary authenticated LAN head start instead of racing public NAT hairpin.
+fn round_lan_delay(r: &Request, local: &[SocketAddr], peer: &[SocketAddr], peer_cert: &[u8]) -> u64 {
+    lan_priority_delay(lan_head_start(&r.route, local, peer), peer_cert)
+}
+
 async fn connect_round(
     r: &Request,
     rx: &mut mpsc::Receiver<Msg>,
@@ -522,7 +534,7 @@ async fn connect_round(
         r.caller
     };
     let peer_der = hex::decode(&cert)?;
-    let lan_delay = if r.lan_fast {0} else {lan_priority_delay(lan_head_start(&r.route, &local, &addresses), &peer_der)};
+    let lan_delay = round_lan_delay(r, &local, &addresses, &peer_der);
     let coordinated = can_direct
         && mapping_host.is_some()
         && mapping::capable(&peer_der)
@@ -879,6 +891,27 @@ mod fast_lan_tests {
     fn req(key:Arc<SigningKey>,peer:&SigningKey,caller:bool,out:mpsc::Sender<Msg>,route:&str)->Request {
         Request {sid:"lan-fast-test".into(),peer:hex::encode(peer.verifying_key()),ticket:"test-only".into(),
             caller,kind:Kind::Desktop,key,out,route:route.into(),lan_fast:true,lan_preferred:None}
+    }
+    #[test]
+    fn fast_lan_timeout_keeps_lan_priority_in_fresh_fallback_round() {
+        let a=Arc::new(SigningKey::from_bytes(&[41;32]));
+        let b=SigningKey::from_bytes(&[42;32]);
+        let (out,_rx)=mpsc::channel(8);
+        let mut r=req(a,&b,true,out,"auto");
+        let local=["192.168.11.137:1000","1.2.3.4:2000"].map(|a|a.parse().unwrap());
+        let peer=["192.168.11.103:1001","5.6.7.8:2001"].map(|a|a.parse().unwrap());
+        assert!(r.lan_fast);
+        assert_eq!(round_lan_delay(&r,&local,&peer,LAN_PRIORITY_CAP.as_bytes()),LAN_HEAD_START_MS);
+        assert_eq!(round_lan_delay(&r,&local,&peer,b"peer.local"),LAN_LEGACY_HEAD_START_MS);
+        r.lan_fast=false;
+        assert_eq!(round_lan_delay(&r,&local,&peer,LAN_PRIORITY_CAP.as_bytes()),LAN_HEAD_START_MS);
+        r.route="public".into();
+        assert_eq!(round_lan_delay(&r,&local,&peer,LAN_PRIORITY_CAP.as_bytes()),0);
+        r.route="relay".into();
+        assert_eq!(round_lan_delay(&r,&local,&peer,LAN_PRIORITY_CAP.as_bytes()),0);
+        r.route="auto".into();
+        let other=["192.168.15.103:1001","5.6.7.8:2001"].map(|a|a.parse().unwrap());
+        assert_eq!(round_lan_delay(&r,&local,&other,LAN_PRIORITY_CAP.as_bytes()),0);
     }
     #[test]
     fn private_hints_exclude_public_and_mismatched_subnets() {
