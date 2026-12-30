@@ -818,6 +818,10 @@ pub fn maintenance_helper() {
 static MAINTENANCE_UI: std::sync::Mutex<(bool, String, Option<Maintenance>)> =
     std::sync::Mutex::new((false, String::new(), None));
 
+pub(crate) fn maintenance_busy() -> bool {
+    MAINTENANCE_UI.try_lock().map_or(true, |state| state.0)
+}
+
 pub fn maintenance_controls(ui: &mut eframe::egui::Ui, status: &str, has_sessions: bool) {
     let local = crate::virtual_driver::maintenance_available(has_sessions);
     let running = status.starts_with("运行中") || status == "已暂停";

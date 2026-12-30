@@ -210,6 +210,13 @@ impl Background {
         true
     }
 
+    pub(super) fn menu_open(&self) -> bool { self.tray.menu_busy.get() }
+
+    pub(super) fn begin_sleep(&self) {
+        // The next root-close event must exit eframe, not hide it again.
+        self.tray.quitting.set(true);
+    }
+
     pub(super) fn hidden_in_tray(&self) -> bool {
         self.tray.icon.get() && !self.hwnd.is_null() && unsafe { IsWindowVisible(self.hwnd) == 0 }
     }
@@ -236,7 +243,7 @@ impl Drop for Background {
     }
 }
 
-fn regular_client() -> bool {
+pub(super) fn regular_client() -> bool {
     !crate::service::is_host() && !crate::admin::elevated() && !crate::desktop::is_system()
 }
 
@@ -307,27 +314,49 @@ fn menu(hwnd: HWND, state: &TrayState) {
     if state.menu_busy.replace(true) {
         return;
     }
+    if !launch_menu(hwnd, &state.model, None) {
+        state.menu_busy.set(false);
+    }
+}
+
+#[derive(Default)]
+struct MenuControl {
+    cancelled: std::sync::atomic::AtomicBool,
+    owner: std::sync::atomic::AtomicUsize,
+}
+
+impl MenuControl {
+    fn cancel(&self) {
+        use std::sync::atomic::Ordering;
+        self.cancelled.store(true, Ordering::Release);
+        let owner = self.owner.load(Ordering::Acquire) as HWND;
+        if !owner.is_null() { unsafe { PostMessageW(owner, WM_CANCELMODE, 0, 0) }; }
+    }
+}
+
+fn launch_menu(hwnd: HWND, model: &crate::Shared,
+    control: Option<std::sync::Arc<MenuControl>>) -> bool {
     let root = hwnd as usize;
-    let status = crate::desktop::wide(&background_common::status(&state.model));
+    let status = crate::desktop::wide(&background_common::status(model));
     let mut at = POINT::default();
     unsafe { GetCursorPos(&mut at) };
     let (x, y) = (at.x, at.y);
     let spawned = std::thread::Builder::new()
         .name("gdesk-tray-menu".into())
         .spawn(move || {
-            let choice = native_menu(status, x, y);
+            let choice = native_menu(status, x, y, control.as_deref());
             unsafe { PostMessageW(root as HWND, MENU_DONE, choice, 0) };
         });
-    if spawned.is_err() {
-        state.menu_busy.set(false);
-    }
+    spawned.is_ok()
 }
 
 // The owner must have foreground activation for Windows to dismiss the menu
 // when the user clicks elsewhere. If activation is refused, do not leave an
 // orphan popup. The main application's thread is never blocked by this menu.
-fn native_menu(status: Vec<u16>, x: i32, y: i32) -> usize {
+fn native_menu(status: Vec<u16>, x: i32, y: i32, control: Option<&MenuControl>) -> usize {
+    use std::sync::atomic::Ordering;
     unsafe {
+        if control.is_some_and(|c| c.cancelled.load(Ordering::Acquire)) { return 0; }
         let owner = CreateWindowExW(
             WS_EX_TOOLWINDOW, windows_sys::core::w!("STATIC"),
             windows_sys::core::w!("GDesk tray menu"), WS_POPUP,
@@ -335,8 +364,10 @@ fn native_menu(status: Vec<u16>, x: i32, y: i32) -> usize {
             std::ptr::null_mut(), std::ptr::null_mut(),
         );
         if owner.is_null() { return 0; }
+        if let Some(c) = control { c.owner.store(owner as usize, Ordering::Release); }
         let menu = CreatePopupMenu();
         if menu.is_null() {
+            if let Some(c) = control { c.owner.store(0, Ordering::Release); }
             DestroyWindow(owner);
             return 0;
         }
@@ -348,14 +379,143 @@ fn native_menu(status: Vec<u16>, x: i32, y: i32) -> usize {
         let activated = SetForegroundWindow(owner) != 0 || GetForegroundWindow() == owner;
         #[cfg(test)]
         eprintln!("tray owner activation={activated}, foreground={:?}, owner={:?}", GetForegroundWindow(), owner);
-        let choice = if activated {
+        let choice = if activated && !control.is_some_and(|c| c.cancelled.load(Ordering::Acquire)) {
             TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
                 x, y, 0, owner, std::ptr::null()) as usize
         } else { 0 };
         DestroyMenu(menu);
         PostMessageW(owner, WM_NULL, 0, 0);
+        if let Some(c) = control { c.owner.store(0, Ordering::Release); }
         DestroyWindow(owner);
         choice
+    }
+}
+
+// A hidden, native Win32 tray window owns no egui/WGPU instance. The
+// existing authenticated Tokio runtime and service are not restarted.
+const LIGHT_TIMER: usize = 0x474456;
+const LIGHT_SUBCLASS: usize = 0x474457;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LightAction { Open, Background, Exit, Unavailable }
+
+struct LightState {
+    model: crate::Shared,
+    action: Cell<Option<LightAction>>,
+    menu_busy: Cell<bool>,
+    menu_control: std::cell::RefCell<Option<std::sync::Arc<MenuControl>>>,
+    icon: Cell<bool>,
+    taskbar_created: u32,
+}
+
+fn light_add(hwnd: HWND, state: &LightState) -> bool {
+    if !state.icon.get() {
+        let data = icon_data(hwnd);
+        state.icon.set(!data.hIcon.is_null() && unsafe { Shell_NotifyIconW(NIM_ADD, &data) } != 0);
+    }
+    state.icon.get()
+}
+
+unsafe extern "system" fn light_callback(
+    hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM, _: usize, context: usize,
+) -> LRESULT {
+    let state = unsafe {
+        let ptr = context as *const LightState;
+        Rc::increment_strong_count(ptr);
+        Rc::from_raw(ptr)
+    };
+    match msg {
+        crate::instance::LIGHT_WAKE => { state.action.set(Some(LightAction::Open)); return 0; }
+        WM_CLOSE => { state.action.set(Some(LightAction::Exit)); return 0; }
+        WM_QUERYENDSESSION => return 1,
+        WM_ENDSESSION if wparam != 0 => { state.action.set(Some(LightAction::Exit)); return 0; }
+        WM_TIMER if wparam == LIGHT_TIMER => return 0,
+        MENU_DONE => {
+            state.menu_control.borrow_mut().take();
+            if state.menu_busy.replace(false) {
+                match wparam {
+                    OPEN => state.action.set(Some(LightAction::Open)),
+                    EXIT => state.action.set(Some(LightAction::Exit)),
+                    _ => {}
+                }
+            }
+            return 0;
+        }
+        CALLBACK if wparam == TRAY_ICON as usize => {
+            match lparam as u32 {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => state.action.set(Some(LightAction::Open)),
+                WM_RBUTTONUP | WM_CONTEXTMENU if !state.menu_busy.replace(true) => {
+                    let control = std::sync::Arc::new(MenuControl::default());
+                    if launch_menu(hwnd, &state.model, Some(control.clone())) {
+                        *state.menu_control.borrow_mut() = Some(control);
+                    } else { state.menu_busy.set(false); }
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    if msg != 0 && msg == state.taskbar_created {
+        state.icon.set(false);
+        if !light_add(hwnd, &state) { state.action.set(Some(LightAction::Open)); }
+        return 0;
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+pub(super) fn idle_model(m: &crate::Model) -> bool {
+    m.sessions.is_empty() && m.panels.is_empty() && m.cancellations.is_empty()
+        && m.live_links.is_empty() && m.controller.is_none() && m.pending.is_empty()
+        && m.outbound_sessions.is_empty() && m.restart_wait.is_empty()
+        && m.pending_app_switch.is_none() && m.app_unlock_peer.is_none()
+        && m.switch.is_none() && m.auth_url.is_none() && !m.awaiting_pin
+        && !m.permit.waiting() && !m.updates.installing && !m.updates.restart
+        && !m.updating_host
+}
+
+pub(super) fn wait_lightweight(model: &crate::Shared) -> LightAction {
+    let state = Rc::new(LightState {
+        model: model.clone(), action: Cell::new(None), menu_busy: Cell::new(false),
+        menu_control: Default::default(), icon: Cell::new(false),
+        taskbar_created: unsafe { RegisterWindowMessageW(windows_sys::core::w!("TaskbarCreated")) },
+    });
+    unsafe {
+        let title = crate::desktop::wide(crate::instance::LIGHT_TITLE);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, windows_sys::core::w!("STATIC"),
+            title.as_ptr(), WS_POPUP, 0, 0, 0, 0, std::ptr::null_mut(),
+            std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        if hwnd.is_null() { return LightAction::Unavailable; }
+        let subclassed = SetWindowSubclass(hwnd, Some(light_callback), LIGHT_SUBCLASS,
+            Rc::as_ptr(&state) as usize) != 0;
+        let result = if subclassed && light_add(hwnd, &state)
+            && SetTimer(hwnd, LIGHT_TIMER, 250, None) != 0
+        {
+            loop {
+                if let Some(action) = state.action.get() { break action; }
+                // Incoming permission prompts reopen normally. An already
+                // authorized session only wakes the hidden GUI/notice.
+                if let Ok(m) = model.try_lock() {
+                    if m.updates.restart { break LightAction::Exit; }
+                    if m.permit.waiting() || m.auth_url.is_some() || m.awaiting_pin {
+                        break LightAction::Open;
+                    }
+                    if !idle_model(&m) { break LightAction::Background; }
+                }
+                let mut msg = MSG::default();
+                let got = GetMessageW(&mut msg, hwnd, 0, 0);
+                if got == 0 { break LightAction::Exit; }
+                if got < 0 { break LightAction::Unavailable; }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        } else { LightAction::Unavailable };
+        if let Some(menu) = state.menu_control.borrow_mut().take() { menu.cancel(); }
+        KillTimer(hwnd, LIGHT_TIMER);
+        if state.icon.replace(false) { Shell_NotifyIconW(NIM_DELETE, &icon_data(hwnd)); }
+        if subclassed { RemoveWindowSubclass(hwnd, Some(light_callback), LIGHT_SUBCLASS); }
+        DestroyWindow(hwnd);
+        result
     }
 }
 
@@ -595,6 +755,123 @@ mod tests {
         }
         background.tray.quitting.set(true);
         assert!(!background.keep_on_close());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_tray_never_suspends_active_or_pending_session() {
+        let mut m = crate::Model::default();
+        assert!(idle_model(&m));
+        m.sessions.insert("a".into(), "active".into());
+        assert!(!idle_model(&m));
+        m.sessions.clear();
+        m.panels.insert("a".into(), std::sync::Arc::new(std::sync::Mutex::new(crate::tools::Panel::default())));
+        assert!(!idle_model(&m));
+        m.panels.clear();
+        m.pending.insert("a".into(), std::time::Instant::now());
+        assert!(!idle_model(&m));
+        m.pending.clear();
+        m.awaiting_pin = true;
+        assert!(!idle_model(&m));
+        m.awaiting_pin = false;
+        m.updates.installing = true;
+        assert!(!idle_model(&m));
+    }
+
+    #[test]
+    #[ignore = "requires interactive Explorer, creates real GUI and native tray twice"]
+    fn lightweight_tray_recreates_gui_without_stopping_connection() -> anyhow::Result<()> {
+        use std::{sync::{Arc, Mutex}, time::{Duration, Instant}};
+        fn find(title: &str) -> HWND {
+            unsafe extern "system" fn search(w: HWND, data: LPARAM) -> i32 {
+                let (title, slot) = unsafe { &mut *(data as *mut (String, HWND)) };
+                let mut pid = 0;
+                unsafe { GetWindowThreadProcessId(w, &mut pid) };
+                if pid != std::process::id() { return 1; }
+                let mut txt = [0u16; 128];
+                let n = unsafe { GetWindowTextW(w, txt.as_mut_ptr(), txt.len() as i32) };
+                if n > 0 && String::from_utf16_lossy(&txt[..n as usize]) == *title {
+                    *slot = w;
+                    return 0;
+                }
+                1
+            }
+            let mut data = (title.to_owned(), std::ptr::null_mut());
+            unsafe { EnumWindows(Some(search), (&raw mut data) as LPARAM); }
+            data.1
+        }
+        fn wait(mut f: impl FnMut() -> bool, label: &str) -> anyhow::Result<()> {
+            let started = Instant::now();
+            while !f() {
+                anyhow::ensure!(started.elapsed() < Duration::from_secs(20), "{label}");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("lightweight tray QA passed: {label}");
+            Ok(())
+        }
+        let model = crate::Shared::default();
+        { let mut m = model.lock().unwrap(); m.revoked = true; m.online = true; }
+        let rt = tokio::runtime::Runtime::new()?;
+        let _entered = rt.enter();
+        let pending = rt.spawn(std::future::pending::<()>());
+        let abort = pending.abort_handle();
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let driver_model = model.clone();
+        let driver_abort = abort.clone();
+        let pilot = std::thread::spawn(move || -> anyhow::Result<()> {
+            let result = (|| {
+                for round in 0..2 {
+                    wait(|| !find("GDesk").is_null(), "root window created")?;
+                    let root = find("GDesk");
+                    unsafe { PostMessageW(root, WM_CLOSE, 0, 0); }
+                    wait(|| !find(crate::instance::LIGHT_TITLE).is_null() && find("GDesk").is_null(),
+                        "heavy UI destroyed, native tray owns instance")?;
+                    anyhow::ensure!(driver_model.lock().unwrap().online && !driver_abort.is_finished(),
+                        "UI hibernation stopped underlying coordination");
+                    if round == 0 {
+                        // An independent launch/consent wake goes through the
+                        // same original instance activation path.
+                        crate::instance::wake_for_consent();
+                    } else {
+                        let tray = find(crate::instance::LIGHT_TITLE);
+                        unsafe { PostMessageW(tray, CALLBACK, TRAY_ICON as usize, WM_LBUTTONUP as LPARAM); }
+                    }
+                    wait(|| !find("GDesk").is_null() && find(crate::instance::LIGHT_TITLE).is_null(),
+                        "original process recreated GUI")?;
+                }
+                // A background session prevents destruction even when root is hidden.
+                {
+                    let mut m = driver_model.lock().unwrap();
+                    m.sessions.insert("live".into(), "GDesk live fixture".into());
+                    m.panels.insert("live".into(), Arc::new(Mutex::new(crate::tools::Panel {
+                        kind: Some(protocol::Kind::Files), ..Default::default()
+                    })));
+                }
+                wait(|| !find("GDesk live fixture").is_null(), "live child opened")?;
+                let root = find("GDesk");
+                unsafe { PostMessageW(root, WM_CLOSE, 0, 0); }
+                std::thread::sleep(Duration::from_secs(7));
+                anyhow::ensure!(find("GDesk") == root && find(crate::instance::LIGHT_TITLE).is_null()
+                    && !find("GDesk live fixture").is_null(), "active child incorrectly hibernated");
+                unsafe { PostMessageW(find("GDesk live fixture"), WM_CLOSE, 0, 0); }
+                wait(|| !find(crate::instance::LIGHT_TITLE).is_null() && find("GDesk").is_null(),
+                    "native tray entered after last child closed")?;
+                anyhow::ensure!(!driver_abort.is_finished(), "connection stopped before real quit");
+                Ok(())
+            })();
+            // Always request quit on the test-owned root/native tray.
+            let tray = find(crate::instance::LIGHT_TITLE);
+            if !tray.is_null() {
+                unsafe { PostMessageW(tray, WM_CLOSE, 0, 0); }
+            } else {
+                driver_model.lock().unwrap().updates.restart = true;
+                let root = find("GDesk");
+                if !root.is_null() { unsafe { ShowWindowAsync(root, SW_SHOW); PostMessageW(root, WM_CLOSE, 0, 0); } }
+            }
+            result
+        });
+        crate::ui::show(model, tx, "light-fixture".into(), abort)?;
+        pilot.join().expect("lightweight tray pilot panicked")?;
         Ok(())
     }
 

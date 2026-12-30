@@ -113,6 +113,11 @@ struct Prompt {
 pub struct Permit(Option<Prompt>);
 
 impl Permit {
+    #[cfg(windows)]
+    pub(crate) fn waiting(&self) -> bool {
+        self.0.as_ref().is_some_and(|p| !p.reply.is_closed() && Instant::now() < p.deadline)
+    }
+
     pub fn cancel(&mut self) {
         self.0 = None;
     }

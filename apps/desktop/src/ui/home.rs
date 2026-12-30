@@ -225,7 +225,37 @@ enum Page {
     Assist,
     Settings,
 }
+#[cfg(windows)]
+#[derive(Clone)]
+pub(super) struct Resume {
+    selected: String,
+    query: String,
+    page: Page,
+    diagnostics: bool,
+}
+
 impl Home {
+    #[cfg(windows)]
+    pub(super) fn resume(&self) -> Resume {
+        Resume { selected: self.selected.clone(), query: self.query.clone(),
+            page: self.page, diagnostics: self.diagnostics }
+    }
+
+    #[cfg(windows)]
+    pub(super) fn restore(&mut self, saved: Resume) {
+        self.selected = saved.selected;
+        self.query = saved.query;
+        self.page = saved.page;
+        self.diagnostics = saved.diagnostics;
+    }
+
+    #[cfg(windows)]
+    pub(super) fn idle_for_tray(&self) -> bool {
+        self.confirm.is_none() && self.permission_confirm.is_none()
+            && self.permission_wait.is_empty() && self.notice.is_none()
+            && self.partner.is_none()
+    }
+
     pub(super) fn load() -> Self {
         let pins = std::fs::read(identity::home().join("pins.json"))
             .ok()

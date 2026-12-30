@@ -21,9 +21,13 @@ fn claim(path: &Path) -> std::io::Result<File> {
     Ok(file)
 }
 
+pub(crate) const LIGHT_TITLE: &str = "GDesk background";
+pub(crate) const LIGHT_WAKE: u32 = WM_APP + 0x423;
+
 struct Search {
     pid: u32,
     window: HWND,
+    lightweight: bool,
 }
 unsafe extern "system" fn find_main(hwnd: HWND, param: LPARAM) -> i32 {
     unsafe {
@@ -39,7 +43,13 @@ unsafe extern "system" fn find_main(hwnd: HWND, param: LPARAM) -> i32 {
                 .any(|brand| title[..n as usize].iter().copied().eq(brand.encode_utf16()))
             {
                 search.window = hwnd;
+                search.lightweight = false;
                 return 0;
+            }
+            if title[..n as usize].iter().copied().eq(LIGHT_TITLE.encode_utf16()) {
+                search.window = hwnd;
+                search.lightweight = true;
+                // Prefer the ordinary root if it still exists during a transition.
             }
         }
     }
@@ -50,12 +60,16 @@ fn activate(pid: u32, only_if_hidden: bool) -> bool {
     let mut search = Search {
         pid,
         window: std::ptr::null_mut(),
+        lightweight: false,
     };
     unsafe {
         EnumWindows(Some(find_main), (&raw mut search) as LPARAM);
         let hwnd = search.window;
         if hwnd.is_null() {
             return false;
+        }
+        if search.lightweight {
+            return PostMessageW(hwnd, LIGHT_WAKE, 0, 0) != 0;
         }
         if only_if_hidden && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 {
             return true;

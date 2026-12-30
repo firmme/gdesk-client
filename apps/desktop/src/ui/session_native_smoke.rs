@@ -666,7 +666,7 @@ fn native_all_settings_pages_visual()->AResult<()>{
         let (tx,rx)=mpsc::channel(64);
         let rt=tokio::runtime::Builder::new_current_thread().build()?;
         let connection=rt.spawn(std::future::pending::<()>()).abort_handle();
-        let app=App{app_icon:cc.egui_ctx.load_texture("qa-icon",egui::ColorImage::filled([1,1],Color32::WHITE),egui::TextureOptions::LINEAR),
+        let app=App{tray_cycle:None,tray_idle_since:None,app_icon:cc.egui_ctx.load_texture("qa-icon",egui::ColorImage::filled([1,1],Color32::WHITE),egui::TextureOptions::LINEAR),
             background:background_tray::Background::visual_fixture(cc,state.clone()),unattended_error:None,machine:None,home:home::Home::default(),
             service_state:(Instant::now(),String::new()),connection,notice:None,install_source:None,service_transfer:false,service_pairing_started:None,ffmpeg_setup:Default::default(),
             gpu:cc.wgpu_render_state.clone().ok_or_else(||anyhow::anyhow!("missing GPU"))?,preview:None,state,tx,id:"qa".into(),views:HashMap::new()};

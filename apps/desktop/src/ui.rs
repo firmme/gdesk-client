@@ -100,7 +100,54 @@ pub fn show(
     connection: tokio::task::AbortHandle,
 ) -> Result<()> {
     let start_hidden = autostart::is_autostart() && autostart::supported();
+    #[cfg(windows)]
+    if background_tray::regular_client() {
+        let cycle = std::rc::Rc::new(std::cell::RefCell::new(TrayCycle::default()));
+        let mut hidden = start_hidden;
+        // A normal login autostart has no visible window to restore. Avoid
+        // initializing the GPU at all. The post-update and preview paths still
+        // run their existing GUI startup checks before entering the tray.
+        if start_hidden && background_common::enabled()
+            && !std::env::args().any(|a| a == "--gdesk-update-started" || a == "--preview-device")
+            && !service::status().contains("版本较旧")
+        {
+            match background_tray::wait_lightweight(&state) {
+                background_tray::LightAction::Open => hidden = false,
+                background_tray::LightAction::Background => hidden = true,
+                background_tray::LightAction::Exit => return Ok(()),
+                background_tray::LightAction::Unavailable => {
+                    return show_window(state, tx, id, connection, false);
+                }
+            }
+        }
+        loop {
+            cycle.borrow_mut().requested = false;
+            show_window_with_lifecycle(state.clone(), tx.clone(), id.clone(),
+                connection.clone(), hidden, Some(cycle.clone()))?;
+            if !cycle.borrow().requested { return Ok(()); }
+            match background_tray::wait_lightweight(&state) {
+                background_tray::LightAction::Open => hidden = false,
+                background_tray::LightAction::Background => hidden = true,
+                background_tray::LightAction::Exit => return Ok(()),
+                background_tray::LightAction::Unavailable => {
+                    // The tray icon/owner could not be created. Do not leave
+                    // the user without a way to reopen the authenticated UI.
+                    return show_window(state, tx, id, connection, false);
+                }
+            }
+        }
+    }
     show_window(state, tx, id, connection, start_hidden)
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct TrayCycle {
+    requested: bool,
+    size: Option<egui::Vec2>,
+    position: Option<egui::Pos2>,
+    maximized: bool,
+    home: Option<home::Resume>,
 }
 
 fn show_window(
@@ -109,6 +156,18 @@ fn show_window(
     id: String,
     connection: tokio::task::AbortHandle,
     start_hidden: bool,
+) -> Result<()> {
+    show_window_with_lifecycle(state, tx, id, connection, start_hidden,
+        #[cfg(windows)] None)
+}
+
+fn show_window_with_lifecycle(
+    state: Shared,
+    tx: mpsc::Sender<Msg>,
+    id: String,
+    connection: tokio::task::AbortHandle,
+    start_hidden: bool,
+    #[cfg(windows)] tray_cycle: Option<std::rc::Rc<std::cell::RefCell<TrayCycle>>>,
 ) -> Result<()> {
     let icon = image::load_from_memory_with_format(
         include_bytes!("../assets/gdesk-64.png"),
@@ -133,6 +192,28 @@ fn show_window(
         setup.instance_descriptor.backend_options.dx12.latency_waitable_object =
             wgpu::wgt::Dx12UseFrameLatencyWaitableObject::DontWait;
     }
+    let mut root_viewport = egui::ViewportBuilder::default()
+        .with_icon(icon.clone())
+        .with_visible(!start_hidden)
+        .with_transparent(cfg!(target_os = "macos"))
+        .with_fullsize_content_view(cfg!(target_os = "macos"))
+        .with_titlebar_shown(!cfg!(target_os = "macos"))
+        .with_title_shown(!cfg!(target_os = "macos"))
+        .with_decorations(cfg!(target_os = "macos"))
+        .with_has_shadow(true)
+        .with_inner_size([1020., 700.])
+        .with_min_inner_size(HOME_WINDOW_MIN);
+    #[cfg(windows)]
+    if let Some(cycle) = &tray_cycle {
+        let cycle = cycle.borrow();
+        if let Some(size) = cycle.size {
+            root_viewport = root_viewport.with_inner_size(size);
+        }
+        if let Some(pos) = cycle.position {
+            root_viewport = root_viewport.with_position(pos);
+        }
+        root_viewport = root_viewport.with_maximized(cycle.maximized);
+    }
     let options = eframe::NativeOptions {
         // The interactive Windows regression drives the *real* root + session UI
         // from libtest's isolated worker, without contacting the coordination service.
@@ -143,17 +224,7 @@ fn show_window(
         })),
         vsync: false,
         wgpu_options,
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon.clone())
-            .with_visible(!start_hidden)
-            .with_transparent(cfg!(target_os = "macos"))
-            .with_fullsize_content_view(cfg!(target_os = "macos"))
-            .with_titlebar_shown(!cfg!(target_os = "macos"))
-            .with_title_shown(!cfg!(target_os = "macos"))
-            .with_decorations(cfg!(target_os = "macos"))
-            .with_has_shadow(true)
-            .with_inner_size([1020., 700.])
-            .with_min_inner_size(HOME_WINDOW_MIN),
+        viewport: root_viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -225,14 +296,23 @@ fn show_window(
                 ),
                 egui::TextureOptions::LINEAR,
             );
+            let mut home = home::Home::load();
+            #[cfg(windows)]
+            if let Some(saved) = tray_cycle.as_ref().and_then(|c| c.borrow().home.clone()) {
+                home.restore(saved);
+            }
             Ok(Box::new(App {
                 app_icon,
                 background,
+                #[cfg(windows)]
+                tray_cycle,
+                #[cfg(windows)]
+                tray_idle_since: None,
                 #[cfg(target_os = "macos")]
                 checks: Default::default(),
                 unattended_error: None,
                 machine: identity::machine_id(URL),
-                home: home::Home::load(),
+                home,
                 #[cfg(windows)]
                 service_state: (Instant::now(), service::status()),
                 connection,
@@ -308,6 +388,10 @@ fn service_is_default_even_when_offline_and_legacy_ids_stay_separate() {
 struct App {
     app_icon: egui::TextureHandle,
     background: background_tray::Background,
+    #[cfg(windows)]
+    tray_cycle: Option<std::rc::Rc<std::cell::RefCell<TrayCycle>>>,
+    #[cfg(windows)]
+    tray_idle_since: Option<Instant>,
     #[cfg(target_os = "macos")]
     checks: service::Checks,
     unattended_error: Option<String>,
@@ -1200,6 +1284,27 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         recover_window(ctx, HOME_WINDOW_MIN, [1020., 700.]);
+        #[cfg(windows)]
+        if let Some(cycle) = &self.tray_cycle {
+            let mut c = cycle.borrow_mut();
+            if c.requested {
+                // Only close the GUI. main() still owns the authenticated
+                // coordination task, instance lock, and preferences writer.
+                return;
+            }
+            if !self.background.hidden_in_tray() {
+                ctx.input(|i| {
+                    let v = i.viewport();
+                    if v.minimized != Some(true) {
+                        c.maximized = v.maximized.unwrap_or(false);
+                        if !c.maximized {
+                            c.size = v.inner_rect.map(|r| r.size()).filter(|s| s.x > 0. && s.y > 0.).or(c.size);
+                            c.position = v.outer_rect.map(|r| r.min).or(c.position);
+                        }
+                    }
+                });
+            }
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             let restarting = self.state.lock().unwrap().updates.restart;
             if !restarting && self.background.keep_on_close() {
@@ -1251,16 +1356,35 @@ impl eframe::App for App {
         let in_tray = false;
         #[cfg(windows)]
         if in_tray && self.views.is_empty() && self.preview.is_none() {
-            let m = self.state.lock().unwrap();
-            if m.panels.is_empty() && m.controller.is_none() && m.pending.is_empty()
-                && m.restart_wait.is_empty() && m.pending_app_switch.is_none() && m.auth_url.is_none()
-            {
-                drop(m);
+            let idle = self.state.try_lock().is_ok_and(|m| background_tray::idle_model(&m));
+            if idle {
                 self.controller_notice(ctx, None);
+                let can_sleep = self.tray_cycle.is_some() && !self.background.menu_open()
+                    && self.home.idle_for_tray()
+                    && self.notice.is_none() && self.install_source.is_none()
+                    && !self.service_transfer && self.service_pairing_started.is_none()
+                    && !self.ffmpeg_setup.busy() && !service::maintenance_busy();
+                if can_sleep {
+                    let since = *self.tray_idle_since.get_or_insert_with(Instant::now);
+                    // Debounce quick reopen/close cycles and let the last
+                    // session's swap chains and callbacks finish first.
+                    if since.elapsed() >= Duration::from_secs(5) {
+                        if let Some(cycle) = &self.tray_cycle {
+                            let mut c = cycle.borrow_mut();
+                            c.home = Some(self.home.resume());
+                            c.requested = true;
+                        }
+                        self.background.begin_sleep();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
+                } else { self.tray_idle_since = None; }
                 ctx.request_repaint_after(Duration::from_millis(500));
                 return;
             }
         }
+        #[cfg(windows)]
+        { self.tray_idle_since = None; }
         let (online, peers, sessions, session_peers, panels, revoked) = {
             let m = self.state.lock().unwrap();
             (

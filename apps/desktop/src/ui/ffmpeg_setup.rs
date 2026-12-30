@@ -13,6 +13,8 @@ pub(super) struct Setup {
 }
 
 impl Setup {
+    pub(super) fn busy(&self) -> bool { self.job.is_some() }
+
     pub(super) fn tick(&mut self, ctx: &egui::Context, offer: bool) -> bool {
         if !self.checked {
             self.checked = true;
