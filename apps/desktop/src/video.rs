@@ -457,6 +457,39 @@ fn mouse(at: Option<(i32, i32)>, flags: u32, data: u32) -> bool {
     mouse_input(x, y, flags, data)
 }
 #[cfg(windows)]
+fn move_absolute(at: Option<(i32, i32)>) -> bool {
+    mouse(at, 0, 0)
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn absolute_pointer_moves_can_coalesce_without_losing_button_transitions() {
+    RECORDED.set(Some(Vec::new()));
+    let screen = Display { index: 0, x: 0, y: 0, w: 1920, h: 1080 };
+    let p = Position { seq: 1, x: 32000, y: 32000, relative: false };
+    assert!(p.place(screen));
+    assert!(move_absolute(Some((300, 200))));
+    let mut input = Input::default();
+    assert!(input.apply(Action::Button(0, true, p), Some((300, 200))));
+    assert!(input.apply(Action::Button(0, false, p), Some((301, 201))));
+    let mut track = PointerTrack::default();
+    track.reset(1, true);
+    assert_eq!(track.apply(Position { seq: 2, x: 5, y: 2, relative: true }, screen), Some(true));
+    let events = RECORDED.take().unwrap();
+    assert_eq!(events.len(), 5);
+    let flags: Vec<_> = events.iter().map(|e| unsafe { e.Anonymous.mi.dwFlags }).collect();
+    for flag in &flags[..4] {
+        assert_eq!(flag & MOUSEEVENTF_MOVE_NOCOALESCE, 0);
+        assert_ne!(flag & MOUSEEVENTF_MOVE, 0);
+        assert_ne!(flag & MOUSEEVENTF_ABSOLUTE, 0);
+    }
+    assert_ne!(flags[2] & MOUSEEVENTF_LEFTDOWN, 0);
+    assert_ne!(flags[3] & MOUSEEVENTF_LEFTUP, 0);
+    assert_ne!(flags[4] & MOUSEEVENTF_MOVE_NOCOALESCE, 0);
+    assert_eq!(flags[4] & MOUSEEVENTF_ABSOLUTE, 0);
+}
+
+#[cfg(windows)]
 fn mouse_input(x: i32, y: i32, flags: u32, data: u32) -> bool {
     inject(INPUT {
         r#type: INPUT_MOUSE,
@@ -849,8 +882,10 @@ impl Position {
     }
     #[cfg(windows)]
     fn place(self, screen: Display) -> bool {
-        // Generate native move events for menu tracking, even without a click.
-        mouse(Some(self.pixel(screen)), MOUSEEVENTF_MOVE_NOCOALESCE, 0)
+        // Generate native hover/move events, but let Windows coalesce obsolete
+        // absolute positions while a slow application handles live resize.
+        // Button transitions still carry their own exact coordinates.
+        move_absolute(Some(self.pixel(screen)))
     }
     fn packet(self) -> [u8; 13] {
         let mut buf = [0; 13];

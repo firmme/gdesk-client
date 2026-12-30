@@ -1967,7 +1967,7 @@ impl WindowInput {
         match action {
             Action::Move(p) => {
                 self.last_move = p.seq;
-                mouse(at, MOUSEEVENTF_MOVE_NOCOALESCE, 0)
+                move_absolute(at)
             }
             Action::Button(_, _, p) => {
                 self.last_move = self.last_move.max(p.seq);
