@@ -27,6 +27,18 @@
 brew install --cask firmme/tap/gdesk
 ```
 
+首次安装 Scoop：从开始菜单打开普通 **PowerShell**（无需管理员），依次执行：
+
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
+irm https://get.scoop.sh | iex
+scoop install git
+```
+
+已安装 Scoop 和 Git 可跳过；找不到 `scoop` 命令时，安装后关闭并重新打开终端。若电脑的组织策略限制脚本执行，请联系管理员。
+
+安装 GDesk：
+
 ```powershell
 scoop bucket add firmme https://github.com/firmme/scoop-bucket
 scoop install firmme/gdesk
